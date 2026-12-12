@@ -9,8 +9,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use concord_common::mesh::{MeshClaims, MeshControl};
 use concord_common::sync::lock;
 use concord_common::{Change, ClockOffset, CoreOptions, EventSink, Origin, RouteView, Tasks};
-use concord_config::Profile;
-use concord_config::tun::TunConfig;
+use concord_config::{Profile, tun::TunConfig};
 use concord_dns::{QueryError, QueryView};
 use concord_group::{Outbounds, SelectionStore};
 use concord_inbound::Listeners;
@@ -21,8 +20,7 @@ use concord_tls::TrustStore;
 use concord_tun::Prefix;
 use concord_tunnel::{ConnTable, Tunnel, TunnelStatus};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio_util::sync::{CancellationToken, DropGuard};
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::{CancellationToken, DropGuard}, task::TaskTracker};
 
 use crate::apply::{self, Applied, Options, Shared};
 use crate::dns_server::DnsServer;
@@ -756,21 +754,16 @@ impl Engine {
 
     /// A DNS connection opened over the network the device left may stay open and never answer,
     /// so the upstream connections go with the cached answers.
-    /// The host's report of the current default network, for `SUBNET` rules.
-    /// It replaces the last report whole; a field left unknown stays unknown.
-    /// New connections route by it; established ones keep their route.
+    /// The host's report of the current default network, for `SUBNET` rules:
+    /// it replaces the last report whole, and only new connections route by it.
     pub fn set_network_identity(&self, identity: concord_common::NetworkIdentity) {
-        self.shared
-            .network
-            .store(Some(Arc::new(identity.normalized())));
+        self.shared.network.store(Some(Arc::new(identity.normalized())));
     }
 
     /// The identity in force, the host's report or the platform's reading.
     pub fn network_identity(&self) -> Option<Arc<concord_common::NetworkIdentity>> {
-        self.shared
-            .network
-            .load_full()
-            .or_else(|| self.shared.platform.network_identity().map(Arc::new))
+        let reported = self.shared.network.load_full();
+        reported.or_else(|| self.shared.platform.network_identity().map(Arc::new))
     }
 
     pub fn network_changed(&self) {
