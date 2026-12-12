@@ -41,7 +41,7 @@ const CONFIG_FILE: &str = "config.yaml";
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
-    Run(Options),
+    Run(Box<Options>),
     Help,
 }
 
@@ -117,7 +117,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         Some(home) => home,
         None => default_home().ok_or("no home directory is known; pass -d")?,
     };
-    Ok(Command::Run(Options {
+    Ok(Command::Run(Box::new(Options {
         config,
         home,
         memory_watchdog,
@@ -125,7 +125,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         memory_safety_margin,
         memory_report_only,
         network: network_given.then_some(network),
-    }))
+    })))
 }
 
 fn default_home() -> Option<PathBuf> {
@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn config_and_directory_are_read_in_either_spelling() {
-        let expected = Command::Run(Options {
+        let expected = Command::Run(Box::new(Options {
             config: Some(PathBuf::from("a.yaml")),
             home: PathBuf::from("home"),
             memory_watchdog: None,
@@ -337,9 +337,9 @@ mod tests {
             memory_safety_margin: None,
             memory_report_only: None,
             network: None,
-        });
+        }));
         assert_eq!(parse_args(&["-c", "a.yaml", "-d", "home"]), Ok(expected));
-        let expected = Command::Run(Options {
+        let expected = Command::Run(Box::new(Options {
             config: Some(PathBuf::from("a.yaml")),
             home: PathBuf::from("home"),
             memory_watchdog: Some(true),
@@ -347,7 +347,7 @@ mod tests {
             memory_safety_margin: Some(5_242_880),
             memory_report_only: Some(true),
             network: None,
-        });
+        }));
         assert_eq!(
             parse_args(&[
                 "--directory",

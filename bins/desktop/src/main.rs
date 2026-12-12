@@ -66,7 +66,7 @@ fn main() -> ExitCode {
         return match standalone::parse(args) {
             Ok(standalone::Command::Run(options)) => block_on(|| async {
                 let control = control(false, true);
-                standalone::run(control, options).await
+                standalone::run(control, *options).await
             }),
             Ok(standalone::Command::Help) => {
                 print!("{}", standalone::USAGE);
