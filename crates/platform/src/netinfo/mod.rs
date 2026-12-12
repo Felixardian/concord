@@ -1,3 +1,4 @@
+mod identity;
 mod resolv;
 mod select;
 mod tables;
@@ -22,6 +23,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use crate::InterfaceInfo;
 
+pub use identity::classify;
 pub use resolv::parse_resolv_conf;
 pub use tables::{Cache, Tables};
 

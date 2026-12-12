@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use concord_common::sync;
-use concord_common::{FlowKey, ProcessInfo, RawSocket};
+use concord_common::{FlowKey, NetworkIdentity, ProcessInfo, RawSocket};
 
 use crate::{InterfaceInfo, Platform, netinfo, owner};
 
@@ -74,6 +74,10 @@ impl Platform for NativePlatform {
 
     fn network_changed(&self) {
         self.tables.invalidate();
+    }
+
+    fn network_identity(&self) -> Option<NetworkIdentity> {
+        self.tables().network_identity()
     }
 }
 

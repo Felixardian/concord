@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use concord_common::addr::is_lan;
 use concord_common::domain::lowercase;
-use concord_common::{FlowMeta, InboundKind, Network, RouteState};
+use concord_common::{FlowMeta, InboundKind, Network, NetworkIdentity, NetworkType, RouteState};
 use concord_config::domain::wildcard_match;
 use concord_config::filter::Matcher;
 use concord_config::net::{IpCidr, PortRange};
-use concord_config::rule::UidRange;
+use concord_config::rule::{SubnetCond, UidRange};
 
 use crate::geo::{GeoStore, SiteSlot};
 use crate::observed::Observed;
@@ -91,6 +91,8 @@ pub(crate) enum Node {
     InType(u32),
     Url(UrlNode),
     UserAgent(Box<[u8]>),
+    Subnet(SubnetCond),
+    CellularRadio(Box<str>),
     Process {
         by_name: bool,
         mode: ProcessMode,
@@ -140,6 +142,7 @@ pub(crate) struct Ev<'a> {
     pub dscp: u8,
     pub host: &'a str,
     pub observed: Observed,
+    pub network: Option<&'a NetworkIdentity>,
     url_set: &'a UrlSet,
     pub url_hits: Option<Box<UrlCache>>,
     swapped: bool,
@@ -176,6 +179,7 @@ impl<'a> Ev<'a> {
         dscp: u8,
         replay: u32,
         observed: Observed,
+        network: Option<&'a NetworkIdentity>,
         url_set: &'a UrlSet,
         url_hits: Option<Box<UrlCache>>,
     ) -> Self {
@@ -186,6 +190,7 @@ impl<'a> Ev<'a> {
             dscp,
             host: state.host.as_deref().unwrap_or(""),
             observed,
+            network,
             url_set,
             url_hits,
             swapped: false,
@@ -382,6 +387,8 @@ impl<'a> Ev<'a> {
             }
             Node::InType(mask) => mask & inbound_bit(self.flow.inbound.kind) != 0,
             Node::Url(_) | Node::UserAgent(_) => self.http_rule(node),
+            Node::Subnet(cond) => self.subnet(cond),
+            Node::CellularRadio(radio) => self.cellular_radio(radio),
             Node::Process { by_name, mode } => {
                 let (name, path, _) = self.process()?;
                 let target = if *by_name { name } else { path };
@@ -447,6 +454,97 @@ impl<'a> Ev<'a> {
             Node::Extended(child) => self.any_name(child)?,
             Node::Script { id, resolves } => self.script(*id, *resolves)?,
         })
+    }
+}
+
+impl Ev<'_> {
+    fn undecided_network(&mut self) -> bool {
+        self.unknown = true;
+        false
+    }
+
+    /// SUBNET reads the identity the host or platform reported. A field it did
+    /// not report is undecided, so `NOT` cannot turn an unknown network into a
+    /// match; a reported field that differs is a plain no.
+    fn subnet(&mut self, cond: &SubnetCond) -> bool {
+        let Some(id) = self.network else {
+            return self.undecided_network();
+        };
+        match cond {
+            SubnetCond::Type(kind) => match id.kind {
+                Some(current) => current == *kind,
+                None => self.undecided_network(),
+            },
+            SubnetCond::Ssid(pattern) => match &id.ssid {
+                Some(ssid) => wildcard_match(pattern.as_bytes(), ssid.as_bytes(), false),
+                None => self.undecided_network(),
+            },
+            SubnetCond::Bssid(pattern) => match &id.bssid {
+                Some(bssid) => wildcard_match(pattern.as_bytes(), bssid.as_bytes(), true),
+                None => self.undecided_network(),
+            },
+            SubnetCond::Router(router) => {
+                if id.routers.is_empty() {
+                    self.undecided_network()
+                } else {
+                    id.routers
+                        .iter()
+                        .any(|known| concord_common::addr::unmap(*known) == *router)
+                }
+            }
+            SubnetCond::MccMnc(code) => {
+                if id.kind == Some(NetworkType::Wifi) {
+                    false
+                } else {
+                    match &id.mcc_mnc {
+                        Some(current) => &**current == code.as_str(),
+                        None => self.undecided_network(),
+                    }
+                }
+            }
+            SubnetCond::Bare(value) => {
+                if value.contains(['*', '?']) {
+                    return match &id.ssid {
+                        Some(ssid) => wildcard_match(value.as_bytes(), ssid.as_bytes(), false),
+                        None => self.undecided_network(),
+                    };
+                }
+                let router = value
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(concord_common::addr::unmap);
+                let matched = id.ssid.as_deref() == Some(value.as_str())
+                    || id
+                        .bssid
+                        .as_deref()
+                        .is_some_and(|bssid| bssid.eq_ignore_ascii_case(value))
+                    || router.is_some_and(|router| {
+                        id.routers
+                            .iter()
+                            .any(|known| concord_common::addr::unmap(*known) == router)
+                    });
+                if matched {
+                    true
+                } else if id.ssid.is_some() && id.bssid.is_some() && !id.routers.is_empty() {
+                    false
+                } else {
+                    self.undecided_network()
+                }
+            }
+        }
+    }
+
+    fn cellular_radio(&mut self, radio: &str) -> bool {
+        let Some(id) = self.network else {
+            return self.undecided_network();
+        };
+        if matches!(id.kind, Some(kind) if kind != NetworkType::Cellular) {
+            return false;
+        }
+        match &id.radio {
+            Some(current) => current.eq_ignore_ascii_case(radio),
+            None => self.undecided_network(),
+        }
     }
 }
 

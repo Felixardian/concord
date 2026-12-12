@@ -17,6 +17,7 @@ const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 
 pub struct Adapter {
     pub info: InterfaceInfo,
+    pub if_type: u32,
     pub prefixes: Vec<u8>,
     pub up: bool,
     pub has_gateway: bool,
@@ -139,6 +140,7 @@ fn read_adapters(with_loopback: bool) -> Vec<Adapter> {
                     server = node.Next.as_ref();
                 }
                 adapters.push(Adapter {
+                    if_type: adapter.IfType,
                     info: InterfaceInfo {
                         name: wide_to_string(adapter.FriendlyName).into(),
                         index: adapter.Anonymous1.Anonymous.IfIndex,

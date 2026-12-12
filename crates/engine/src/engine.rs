@@ -325,6 +325,7 @@ impl Engine {
             proxy_tasks,
             scripts: Arc::default(),
             test_mesh: mesh,
+            network: Arc::new(arc_swap::ArcSwapOption::empty()),
         };
         Arc::new(Engine {
             initialized: AtomicBool::new(false),
@@ -755,6 +756,23 @@ impl Engine {
 
     /// A DNS connection opened over the network the device left may stay open and never answer,
     /// so the upstream connections go with the cached answers.
+    /// The host's report of the current default network, for `SUBNET` rules.
+    /// It replaces the last report whole; a field left unknown stays unknown.
+    /// New connections route by it; established ones keep their route.
+    pub fn set_network_identity(&self, identity: concord_common::NetworkIdentity) {
+        self.shared
+            .network
+            .store(Some(Arc::new(identity.normalized())));
+    }
+
+    /// The identity in force, the host's report or the platform's reading.
+    pub fn network_identity(&self) -> Option<Arc<concord_common::NetworkIdentity>> {
+        self.shared
+            .network
+            .load_full()
+            .or_else(|| self.shared.platform.network_identity().map(Arc::new))
+    }
+
     pub fn network_changed(&self) {
         self.shared.platform.network_changed();
         self.reset_resolver_connections();

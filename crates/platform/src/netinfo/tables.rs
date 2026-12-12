@@ -19,6 +19,8 @@ pub struct Tables {
     interfaces: Vec<InterfaceInfo>,
     local: Vec<IpAddr>,
     default: Option<InterfaceInfo>,
+    /// Windows' `IfType` of the default adapter, 0 elsewhere.
+    default_if_type: u32,
     excluded: Vec<String>,
 }
 
@@ -58,6 +60,7 @@ impl Tables {
             interfaces,
             local,
             default: super::default_interface(excluded),
+            default_if_type: 0,
             excluded: excluded.to_vec(),
         }
     }
@@ -65,11 +68,21 @@ impl Tables {
     #[cfg(windows)]
     pub fn read(excluded: &[String]) -> Self {
         let adapters = super::win::adapters();
+        let default = super::default_interface(excluded);
+        let default_if_type = default
+            .as_ref()
+            .and_then(|info| {
+                adapters
+                    .iter()
+                    .find(|adapter| adapter.info.index == info.index)
+            })
+            .map_or(0, |adapter| adapter.if_type);
         Self {
             subnets: super::win::subnets(&adapters),
             interfaces: adapters.into_iter().map(|adapter| adapter.info).collect(),
             local: super::win::local_addrs(),
-            default: super::default_interface(excluded),
+            default,
+            default_if_type,
             excluded: excluded.to_vec(),
         }
     }
@@ -81,6 +94,7 @@ impl Tables {
             interfaces: Vec::new(),
             local: Vec::new(),
             default: None,
+            default_if_type: 0,
             excluded: excluded.to_vec(),
         }
     }
@@ -96,6 +110,12 @@ impl Tables {
 
     pub fn default_interface(&self) -> Option<InterfaceInfo> {
         self.default.clone()
+    }
+
+    /// What kind of network the default interface is, when it can be told.
+    pub fn network_identity(&self) -> Option<concord_common::NetworkIdentity> {
+        let default = self.default.as_ref()?;
+        super::classify(&default.name, self.default_if_type)
     }
 
     pub fn interface_for(&self, dest: IpAddr) -> Option<InterfaceInfo> {
@@ -189,6 +209,7 @@ mod tests {
             interfaces: vec![info("eth0", 2, "192.168.1.5"), info("wlan0", 3, "10.0.0.7")],
             local: vec!["192.168.1.5".parse().unwrap(), "10.0.0.7".parse().unwrap()],
             default: Some(info("wlan0", 3, "10.0.0.7")),
+            default_if_type: 0,
             excluded: excluded.iter().map(|name| name.to_string()).collect(),
         }
     }

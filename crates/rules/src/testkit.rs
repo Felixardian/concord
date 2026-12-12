@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use concord_common::{
-    Address, FlowMeta, InboundInfo, InboundKind, Network, ProcessInfo, RouteState,
+    Address, FlowMeta, InboundInfo, InboundKind, Network, NetworkIdentity, ProcessInfo, RouteState,
 };
 use concord_config::rule::{RuleLines, parse_rule};
 use indexmap::IndexMap;
@@ -80,6 +80,8 @@ pub(crate) struct Flow {
     pub connect_agent: Option<&'static str>,
     /// The rule scripts that match it; any other does not.
     pub scripts: &'static [&'static str],
+    /// The current network a SUBNET rule reads; none is unknown.
+    pub identity: Option<NetworkIdentity>,
 }
 
 impl Flow {
@@ -101,6 +103,7 @@ impl Flow {
             connect_agent: None,
             scripts: &[],
             sniffed: None,
+            identity: None,
         }
     }
 
@@ -173,7 +176,7 @@ pub(crate) fn drive(
             user_agent: user_agent.map(Into::into),
         })
     });
-    let mut ctx = MatchCtx::new(geo);
+    let mut ctx = MatchCtx::new(geo).with_network(flow.identity.as_ref());
     ctx.dscp = flow.dscp;
     let mut trace = Trace::default();
     let mut run = program.start();

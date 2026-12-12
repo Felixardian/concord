@@ -11,8 +11,8 @@ use concord_common::packet::PacketSession;
 use concord_common::scripts::ScriptHooks;
 use concord_common::{
     Address, BoxStream, DialEnv, FindProcessMode, FlowHandler, FlowKey, FlowMeta, HostResolver,
-    InboundKind, Initiator, IpVersion, LookupIps, ProcessInfo, Tasks, TunnelMode, UdpFlow,
-    UdpPayload, UdpReply,
+    InboundKind, Initiator, IpVersion, LookupIps, NetworkIdentity, ProcessInfo, Tasks, TunnelMode,
+    UdpFlow, UdpPayload, UdpReply,
 };
 use concord_dns::Resolver;
 use concord_group::{Outbounds, Touch};
@@ -34,6 +34,10 @@ use crate::upstream::TunnelUpstream;
 
 pub const DEFAULT_UDP_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The host-reported current network, shared by every runtime the engine
+/// installs: it outlives any one config, as selections do.
+pub type NetworkSlot = Arc<ArcSwapOption<NetworkIdentity>>;
+
 /// What one applied config brought. A flow keeps the one it started with.
 pub struct Runtime {
     pub program: RouteProgram,
@@ -44,6 +48,8 @@ pub struct Runtime {
     pub platform: Arc<dyn Platform>,
     pub scripts: Arc<dyn ScriptHooks>,
     pub mesh: Option<Arc<dyn MeshClaims>>,
+    /// What the host last reported through `network.update`, if anything.
+    pub network: NetworkSlot,
     /// What the core's own connections resolve with: `dns` without its scripts.
     inner_dns: Arc<dyn HostResolver>,
     /// What the joined network's own connections resolve with, which asks the network nothing.
@@ -64,6 +70,7 @@ pub struct Parts {
     pub geo: Arc<GeoStore>,
     pub platform: Arc<dyn Platform>,
     pub scripts: Arc<dyn ScriptHooks>,
+    pub network: NetworkSlot,
     /// What `dns` dials its upstreams through.
     pub upstreams: DnsUpstreams,
     /// The options that come into force with the config.
@@ -89,10 +96,19 @@ impl Runtime {
             platform: parts.platform,
             scripts: parts.scripts,
             mesh,
+            network: parts.network,
             upstreams: parts.upstreams,
             live: ArcSwap::from_pointee(parts.live),
             owner_cache: OwnerCache::default(),
         }
+    }
+
+    /// The current network for a `SUBNET` rule: the host's report when it
+    /// made one, else what the platform can tell of the default interface.
+    pub(crate) fn network_identity(&self) -> Option<Arc<NetworkIdentity>> {
+        self.network
+            .load_full()
+            .or_else(|| self.platform.network_identity().map(Arc::new))
     }
 
     pub(crate) fn live(&self) -> LiveOptions {

@@ -5,6 +5,9 @@ mod composition;
 
 pub use composition::{SubRuleError, resolve_sub_target, sub_rule_section, verify_sub_rules};
 
+use std::net::IpAddr;
+
+use concord_common::NetworkType;
 use concord_common::domain::lowercase;
 
 use crate::error::{ConfigError, Result};
@@ -21,6 +24,35 @@ pub enum NetworkKind {
 pub struct UidRange {
     pub start: u32,
     pub end: u32,
+}
+
+/// Surge's `SUBNET` condition: what the current default network is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubnetCond {
+    Type(NetworkType),
+    /// A `*`/`?` pattern over the SSID, case-sensitive.
+    Ssid(String),
+    /// A `*`/`?` pattern over the BSSID, stored lowercase.
+    Bssid(String),
+    Router(IpAddr),
+    MccMnc(String),
+    /// No prefix: an SSID, a BSSID or a router address, whichever it equals.
+    /// With `*`/`?` in it, a pattern over the SSID.
+    Bare(String),
+}
+
+impl SubnetCond {
+    /// The payload as a connection record and a logic rule show it.
+    pub fn payload(&self) -> String {
+        match self {
+            SubnetCond::Type(kind) => format!("TYPE:{}", kind.as_str()),
+            SubnetCond::Ssid(pattern) => format!("SSID:{pattern}"),
+            SubnetCond::Bssid(pattern) => format!("BSSID:{pattern}"),
+            SubnetCond::Router(router) => format!("ROUTER:{router}"),
+            SubnetCond::MccMnc(code) => format!("MCCMNC:{code}"),
+            SubnetCond::Bare(value) => value.clone(),
+        }
+    }
 }
 
 /// A list of ranges with the text it was written as, which is what a rule's payload
@@ -77,6 +109,9 @@ pub enum Cond {
     UrlRegex(String),
     /// A `*`/`?` pattern over the request's User-Agent header, case-sensitive.
     UserAgent(String),
+    Subnet(SubnetCond),
+    /// Surge's `CELLULAR-RADIO`: the cellular radio in use, such as `LTE`.
+    CellularRadio(String),
     And(Vec<Cond>),
     Or(Vec<Cond>),
     Not(Box<Cond>),
@@ -133,6 +168,8 @@ impl Cond {
             Cond::RematchName(_) => "REMATCH-NAME",
             Cond::UrlRegex(_) => "URL-REGEX",
             Cond::UserAgent(_) => "USER-AGENT",
+            Cond::Subnet(_) => "SUBNET",
+            Cond::CellularRadio(_) => "CELLULAR-RADIO",
             Cond::And(_) => "AND",
             Cond::Or(_) => "OR",
             Cond::Not(_) => "NOT",
@@ -314,6 +351,8 @@ pub const T1_RULE_TYPES: &[&str] = &[
     "REMATCH-NAME",
     "URL-REGEX",
     "USER-AGENT",
+    "SUBNET",
+    "CELLULAR-RADIO",
     "SCRIPT",
 ];
 
@@ -358,7 +397,7 @@ fn uppercase(text: &str) -> Cow<'_, str> {
 }
 
 /// Types whose payload Surge lets a line double-quote to hold commas.
-const QUOTED_PAYLOAD: &[&str] = &["URL-REGEX", "USER-AGENT"];
+const QUOTED_PAYLOAD: &[&str] = &["URL-REGEX", "USER-AGENT", "SUBNET"];
 
 /// The quoted payload of a [QUOTED_PAYLOAD] line and the items after it, from what follows the
 /// type. The closing quote is the first one followed by a comma or the end of the line.
@@ -654,6 +693,8 @@ fn build_cond(parts: &Parts<'_>, remaining: usize) -> Result<Cond> {
             Cond::UrlRegex(owned())
         }
         "USER-AGENT" => Cond::UserAgent(owned()),
+        "SUBNET" => Cond::Subnet(subnet_payload(payload)?),
+        "CELLULAR-RADIO" => Cond::CellularRadio(cellular_radio(payload)?),
         "SCRIPT" => Cond::Script {
             name: owned(),
             requires_resolve: parts.params.contains(&REQUIRES_RESOLVE),
@@ -671,6 +712,86 @@ fn build_cond(parts: &Parts<'_>, remaining: usize) -> Result<Cond> {
             return Err(ConfigError::new(format!("unsupported rule type: {other}")));
         }
     })
+}
+
+fn subnet_payload(payload: &str) -> Result<SubnetCond> {
+    let payload = payload.trim();
+    let (kind, value) = match payload.split_once(':') {
+        Some((kind, value))
+            if matches!(
+                kind.trim().to_ascii_uppercase().as_str(),
+                "TYPE" | "SSID" | "BSSID" | "ROUTER" | "MCCMNC"
+            ) =>
+        {
+            (kind.trim().to_ascii_uppercase(), value.trim())
+        }
+        _ => return Ok(SubnetCond::Bare(payload.to_string())),
+    };
+    if value.is_empty() {
+        return Err(ConfigError::new(format!(
+            "SUBNET needs a value after {kind}:"
+        )));
+    }
+    Ok(match kind.as_str() {
+        "TYPE" => SubnetCond::Type(NetworkType::parse(value).ok_or_else(|| {
+            ConfigError::new(format!(
+                "unsupported SUBNET type {value}, only WIFI/WIRED/CELLULAR"
+            ))
+        })?),
+        "SSID" => SubnetCond::Ssid(value.to_string()),
+        "BSSID" => SubnetCond::Bssid(value.to_ascii_lowercase()),
+        "ROUTER" => SubnetCond::Router(
+            value
+                .parse::<IpAddr>()
+                .map(concord_common::addr::unmap)
+                .map_err(|_| {
+                    ConfigError::new(format!("SUBNET ROUTER is not an IP address: {value}"))
+                })?,
+        ),
+        _ => {
+            if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(ConfigError::new(format!(
+                    "SUBNET MCCMNC is digits only: {value}"
+                )));
+            }
+            SubnetCond::MccMnc(value.to_string())
+        }
+    })
+}
+
+/// The radio names Surge and ProjectClash accept, in their canonical spelling.
+const CELLULAR_RADIOS: &[&str] = &[
+    "GPRS",
+    "Edge",
+    "WCDMA",
+    "HSDPA",
+    "HSUPA",
+    "CDMA1x",
+    "CDMAEVDORev0",
+    "CDMAEVDORevA",
+    "CDMAEVDORevB",
+    "eHRPD",
+    "HRPD",
+    "LTE",
+    "NRNSA",
+    "NR",
+];
+
+fn cellular_radio(payload: &str) -> Result<String> {
+    let value = payload.trim();
+    let value = value
+        .strip_prefix("CTRadioAccessTechnology")
+        .unwrap_or(value);
+    CELLULAR_RADIOS
+        .iter()
+        .find(|radio| radio.eq_ignore_ascii_case(value))
+        .map(|radio| radio.to_string())
+        .ok_or_else(|| {
+            ConfigError::new(format!(
+                "unsupported cellular radio {value}, only {}",
+                CELLULAR_RADIOS.join("/")
+            ))
+        })
 }
 
 fn only_one(mut inner: Vec<Cond>, what: &str) -> Result<Box<Cond>> {
@@ -774,6 +895,68 @@ mod tests {
             ok("AND,((REMATCH-NAME,first),(NETWORK,tcp)),DIRECT").cond,
             Cond::And(_)
         ));
+    }
+
+    #[test]
+    fn subnet_and_cellular_radio_parse() {
+        use concord_common::NetworkType;
+        assert_eq!(
+            ok("SUBNET,TYPE:WIFI,DIRECT").cond,
+            Cond::Subnet(SubnetCond::Type(NetworkType::Wifi))
+        );
+        assert_eq!(
+            ok("subnet,type:cellular,DIRECT").cond,
+            Cond::Subnet(SubnetCond::Type(NetworkType::Cellular))
+        );
+        assert_eq!(
+            ok("SUBNET,SSID:Home*,DIRECT").cond,
+            Cond::Subnet(SubnetCond::Ssid("Home*".into()))
+        );
+        assert_eq!(
+            ok(r#"SUBNET,"SSID:foo,bar",DIRECT"#).cond,
+            Cond::Subnet(SubnetCond::Ssid("foo,bar".into()))
+        );
+        assert_eq!(
+            ok("SUBNET,BSSID:AA:BB:CC:DD:EE:FF,DIRECT").cond,
+            Cond::Subnet(SubnetCond::Bssid("aa:bb:cc:dd:ee:ff".into()))
+        );
+        assert_eq!(
+            ok("SUBNET,ROUTER:192.168.1.1,DIRECT").cond,
+            Cond::Subnet(SubnetCond::Router("192.168.1.1".parse().unwrap()))
+        );
+        assert_eq!(
+            ok("SUBNET,MCCMNC:46000,DIRECT").cond,
+            Cond::Subnet(SubnetCond::MccMnc("46000".into()))
+        );
+        assert_eq!(
+            ok("SUBNET,Home,DIRECT").cond,
+            Cond::Subnet(SubnetCond::Bare("Home".into()))
+        );
+        assert_eq!(
+            ok("CELLULAR-RADIO,lte,DIRECT").cond,
+            Cond::CellularRadio("LTE".into())
+        );
+        assert_eq!(
+            ok("CELLULAR-RADIO,CTRadioAccessTechnologyNR,DIRECT").cond,
+            Cond::CellularRadio("NR".into())
+        );
+        // The Wi-Fi split this exists for, as written in a profile.
+        for line in [
+            "AND,((SUBNET,TYPE:WIFI),(GEOIP,CN)),DIRECT",
+            "AND,((SUBNET,TYPE:WIFI),(GEOSITE,cn)),DIRECT",
+            "AND,((SUBNET,TYPE:WIFI),(GEOSITE,geolocation-!cn)),WIFI代理",
+        ] {
+            assert!(matches!(ok(line).cond, Cond::And(_)), "{line}");
+        }
+        assert!(err("SUBNET,TYPE:BLUETOOTH,DIRECT").contains("only WIFI/WIRED/CELLULAR"));
+        assert!(err("SUBNET,TYPE:,DIRECT").contains("needs a value"));
+        assert!(err("SUBNET,ROUTER:not-an-ip,DIRECT").contains("not an IP address"));
+        assert!(err("SUBNET,MCCMNC:46x00,DIRECT").contains("digits only"));
+        assert!(err("CELLULAR-RADIO,6G,DIRECT").contains("unsupported cellular radio"));
+        assert_eq!(
+            parse_entry("SUBNET,TYPE:WIFI").unwrap().cond,
+            Cond::Subnet(SubnetCond::Type(NetworkType::Wifi))
+        );
     }
 
     #[test]
@@ -1046,6 +1229,6 @@ mod tests {
 
     #[test]
     fn thirty_nine_types_are_known() {
-        assert_eq!(rule_type_names().count(), 40);
+        assert_eq!(rule_type_names().count(), 42);
     }
 }

@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use concord_api::{Control, ControlService, Delivery, EventStream};
 use concord_proto::ApiError;
-use concord_proto::types::{CoreInitParams, Empty, LogEntry, LogLevel, LogWatchParams};
+use concord_proto::types::{
+    CoreInitParams, Empty, LogEntry, LogLevel, LogWatchParams, NetworkIdentityParams,
+    NetworkUpdateParams,
+};
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
@@ -22,6 +25,13 @@ Usage: concord run [-c <file>] [-d <directory>] [options]
       --memory-limit <bytes>          Enable the watchdog with a process memory limit in bytes
       --memory-safety-margin <bytes>  Safety margin in bytes for the memory watchdog
       --memory-report-only            Log memory pressure without closing connections
+      --network-type <type>           The current network for SUBNET rules: wifi, wired or
+                                      cellular [default: told from the default interface]
+      --network-ssid <ssid>           The current Wi-Fi SSID, for SUBNET,SSID: rules
+      --network-bssid <bssid>         The current Wi-Fi BSSID, for SUBNET,BSSID: rules
+      --network-router <address>      A gateway address of the current network (repeatable)
+      --network-radio <radio>         The cellular radio, such as LTE or NR
+      --network-mccmnc <digits>       The carrier's MCC+MNC, such as 46000
   -h, --help                          Print this help
 
 The profile is copied to <directory>/config.yaml, which the core owns. SIGHUP re-reads it.
@@ -43,6 +53,9 @@ pub struct Options {
     pub memory_limit: Option<u64>,
     pub memory_safety_margin: Option<u64>,
     pub memory_report_only: Option<bool>,
+    /// Set when any `--network-*` flag was given: what SUBNET rules read,
+    /// in place of what the default interface tells.
+    pub network: Option<NetworkIdentityParams>,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
@@ -52,6 +65,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     let mut memory_limit = None;
     let mut memory_safety_margin = None;
     let mut memory_report_only = None;
+    let mut network = NetworkIdentityParams::default();
+    let mut network_given = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -82,6 +97,19 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                         .map_err(|_| format!("{arg}: invalid byte count {value}"))?,
                 );
             }
+            "--network-type" | "--network-ssid" | "--network-bssid" | "--network-router"
+            | "--network-radio" | "--network-mccmnc" => {
+                let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
+                network_given = true;
+                match arg.as_str() {
+                    "--network-type" => network.kind = Some(value),
+                    "--network-ssid" => network.ssid = Some(value),
+                    "--network-bssid" => network.bssid = Some(value),
+                    "--network-router" => network.routers.push(value),
+                    "--network-radio" => network.radio = Some(value),
+                    _ => network.mcc_mnc = Some(value),
+                }
+            }
             _ => return Err(format!("unexpected argument {arg}")),
         }
     }
@@ -96,6 +124,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         memory_limit,
         memory_safety_margin,
         memory_report_only,
+        network: network_given.then_some(network),
     }))
 }
 
@@ -153,6 +182,16 @@ async fn start(control: &Arc<Control>, options: &Options) -> Result<PathBuf, Str
         })
         .await
         .map_err(|err| err.to_string())?;
+    if let Some(network) = &options.network {
+        control
+            .network_update(NetworkUpdateParams {
+                dns_servers: None,
+                interface_changed: false,
+                network: Some(network.clone()),
+            })
+            .await
+            .map_err(|err| err.to_string())?;
+    }
     control.set_cli_watchdog_options(concord_proto::types::Options {
         memory_watchdog: options.memory_watchdog,
         memory_limit: options.memory_limit,
@@ -297,6 +336,7 @@ mod tests {
             memory_limit: None,
             memory_safety_margin: None,
             memory_report_only: None,
+            network: None,
         });
         assert_eq!(parse_args(&["-c", "a.yaml", "-d", "home"]), Ok(expected));
         let expected = Command::Run(Options {
@@ -306,6 +346,7 @@ mod tests {
             memory_limit: Some(104_857_600),
             memory_safety_margin: Some(5_242_880),
             memory_report_only: Some(true),
+            network: None,
         });
         assert_eq!(
             parse_args(&[
@@ -321,6 +362,29 @@ mod tests {
                 "--memory-report-only",
             ]),
             Ok(expected)
+        );
+        let Ok(Command::Run(options)) = parse_args(&[
+            "-d",
+            "home",
+            "--network-type",
+            "wifi",
+            "--network-ssid",
+            "Home",
+            "--network-router",
+            "192.168.1.1",
+            "--network-router",
+            "fd00::1",
+        ]) else {
+            panic!("network flags parse")
+        };
+        assert_eq!(
+            options.network,
+            Some(NetworkIdentityParams {
+                kind: Some("wifi".into()),
+                ssid: Some("Home".into()),
+                routers: vec!["192.168.1.1".into(), "fd00::1".into()],
+                ..Default::default()
+            })
         );
         let Ok(Command::Run(options)) = parse_args(&["-d", "home", "-f", "a.yaml"]) else {
             panic!("-f is -c")
@@ -373,6 +437,7 @@ mod tests {
             memory_limit: None,
             memory_safety_margin: None,
             memory_report_only: None,
+            network: None,
         };
         load(&control, &options, dir.path()).await.unwrap();
         let level = control
@@ -429,6 +494,7 @@ mod tests {
             memory_limit: Some(256 << 20),
             memory_safety_margin: Some(16 << 20),
             memory_report_only: Some(true),
+            network: None,
         };
         control.set_cli_watchdog_options(concord_proto::types::Options {
             memory_watchdog: options.memory_watchdog,

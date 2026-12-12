@@ -343,6 +343,8 @@ pub(crate) struct Shared {
     pub scripts: Arc<concord_common::scripts::ScriptSlot>,
     pub mesh: Arc<concord_mesh::Mesh>,
     pub test_mesh: Option<Arc<dyn MeshClaims>>,
+    /// The host-reported current network, for `SUBNET` rules.
+    pub network: concord_tunnel::NetworkSlot,
 }
 
 /// Why a config could not be applied. Only the text reaches the host, as the failure message.
@@ -511,6 +513,7 @@ pub(crate) async fn build(
         geo: shared.geo.store.clone(),
         platform: shared.platform.clone(),
         scripts: shared.scripts.clone(),
+        network: shared.network.clone(),
         upstreams,
         live: LiveOptions {
             mode: profile.general.mode,

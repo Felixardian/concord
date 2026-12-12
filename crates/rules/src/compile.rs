@@ -514,6 +514,14 @@ fn node_for_cond(
             cx.demands.http = true;
             Node::UserAgent(pattern.as_bytes().into())
         }
+        Cond::Subnet(cond) => {
+            cx.demands.network = true;
+            Node::Subnet(cond.clone())
+        }
+        Cond::CellularRadio(radio) => {
+            cx.demands.network = true;
+            Node::CellularRadio(radio.as_str().into())
+        }
         Cond::And(children) => Node::And(children_of(cx, children, loc)?),
         Cond::Or(children) => Node::Or(children_of(cx, children, loc)?),
         Cond::Not(child) => Node::Not(Box::new(node_for_cond(cx, child, false, true, loc)?)),

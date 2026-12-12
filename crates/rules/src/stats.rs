@@ -698,10 +698,8 @@ mod tests {
                 user_agent: user_agent.map(Into::into),
             })
         });
-        let ctx = MatchCtx {
-            geo: &kit.geo,
-            dscp: flow.dscp,
-        };
+        let mut ctx = MatchCtx::new(&kit.geo);
+        ctx.dscp = flow.dscp;
         let mut run = if counted {
             program.start()
         } else {

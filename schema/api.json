@@ -3994,8 +3994,65 @@
           "type": "boolean",
           "description": "The default network changed: connections over the old one are closed.",
           "default": false
+        },
+        "network": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NetworkIdentityParams"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the current default network is, for `SUBNET` and\n`CELLULAR-RADIO` rules. Present replaces the last report whole:\na field left out is unknown, and an empty object reports that\nnothing is known. Absent leaves the last report in force."
         }
       }
+    },
+    "NetworkIdentityParams": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`wifi`, `wired` or `cellular`."
+        },
+        "ssid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bssid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "routers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The network's gateway addresses."
+        },
+        "radio": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A cellular radio name such as `LTE` or `NR`."
+        },
+        "mccMnc": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The carrier's MCC+MNC digits, such as `46000`."
+        }
+      },
+      "description": "The device's current default network, as the host knows it. Every\nfield is optional; an omitted one is unknown, not a negative answer."
     },
     "DnsQueryParams": {
       "type": "object",

@@ -71,6 +71,8 @@ pub(crate) fn cond_payload(cond: &Cond) -> String {
         | Cond::SrcIpCidr(c)
         | Cond::IpSuffix(c)
         | Cond::SrcIpSuffix(c) => c.to_string(),
+        Cond::Subnet(cond) => cond.payload(),
+        Cond::CellularRadio(radio) => radio.clone(),
         Cond::SrcPort(r) | Cond::DstPort(r) | Cond::InPort(r) | Cond::Dscp(r) => r.text.clone(),
         Cond::Network(NetworkKind::Tcp) => "tcp".to_string(),
         Cond::Network(NetworkKind::Udp) => "udp".to_string(),
@@ -99,6 +101,8 @@ pub(crate) fn rule_payload(def: &RuleDef) -> String {
         Cond::InType(_) => raw_payload(&def.text).to_uppercase(),
         Cond::IpCidr(c) | Cond::IpCidr6(c) | Cond::SrcIpCidr(c) => c.to_string(),
         Cond::Network(_)
+        | Cond::Subnet(_)
+        | Cond::CellularRadio(_)
         | Cond::UrlRegex(_)
         | Cond::UserAgent(_)
         | Cond::And(_)

@@ -413,10 +413,15 @@ async fn walk_rules<'a>(
     touch: Touch,
     host_key: Option<&str>,
 ) -> io::Result<Decision> {
-    let ctx = MatchCtx {
-        geo: &runtime.geo,
-        dscp: flow.dscp,
-    };
+    // Only a program with a SUBNET or CELLULAR-RADIO rule pays for the
+    // identity snapshot; every other flow routes as before.
+    let network = runtime
+        .program
+        .reads_network()
+        .then(|| runtime.network_identity())
+        .flatten();
+    let mut ctx = MatchCtx::new(&runtime.geo).with_network(network.as_deref());
+    ctx.dscp = flow.dscp;
     let mut state = flow.route_state();
     if state.special_rules.is_some() {
         run.restart(state.special_rules.as_deref());

@@ -48,7 +48,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use concord_common::{FlowKey, ProcessInfo, RawSocket};
+use concord_common::{FlowKey, NetworkIdentity, ProcessInfo, RawSocket};
 
 pub use accept::is_lost_connection;
 pub use certs::{certs_from_dirs, system_root_certs};
@@ -142,4 +142,11 @@ pub trait Platform: Send + Sync + 'static {
 
     /// The host saw the network change: interfaces and routes read before are stale.
     fn network_changed(&self) {}
+
+    /// What is known of the current default network, for `SUBNET` rules.
+    /// `None` is unknown: a host that knows better reports it through
+    /// `network.update`, which the engine prefers over this.
+    fn network_identity(&self) -> Option<NetworkIdentity> {
+        None
+    }
 }

@@ -940,6 +940,7 @@ fn demands_and_rule_info() {
             resolve_ip: true,
             process: true,
             http: false,
+            network: false,
         }
     );
     assert_eq!(program.len(), 3);
@@ -2211,4 +2212,148 @@ fn chunked_url_run_preserves_rule_order_across_buckets_and_fancy() {
     assert_eq!(slot_err.section, "sub-rules[s]");
     assert_eq!(slot_err.index, 7);
     assert_eq!(slot_err.line, "URL-REGEX,(,B");
+}
+
+#[test]
+fn subnet_rules_split_wifi_from_everything_else() {
+    use concord_common::{NetworkIdentity, NetworkType};
+    let kit = Kit::new();
+    write_geoip(&kit, &[("1.0.0.0", 8, "CN")]);
+    let mut sites = site("cn", &[(2, "baidu.com", &[])]);
+    sites.extend(site("geolocation-!cn", &[(2, "google.com", &[])]));
+    std::fs::write(kit.dir.path().join("GeoSite.dat"), sites).unwrap();
+    let lines = [
+        "AND,((SUBNET,TYPE:WIFI),(GEOIP,CN)),DIRECT",
+        "AND,((SUBNET,TYPE:WIFI),(GEOSITE,cn)),DIRECT",
+        "AND,((SUBNET,TYPE:WIFI),(GEOSITE,geolocation-!cn)),WIFI代理",
+        "MATCH,PROXY",
+    ];
+    let program = kit.compile(&lines, 8);
+    assert!(program.demands().network && program.reads_network());
+    let on = |kind: Option<NetworkType>, mut flow: Flow| {
+        flow.identity = kind.map(NetworkIdentity::of_kind);
+        accepted(&kit, &program, &flow)
+    };
+    // On Wi-Fi: domestic direct, the rest through the Wi-Fi group.
+    assert_eq!(
+        on(Some(NetworkType::Wifi), Flow::ip("1.2.3.4")),
+        pick(0, "DIRECT")
+    );
+    assert_eq!(
+        on(Some(NetworkType::Wifi), Flow::domain("www.baidu.com")),
+        pick(1, "DIRECT")
+    );
+    assert_eq!(
+        on(Some(NetworkType::Wifi), Flow::domain("www.google.com")),
+        pick(2, "WIFI代理")
+    );
+    // Off Wi-Fi, and with the network unknown, none of the three fire.
+    for kind in [Some(NetworkType::Cellular), Some(NetworkType::Wired), None] {
+        assert_eq!(on(kind, Flow::ip("1.2.3.4")), pick(3, "PROXY"), "{kind:?}");
+        assert_eq!(
+            on(kind, Flow::domain("www.baidu.com")),
+            pick(3, "PROXY"),
+            "{kind:?}"
+        );
+        assert_eq!(
+            on(kind, Flow::domain("www.google.com")),
+            pick(3, "PROXY"),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn subnet_unknown_is_undecided_not_a_negative() {
+    use concord_common::{NetworkIdentity, NetworkType};
+    let kit = Kit::new();
+    let program = kit.compile(&["NOT,((SUBNET,TYPE:WIFI)),OFF-WIFI", "MATCH,PROXY"], 8);
+    let on = |kind: Option<NetworkType>| {
+        let mut flow = Flow::domain("a.test");
+        flow.identity = kind.map(NetworkIdentity::of_kind);
+        accepted(&kit, &program, &flow)
+    };
+    assert_eq!(on(Some(NetworkType::Cellular)), pick(0, "OFF-WIFI"));
+    assert_eq!(on(Some(NetworkType::Wifi)), pick(1, "PROXY"));
+    // Unknown must not be read as "not Wi-Fi".
+    assert_eq!(on(None), pick(1, "PROXY"));
+    let quiet = kit.compile(&["DOMAIN,a.test,DIRECT", "MATCH,PROXY"], 8);
+    assert!(!quiet.demands().network && !quiet.reads_network());
+}
+
+#[test]
+fn subnet_identity_fields_and_cellular_radio_match() {
+    use concord_common::{NetworkIdentity, NetworkType};
+    let kit = Kit::new();
+    let lines = [
+        "SUBNET,SSID:Home*,A",
+        "SUBNET,BSSID:aa:bb:*,B",
+        "SUBNET,ROUTER:192.168.1.1,C",
+        "SUBNET,MCCMNC:46000,D",
+        "CELLULAR-RADIO,LTE,E",
+        "SUBNET,Office,F",
+        "MATCH,PROXY",
+    ];
+    let program = kit.compile(&lines, 8);
+    let on = |identity: NetworkIdentity| {
+        let mut flow = Flow::domain("a.test");
+        flow.identity = Some(identity.normalized());
+        accepted(&kit, &program, &flow)
+    };
+    let wifi = NetworkIdentity {
+        kind: Some(NetworkType::Wifi),
+        ssid: Some("Home-5G".into()),
+        bssid: Some("AA:BB:CC:DD:EE:FF".into()),
+        routers: vec!["192.168.1.1".parse().unwrap()].into_boxed_slice(),
+        radio: None,
+        mcc_mnc: Some("46000".into()),
+    };
+    assert_eq!(on(wifi.clone()), pick(0, "A"));
+    let mut other = wifi.clone();
+    other.ssid = Some("Cafe".into());
+    assert_eq!(on(other.clone()), pick(1, "B"));
+    other.bssid = Some("11:22:33:44:55:66".into());
+    assert_eq!(on(other.clone()), pick(2, "C"));
+    other.routers = vec!["10.0.0.1".parse().unwrap()].into_boxed_slice();
+    // MCCMNC never matches on Wi-Fi, however the report reads.
+    assert_eq!(on(other), pick(6, "PROXY"));
+    let cellular = NetworkIdentity {
+        kind: Some(NetworkType::Cellular),
+        ssid: None,
+        bssid: None,
+        routers: Box::default(),
+        radio: Some("LTE".into()),
+        mcc_mnc: Some("46000".into()),
+    };
+    assert_eq!(on(cellular.clone()), pick(3, "D"));
+    let mut roaming = cellular;
+    roaming.mcc_mnc = Some("310260".into());
+    assert_eq!(on(roaming), pick(4, "E"));
+    let mut office = wifi;
+    office.ssid = Some("Office".into());
+    office.bssid = None;
+    office.routers = Box::default();
+    assert_eq!(on(office), pick(5, "F"));
+}
+
+#[test]
+fn a_classical_set_carries_subnet_to_the_main_match() {
+    use concord_common::{NetworkIdentity, NetworkType};
+    let kit = Kit::new();
+    fill(
+        &kit,
+        "wifi-only",
+        Behavior::Classical,
+        &["SUBNET,TYPE:WIFI"],
+    );
+    let program = kit.compile(&["RULE-SET,wifi-only,DIRECT", "MATCH,PROXY"], 8);
+    assert!(program.reads_network());
+    let on = |kind: Option<NetworkType>| {
+        let mut flow = Flow::domain("a.test");
+        flow.identity = kind.map(NetworkIdentity::of_kind);
+        accepted(&kit, &program, &flow)
+    };
+    assert_eq!(on(Some(NetworkType::Wifi)), pick(0, "DIRECT"));
+    assert_eq!(on(Some(NetworkType::Cellular)), pick(1, "PROXY"));
+    assert_eq!(on(None), pick(1, "PROXY"));
 }

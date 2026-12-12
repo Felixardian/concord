@@ -504,6 +504,8 @@
       "REMATCH-NAME",
       "URL-REGEX",
       "USER-AGENT",
+      "SUBNET",
+      "CELLULAR-RADIO",
       "SCRIPT"
     ],
     "t2": []

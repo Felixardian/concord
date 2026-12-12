@@ -144,14 +144,14 @@ const TYPES: &[(&str, &str)] = &[
     ("NETWORK", "NETWORK"),
     ("URL-REGEX", "URL-REGEX"),
     ("USER-AGENT", "USER-AGENT"),
+    ("SUBNET", "SUBNET"),
+    ("CELLULAR-RADIO", "CELLULAR-RADIO"),
     ("SCRIPT", "SCRIPT"),
 ];
 
 /// Rules on what only an Apple device knows of its network or itself.
 const DEVICE_TYPES: &[&str] = &[
-    "CELLULAR-RADIO",
     "CELLULAR-CARRIER",
-    "SUBNET",
     "DEVICE-NAME",
     "MAC-ADDRESS",
     "HOSTNAME-TYPE",
@@ -559,6 +559,17 @@ fn translate(kind: &str, payload: &str, nested: bool) -> Result<(String, bool), 
             _ => return Err(invalid()),
         },
         "URL-REGEX" | "USER-AGENT" if !value.is_empty() => value.to_string(),
+        "SUBNET" | "CELLULAR-RADIO" => {
+            // The profile parser is the one judge of these payloads; a comma
+            // in an SSID travels double-quoted, as the profile syntax allows.
+            let written = if value.contains(',') {
+                format!("{target},\"{value}\"")
+            } else {
+                format!("{target},{value}")
+            };
+            crate::rule::parse_entry(&written).map_err(|_| invalid())?;
+            return Ok((written, false));
+        }
         _ if value.is_empty() || value.contains(',') => return Err(invalid()),
         _ => value.to_string(),
     };
@@ -710,6 +721,26 @@ mod tests {
             )
         );
         assert_eq!(
+            rule("AND,((SUBNET,TYPE:WIFI),(GEOIP,CN)),DIRECT"),
+            (
+                "AND,((SUBNET,TYPE:WIFI),(GEOIP,CN))".into(),
+                Policy::Builtin("DIRECT"),
+                false
+            )
+        );
+        assert_eq!(
+            rule("SUBNET,SSID:home,DIRECT"),
+            ("SUBNET,SSID:home".into(), Policy::Builtin("DIRECT"), false)
+        );
+        assert_eq!(
+            rule("CELLULAR-RADIO,LTE,DIRECT"),
+            (
+                "CELLULAR-RADIO,LTE".into(),
+                Policy::Builtin("DIRECT"),
+                false
+            )
+        );
+        assert_eq!(
             rule("OR,((AND,((DOMAIN,a.test),(PROTOCOL,QUIC))),(SRC-IP,10.0.0.0/8)),proxy"),
             (
                 "OR,((AND,((DOMAIN,a.test),(NETWORK,UDP))),(SRC-IP-CIDR,10.0.0.0/8))".into(),
@@ -723,7 +754,7 @@ mod tests {
     fn rules_concord_cannot_take_are_ignored_with_a_reason() {
         for (line, reason) in [
             ("FINAL,DIRECT", IgnoreReason::FinalRule),
-            ("SUBNET,SSID:home,DIRECT", IgnoreReason::DeviceRule),
+            ("SUBNET,TYPE:BLUETOOTH,DIRECT", IgnoreReason::Unreadable),
             ("PROTOCOL,QUIC,REJECT", IgnoreReason::RuleType),
             ("DOMAIN,a.test,${policy}", IgnoreReason::Policy),
             ("IP-CIDR,300.0.0.1/8,DIRECT", IgnoreReason::Unreadable),

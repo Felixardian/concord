@@ -206,6 +206,20 @@ case-sensitive `*` and `?` pattern. Either payload may be double-quoted to hold 
 they are undecided: they do not match, a `NOT` around one does not turn that into a match, and matching goes on
 to the rules after them.
 
+`SUBNET` and `CELLULAR-RADIO`, Surge's, match the network the device is on: `SUBNET,TYPE:WIFI` (or `WIRED`, or
+`CELLULAR`), `SUBNET,SSID:<pattern>` and `SUBNET,BSSID:<pattern>` with `*` and `?` wildcards, `SUBNET,ROUTER:<address>`,
+`SUBNET,MCCMNC:<digits>`, and a bare `SUBNET,<value>` read as an SSID, a BSSID or a router address. The SSID pattern is
+case-sensitive, the BSSID is not, and an SSID holding a comma travels double-quoted. `CELLULAR-RADIO,<radio>` names a
+radio such as `LTE` or `NR`. They combine as any rule does, so `AND,((SUBNET,TYPE:WIFI),(GEOSITE,cn)),DIRECT` splits
+Wi-Fi from the rest. The host reports the current network through `network.update`'s `network` object (`kind`, `ssid`,
+`bssid`, `routers`, `radio`, `mccMnc`); a report replaces the last one whole, and an empty object reports that nothing
+is known. With no host report, a core on its own tells the kind from its default interface where the interface names it
+(Linux sysfs and interface names, Windows adapter types); an interface that does not, such as a Mac's `en0`, stays
+unknown, and `concord run --network-type wifi` (with `--network-ssid`, `--network-bssid`, `--network-router`,
+`--network-radio` and `--network-mccmnc`) states it instead. What is unknown is undecided, as with `URL-REGEX`: the rule
+does not match, a `NOT` around it does not turn that into a match, and matching goes on to the rules after it. A change
+of network routes new connections; established ones keep their route.
+
 `SCRIPT,<name>,<policy>`, Surge's, asks the `rule` script of that name, declared in `mitm.script` or a module's
 `[Script]` as `<name> = type=rule,script-path=…`, whether it matches; the script reads Surge's `$request` and
 answers `$done({matched})`, and runs at most once per connection, or per request the MITM engine routes, however

@@ -402,6 +402,34 @@ dto! {
         /// The default network changed: connections over the old one are closed.
         #[serde(default)]
         pub interface_changed: bool,
+        /// What the current default network is, for `SUBNET` and
+        /// `CELLULAR-RADIO` rules. Present replaces the last report whole:
+        /// a field left out is unknown, and an empty object reports that
+        /// nothing is known. Absent leaves the last report in force.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub network: Option<NetworkIdentityParams>,
+    }
+
+    /// The device's current default network, as the host knows it. Every
+    /// field is optional; an omitted one is unknown, not a negative answer.
+    #[derive(Default)]
+    pub struct NetworkIdentityParams {
+        /// `wifi`, `wired` or `cellular`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ssid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub bssid: Option<String>,
+        /// The network's gateway addresses.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub routers: Vec<String>,
+        /// A cellular radio name such as `LTE` or `NR`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub radio: Option<String>,
+        /// The carrier's MCC+MNC digits, such as `46000`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mcc_mnc: Option<String>,
     }
 }
 

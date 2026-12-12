@@ -233,3 +233,50 @@ async fn a_reload_publishes_its_new_secret_before_the_old_fake_ip_saver_writes()
     assert!(cache.exists(), "the old saver never wrote");
     control.shutdown().await;
 }
+
+#[tokio::test]
+async fn network_update_reports_the_current_network() {
+    let control = embedded();
+    let report = |network: NetworkIdentityParams| {
+        let control = control.clone();
+        async move {
+            control
+                .network_update(NetworkUpdateParams {
+                    dns_servers: None,
+                    interface_changed: false,
+                    network: Some(network),
+                })
+                .await
+        }
+    };
+    report(NetworkIdentityParams {
+        kind: Some("wifi".into()),
+        ssid: Some("Home".into()),
+        routers: vec!["192.168.1.1".into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let identity = control.engine().network_identity().unwrap();
+    assert_eq!(identity.kind, Some(concord_common::NetworkType::Wifi));
+    assert_eq!(identity.ssid.as_deref(), Some("Home"));
+    assert_eq!(identity.routers.len(), 1);
+
+    // A report the core cannot read is refused and changes nothing.
+    let refused = report(NetworkIdentityParams {
+        kind: Some("bluetooth".into()),
+        ..Default::default()
+    })
+    .await;
+    assert!(refused.is_err());
+    assert_eq!(
+        control.engine().network_identity().unwrap().kind,
+        Some(concord_common::NetworkType::Wifi)
+    );
+
+    // An empty report says the network is unknown again.
+    report(NetworkIdentityParams::default()).await.unwrap();
+    let identity = control.engine().network_identity().unwrap();
+    assert_eq!(identity.kind, None);
+    control.shutdown().await;
+}

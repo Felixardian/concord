@@ -62,6 +62,8 @@ pub struct Demands {
     pub process: bool,
     /// Some rule reads an HTTP request: URL-REGEX or USER-AGENT.
     pub http: bool,
+    /// Some rule reads the current network: SUBNET or CELLULAR-RADIO.
+    pub network: bool,
 }
 
 impl Demands {
@@ -71,6 +73,7 @@ impl Demands {
         self.resolve_ip |= other.resolve_ip;
         self.process |= other.process;
         self.http |= other.http;
+        self.network |= other.network;
     }
 }
 
@@ -78,11 +81,23 @@ impl Demands {
 pub struct MatchCtx<'a> {
     pub geo: &'a GeoStore,
     pub dscp: u8,
+    /// The current default network, when the host or platform reported one.
+    /// Read only by SUBNET and CELLULAR-RADIO rules.
+    pub network: Option<&'a concord_common::NetworkIdentity>,
 }
 
 impl<'a> MatchCtx<'a> {
     pub fn new(geo: &'a GeoStore) -> Self {
-        MatchCtx { geo, dscp: 0 }
+        MatchCtx {
+            geo,
+            dscp: 0,
+            network: None,
+        }
+    }
+
+    pub fn with_network(mut self, network: Option<&'a concord_common::NetworkIdentity>) -> Self {
+        self.network = network;
+        self
     }
 }
 
@@ -341,6 +356,15 @@ impl RouteProgram {
             demands.merge(inner);
         }
         demands
+    }
+
+    /// As `demands().network`, asking only the sets whose contents can change it.
+    pub fn reads_network(&self) -> bool {
+        self.demands.network
+            || self
+                .classical
+                .iter()
+                .any(|handle| handle.load().demands().network)
     }
 
     /// As `demands().http`, asking only the sets whose contents can change it.

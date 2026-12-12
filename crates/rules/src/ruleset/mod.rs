@@ -370,6 +370,7 @@ impl RuleSet {
             0,
             0,
             Default::default(),
+            None,
             &EMPTY_URLS,
             None,
         );

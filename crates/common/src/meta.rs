@@ -251,6 +251,86 @@ pub struct HttpFacts {
     pub user_agent: Option<Box<str>>,
 }
 
+/// The kind of the device's current default network, as `SUBNET,TYPE:` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NetworkType {
+    Wifi,
+    Wired,
+    Cellular,
+}
+
+impl NetworkType {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_uppercase().as_str() {
+            "WIFI" | "WI-FI" => Some(NetworkType::Wifi),
+            "WIRED" | "ETHERNET" => Some(NetworkType::Wired),
+            "CELLULAR" => Some(NetworkType::Cellular),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NetworkType::Wifi => "WIFI",
+            NetworkType::Wired => "WIRED",
+            NetworkType::Cellular => "CELLULAR",
+        }
+    }
+}
+
+/// What the host, or a standalone build's platform layer, knows of the current
+/// default network. A field left `None` is unknown, not a negative answer:
+/// `SUBNET` and `CELLULAR-RADIO` rules reading it are undecided.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetworkIdentity {
+    pub kind: Option<NetworkType>,
+    pub ssid: Option<Box<str>>,
+    /// Lowercase, as [`NetworkIdentity::normalized`] leaves it.
+    pub bssid: Option<Box<str>>,
+    pub routers: Box<[IpAddr]>,
+    /// A cellular radio name such as `LTE` or `NR`, without Apple's
+    /// `CTRadioAccessTechnology` prefix.
+    pub radio: Option<Box<str>>,
+    pub mcc_mnc: Option<Box<str>>,
+}
+
+impl NetworkIdentity {
+    pub fn of_kind(kind: NetworkType) -> Self {
+        NetworkIdentity {
+            kind: Some(kind),
+            ..Default::default()
+        }
+    }
+
+    /// Trims text fields, drops the empty ones, lowercases the BSSID, strips
+    /// the radio prefix and unmaps IPv4-mapped routers, so a rule compares
+    /// against one spelling however the host reported it.
+    pub fn normalized(mut self) -> Self {
+        let text = |value: Option<Box<str>>| -> Option<Box<str>> {
+            value.and_then(|value| {
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then(|| trimmed.into())
+            })
+        };
+        // An SSID's spaces are part of its name; only the empty one is unknown.
+        self.ssid = self.ssid.filter(|value| !value.is_empty());
+        self.bssid = text(self.bssid).map(|value| value.to_ascii_lowercase().into());
+        self.radio = text(self.radio).map(|value| {
+            value
+                .strip_prefix("CTRadioAccessTechnology")
+                .unwrap_or(&value)
+                .into()
+        });
+        self.mcc_mnc = text(self.mcc_mnc);
+        self.routers = self
+            .routers
+            .iter()
+            .map(|router| crate::addr::unmap(*router))
+            .collect();
+        self
+    }
+}
+
 /// Filled in as routing progresses, each item computed at most once.
 #[derive(Clone, Debug, Default)]
 pub struct RouteState {

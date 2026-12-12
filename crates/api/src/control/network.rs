@@ -97,6 +97,9 @@ impl Control {
         &self,
         params: NetworkUpdateParams,
     ) -> Result<Empty, ApiError> {
+        if let Some(network) = params.network {
+            self.engine.set_network_identity(network_identity(network)?);
+        }
         if let Some(servers) = params.dns_servers {
             self.engine.update_system_dns(servers.join(","));
         }
@@ -173,4 +176,42 @@ impl Control {
             held,
         })
     }
+}
+
+/// A host's network report, checked before it can route anything: a kind or
+/// a router the core cannot read is refused, not silently dropped.
+fn network_identity(
+    params: NetworkIdentityParams,
+) -> Result<concord_common::NetworkIdentity, ApiError> {
+    let kind = match params.kind.as_deref() {
+        None => None,
+        Some(text) => Some(concord_common::NetworkType::parse(text).ok_or_else(|| {
+            ApiError::invalid_params(format!(
+                "network.kind {text} is not wifi, wired or cellular"
+            ))
+        })?),
+    };
+    let mut routers = Vec::with_capacity(params.routers.len());
+    for router in &params.routers {
+        routers.push(router.trim().parse::<std::net::IpAddr>().map_err(|_| {
+            ApiError::invalid_params(format!("network.routers {router} is not an IP address"))
+        })?);
+    }
+    if let Some(code) = params.mcc_mnc.as_deref()
+        && !code.trim().bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ApiError::invalid_params(format!(
+            "network.mcc_mnc {code} is not digits"
+        )));
+    }
+    let text = |value: Option<String>| value.map(|value| value.into_boxed_str());
+    Ok(concord_common::NetworkIdentity {
+        kind,
+        ssid: text(params.ssid),
+        bssid: text(params.bssid),
+        routers: routers.into_boxed_slice(),
+        radio: text(params.radio),
+        mcc_mnc: text(params.mcc_mnc),
+    }
+    .normalized())
 }

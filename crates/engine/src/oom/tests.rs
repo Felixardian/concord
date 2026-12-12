@@ -307,6 +307,7 @@ impl EngineFixture {
             geo: runtime.geo.clone(),
             platform: runtime.platform.clone(),
             scripts: runtime.scripts.clone(),
+            network: runtime.network.clone(),
             upstreams: self.engine.shared.tunnel.dns_upstreams(),
             live: concord_tunnel::LiveOptions::default(),
         });
