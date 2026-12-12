@@ -15,6 +15,7 @@ mod lan;
 mod mesh_state;
 #[cfg(feature = "mitm")]
 pub mod mitm_types;
+mod network;
 mod ntp;
 mod oom;
 pub mod ops;

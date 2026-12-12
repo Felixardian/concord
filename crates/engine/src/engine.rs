@@ -20,7 +20,8 @@ use concord_tls::TrustStore;
 use concord_tun::Prefix;
 use concord_tunnel::{ConnTable, Tunnel, TunnelStatus};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio_util::{sync::{CancellationToken, DropGuard}, task::TaskTracker};
+use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::task::TaskTracker;
 
 use crate::apply::{self, Applied, Options, Shared};
 use crate::dns_server::DnsServer;
@@ -754,18 +755,6 @@ impl Engine {
 
     /// A DNS connection opened over the network the device left may stay open and never answer,
     /// so the upstream connections go with the cached answers.
-    /// The host's report of the current default network, for `SUBNET` rules:
-    /// it replaces the last report whole, and only new connections route by it.
-    pub fn set_network_identity(&self, identity: concord_common::NetworkIdentity) {
-        self.shared.network.store(Some(Arc::new(identity.normalized())));
-    }
-
-    /// The identity in force, the host's report or the platform's reading.
-    pub fn network_identity(&self) -> Option<Arc<concord_common::NetworkIdentity>> {
-        let reported = self.shared.network.load_full();
-        reported.or_else(|| self.shared.platform.network_identity().map(Arc::new))
-    }
-
     pub fn network_changed(&self) {
         self.shared.platform.network_changed();
         self.reset_resolver_connections();
