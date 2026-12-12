@@ -351,6 +351,7 @@ fn test_runtime_joined(
         geo,
         platform,
         scripts,
+        network: Arc::new(arc_swap::ArcSwapOption::empty()),
         upstreams,
         live: LiveOptions {
             mode: TunnelMode::Direct,
