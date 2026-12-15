@@ -56,7 +56,10 @@ pub use concord_config::mitm::{IssueKind, LineError};
 pub use config::{Config, Issue, LineEntry, RawConfig, SectionError, Validation};
 pub use cron::{LocalClock, UtcClock};
 pub use engine::MitmEngine;
-pub use facade::{CommitOutcome, Mitm, MitmEnv, PrepareError, PrepareTarget, PreparedMitm};
+pub use facade::{
+    CommitOutcome, MemoryUsage, Mitm, MitmEnv, PoolBudgets, PrepareError, PrepareTarget,
+    PreparedMitm,
+};
 pub use limits::{
     LimitError, Limits, PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY,
     RawLimits, resolve_limits,

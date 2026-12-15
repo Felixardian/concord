@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use concord_common::sync::lock;
+use smallvec::SmallVec;
 use std::sync::Mutex;
 
 #[cfg(test)]
@@ -154,34 +155,39 @@ impl SmartState {
             book.is_synced(candidates)
         };
         let tolerance = f64::from(settings.tolerance_ms);
-        let summary = select::summarize(
-            &book.nodes,
-            aligned,
-            now,
-            candidates,
-            settings.half_life,
-            book.default.as_deref(),
-            tolerance,
-            touch,
-        );
-        if touch {
+        let summarize = |book: &Book| {
+            select::summarize(
+                &book.nodes,
+                aligned,
+                now,
+                candidates,
+                settings.half_life,
+                book.default.as_deref(),
+                tolerance,
+                touch,
+            )
+        };
+        let precomputed_global = touch.then(|| {
+            let summary = summarize(&book);
             let default = candidates.name(summary.global);
             let runner_up = summary.runner_up.and_then(|i| candidates.name(i));
             book.track_default_names(default, runner_up, &mut actions);
-        }
+            summary.global
+        });
         if let Some(index) = pin.and_then(|pin| candidates.index_of(pin)) {
             if !select::is_ejected(&book.nodes, aligned, index, candidates.name(index), now) {
                 return (index, finish(&mut book, touch, actions));
             }
             actions.revoke_pin |= touch;
         }
+        let global = || precomputed_global.unwrap_or_else(|| summarize(&book).global);
         let index = match site {
-            None => summary.global,
+            None => global(),
             Some(site) => {
                 let entry = book.sites.live(site, now);
                 let live = entry.is_some();
                 let index = match entry {
-                    None => summary.global,
+                    None => global(),
                     Some(entry) => {
                         let current = candidates.index_of(&entry.node).filter(|&index| {
                             !select::is_ejected(
@@ -204,7 +210,7 @@ impl SmartState {
                                 entry,
                                 book.default.as_deref(),
                                 tolerance,
-                                summary.global,
+                                global(),
                             )
                         }
                     }
@@ -400,25 +406,31 @@ impl SmartState {
         Some(Duration::try_from_secs_f64(rto / 1000.0).map_or(RTO_FLOOR, |rto| rto.max(RTO_FLOOR)))
     }
 
-    /// Members not in `exclude` and not ejected, in member order: the same set `retry_order` puts before the
-    /// ejected ones, without the scoring that orders it.
+    /// Snapshot the live alternatives through the first certain route. Walking a group
+    /// can take another book lock, so the caller walks this prefix after unlocking.
     pub fn live_untried<'a>(
         &self,
         now: Stamp,
         names: impl Iterator<Item = &'a Arc<str>>,
         exclude: &[Arc<str>],
-    ) -> Vec<usize> {
+        certain_route: impl Fn(usize) -> bool,
+    ) -> SmallVec<[usize; 1]> {
         let book = lock(&self.book);
-        names
-            .enumerate()
-            .filter(|(index, name)| {
-                !exclude.contains(*name)
-                    && !select::state_of(&book.nodes, *index, name)
-                        .0
-                        .is_some_and(|state| state.ejected(now))
-            })
-            .map(|(index, _)| index)
-            .collect()
+        let mut live = SmallVec::new();
+        for (index, name) in names.enumerate() {
+            if exclude.contains(name)
+                || select::state_of(&book.nodes, index, name)
+                    .0
+                    .is_some_and(|state| state.ejected(now))
+            {
+                continue;
+            }
+            live.push(index);
+            if certain_route(index) {
+                break;
+            }
+        }
+        live
     }
 
     /// The order a redial tries the members in, without those named in `exclude`: the default, the other

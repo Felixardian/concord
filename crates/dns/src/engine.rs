@@ -87,7 +87,62 @@ pub struct Resolver {
     pub(crate) own: Option<Arc<Resolver>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsMemory {
+    pub main_cache: (u64, u64),
+    pub cache_entries: Option<u64>,
+    pub cache_storage_bytes: Option<u64>,
+    pub fake_ip_v4: Option<(u64, u64)>,
+    pub fake_ip_v6: Option<(u64, u64)>,
+    pub fake_ip_storage_bytes: Option<u64>,
+}
+
 impl Resolver {
+    pub fn memory_usage(&self) -> DnsMemory {
+        let (used, limit, bytes) = self.main.cache_usage();
+        let mut groups = std::collections::HashSet::from([Arc::as_ptr(&self.main)]);
+        let resolvers = std::iter::once(self).chain(self.own.as_deref());
+        let cache = resolvers
+            .clone()
+            .flat_map(Self::groups)
+            .filter(|group| groups.insert(Arc::as_ptr(group)))
+            .try_fold((used, bytes), |(entries, bytes), group| {
+                let (n, _, size) = group.try_cache_usage()?;
+                Some((entries.checked_add(n)?, bytes.checked_add(size)?))
+            });
+        let mut pools = std::collections::HashSet::new();
+        let mut storage = Some(0u64);
+        let mut family = |v6| {
+            let mut total = None;
+            for resolver in resolvers.clone() {
+                let enhancer = &resolver.enhancer;
+                let pool = if v6 { &enhancer.pool6 } else { &enhancer.pool4 };
+                let Some(pool) = pool else { continue };
+                if !pools.insert(Arc::as_ptr(pool)) {
+                    continue;
+                }
+                let Some((n, limit, size)) = pool.memory_usage() else {
+                    storage = None;
+                    return None;
+                };
+                storage = storage.and_then(|bytes| bytes.checked_add(size));
+                let (used, capacity) = total.unwrap_or((0u64, 0u64));
+                total = Some((used.checked_add(n)?, capacity.checked_add(limit)?));
+            }
+            total
+        };
+        let fake_ip_v4 = family(false);
+        let fake_ip_v6 = family(true);
+        DnsMemory {
+            main_cache: (used, limit),
+            cache_entries: cache.map(|(entries, _)| entries),
+            cache_storage_bytes: cache.map(|(_, bytes)| bytes),
+            fake_ip_v4,
+            fake_ip_v6,
+            fake_ip_storage_bytes: storage.filter(|_| !pools.is_empty()),
+        }
+    }
+
     pub fn set_ipv6(&self, enabled: bool) {
         self.ipv6.store(enabled, Ordering::Relaxed);
         if let Some(own) = &self.own {
@@ -275,20 +330,27 @@ impl Resolver {
     /// A view that never asks a `dns` script, for the core's own connections: a script's
     /// requests among them would otherwise wait on a run of the script itself.
     pub fn unscripted(self: &Arc<Self>) -> Arc<dyn HostResolver> {
-        Arc::new(Inner {
-            resolver: Arc::clone(self),
-            view: View { scripted: false },
-        })
+        self.for_dial(None)
     }
 
-    /// The resolver for the joined network's own lookups, its control and relay servers:
-    /// asking the network for them, or reaching a server through it, would wait on what they
-    /// are needed to bring up.
+    /// The joined network cannot ask itself about the servers it needs to come up.
     pub fn outside_mesh(self: &Arc<Self>) -> Arc<dyn HostResolver> {
-        Arc::new(Inner {
-            resolver: Arc::clone(self.own.as_ref().unwrap_or(self)),
-            view: View { scripted: false },
-        })
+        self.own.as_ref().unwrap_or(self).unscripted()
+    }
+
+    pub fn for_dial(
+        self: &Arc<Self>,
+        session: Option<Arc<dyn HostResolver>>,
+    ) -> Arc<dyn HostResolver> {
+        let dns = Arc::downgrade(self);
+        let scope = session.map_or(Scope::Inner, Scope::Dial);
+        Arc::new(View(move || dns.upgrade(), scope))
+    }
+
+    pub fn live<T: AsRef<Resolver> + Send + Sync + 'static>(
+        load: impl Fn() -> Option<T> + Send + Sync + 'static,
+    ) -> Arc<impl HostResolver + DnsHijack> {
+        Arc::new(View(load, Scope::Live))
     }
 
     async fn lookup_with(
@@ -296,19 +358,21 @@ impl Resolver {
         host: &str,
         version: IpVersion,
         initiator: Initiator,
-        view: View,
+        view: &Scope,
     ) -> io::Result<LookupIps> {
         if version == IpVersion::Ipv6 && !self.ipv6.load(Ordering::Relaxed) {
             return Err(CoreError::Ipv6Disabled.into());
         }
-        if let Some(script) = self.hosts.script_for(host).filter(|_| view.scripted)
+        let lookup = self.hosts.lookup(host);
+        if !matches!(view, Scope::Inner)
+            && let Some(script) = lookup.script()
             && let Some(found) = self
-                .scripted_lookup(&script, host, version, initiator)
+                .scripted_lookup(script, host, version, initiator)
                 .await?
         {
             return Ok(found);
         }
-        if let Some(ips) = self.hosts.lookup_ips(host) {
+        if let Some(ips) = lookup.ips() {
             let found = split(ips);
             match version {
                 IpVersion::Ipv4 if !found.v4.is_empty() => {
@@ -350,37 +414,63 @@ impl Resolver {
     }
 }
 
-#[derive(Clone, Copy)]
-struct View {
-    scripted: bool,
+enum Scope {
+    Inner,
+    Dial(Arc<dyn HostResolver>),
+    Live,
 }
 
-const FULL: View = View { scripted: true };
-
-struct Inner {
-    resolver: Arc<Resolver>,
-    view: View,
-}
+struct View<F>(F, Scope);
 
 #[async_trait]
-impl HostResolver for Inner {
+impl<T, F> HostResolver for View<F>
+where
+    T: AsRef<Resolver> + Send + Sync,
+    F: Fn() -> Option<T> + Send + Sync + 'static,
+{
     async fn lookup(
         &self,
         host: &str,
         version: IpVersion,
         initiator: Initiator,
     ) -> io::Result<LookupIps> {
-        self.resolver
-            .lookup_with(host, version, initiator, self.view)
+        let held = (self.0)().ok_or(io::ErrorKind::NotConnected)?;
+        held.as_ref()
+            .lookup_with(host, version, initiator, &self.1)
             .await
     }
 
     async fn resolve_ech(&self, host: &str, initiator: Initiator) -> io::Result<Vec<u8>> {
-        self.resolver.resolve_ech(host, initiator).await
+        let held = (self.0)().ok_or(io::ErrorKind::NotConnected)?;
+        held.as_ref().resolve_ech(host, initiator).await
+    }
+
+    fn for_session(&self) -> Option<&Arc<dyn HostResolver>> {
+        match &self.1 {
+            Scope::Dial(session) => Some(session),
+            _ => None,
+        }
     }
 
     fn dns_server(&self) -> Option<&dyn DnsHijack> {
-        self.resolver.dns_server()
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl<T, F> DnsHijack for View<F>
+where
+    T: AsRef<Resolver> + Send + Sync,
+    F: Fn() -> Option<T> + Send + Sync + 'static,
+{
+    async fn answer(&self, query: &[u8]) -> Option<Vec<u8>> {
+        let held = (self.0)()?;
+        held.as_ref().handle_query_udp(query, Initiator::App).await
+    }
+
+    async fn answer_stream(&self, query: &[u8]) -> Option<Vec<u8>> {
+        let held = (self.0)()?;
+        held.as_ref().handle_query(query, Initiator::App).await
     }
 }
 
@@ -392,7 +482,8 @@ impl HostResolver for Resolver {
         version: IpVersion,
         initiator: Initiator,
     ) -> io::Result<LookupIps> {
-        self.lookup_with(host, version, initiator, FULL).await
+        self.lookup_with(host, version, initiator, &Scope::Live)
+            .await
     }
 
     async fn resolve_ech(&self, host: &str, initiator: Initiator) -> io::Result<Vec<u8>> {

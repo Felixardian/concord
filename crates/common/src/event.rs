@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -154,41 +153,58 @@ pub enum Origin {
     Core,
 }
 
-/// The fields of a general patch that changed, with their new values.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GeneralChange {
-    pub mode: Option<TunnelMode>,
-    pub log_level: Option<LogLevel>,
-    pub allow_lan: Option<bool>,
-    pub ipv6: Option<bool>,
-    pub mixed_port: Option<u16>,
-    pub tcp_concurrent: Option<bool>,
-    pub find_process_mode: Option<FindProcessMode>,
-    pub unified_delay: Option<bool>,
-    /// User names only.
-    pub authentication: Option<Vec<String>>,
-    pub geo_auto_update: Option<bool>,
-    pub geo_update_interval: Option<u32>,
-    pub geox_url: Option<BTreeMap<String, String>>,
-    pub tun_enable: Option<bool>,
-    pub tun_device: Option<String>,
-    pub tun_auto_route: Option<bool>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TunView {
+    pub enable: bool,
+    pub device: String,
+    pub auto_route: bool,
+    pub auto_detect_interface: bool,
+    pub dns_hijack: Vec<String>,
+    pub mtu: u32,
 }
 
-impl GeneralChange {
-    pub fn is_empty(&self) -> bool {
-        *self == GeneralChange::default()
-    }
+/// The general settings in force; `seq` is the last change they reflect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeneralView {
+    pub seq: u64,
+    pub port: u16,
+    pub socks_port: u16,
+    pub redir_port: u16,
+    pub tproxy_port: u16,
+    pub mixed_port: u16,
+    pub allow_lan: bool,
+    pub bind_address: String,
+    pub lan_allowed_ips: Vec<String>,
+    pub lan_disallowed_ips: Vec<String>,
+    pub users: Vec<String>,
+    pub skip_auth_prefixes: Vec<String>,
+    pub mode: TunnelMode,
+    pub log_level: LogLevel,
+    pub ipv6: bool,
+    pub tcp_concurrent: bool,
+    pub unified_delay: bool,
+    pub find_process_mode: FindProcessMode,
+    pub interface_name: String,
+    pub routing_mark: u32,
+    pub sniffing: bool,
+    pub global_ua: String,
+    pub keep_alive_idle: u32,
+    pub keep_alive_interval: u32,
+    pub disable_keep_alive: bool,
+    pub geo_auto_update: bool,
+    pub geo_update_interval: u32,
+    pub geox_url: Vec<(&'static str, String)>,
+    pub tun: TunView,
+    pub selections: Vec<(String, String)>,
+    pub fell_back: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     /// An empty `proxy` clears the pick.
-    Selected {
-        group: String,
-        proxy: String,
-    },
-    General(GeneralChange),
+    Selected { group: String, proxy: String },
+    /// The settings in force once the change took effect.
+    General(Box<GeneralView>),
     /// A config apply replaced the picks with the ones it was given.
     Applied,
 }

@@ -152,8 +152,7 @@ pub fn module_paths(section: &Map) -> Vec<(String, String)> {
 }
 
 /// Why a module named in the section takes no effect at all.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "reason", rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModuleProblem {
     /// Neither its `path` nor its `text` gives a module.
     Unreadable { detail: String },
@@ -162,7 +161,7 @@ pub enum ModuleProblem {
 }
 
 /// A module rule left out of the profile's rules.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusedRule {
     pub line: u32,
     pub detail: String,

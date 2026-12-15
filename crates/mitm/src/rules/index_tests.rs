@@ -392,3 +392,32 @@ fn non_http_scripts_are_excluded_from_http_indexes_and_hooks_take_first() {
     assert_eq!(rules.event_scripts("network-changed"), &[1, 5]);
     assert!(rules.event_scripts("engine-started").is_empty());
 }
+
+#[test]
+fn literal_products_keep_sorted_distinct_alternatives_and_the_expansion_limit() {
+    let heads = vec![b"a".to_vec(), b"aa".to_vec(), b"a".to_vec(), Vec::new()];
+    for tails in [
+        vec![b"z".to_vec()],
+        vec![Vec::new()],
+        vec![b"a".to_vec(), Vec::new()],
+        vec![Vec::new(); MOST / heads.len()],
+        vec![Vec::new(); MOST / heads.len() + 1],
+    ] {
+        let mut run = heads.clone();
+        if heads.len() * tails.len() > MOST {
+            assert!(!product(&mut run, &tails));
+            assert_eq!(run, heads);
+        } else {
+            let expected: std::collections::BTreeSet<_> = heads
+                .iter()
+                .flat_map(|head| {
+                    tails
+                        .iter()
+                        .map(move |tail| [head.as_slice(), tail].concat())
+                })
+                .collect();
+            assert!(product(&mut run, &tails));
+            assert_eq!(run, expected.into_iter().collect::<Vec<_>>());
+        }
+    }
+}

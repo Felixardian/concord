@@ -14,10 +14,7 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
             ));
         }
         name if !caps.ss_plugins.contains(&name)
-            && matches!(
-                name,
-                "obfs" | "v2ray-plugin" | "shadow-tls" | "jls" | "gost-plugin"
-            ) =>
+            && (T0_SS_PLUGINS.contains(&name) || T1_SS_PLUGINS.contains(&name)) =>
         {
             return quarantine(format!(
                 "shadowsocks plugin '{name}' is not implemented yet"

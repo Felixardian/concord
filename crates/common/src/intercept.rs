@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use crate::conn::ConnRecord;
+use crate::serve::ServeFuture;
 use crate::{
     Address, BoxStream, ConnStep, ConnTiming, CoreError, FlowMeta, Host, HttpFacts, InboundKind,
 };
@@ -50,8 +51,12 @@ impl InterceptFlow {
     }
 }
 
+#[must_use]
 pub enum Offer {
+    /// The interceptor consumed the connection and has finished with it.
     Taken,
+    /// Run the session in the flow's cancellation scope after releasing its routing snapshot.
+    Serve(ServeFuture),
     /// `head` is every byte read from `stream`, to replay ahead of it.
     Declined {
         stream: BoxStream,

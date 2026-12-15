@@ -27,14 +27,15 @@ use concord_common::{
 };
 use concord_config::proxy::{Capabilities, ProxyDef, ProxyParse, parse_proxy};
 use concord_config::{LoadOptions, Profile, load_str};
+use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    BuildFailure, Built, Builtin, FetchError, FetchHead, FetchRequest, Fetcher, GroupDeps,
-    NodeFactory, Outbounds, Resolved, RouteMoved, SelectionStore, TestDefaults, Touch,
+    BuildFailure, Built, Builtin, GroupDeps, NodeFactory, Outbounds, Resolved, RouteMoved,
+    SelectionStore, TestDefaults, Touch,
 };
 
 pub struct Behavior {
@@ -393,7 +394,7 @@ impl Fetcher for FakeFetcher {
             }
             Some(Err(err)) => Err(err),
             None => Err(FetchError::new(
-                crate::FetchErrorKind::Connection,
+                FetchErrorKind::Connection,
                 "connection refused",
             )),
         }

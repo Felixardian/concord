@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
+use concord_common::mesh::MeshState;
 #[cfg(test)]
 use concord_common::sync::lock;
 use concord_common::{DialEnv, SockOpts, Tasks};
@@ -55,7 +56,8 @@ impl SlotState {
         let snapshot = self.tailnet.snapshot();
         let authority = self.phase.authority();
         let login = self.phase.tunnel_login();
-        let needs_login = login.is_some() || snapshot.digest.state == "NeedsLogin";
+        let needs_login =
+            login.is_some() || snapshot.digest.effective_state() == MeshState::NeedsLogin;
         let status = match (self.phase.view_status(), login) {
             (ViewStatus::Digest, Some(login)) => ViewStatus::Login(login.clone()),
             (status, _) => status,
@@ -151,8 +153,6 @@ impl SlotState {
         }
     }
 
-    /// Single helper advancing generation and optionally inheriting suffixes onto a fresh `Tailnet`
-    /// purely in memory (zero disk I/O under slot lock).
     /// Single helper settling `Failed { PendingRestart }` when the last staged lease ends.
     fn maybe_settle_pending(&mut self) -> bool {
         if self.staged_leases == 0
@@ -176,27 +176,6 @@ impl SlotState {
                 authority: Authority::Own,
             },
         )
-    }
-
-    /// Tears down the currently held `Active` or `Closing` attempt (if any), records its shutdown
-    /// receipt in `DirReceipts` using the pre-canonicalized dir key (zero FS syscalls), and
-    /// returns any stop token + launch handle to cancel and drop off-lock.
-    fn teardown_phase(&mut self) -> (Option<CancellationToken>, Option<Arc<Launch>>) {
-        let (attempt, launch) = match self.take_phase() {
-            SlotPhase::Active {
-                attempt, launch, ..
-            } => (attempt, launch),
-            SlotPhase::Closing {
-                attempt, launch, ..
-            } => (attempt, launch),
-            SlotPhase::Failed { .. }
-            | SlotPhase::Stopped { .. }
-            | SlotPhase::Sealed { .. }
-            | SlotPhase::Retired { .. }
-            | SlotPhase::Staged { .. } => return (None, None),
-        };
-        self.receipts.record(&self.canonical_dir, attempt.receipt);
-        (Some(attempt.stop), launch)
     }
 
     fn plan_close(&self, target: ClosingTarget) -> ClosePlan {
@@ -435,7 +414,7 @@ impl SlotState {
         if let StartLease::Candidate(lease) = req.lease {
             self.consume_lease(lease);
         }
-        if self.phase.rejects_entry() {
+        if !self.phase.allows_entry() {
             return StepOutcome::rejected();
         }
         let reset_tailnet = !matches!(
@@ -457,7 +436,6 @@ impl SlotState {
         } else {
             authority
         };
-        let (stop_launch, dropped_launch) = self.teardown_phase();
         self.generation = self.generation.wrapping_add(1);
         if reset_tailnet {
             self.tailnet = self.tailnet.reset_preserving_suffixes();
@@ -479,7 +457,6 @@ impl SlotState {
             },
             SlotEffect::RepublishAndNotify,
         )
-        .with_teardown(stop_launch, dropped_launch)
     }
 
     fn apply_register_launch(
@@ -563,7 +540,7 @@ impl SlotState {
         }
         let snapshot = self.tailnet.snapshot();
         let confirmed = self.maybe_confirm();
-        let effect = if confirmed || snapshot.digest.state == "NeedsLogin" {
+        let effect = if confirmed || snapshot.digest.effective_state() == MeshState::NeedsLogin {
             SlotEffect::RepublishAndNotify
         } else {
             SlotEffect::Republish
@@ -573,7 +550,7 @@ impl SlotState {
 
     fn apply_configure_stopped(&mut self, lease: &AtomicBool) -> StepOutcome {
         self.consume_lease(lease);
-        if self.phase.rejects_entry() {
+        if !self.phase.allows_entry() {
             return StepOutcome::rejected();
         }
         let _ = self.maybe_settle_pending();
@@ -582,10 +559,8 @@ impl SlotState {
             ClaimsState::Settled | ClaimsState::Frozen => LiveClaims::Settled,
         };
         let authority = self.phase.authority();
-        let (stop_launch, dropped_launch) = self.teardown_phase();
         self.phase = SlotPhase::Stopped { authority, claims };
         StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
-            .with_teardown(stop_launch, dropped_launch)
     }
 
     fn apply_adopt(&mut self, frozen: Arc<FrozenClaims>) -> StepOutcome {
@@ -628,22 +603,24 @@ impl SlotState {
     }
 
     fn retire(&mut self) -> (Arc<FrozenClaims>, StepOutcome) {
-        let frozen = match &self.phase {
-            SlotPhase::Retired { frozen, .. } => {
-                return (
-                    frozen.clone(),
-                    StepOutcome::plain(ApplyResult::Applied, SlotEffect::None),
-                );
-            }
+        match &self.phase {
+            SlotPhase::Retired { frozen } => (
+                frozen.clone(),
+                StepOutcome::plain(ApplyResult::Applied, SlotEffect::None),
+            ),
             SlotPhase::Closing {
                 plan: ClosePlan::Retired(frozen),
+                attempt,
                 ..
-            } => frozen.clone(),
-            _ => self.freeze(),
-        };
-        let (stop_launch, dropped_launch) = self.teardown_phase();
-        let (frozen, outcome) = self.enter_retired(frozen);
-        (frozen, outcome.with_teardown(stop_launch, dropped_launch))
+            } => (frozen.clone(), self.finish_close(attempt.id)),
+            SlotPhase::Staged { .. }
+            | SlotPhase::Stopped { .. }
+            | SlotPhase::Failed { .. }
+            | SlotPhase::Sealed { .. } => self.enter_retired(self.freeze()),
+            SlotPhase::Active { .. } | SlotPhase::Closing { .. } => {
+                unreachable!("retirement must be declared before revocation")
+            }
+        }
     }
 
     /// Single transition function for ALL slot events: leases, lifecycle, versioned tunnel state,

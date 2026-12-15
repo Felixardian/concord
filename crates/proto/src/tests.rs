@@ -262,9 +262,8 @@ fn a_service_item_carries_the_address_only_when_its_check_read_one() {
     assert!(serde_json::to_value(&without).unwrap().get("ip").is_none());
 }
 
-#[test]
-fn general_state_omits_fell_back_when_false_and_round_trips_when_true() {
-    let base = json!({
+fn general_state() -> Value {
+    json!({
         "seq": 1,
         "port": 0,
         "socksPort": 0,
@@ -302,8 +301,12 @@ fn general_state_omits_fell_back_when_false_and_round_trips_when_true() {
             "mtu": 9000
         },
         "selections": {}
-    });
-    let normal: GeneralState = serde_json::from_value(base).unwrap();
+    })
+}
+
+#[test]
+fn general_state_omits_fell_back_when_false_and_round_trips_when_true() {
+    let normal: GeneralState = serde_json::from_value(general_state()).unwrap();
     assert!(!normal.fell_back);
     assert!(
         serde_json::to_value(&normal)
@@ -321,4 +324,29 @@ fn general_state_omits_fell_back_when_false_and_round_trips_when_true() {
             .unwrap()
             .fell_back
     );
+}
+
+#[test]
+fn a_general_change_is_the_general_state_beside_its_tag() {
+    let state: GeneralState = serde_json::from_value(general_state()).unwrap();
+    let change = StateChangeKind::General(Box::new(state));
+    let mut wire = general_state();
+    wire["type"] = json!("general");
+    assert_eq!(serde_json::to_value(&change).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<StateChangeKind>(wire).unwrap(),
+        change
+    );
+}
+
+#[test]
+fn a_mode_outside_the_set_does_not_decode() {
+    for field in ["mode", "findProcessMode"] {
+        serde_json::from_value::<ConfigPatchParams>(json!({ field: "sideways" }))
+            .expect_err("no mode is called sideways");
+    }
+    let patch: ConfigPatchParams =
+        serde_json::from_value(json!({ "mode": "global", "findProcessMode": "always" })).unwrap();
+    assert_eq!(patch.mode, Some(TunnelMode::Global));
+    assert_eq!(patch.find_process_mode, Some(FindProcessMode::Always));
 }

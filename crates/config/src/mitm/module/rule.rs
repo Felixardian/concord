@@ -14,8 +14,7 @@ use crate::builtin::Reject;
 use crate::rule::REQUIRES_RESOLVE;
 
 /// A built-in policy in its Surge name, or one the host maps to an outbound.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Policy {
     /// `DIRECT`, or one of `REJECT`, `REJECT-DROP`, `REJECT-NO-DROP`, `REJECT-TINYGIF`,
     /// `REJECT-DICT`, `REJECT-ARRAY` and `REJECT-200`.
@@ -26,8 +25,7 @@ pub enum Policy {
 /// A rule without its policy: what goes before it in a profile's `rules` line. HTTP rules
 /// (`URL-REGEX`, `USER-AGENT`) stay as written, inside a logical rule too; a `URL-REGEX`
 /// payload may hold commas.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleRule {
     pub rule: String,
     pub policy: Policy,
@@ -35,7 +33,6 @@ pub struct ModuleRule {
     /// Surge's `extended-matching`: a domain also matches the SNI and the Host header.
     pub extended_matching: bool,
     /// A `SCRIPT` rule's script reads the address the host resolves to.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub requires_resolve: bool,
 }
 

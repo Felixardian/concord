@@ -1061,7 +1061,6 @@ async fn a_datagram_to_a_mapped_address_is_sent_there_without_a_lookup() {
 /// With IPv6 off a dial never tries an AAAA answer, so a subnet address there does not take
 /// the flow into the network: the A answer is dialed from the device. A DNS script answers
 /// both families whatever the switch says. The record names the address dialed.
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_the_dial_would_not_try_does_not_take_a_flow_into_the_network() {
     let echo = tcp_echo().await;

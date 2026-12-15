@@ -1,26 +1,26 @@
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use concord_common::backoff::{Attempt, retry_until_loaded};
+use concord_common::backoff::{Attempt, keep_fresh, retry_until_loaded};
 use concord_common::budget::{ByteBudget, DEFAULT_MRS_INFLATE_LIMIT, DEFAULT_RESOURCE_LIMIT};
 use concord_common::sync::lock;
 use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate,
 };
 use concord_config::provider::{HttpSource, RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
+use concord_download::{FetchRequest, Fetcher};
 use concord_group::{
-    CacheGate, CacheGuard, Claim, FetchRequest, Fetcher, Payload, commit_cache, is_stale,
-    warn_unusable_cache,
+    CacheGate, CacheGuard, Claim, Payload, commit_cache, is_stale, warn_unusable_cache,
 };
 use concord_platform::HomeDir;
 use concord_rules::{
     Behavior, CompileEnv, Format, GeoFault, ParsedRuleSet, RuleSet, RuleSetHandle, RuleSetStore,
 };
 use md5::{Digest, Md5};
-use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -62,6 +62,8 @@ pub(crate) struct RuleProvider {
     path: Option<PathBuf>,
     updated_at: Mutex<Option<SystemTime>>,
     updating: Arc<AtomicBool>,
+    /// How many updates in a row have failed.
+    failures: AtomicU32,
     gate: Arc<CacheGate>,
     /// The compiled file of the source in force.
     compiled: Mutex<Option<String>>,
@@ -117,12 +119,6 @@ impl RuleProvider {
         self.handle.store(parsed.set);
     }
 
-    fn since_update(&self) -> Duration {
-        self.updated_at()
-            .and_then(|at| at.elapsed().ok())
-            .unwrap_or(Duration::ZERO)
-    }
-
     fn size_limit(&self) -> Option<u64> {
         match &self.def.source {
             RuleSource::Http(http) => http.limit(),
@@ -143,6 +139,7 @@ impl RuleProvider {
 /// route program already holds, so an update needs no recompile.
 pub(crate) struct RuleProviders {
     pub list: Vec<Arc<RuleProvider>>,
+    keep: HashSet<String>,
     env: Arc<CompileEnv>,
     geo: Arc<GeoUpdater>,
     home: Arc<HomeDir>,
@@ -157,7 +154,7 @@ impl RuleProviders {
     }
 
     pub fn new(
-        defs: &[RuleProviderDef],
+        defs: Vec<RuleProviderDef>,
         store: &Arc<RuleSetStore>,
         geo: &Arc<GeoUpdater>,
         home: Arc<HomeDir>,
@@ -166,9 +163,11 @@ impl RuleProviders {
         route: Arc<RouteCounters>,
     ) -> Result<Self, RuleLoadError> {
         let mut list = Vec::with_capacity(defs.len());
+        let mut keep = HashSet::new();
+        let dir = home.join(rule_cache::DIR);
         for def in defs {
             let handle = store.declare(&def.name, def.behavior.map(behavior_of));
-            let confine = |path: &str| home.confine(path).map_err(RuleLoadError::path(def, path));
+            let confine = |path: &str| home.confine(path).map_err(RuleLoadError::path(&def, path));
             let path = match &def.source {
                 RuleSource::File { path } => Some(confine(path)?),
                 RuleSource::Http(http) => {
@@ -181,18 +180,27 @@ impl RuleProviders {
                 }
                 RuleSource::Inline { .. } => None,
             };
+            if let Some(source) = &path
+                && let Some(parent) = source.parent()
+                && parent.as_os_str().eq_ignore_ascii_case(dir.as_os_str())
+                && let Some(name) = source.file_name().and_then(|n| n.to_str())
+            {
+                keep.insert(name.to_ascii_lowercase());
+            }
             list.push(Arc::new(RuleProvider {
-                def: def.clone(),
+                def,
                 handle,
                 path,
                 updated_at: Mutex::new(None),
                 updating: Arc::default(),
+                failures: AtomicU32::new(0),
                 gate: Arc::default(),
                 compiled: Mutex::new(None),
             }));
         }
         Ok(RuleProviders {
             list,
+            keep,
             env: Arc::new(CompileEnv::new(geo.store.clone(), store.clone())),
             geo: geo.clone(),
             home,
@@ -204,6 +212,23 @@ impl RuleProviders {
 
     pub fn get(&self, name: &str) -> Option<&Arc<RuleProvider>> {
         self.list.iter().find(|provider| provider.def.name == name)
+    }
+
+    /// Keep matching until the first load, but only for the same source and interpretation.
+    pub fn carry_from(&self, previous: &Self) {
+        let mut by_name = HashMap::with_capacity(previous.list.len());
+        for old in &previous.list {
+            by_name.entry(old.def.name.as_str()).or_insert(old);
+        }
+        for provider in &self.list {
+            let def = &provider.def;
+            if let Some(old) = by_name.get(def.name.as_str())
+                && (&old.def.source, old.def.behavior, old.def.format)
+                    == (&def.source, def.behavior, def.format)
+            {
+                provider.handle.take_from(&old.handle);
+            }
+        }
     }
 
     async fn fetch_geo_faults(&self, faults: &[GeoFault]) {
@@ -294,10 +319,7 @@ impl RuleProviders {
     /// without holding up the load.
     fn keep_compiled(&self, provider: &RuleProvider, name: Option<String>) {
         let replaced = std::mem::replace(&mut *lock(&provider.compiled), name.clone());
-        let unused = replaced.filter(|old| {
-            let holds = |other: &Arc<RuleProvider>| lock(&other.compiled).as_ref() == Some(old);
-            !self.list.iter().any(holds)
-        });
+        let unused = replaced.filter(|old| !self.kept_files().any(|name| &name == old));
         let (home, set) = (self.home.clone(), provider.handle.load().clone());
         let limit = provider.mrs_inflate_limit();
         tokio::task::spawn_blocking(move || {
@@ -310,14 +332,17 @@ impl RuleProviders {
         });
     }
 
-    fn prune_compiled(&self) {
-        let keep = self
-            .list
+    fn kept_files(&self) -> impl Iterator<Item = String> {
+        self.list
             .iter()
-            .filter_map(|provider| lock(&provider.compiled).clone())
-            .collect();
+            .filter_map(|p| lock(&p.compiled).clone())
+            .chain(self.keep.iter().cloned())
+    }
+
+    pub(super) fn prune_compiled(&self) -> tokio::task::JoinHandle<()> {
+        let keep = self.kept_files().collect();
         let home = self.home.clone();
-        tokio::task::spawn_blocking(move || rule_cache::prune(&home, &keep));
+        tokio::task::spawn_blocking(move || rule_cache::prune(&home, &keep))
     }
 
     /// mihomo's `Fetcher.loadBuf`: one body is parsed, written and published under the gate.
@@ -330,7 +355,8 @@ impl RuleProviders {
     ) -> Result<Refresh, RuleLoadError> {
         let body = Arc::new(body);
         let digest = body.sha256();
-        let compiled = rule_cache::file_name(&provider.def, &digest);
+        let compiled =
+            rule_cache::file_name(&provider.def, &digest).filter(|name| !self.keep.contains(name));
         let parsed = if *gate == Some(digest) {
             None
         } else {
@@ -529,6 +555,10 @@ impl RuleProviders {
     ) -> Result<Refresh, E> {
         let fetch = Fetch::start(|phase| self.report(provider, phase));
         let outcome = work.await;
+        match &outcome {
+            Ok(_) => provider.failures.store(0, Ordering::Relaxed),
+            Err(_) => _ = provider.failures.fetch_add(1, Ordering::Relaxed),
+        }
         fetch.finish(ResourcePhase::of(&outcome));
         outcome
     }
@@ -636,13 +666,12 @@ impl RuleProviders {
                 "[Provider] {} not updated for a long time, force refresh",
                 provider.def.name
             );
-            self.pull_with_log(provider).await;
         }
-        sleep(interval.saturating_sub(provider.since_update())).await;
-        loop {
+        keep_fresh(interval, provider.updated_at(), stale, stop, || async {
             self.pull_with_log(provider).await;
-            sleep(interval).await;
-        }
+            Some(provider.failures.load(Ordering::Relaxed))
+        })
+        .await;
     }
 
     async fn pull_with_log(&self, provider: &RuleProvider) -> bool {
@@ -672,7 +701,7 @@ mod tests {
     use concord_common::sync::lock;
     use concord_common::{CoreEvent, EventSink, ResourceKind, ResourcePhase};
     use concord_config::provider::{RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
-    use concord_group::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
+    use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
     use concord_platform::HomeDir;
     use concord_rules::RuleSetStore;
     use concord_rules::geo::GeoStore;
@@ -770,7 +799,7 @@ mod tests {
         }];
         let providers = Arc::new(
             RuleProviders::new(
-                &defs,
+                defs,
                 &store,
                 &geo,
                 home,
@@ -815,7 +844,7 @@ mod tests {
             route.clone(),
             tokio_util::task::TaskTracker::new(),
         );
-        let defs = [RuleProviderDef {
+        let defs = vec![RuleProviderDef {
             name: "p".into(),
             behavior: Some(RuleBehavior::Domain),
             format: Some(RuleFormat::Mrs),
@@ -828,7 +857,7 @@ mod tests {
             raw: Default::default(),
         }];
         let providers = RuleProviders::new(
-            &defs,
+            defs,
             &Arc::new(RuleSetStore::default()),
             &geo,
             Arc::new(HomeDir::new(dir.path())),
@@ -899,7 +928,7 @@ mod tests {
             raw: Default::default(),
         }];
         let providers =
-            RuleProviders::new(&defs, &store, &geo, home, fetcher.clone(), sink, route).unwrap();
+            RuleProviders::new(defs, &store, &geo, home, fetcher.clone(), sink, route).unwrap();
         let rp = providers.get("rp").unwrap();
         providers.pull(rp).await.unwrap();
         let target = dir.path().join("rules/rp.txt");
@@ -1102,7 +1131,7 @@ mod tests {
                 ..Default::default()
             }));
             let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
-            let defs = [RuleProviderDef {
+            let defs = vec![RuleProviderDef {
                 name: "p".into(),
                 behavior: Some(RuleBehavior::Classical),
                 format: Some(RuleFormat::Text),
@@ -1116,7 +1145,7 @@ mod tests {
             }];
             let providers = Arc::new(
                 RuleProviders::new(
-                    &defs,
+                    defs,
                     &Arc::new(RuleSetStore::default()),
                     &updater,
                     home,
@@ -1272,6 +1301,125 @@ mod tests {
         tasks.wait().await;
     }
 
+    /// Serves one rule and notes when each download came, failing those whose turn `fails` names.
+    struct Flaky {
+        fails: &'static [usize],
+        start: tokio::time::Instant,
+        at: Mutex<Vec<Duration>>,
+    }
+
+    #[async_trait]
+    impl Fetcher for Flaky {
+        async fn get_into(
+            &self,
+            _: FetchRequest,
+            sink: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+        ) -> Result<FetchHead, FetchError> {
+            use tokio::io::AsyncWriteExt as _;
+
+            let turn = {
+                let mut at = lock(&self.at);
+                at.push(self.start.elapsed());
+                at.len() - 1
+            };
+            if self.fails.contains(&turn) {
+                return Err(FetchError::new(FetchErrorKind::Connection, "down"));
+            }
+            let body = b"DOMAIN,a.example\n";
+            sink.write_all(body).await.map_err(FetchError::from_io)?;
+            Ok(FetchHead {
+                status: 200,
+                headers: Vec::new(),
+            })
+        }
+    }
+
+    /// Runs an hourly HTTP provider cached at `rules/rp.txt` under `home` for `run`.
+    async fn downloads_of_an_hourly_provider(
+        home: &std::path::Path,
+        fails: &'static [usize],
+        run: Duration,
+    ) -> Vec<Duration> {
+        use concord_common::NullSink;
+        use concord_config::provider::HttpSource;
+
+        let sink: Arc<dyn EventSink> = Arc::new(NullSink);
+        let route = Arc::new(RouteCounters::new(sink.clone()));
+        let geo = GeoUpdater::new(
+            Arc::new(GeoStore::new(home)),
+            sink.clone(),
+            route.clone(),
+            TaskTracker::new(),
+        );
+        let fetcher = Arc::new(Flaky {
+            fails,
+            start: tokio::time::Instant::now(),
+            at: Mutex::new(Vec::new()),
+        });
+        let defs = vec![RuleProviderDef {
+            name: "rp".to_string(),
+            behavior: Some(RuleBehavior::Classical),
+            format: Some(RuleFormat::Text),
+            interval: 3600,
+            source: RuleSource::Http(HttpSource {
+                url: "http://rules.test/rp.txt".to_string(),
+                path: "rules/rp.txt".to_string(),
+                proxy: String::new(),
+                header: Default::default(),
+                size_limit: 0,
+            }),
+            fallback: Vec::new(),
+            path_in_bundle: String::new(),
+            raw: Default::default(),
+        }];
+        let store = Arc::new(RuleSetStore::default());
+        let home = Arc::new(HomeDir::new(home));
+        let providers = Arc::new(
+            RuleProviders::new(defs, &store, &geo, home, fetcher.clone(), sink, route).unwrap(),
+        );
+        let (stop, answered, tasks) = (
+            CancellationToken::new(),
+            CancellationToken::new(),
+            TaskTracker::new(),
+        );
+        answered.cancel();
+        providers.start(stop.clone(), answered, &tasks);
+        tokio::time::sleep(run).await;
+        stop.cancel();
+        tasks.close();
+        tasks.wait().await;
+        lock(&fetcher.at).clone()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_scheduled_pull_is_retried_after_the_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = Duration::from_secs(3 * 3600);
+        let at = downloads_of_an_hourly_provider(dir.path(), &[1, 2], run).await;
+        let waits: Vec<u64> = at.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        // The first wait is the interval less the load's age on the system clock.
+        assert_eq!(waits[1..], [20, 40, 3600], "{at:?}");
+        assert!((3590..=3600).contains(&waits[0]), "{at:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cache_dated_ahead_of_the_clock_is_refreshed_an_interval_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("rules/rp.txt");
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, b"DOMAIN,a.example\n").unwrap();
+        let ahead = std::time::SystemTime::now() + Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(ahead)
+            .unwrap();
+        let run = Duration::from_secs(3601);
+        let at = downloads_of_an_hourly_provider(dir.path(), &[], run).await;
+        assert_eq!(at, [Duration::from_secs(3600)]);
+    }
+
     #[tokio::test]
     async fn rule_provider_gives_up_on_a_geo_file_that_stays_missing() {
         let body = b"GEOSITE,CN\nDOMAIN,b.example\n";
@@ -1332,7 +1480,7 @@ mod tests {
                     route.clone(),
                     tokio_util::task::TaskTracker::new(),
                 );
-                let defs = [RuleProviderDef {
+                let defs = vec![RuleProviderDef {
                     name: "p".into(),
                     behavior: Some(RuleBehavior::Domain),
                     format: Some(RuleFormat::Text),
@@ -1344,7 +1492,7 @@ mod tests {
                 }];
                 let make = || {
                     RuleProviders::new(
-                        &defs,
+                        defs.clone(),
                         &Arc::new(RuleSetStore::default()),
                         &geo,
                         home.clone(),
@@ -1423,7 +1571,7 @@ mod tests {
             raw: Default::default(),
         }];
         let providers =
-            Arc::new(RuleProviders::new(&defs, &store, &geo, home, fetcher, sink, route).unwrap());
+            Arc::new(RuleProviders::new(defs, &store, &geo, home, fetcher, sink, route).unwrap());
         let rp = providers.get("rp").unwrap().clone();
 
         let loading = providers.clone();
@@ -1520,7 +1668,7 @@ mod tests {
                     raw: Default::default(),
                 }];
                 let providers = Arc::new(
-                    RuleProviders::new(&defs, &store, &geo, home, fetcher, sink, route).unwrap(),
+                    RuleProviders::new(defs, &store, &geo, home, fetcher, sink, route).unwrap(),
                 );
                 let rp = providers.get("rp").unwrap().clone();
 
@@ -1661,8 +1809,7 @@ mod tests {
                 raw: Default::default(),
             }];
             let providers =
-                RuleProviders::new(&defs, &store, &geo, home, fetcher.clone(), sink, route)
-                    .unwrap();
+                RuleProviders::new(defs, &store, &geo, home, fetcher.clone(), sink, route).unwrap();
             let rp = providers.get("rp").unwrap();
 
             let body_b = b"DOMAIN,real.example\n";
@@ -1724,7 +1871,7 @@ mod tests {
             raw: Default::default(),
         }];
         let providers =
-            RuleProviders::new(&defs, &store, &geo, home, Arc::new(NoFetch), sink, route).unwrap();
+            RuleProviders::new(defs, &store, &geo, home, Arc::new(NoFetch), sink, route).unwrap();
         let rp = providers.get("rp").unwrap();
 
         let err = tokio::time::timeout(Duration::from_secs(2), providers.initial(rp))

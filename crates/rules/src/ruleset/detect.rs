@@ -65,16 +65,25 @@ fn first_line(bytes: &[u8]) -> Option<Cow<'_, str>> {
         .map(String::from_utf8_lossy)
 }
 
-fn entries_of(format: Format, bytes: &[u8]) -> Result<Vec<String>, RuleSetError> {
-    Ok(match format {
-        Format::Yaml => lines::yaml_items(bytes)?.map(Cow::into_owned).collect(),
+pub(super) fn rule_set_entries(bytes: &[u8]) -> Result<(Format, Vec<String>), CompileSetError> {
+    let (format, entries) = read_format(bytes).map_err(|_| CompileSetError::Invalid)?;
+    if let Some(entries) = entries {
+        return Ok((format, entries));
+    }
+    let entries = match format {
+        Format::Mrs => Vec::new(),
+        Format::Yaml => lines::yaml_items(bytes)
+            .map_err(|_| CompileSetError::Invalid)?
+            .map(Cow::into_owned)
+            .collect(),
         Format::DomainSet => lines::domain_set_items(&String::from_utf8_lossy(bytes))
             .map(Cow::into_owned)
             .collect(),
-        Format::Text | Format::Mrs => lines::text_items(&String::from_utf8_lossy(bytes))
+        Format::Text => lines::text_items(&String::from_utf8_lossy(bytes))
             .map(str::to_string)
             .collect(),
-    })
+    };
+    Ok((format, entries))
 }
 
 /// Builds whichever sets the bare lines call for as it reads them; `None` at a rule line.
@@ -220,14 +229,10 @@ impl RuleSet {
 
 /// The behavior and format a provider that declares neither gets for `bytes`.
 pub fn inspect_rule_set(bytes: &[u8], allow_empty: bool) -> Result<SetInfo, CompileSetError> {
-    let (format, entries) = read_format(bytes).map_err(|_| CompileSetError::Invalid)?;
+    let (format, entries) = rule_set_entries(bytes)?;
     if format == Format::Mrs {
-        return Ok(convert::compile_rule_set(bytes, false)?.info);
+        return convert::inspect_mrs(bytes);
     }
-    let entries = match entries {
-        Some(entries) => entries,
-        None => entries_of(format, bytes).map_err(|_| CompileSetError::Invalid)?,
-    };
     match convert::compile_entries(format, &entries, allow_empty) {
         Ok(compiled) => Ok(compiled.info),
         Err(CompileSetError::Mixed) => Ok(SetInfo {
@@ -278,6 +283,40 @@ mod tests {
             .unwrap()
             .mrs
             .unwrap()
+    }
+
+    #[test]
+    fn compiling_preserves_yaml_entry_boundaries() {
+        let source = br#"payload:
+  - kept.test
+  - "bad/entry\nb.test"
+"#;
+        let loaded = read(None, None, source).unwrap().set;
+        let compiled = read(None, None, &mrs_of(source)).unwrap().set;
+        assert_eq!(loaded.count(), 1);
+        assert_eq!(compiled.count(), loaded.count());
+        assert!(matches(&compiled, "kept.test"));
+        assert!(!matches(&compiled, "b.test"));
+    }
+
+    #[test]
+    fn compilation_preserves_whitespace_in_quoted_yaml_items() {
+        for item in [
+            r#""\nb.test""#,
+            r#""b.test\n""#,
+            "' b.test'",
+            "'b.test '",
+            "' b.test '",
+        ] {
+            let source = format!("payload:\n  - kept.test\n  - {item}\n");
+            let source = source.as_bytes();
+            let loaded = read(None, None, source).unwrap().set;
+            let compiled = read(None, None, &mrs_of(source)).unwrap().set;
+            assert_eq!(loaded.count(), 1, "{item}");
+            assert_eq!(compiled.count(), loaded.count(), "{item}");
+            assert!(matches(&compiled, "kept.test"));
+            assert!(!matches(&compiled, "b.test"));
+        }
     }
 
     #[test]
@@ -437,7 +476,17 @@ mod tests {
 
     #[test]
     fn a_list_with_no_usable_entry_is_reported_empty() {
-        for source in [&b"a/b\nc/d\n"[..], b"payload:\n  - a/b\n"] {
+        for source in [
+            &b"a/b\nc/d\n"[..],
+            b"payload:\n  - a/b\n",
+            br#"payload:
+  - "bad/entry\nb.test"
+"#,
+        ] {
+            assert_eq!(
+                convert::compile_rule_set(source, false).err(),
+                Some(CompileSetError::Empty)
+            );
             assert_eq!(inspect_rule_set(source, true), Err(CompileSetError::Empty));
         }
     }
@@ -451,8 +500,16 @@ mod tests {
             ),
             (br#"{"error": "not found"}"#, RuleSetError::NoPayload),
             (b"message: rate limited\n", RuleSetError::NoPayload),
+            (
+                b"!!merge '<<': {payload: [a.example, b.example]}",
+                RuleSetError::NoPayload,
+            ),
         ] {
             assert_eq!(read(None, None, source).err(), Some(error));
+            assert_eq!(
+                convert::compile_rule_set(source, false).err(),
+                Some(CompileSetError::Invalid)
+            );
             assert_eq!(
                 inspect_rule_set(source, false),
                 Err(CompileSetError::Invalid)

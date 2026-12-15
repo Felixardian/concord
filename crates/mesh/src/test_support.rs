@@ -38,6 +38,10 @@ pub struct StartedNode(Arc<Launch>);
 pub struct StubBridge(Arc<Bridge>);
 
 impl StubBridge {
+    pub fn lookup(&self, host: &str) -> Option<Vec<std::net::IpAddr>> {
+        self.0.lookup(host, concord_common::IpVersion::Dual)
+    }
+
     pub fn emit_addrs(&self, json: &str) {
         self.0.event(Event::Addrs(json));
     }

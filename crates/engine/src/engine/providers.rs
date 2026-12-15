@@ -1,7 +1,8 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use concord_group::{FetchErrorKind, Outbounds, ProviderError, ProxyProvider};
+use concord_download::FetchErrorKind;
+use concord_group::{Outbounds, ProviderError, ProxyProvider};
 use concord_rules::{Behavior, Format};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -193,7 +194,7 @@ fn rule_provider_view(provider: &RuleProvider) -> ProviderView {
         name: provider.def.name.clone(),
         kind: "Rule",
         vehicle_type: provider.vehicle(),
-        count: provider.handle.count(),
+        count: set.count(),
         path: provider.path_text(),
         update_at: time_text(provider.updated_at()),
         subscription_info: None,
@@ -269,7 +270,7 @@ mod tests {
     use concord_config::provider::{
         HttpSource, RuleBehavior, RuleFormat, RuleProviderDef, RuleSource,
     };
-    use concord_group::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
+    use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
     use concord_platform::HomeDir;
     use concord_rules::RuleSetStore;
     use tokio::io::AsyncWriteExt as _;
@@ -337,7 +338,7 @@ mod tests {
         let store = Arc::new(RuleSetStore::new());
         let providers = Arc::new(
             RuleProviders::new(
-                &defs,
+                defs,
                 &store,
                 &engine.shared.geo,
                 home,

@@ -14,13 +14,12 @@ pub fn decode_subscription_text(text: &str) -> Result<Vec<Map>> {
 }
 
 pub fn decode_subscription_bytes(bytes: &[u8]) -> Result<Vec<Map>> {
-    let trimmed = trim_line_breaks(bytes);
-    let decoded = match std::str::from_utf8(trimmed)
-        .ok()
-        .and_then(|text| decode_base64_std(text).or_else(|| decode_base64_url(text)))
-    {
-        Some(decoded) if !bytes.windows(3).any(|window| window == b"://") => Some(decoded),
-        _ => None,
+    let decoded = if bytes.windows(3).any(|window| window == b"://") {
+        None
+    } else {
+        std::str::from_utf8(trim_line_breaks(bytes))
+            .ok()
+            .and_then(|text| decode_base64_std(text).or_else(|| decode_base64_url(text)))
     };
     let data = decoded.as_deref().unwrap_or(bytes);
     let mut proxies = Vec::new();

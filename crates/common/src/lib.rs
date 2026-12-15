@@ -23,6 +23,8 @@ pub mod addr_codec;
 #[cfg(feature = "io")]
 pub mod conn;
 #[cfg(feature = "io")]
+pub mod dial;
+#[cfg(feature = "io")]
 pub mod dns_relay;
 #[cfg(feature = "io")]
 pub mod error;
@@ -89,9 +91,9 @@ pub use conn::{ConnEnd, ConnFailure, ConnMeta, ConnRecord, EndReason, FailureKin
 pub use error::{CoreError, Joined, io_error, is_refused, no_retry, shared};
 #[cfg(feature = "io")]
 pub use event::{
-    Change, CoreEvent, DelayResult, DnsRecord, EventSink, Fetch, GeneralChange, Initiator,
-    LogRecord, NullSink, Origin, Refresh, ResourceKind, ResourcePhase, ResourceUpdate, RouteStamp,
-    RouteView, SUPERSEDED, ScriptNotification, StateChange, TrafficDelta,
+    Change, CoreEvent, DelayResult, DnsRecord, EventSink, Fetch, GeneralView, Initiator, LogRecord,
+    NullSink, Origin, Refresh, ResourceKind, ResourcePhase, ResourceUpdate, RouteStamp, RouteView,
+    SUPERSEDED, ScriptNotification, StateChange, TrafficDelta, TunView,
 };
 #[cfg(feature = "io")]
 pub use flow::{
@@ -107,7 +109,8 @@ pub use outbound::{
 pub use owned_tcp::{Guarded, OwnedTcp, TcpRead};
 #[cfg(feature = "io")]
 pub use packet::{
-    Datagram, PacketBuf, PacketSession, RecvBatch, SendFuture, UdpPayload, recv_packet, send_packet,
+    Datagram, PacketBuf, PacketSession, RecvBatch, SendFuture, UdpIp, UdpPayload, recv_packet,
+    send_packet,
 };
 #[cfg(feature = "io")]
 pub use stream::{

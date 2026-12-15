@@ -5,11 +5,11 @@ use super::*;
 
 const REMOVED_KEYS: &str = "proxies:\n  - {name: n, type: vmess, server: 127.0.0.1, port: 1, \
      uuid: 6a4f3bc1-2c44-4a43-a5a3-3f1a2b0e6a11, cipher: auto, network: ws, ws-path: /p, \
-     ws-headers: {Host: h.test}}\n";
+     ws-headers: {Host: h.test}, dialer-prox: typo}\n";
 
 const CURRENT_KEYS: &str = "proxies:\n  - {name: n, type: vmess, server: 127.0.0.1, port: 1, \
      uuid: 6a4f3bc1-2c44-4a43-a5a3-3f1a2b0e6a11, cipher: auto, network: ws, \
-     ws-opts: {path: /p}}\n";
+     ws-opts: {path: /p}, mekya-opts: {}, mkcp-opts: {}}\n";
 
 /// Serves what `body` holds, each request once `answers` has a permit for it.
 struct Subscription {
@@ -88,6 +88,7 @@ async fn inline_warnings() -> Vec<WarningView> {
         [
             ("proxy-providers.sub[0]", "ws-path"),
             ("proxy-providers.sub[0]", "ws-headers"),
+            ("proxy-providers.sub[0]", "dialer-prox"),
         ]
     );
     warnings

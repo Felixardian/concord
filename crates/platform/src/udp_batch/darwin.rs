@@ -37,10 +37,9 @@ fn sendmsg(fd: RawFd, headers: &[MsgHdrX]) -> io::Result<usize> {
     }
 }
 
-/// `call` sends the headers it is given and returns how many datagrams left. A batch the
-/// kernel finds too long is halved, as sing does. A route or policy error on a later datagram
-/// fails the call without saying how many left (xnu-12377.121.6 `sendmsg_x`), so sending the
-/// batch again repeats those.
+/// The consumed count includes the attempted prefix when its progress is unknown.
+/// XNU's `sendmsg_x` (12377.121.6) returns a partial count for EINTR, EMSGSIZE,
+/// EWOULDBLOCK and ENOBUFS, but a later route or policy error hides that count.
 fn send(
     batch: &[SplitDatagram<'_>],
     mut call: impl FnMut(&[MsgHdrX]) -> io::Result<usize>,
@@ -69,6 +68,19 @@ fn send(
             Err(err) if err.raw_os_error() == Some(libc::EINTR) => {}
             Err(err) if err.raw_os_error() == Some(libc::EMSGSIZE) && count > 1 => {
                 count = count.div_ceil(2);
+            }
+            // sosendcheck reports a previous port unreachable before sending any packet.
+            Err(err)
+                if count > 1
+                    && !matches!(
+                        err.raw_os_error(),
+                        Some(libc::EWOULDBLOCK | libc::ENOBUFS | libc::ECONNREFUSED)
+                    )
+                    && !crate::is_source_gone(&err)
+                    && !concord_common::packet::is_gone(&err) =>
+            {
+                tracing::debug!(count, "UDP batch send progress unknown: {err}");
+                return Ok(count);
             }
             sent => return sent,
         }
@@ -161,6 +173,7 @@ mod tests {
     use std::task::{Context, Waker};
     use std::time::{Duration, Instant};
 
+    use concord_common::Address;
     use socket2::SockRef;
     use tokio::time::timeout;
 
@@ -182,14 +195,14 @@ mod tests {
         (UdpSocket::from_std(socket).unwrap(), peer, to)
     }
 
-    async fn receive(socket: &UdpSocket, count: usize) -> Vec<(Vec<u8>, SocketAddr)> {
+    async fn receive(socket: &UdpSocket, count: usize) -> Vec<(Vec<u8>, Address)> {
         let mut batch = RecvBatch::default();
         let mut got = Vec::new();
         timeout(PATIENCE, async {
             while got.len() < count {
                 socket.readable().await.unwrap();
                 match recv_udp_batch(socket, &mut batch) {
-                    Ok(()) => got.extend(batch.iter().map(|(p, from)| (p.to_vec(), from))),
+                    Ok(()) => got.extend(batch.iter().map(|(p, from)| (p.to_vec(), from.clone()))),
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                     Err(err) => panic!("{err}"),
                 }
@@ -224,8 +237,40 @@ mod tests {
     }
 
     #[test]
-    fn a_single_datagram_too_long_and_any_other_error_are_returned() {
-        for (count, errno) in [(1, libc::EMSGSIZE), (4, libc::ECONNREFUSED)] {
+    fn uncertain_progress_consumes_only_the_attempted_prefix() {
+        let batch = datagrams(9);
+        let mut rest = batch.as_slice();
+        let mut calls = Vec::new();
+        while !rest.is_empty() {
+            let consumed = send(rest, |headers| {
+                calls.push((batch.len() - rest.len(), headers.len()));
+                match calls.len() {
+                    1 => Err(io::Error::from_raw_os_error(libc::EMSGSIZE)),
+                    2 => Err(io::Error::from_raw_os_error(libc::EACCES)),
+                    3 => Ok(2),
+                    4 => Ok(headers.len()),
+                    _ => panic!("replayed a datagram"),
+                }
+            })
+            .unwrap();
+            rest = &rest[consumed..];
+        }
+        assert_eq!(calls, [(0, 9), (0, 5), (5, 4), (7, 2)]);
+    }
+
+    #[test]
+    fn single_datagram_errors_and_known_stops_are_returned() {
+        for (count, errno) in [
+            (1, libc::EMSGSIZE),
+            (1, libc::ECONNREFUSED),
+            (1, libc::EACCES),
+            (4, libc::ECONNREFUSED),
+            (4, libc::EWOULDBLOCK),
+            (4, libc::ENOBUFS),
+            (4, libc::EADDRNOTAVAIL),
+            (4, libc::EPIPE),
+            (4, libc::ENOTCONN),
+        ] {
             let mut calls = 0;
             let sent = send(&datagrams(count), |_| {
                 calls += 1;
@@ -261,11 +306,11 @@ mod tests {
             for payload in &payloads {
                 peer.send_to(payload, to).unwrap();
             }
-            let from = peer.local_addr().unwrap();
+            let from = Address::Socket(peer.local_addr().unwrap());
 
             let got = receive(&socket, payloads.len()).await;
 
-            assert_eq!(got, payloads.map(|payload| (payload, from)));
+            assert_eq!(got, payloads.map(|payload| (payload, from.clone())));
         }
     }
 
@@ -311,7 +356,8 @@ mod tests {
 
         assert_eq!(calls, 2);
         let got: Vec<_> = batch.iter().map(|(p, from)| (p.len(), from)).collect();
-        assert_eq!(got, [(4, SocketAddr::from(([0, 0, 0, 0], 53)))]);
+        let from = Address::Socket(SocketAddr::from(([0, 0, 0, 0], 53)));
+        assert_eq!(got, [(4, &from)]);
     }
 
     #[tokio::test]

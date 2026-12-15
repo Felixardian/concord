@@ -105,10 +105,7 @@ impl AuthFront {
         Fut: Future<Output = ()> + Send + 'static,
     {
         match self {
-            AuthFront::ShadowTls(shadow) => {
-                shadow.clone().serve(stream, src, cx, then);
-                Box::pin(async {})
-            }
+            AuthFront::ShadowTls(shadow) => shadow.clone().serve(stream, src, cx, then),
             AuthFront::Jls(jls) => jls.clone().serve(stream, src, cx, |stream, user, cx| {
                 then(Box::new(stream), Some(user), cx)
             }),
@@ -183,7 +180,8 @@ impl<C: Conn> StreamService for Fronted<C> {
                                 .clone()
                                 .serve(stream, peer.src, cx, move |stream, _, cx| {
                                     self.carry(stream, peer, cx, mux)
-                                });
+                                })
+                                .await;
                         }
                         Wrap::Reality(reality) => {
                             reality
@@ -572,9 +570,14 @@ mod tests {
         flows.forward();
         let (mut client, served) = tcp_pair().await;
         let peer = peer_of(&served);
-        Fronted::service(front, conn)
-            .serve(served, peer, inbound_cx(flows))
-            .await;
+        let admission = Fronted::service(front, conn).serve(served, peer, inbound_cx(flows));
+        tokio::time::pause();
+        assert!(
+            tokio::time::timeout(concord_common::serve::HANDSHAKE_TIMEOUT, admission)
+                .await
+                .is_err()
+        );
+        tokio::time::resume();
         client.write_all(&SHADOW_TLS_V1_RECORDS).await.unwrap();
         let (mut upstream, _) = decoy.accept().await.unwrap();
         let mut relayed = [0; SHADOW_TLS_V1_RECORDS.len()];

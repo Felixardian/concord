@@ -17,8 +17,8 @@ use crate::script::{
 };
 use crate::task::ScriptRunError;
 use crate::testing::{
-    Client, Handler, Reply, Rig, TestServer, echo, flow, header_value, leave_free, offer_on,
-    rig_dialing, rig_for, start_server,
+    Client, Handler, Reply, Rig, TestServer, echo, finish_offer, flow, header_value, leave_free,
+    offer_on, rig_dialing, rig_for, start_server,
 };
 use concord_test_support::eventually;
 
@@ -74,7 +74,7 @@ async fn wire_exchange(rig: &Rig, request: impl Into<Vec<u8>>) -> Vec<u8> {
             request.into(),
         )
         .await;
-    assert!(matches!(offer, Offer::Taken));
+    assert!(matches!(finish_offer(offer).await, Offer::Taken));
     let mut wire = Vec::new();
     client.read_to_end(&mut wire).await.unwrap();
     wire
@@ -348,7 +348,7 @@ async fn pressure_sheds_scripts_then_bodies_then_the_relay() {
         .unwrap()
     {
         Offer::Declined { .. } => {}
-        Offer::Taken => panic!("a relay level takes no new connection"),
+        Offer::Taken | Offer::Serve(_) => panic!("a relay level takes no new connection"),
     }
 }
 
@@ -2322,8 +2322,62 @@ impl ScriptProgram for HoldProgram {
 }
 
 #[tokio::test]
+async fn tasks_skipped_under_pressure_do_not_run_when_a_slot_opens() {
+    use futures_util::FutureExt;
+
+    let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut runtime = FakeRuntime::default();
+    runtime.0.insert("task".into(), recording(runs.clone()));
+    let rig = rig_dialing(([127, 0, 0, 1], 0).into(), Some(Arc::new(runtime)));
+    write_scripts(&rig, &["task"]);
+    let errors = rig
+        .config(json!({
+            "enable": true,
+            "limits": { "script-concurrency": 1 },
+            "script": [
+                r#"Tick = type=cron, cronexp="0 * * * *", script-path=task.js"#,
+                format!("Net = type=event, event-name={EVENT_NETWORK_CHANGED}, script-path=task.js"),
+                "Tool = type=generic, script-path=task.js",
+            ],
+        }))
+        .await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let engine = rig.mitm.engine().unwrap();
+    for name in ["Tick", "Net", "Tool"] {
+        let slot = engine
+            .core
+            .shared
+            .script_pool
+            .enter(Duration::ZERO)
+            .await
+            .unwrap();
+        rig.mitm.set_pressure(PRESSURE_NO_SCRIPTS);
+        let mut run = std::pin::pin!(engine.run_script(name));
+        let first = run.as_mut().now_or_never();
+        rig.mitm.set_pressure(PRESSURE_NONE);
+        drop(slot);
+        let immediate = first.is_some();
+        let output = match first {
+            Some(done) => done,
+            None => run.await,
+        }
+        .unwrap();
+        assert_eq!(lock(&runs).len(), 0, "{name} ran after pressure cleared");
+        assert!(
+            immediate && output.error.contains("memory is short"),
+            "{output:?}"
+        );
+
+        assert!(engine.run_script(name).await.unwrap().error.is_empty());
+        assert_eq!(lock(&runs).len(), 1);
+        lock(&runs).clear();
+    }
+}
+
+#[tokio::test]
 async fn memory_pressure_pauses_task_scripts_but_not_rule_or_dns_ones() {
     use concord_common::scripts::{DnsScriptAnswer, RuleScriptRequest};
+    use futures_util::FutureExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let runs = Arc::new(AtomicUsize::new(0));
@@ -2387,13 +2441,12 @@ async fn memory_pressure_pauses_task_scripts_but_not_rule_or_dns_ones() {
     let engine = rig.mitm.engine().unwrap();
     let holder = tokio::spawn(async move { engine.run_script("Hold").await });
     entered.notified().await;
-    let engine = rig.mitm.engine().unwrap();
-    let waiter = tokio::spawn(async move { engine.run_script("Task").await });
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    let mut waiter = std::pin::pin!(rig.mitm.run_script("Task"));
+    assert!(waiter.as_mut().now_or_never().is_none());
     rig.mitm.set_pressure(PRESSURE_NO_SCRIPTS);
     release.notify_one();
     holder.await.unwrap().unwrap();
-    let output = waiter.await.unwrap().unwrap();
+    let output = waiter.await.unwrap();
     assert!(
         output.error.contains("memory is short"),
         "it was already waiting for the slot: {:?}",
@@ -3771,7 +3824,7 @@ async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailer
             .interceptor()
             .offer(&flow("example.test", 80), Box::new(mitm_side), req.to_vec())
             .await;
-        assert!(matches!(offer, Offer::Taken));
+        assert!(matches!(finish_offer(offer).await, Offer::Taken));
         let mut wire = Vec::new();
         client.read_to_end(&mut wire).await.unwrap();
         let text = String::from_utf8_lossy(&wire);
@@ -3812,7 +3865,7 @@ async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailer
             .interceptor()
             .offer(&flow("example.test", 80), Box::new(mitm_side), req)
             .await;
-        assert!(matches!(offer, Offer::Taken));
+        assert!(matches!(finish_offer(offer).await, Offer::Taken));
         let mut wire = Vec::new();
         client.read_to_end(&mut wire).await.unwrap();
         assert!(String::from_utf8_lossy(&wire).contains("200 OK"));
@@ -3840,7 +3893,7 @@ async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailer
             let offer = interceptor
                 .offer(&flow("h2origin.test", 443), Box::new(mitm_io), Vec::new())
                 .await;
-            assert!(matches!(offer, Offer::Taken));
+            assert!(matches!(finish_offer(offer).await, Offer::Taken));
         });
         let mut roots = rustls::RootCertStore::empty();
         roots.add(root_cert.clone()).unwrap();
@@ -3888,7 +3941,7 @@ async fn wire_overflow_bypasses_noop_scripts_and_preserves_h1_h2_framing_trailer
             let offer = interceptor
                 .offer(&flow("h2origin.test", 443), Box::new(mitm_io), Vec::new())
                 .await;
-            assert!(matches!(offer, Offer::Taken));
+            assert!(matches!(finish_offer(offer).await, Offer::Taken));
         });
         let mut roots = rustls::RootCertStore::empty();
         roots.add(root_cert).unwrap();
@@ -4628,7 +4681,7 @@ async fn rest_topup_across_reload_shrink_does_not_wait_and_rising_pressure_stops
                     .to_vec(),
             )
             .await;
-        assert!(matches!(offer1, Offer::Taken));
+        assert!(matches!(finish_offer(offer1).await, Offer::Taken));
     });
     assert!(eventually(|| engine1.core.shared.bodies.used() == 64).await);
     apply_cfg(96).await;
@@ -4658,7 +4711,7 @@ async fn rest_topup_across_reload_shrink_does_not_wait_and_rising_pressure_stops
                     .to_vec(),
             )
             .await;
-        assert!(matches!(offer2, Offer::Taken));
+        assert!(matches!(finish_offer(offer2).await, Offer::Taken));
     });
     chunk1_sent_p.notified().await;
     assert!(eventually(|| engine1.core.shared.bodies.used() == 64).await);

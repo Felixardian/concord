@@ -90,8 +90,8 @@ pub fn node(info: &NodeInfo, state: Option<&ProxyState>) -> Value {
 /// only on the kinds that have them.
 pub fn group(info: &GroupInfo, state: Option<&ProxyState>) -> Value {
     let mut map = base(&info.name, &info.kind, None, state);
-    map.insert("now".into(), json!(info.now.clone().unwrap_or_default()));
-    map.insert("all".into(), json!(info.all.clone().unwrap_or_default()));
+    map.insert("now".into(), json!(info.now.as_deref().unwrap_or_default()));
+    map.insert("all".into(), json!(info.all.as_deref().unwrap_or_default()));
     map.insert("testUrl".into(), json!(info.test_url));
     map.insert("hidden".into(), json!(info.hidden));
     map.insert("icon".into(), json!(info.icon));
@@ -138,6 +138,10 @@ pub fn proxy_provider(info: &ProviderInfo, members: &[(NodeInfo, ProxyState)]) -
     Value::Object(map)
 }
 
+pub fn wrapped(key: &str, value: Value) -> Value {
+    Value::Object(Map::from_iter([(key.to_owned(), value)]))
+}
+
 pub enum Member<'a> {
     Group(&'a GroupInfo),
     Node(&'a NodeInfo),
@@ -180,7 +184,7 @@ impl Catalog {
         for info in &self.groups.groups {
             map.insert(info.name.clone(), group(info, self.states.get(&info.name)));
         }
-        json!({ "proxies": map })
+        wrapped("proxies", Value::Object(map))
     }
 
     pub fn groups_only(&self) -> Value {
@@ -190,7 +194,7 @@ impl Catalog {
             .iter()
             .map(|info| group(info, self.states.get(&info.name)))
             .collect();
-        json!({ "proxies": list })
+        wrapped("proxies", Value::Array(list))
     }
 
     /// The members of `default_provider`: the profile's own proxies and groups.
@@ -225,16 +229,15 @@ impl Catalog {
     /// (`config/config.go:967-976`).
     pub fn default_provider(&self) -> Value {
         let members = self.default_members().map(|member| self.shape(member));
-        let proxies: Vec<Value> = members.collect();
-        json!({
-            "name": "default",
-            "type": "Proxy",
-            "vehicleType": "Compatible",
-            "proxies": proxies,
-            "testUrl": "",
-            "expectedStatus": "*",
-            "updatedAt": ZERO_TIME,
-        })
+        Value::Object(Map::from_iter([
+            ("name".into(), "default".into()),
+            ("type".into(), "Proxy".into()),
+            ("vehicleType".into(), "Compatible".into()),
+            ("proxies".into(), Value::Array(members.collect())),
+            ("testUrl".into(), "".into()),
+            ("expectedStatus".into(), "*".into()),
+            ("updatedAt".into(), ZERO_TIME.into()),
+        ]))
     }
 }
 
@@ -284,28 +287,48 @@ pub fn rule_disables(body: Value) -> Option<Vec<(usize, bool)>> {
     }
 }
 
-pub fn rules(rules: &[RuleView]) -> Value {
-    let list: Vec<Value> = rules
-        .iter()
-        .enumerate()
-        .map(|(index, rule)| {
-            json!({
-                "index": index,
-                "type": rule.kind,
-                "payload": rule.payload,
-                "proxy": rule.target,
-                "size": -1,
-                "extra": {
-                    "disabled": rule.disabled,
-                    "hitCount": rule.hit_count,
-                    "hitAt": time(rule.hit_at.saturating_mul(1000)),
-                    "missCount": rule.miss_count,
-                    "missAt": time(rule.miss_at.saturating_mul(1000)),
-                },
-            })
-        })
-        .collect();
-    json!({ "rules": list })
+#[derive(Serialize)]
+pub struct Rules<'a> {
+    #[serde(serialize_with = "rule_seq")]
+    pub rules: &'a [RuleView],
+}
+
+#[derive(Serialize)]
+struct Rule<'a> {
+    index: usize,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    payload: &'a str,
+    proxy: &'a str,
+    size: i32,
+    extra: RuleExtra,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuleExtra {
+    disabled: bool,
+    hit_count: u64,
+    hit_at: Rfc3339Time,
+    miss_count: u64,
+    miss_at: Rfc3339Time,
+}
+
+fn rule_seq<S: Serializer>(rules: &[RuleView], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rules.iter().enumerate().map(|(index, rule)| Rule {
+        index,
+        kind: &rule.kind,
+        payload: &rule.payload,
+        proxy: &rule.target,
+        size: -1,
+        extra: RuleExtra {
+            disabled: rule.disabled,
+            hit_count: rule.hit_count,
+            hit_at: Rfc3339Time(rule.hit_at.saturating_mul(1000)),
+            miss_count: rule.miss_count,
+            miss_at: Rfc3339Time(rule.miss_at.saturating_mul(1000)),
+        },
+    }))
 }
 
 fn level(level: LogLevel) -> &'static str {
@@ -909,6 +932,96 @@ pub(crate) mod tests {
     fn times_are_rfc3339_in_utc() {
         assert_eq!(time(0), "1970-01-01T00:00:00Z");
         assert_eq!(time(1_500), "1970-01-01T00:00:01.5Z");
+    }
+
+    fn legacy_rules(rules: &[RuleView]) -> Value {
+        let list: Vec<Value> = rules
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| {
+                json!({
+                    "index": index,
+                    "type": rule.kind,
+                    "payload": rule.payload,
+                    "proxy": rule.target,
+                    "size": -1,
+                    "extra": {
+                        "disabled": rule.disabled,
+                        "hitCount": rule.hit_count,
+                        "hitAt": time(rule.hit_at.saturating_mul(1000)),
+                        "missCount": rule.miss_count,
+                        "missAt": time(rule.miss_at.saturating_mul(1000)),
+                    },
+                })
+            })
+            .collect();
+        json!({ "rules": list })
+    }
+
+    #[test]
+    fn rules_match_the_json_tree_byte_for_byte() {
+        let mut rules = Vec::new();
+        for at in [0, -1, 1_700_000_000, i64::MIN, i64::MAX] {
+            rules.push(RuleView {
+                kind: "Domain".into(),
+                payload: "a.test".into(),
+                target: "a\\b\"c".into(),
+                disabled: at < 0,
+                hit_count: u64::MAX,
+                hit_at: at,
+                miss_count: 1,
+                miss_at: 0,
+            });
+        }
+        for rules in [&[][..], rules.as_slice()] {
+            assert_eq!(
+                serde_json::to_vec(&Rules { rules }).unwrap(),
+                serde_json::to_vec(&legacy_rules(rules)).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_lists_keep_member_order_and_empty_defaults() {
+        let group = GroupInfo {
+            name: "pick".into(),
+            kind: "Selector".into(),
+            now: Some("b".into()),
+            all: Some(vec!["b".into(), "a".into()]),
+            test_url: String::new(),
+            expected_status: None,
+            fixed: None,
+            hidden: false,
+            icon: String::new(),
+            empty_fallback: String::new(),
+        };
+        let global = GroupInfo {
+            name: "GLOBAL".into(),
+            now: None,
+            all: None,
+            ..group.clone()
+        };
+        let groups = ProxyGroups {
+            order: Vec::new(),
+            nodes: Vec::new(),
+            groups: vec![global, group],
+        };
+        let catalog = Catalog::new(groups, Vec::new());
+        let global = catalog.get("GLOBAL").unwrap();
+        let pick = catalog.get("pick").unwrap();
+        assert_eq!(global["now"], "");
+        assert_eq!(global["all"], json!([]));
+        assert_eq!(pick["all"], json!(["b", "a"]));
+        assert_eq!(catalog.groups_only(), json!({"proxies": [global, pick]}));
+        assert_eq!(
+            catalog.all().to_string(),
+            json!({"proxies": {"GLOBAL": global, "pick": pick}}).to_string()
+        );
+        let expected = json!({
+            "name": "default", "type": "Proxy", "vehicleType": "Compatible",
+            "proxies": [pick], "testUrl": "", "expectedStatus": "*", "updatedAt": ZERO_TIME,
+        });
+        assert_eq!(catalog.default_provider().to_string(), expected.to_string());
     }
 
     #[test]

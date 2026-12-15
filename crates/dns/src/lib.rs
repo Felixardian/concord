@@ -31,7 +31,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 pub use dialer::{RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel};
-pub use engine::{Resolver, ResolverDeps};
+pub use engine::{DnsMemory, Resolver, ResolverDeps};
 pub use fakeip::FakeIpPool;
 pub use hosts::{HostValue, Hosts};
 pub use matchers::{CidrSet, domain_matchers, ip_matchers};

@@ -9,6 +9,7 @@ use super::loon::{Out, unreadable};
 use super::rule::Refusal;
 use super::source::unquote;
 use crate::mitm::script::EVENT_NETWORK_CHANGED;
+use crate::mitm::text::quote;
 use crate::mitm::{
     BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef,
     MapLocalBody, MapLocalDef, ScriptBodyMode, ScriptDef, ScriptKind, UrlAction, UrlRewriteDef,
@@ -263,15 +264,15 @@ impl Rule {
         let content_type = lines.next().unwrap_or_default().trim();
         let value = |text: &str| {
             HeaderValue::from_str(text)
-                .map_err(|_| unreadable(format!("invalid header value {text:?}")))
+                .map_err(|_| unreadable(format!("invalid header value {}", quote(text))))
         };
         header.insert(CONTENT_TYPE, value(content_type)?);
         for line in lines {
             let (name, text) = line
                 .split_once(':')
-                .ok_or_else(|| unreadable(format!("expected Name: value, not {line:?}")))?;
+                .ok_or_else(|| unreadable(format!("expected Name: value, not {}", quote(line))))?;
             let name = HeaderName::from_bytes(name.trim().as_bytes())
-                .map_err(|_| unreadable(format!("invalid header name {name:?}")))?;
+                .map_err(|_| unreadable(format!("invalid header name {}", quote(name))))?;
             header.append(name, value(text.trim())?);
         }
         Ok(Out::MapLocal(Ok(MapLocalDef {

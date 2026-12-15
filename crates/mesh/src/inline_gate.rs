@@ -147,6 +147,10 @@ impl InlineGate {
     }
 
     pub(super) async fn wait_drained(&self) {
+        #[cfg(test)]
+        if let Some(hook) = self.on_detach_contended.get() {
+            hook();
+        }
         loop {
             let notified = self.drained.notified();
             tokio::pin!(notified);
@@ -203,12 +207,6 @@ impl InlineGate {
             }
         };
         drop(removed);
-        #[cfg(test)]
-        if matches!(start, DetachStart::Draining)
-            && let Some(hook) = self.on_detach_contended.get()
-        {
-            hook();
-        }
         start
     }
 

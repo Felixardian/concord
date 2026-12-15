@@ -14,6 +14,7 @@ use concord_common::sync::lock;
 use concord_common::{BoxStream, PeekedStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use super::conn::{HMAC_HEADER, HMAC_SIZE, HmacSha1, new_hmac, v2_conn, v3_conn};
@@ -107,11 +108,17 @@ impl ShadowTlsServer {
     /// `None` when the connection went to the handshake server. Only reading the ClientHello
     /// is bounded: past it whoever stalls is on a relay as a stranger is, and a bound would
     /// set a replayed signed hello apart.
-    pub async fn accept(&self, client: TcpStream, dial: Dial<'_>) -> io::Result<Option<Accepted>> {
+    /// The listener waits for `admission` to drop on return for v1 or at authentication or fallback for v2/v3.
+    pub async fn accept(
+        &self,
+        client: TcpStream,
+        dial: Dial<'_>,
+        admission: oneshot::Sender<()>,
+    ) -> io::Result<Option<Accepted>> {
         match self.options.version {
             ShadowTlsVersion::V1 => self.v1(client, dial).await,
-            ShadowTlsVersion::V2 => self.v2(client, dial).await,
-            ShadowTlsVersion::V3 => self.v3(client, dial).await,
+            ShadowTlsVersion::V2 => self.v2(client, dial, admission).await,
+            ShadowTlsVersion::V3 => self.v3(client, dial, admission).await,
         }
     }
 
@@ -131,7 +138,12 @@ impl ShadowTlsServer {
     }
 
     /// `server.go:129-178`.
-    async fn v2(&self, mut client: TcpStream, dial: Dial<'_>) -> io::Result<Option<Accepted>> {
+    async fn v2(
+        &self,
+        mut client: TcpStream,
+        dial: Dial<'_>,
+        admission: oneshot::Sender<()>,
+    ) -> io::Result<Option<Accepted>> {
         let mut frames = FrameReader::new();
         let hello = read_hello(&mut frames, &mut client).await?;
         let target = server_name(&hello)
@@ -170,6 +182,7 @@ impl ShadowTlsServer {
                     }
                 }
             };
+            drop(admission);
             if ended.is_none() {
                 ended = finish_record(down.as_mut(), &copying).await;
             }
@@ -202,7 +215,12 @@ impl ShadowTlsServer {
     }
 
     /// `server.go:180-243`.
-    async fn v3(&self, mut client: TcpStream, dial: Dial<'_>) -> io::Result<Option<Accepted>> {
+    async fn v3(
+        &self,
+        mut client: TcpStream,
+        dial: Dial<'_>,
+        admission: oneshot::Sender<()>,
+    ) -> io::Result<Option<Accepted>> {
         let mut frames = FrameReader::new();
         let hello = read_hello(&mut frames, &mut client).await?;
         let name = server_name(&hello)?;
@@ -214,6 +232,7 @@ impl ShadowTlsServer {
         let target = self.v3_target(&name, user.is_some());
         let mut handshake = dial(&target)?;
         let Some(user) = user else {
+            drop(admission);
             tracing::debug!("shadow-tls: client hello verify failed, relaying");
             handshake.write_all(&hello).await?;
             handshake.flush().await?;
@@ -228,6 +247,7 @@ impl ShadowTlsServer {
         let random = server_random(&server_hello);
         let tls13 = server_hello_is_tls13(&server_hello);
         let Some(random) = random.filter(|_| tls13 || !self.options.strict_mode) else {
+            drop(admission);
             tracing::debug!("shadow-tls: the handshake server is not TLS 1.3, relaying");
             relay(client, handshake).await?;
             return Ok(None);
@@ -262,6 +282,7 @@ impl ShadowTlsServer {
                     }
                 }
             };
+            drop(admission);
             finish_record(down.as_mut(), &copying).await;
             signed
         };

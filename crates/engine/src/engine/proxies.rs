@@ -79,7 +79,7 @@ impl Engine {
         if let Some(outbounds) = self.outbounds()
             && let Some(definition) = outbounds.definition(&name).await
         {
-            return Ok(Some(Value::Object(definition)));
+            return Ok(definition.ok().map(Value::Object));
         }
         let path = home.join("config.yaml");
         ops::on_parse_stack(move || ops::configured_proxy(&home, &path, &name))

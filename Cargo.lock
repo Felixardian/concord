@@ -988,7 +988,6 @@ dependencies = [
  "futures-util",
  "hyper",
  "pin-project-lite",
- "serde",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -1103,6 +1102,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "concord-download"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "concord-common",
+ "concord-platform",
+ "concord-tls",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "concord-engine"
 version = "0.1.0"
 dependencies = [
@@ -1113,6 +1133,7 @@ dependencies = [
  "concord-common",
  "concord-config",
  "concord-dns",
+ "concord-download",
  "concord-group",
  "concord-inbound",
  "concord-mesh",
@@ -1177,15 +1198,13 @@ dependencies = [
  "bytes",
  "concord-common",
  "concord-config",
+ "concord-download",
  "concord-platform",
  "concord-proxy",
  "concord-test-support",
  "concord-tls",
  "futures-util",
  "http",
- "http-body-util",
- "hyper",
- "hyper-util",
  "idna",
  "indexmap",
  "md-5",
@@ -1198,7 +1217,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "url",
 ]
 
 [[package]]
@@ -1275,6 +1293,7 @@ dependencies = [
  "concord-common",
  "concord-config",
  "concord-platform",
+ "concord-proto",
  "concord-test-support",
  "concord-tls",
  "fancy-regex",
@@ -1630,6 +1649,7 @@ dependencies = [
  "concord-common",
  "concord-config",
  "concord-dns",
+ "concord-download",
  "concord-group",
  "concord-net",
  "concord-platform",
@@ -1943,9 +1963,6 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
-dependencies = [
- "serde_core",
-]
 
 [[package]]
 name = "des"

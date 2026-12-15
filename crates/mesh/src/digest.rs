@@ -2,6 +2,7 @@
 
 use std::net::IpAddr;
 
+use concord_common::mesh::MeshState;
 use serde::Deserialize;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -51,13 +52,21 @@ pub struct Record {
 }
 
 impl Digest {
-    pub fn running(&self) -> bool {
-        self.state == "Running" && self.own.is_some()
+    pub(crate) fn effective_state(&self) -> MeshState {
+        match self.state.as_str() {
+            "Running" if self.own.is_some() => MeshState::Running,
+            "NeedsLogin" => MeshState::NeedsLogin,
+            "NeedsMachineAuth" => MeshState::NeedsApproval,
+            "Stopped" => MeshState::Stopped,
+            _ => MeshState::Starting,
+        }
     }
 
-    /// The node is still coming up and has not said whether it can: `ipn.NoState` and
-    /// `ipn.Starting`.
+    pub fn running(&self) -> bool {
+        self.effective_state() == MeshState::Running
+    }
+
     pub fn starting(&self) -> bool {
-        matches!(self.state.as_str(), "" | "NoState" | "Starting")
+        self.effective_state() == MeshState::Starting
     }
 }

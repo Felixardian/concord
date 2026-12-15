@@ -142,15 +142,8 @@ impl UdpServe {
         Self(run, Some(released))
     }
 
-    /// Runs the service and returns what the port owner waits on before rebinding.
-    pub fn spawn(self, tasks: &Tasks) -> ServeFuture {
-        let task = tasks.spawn(self.0);
-        Box::pin(async move {
-            let _ = task.await;
-            if let Some(released) = self.1 {
-                let _ = released.await;
-            }
-        })
+    pub fn into_parts(self) -> (ServeFuture, Option<oneshot::Receiver<()>>) {
+        (self.0, self.1)
     }
 }
 

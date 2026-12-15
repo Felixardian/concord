@@ -3,21 +3,9 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Json, MitmIssue, MitmLineEntry, RouteHit};
+use super::{Json, MitmIssue, MitmLineEntry};
 
 dto! {
-    pub struct RouteCheckParams {
-        pub routes: Vec<Vec<RouteHit>>,
-    }
-
-    /// `held[i]` says route `i` still leaves where it did; `epoch` and `version`
-    /// are the stamp the answers were checked against.
-    pub struct RouteCheckResult {
-        pub epoch: u64,
-        pub version: u64,
-        pub held: Vec<bool>,
-    }
-
     pub struct OutboundIpParams {
         pub proxy: String,
         pub urls: Vec<String>,
@@ -35,9 +23,6 @@ dto! {
         pub error: Option<String>,
         pub epoch: u64,
         pub version: u64,
-        pub hits: Vec<RouteHit>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub node_hits: Vec<RouteHit>,
     }
 
     pub struct ServicesParams {
@@ -65,8 +50,6 @@ dto! {
         pub checked_at: i64,
         pub epoch: u64,
         pub version: u64,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub hits: Vec<RouteHit>,
     }
 
     pub struct ServiceList {

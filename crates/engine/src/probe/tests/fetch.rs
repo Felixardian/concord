@@ -12,8 +12,7 @@ use tokio::net::TcpListener;
 use crate::probe::Prober;
 use crate::probe::ctx::{Ctx, ProbeError};
 use crate::probe::fetch::{ProbeRequest, ProbeResult, read_body};
-use crate::probe::hits::{HitRecorder, RouteHit};
-use crate::probe::testing::{FakeEnv, Resp, exit_name, serve_fn};
+use crate::probe::testing::{FakeEnv, Resp, serve_fn};
 
 pub fn request(url: &str, proxy: &str) -> ProbeRequest {
     let mut request = ProbeRequest::get(url);
@@ -90,7 +89,6 @@ async fn follows_redirects_and_caps_the_body() {
     assert_eq!(result.status, 200);
     assert_eq!(result.url, server.url("/final"));
     assert_eq!(result.body.len(), 8);
-    assert_eq!(result.hits.len(), 1);
 }
 
 #[tokio::test]
@@ -316,11 +314,48 @@ async fn reports_a_timeout() {
         result.message
     );
     assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(result.chains.is_empty());
+}
+
+#[tokio::test]
+async fn a_redirect_reports_the_chains_of_the_hop_that_answered() {
+    let last = serve_fn(|_| Resp::ok("there")).await;
+    let to = last.url("");
+    let first = serve_fn(move |_| Resp::status(302).header("Location", &to)).await;
+    let env = FakeEnv::new(&[]);
+    lock(&env.routes).insert(first.addr.to_string(), vec!["node-a".into()]);
+    lock(&env.routes).insert(last.addr.to_string(), vec!["node-b".into(), "G".into()]);
+    let mut probe = request(&first.url(""), "");
+    probe.max_body = 64;
+
+    let result = run(&env.prober(), probe).await.unwrap();
+
+    assert_eq!(result.body, "there");
+    assert_eq!(result.chains, ["node-b", "G"]);
 }
 
 #[tokio::test]
 #[allow(clippy::disallowed_methods, reason = "loopback test server")]
-async fn reports_a_refused_connection_with_the_exit_it_would_have_used() {
+async fn a_hop_that_fails_after_a_redirect_reports_no_chains() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone = listener.local_addr().unwrap();
+    drop(listener);
+    let first =
+        serve_fn(move |_| Resp::status(302).header("Location", &format!("http://{gone}/"))).await;
+    let env = FakeEnv::new(&["node-a"]);
+
+    let result = run(&env.prober(), request(&first.url(""), "node-a"))
+        .await
+        .unwrap();
+
+    assert_eq!(result.error, Some(ProbeError::Failed));
+    assert_eq!(lock(&env.dials).len(), 2);
+    assert!(result.chains.is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "loopback test server")]
+async fn reports_a_refused_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     drop(listener);
@@ -333,14 +368,6 @@ async fn reports_a_refused_connection_with_the_exit_it_would_have_used() {
     assert_eq!(result.error, Some(ProbeError::Failed));
     assert_eq!(result.status, 0);
     assert!(!result.message.is_empty());
-    assert_eq!(
-        result.hits,
-        [RouteHit {
-            host: addr.to_string(),
-            proxy: "node-a".into(),
-            exit: exit_name("node-a"),
-        }]
-    );
 }
 
 #[tokio::test]
@@ -348,10 +375,8 @@ async fn an_unknown_proxy_is_refused_without_waiting_for_a_slot() {
     let env = FakeEnv::new(&["node-a"]);
     let prober = env.prober();
     let _held = prober.slots.clone().try_acquire_many_owned(10).unwrap();
-    let recorder = Arc::new(HitRecorder::default());
     let mut probe = request("http://example.invalid", "missing");
     probe.timeout = Duration::from_millis(1);
-    probe.recorder = Some(recorder.clone());
 
     let result = tokio::time::timeout(Duration::from_secs(1), run(&prober, probe))
         .await
@@ -359,12 +384,6 @@ async fn an_unknown_proxy_is_refused_without_waiting_for_a_slot() {
         .unwrap();
 
     assert_eq!(result.error, Some(ProbeError::Failed));
-    let missing = [RouteHit {
-        proxy: "missing".into(),
-        ..RouteHit::default()
-    }];
-    assert_eq!(result.hits, missing);
-    assert_eq!(recorder.list(), missing);
 }
 
 #[tokio::test]
@@ -390,14 +409,6 @@ async fn routes_through_the_rules_without_a_proxy() {
     assert_eq!(result.body, "routed");
     assert_eq!(result.chains, ["DIRECT"]);
     assert_eq!(lock(&env.dials)[0].1, None);
-    assert_eq!(
-        result.hits,
-        [RouteHit {
-            host: server.addr.to_string(),
-            proxy: String::new(),
-            exit: exit_name("DIRECT"),
-        }]
-    );
 }
 
 #[tokio::test]
@@ -410,7 +421,6 @@ async fn the_chains_of_a_group_come_back_exit_first() {
         .unwrap();
 
     assert_eq!(result.chains, ["node-of-group-x", "group-x"]);
-    assert_eq!(result.hits[0].exit, exit_name("node-of-group-x"));
 }
 
 #[tokio::test]
@@ -464,22 +474,6 @@ async fn dials_the_moment_the_tunnel_resumes() {
     assert_eq!(result.error, Some(ProbeError::Failed));
     assert_eq!(lock(&env.dials).len(), 1);
     assert_eq!(started.elapsed(), Duration::from_millis(125));
-}
-
-#[tokio::test]
-async fn a_dropped_probe_still_records_the_hits_it_made() {
-    let addr = black_hole().await;
-    let env = FakeEnv::new(&["node-a"]);
-    let recorder = Arc::new(HitRecorder::default());
-    let mut probe = request(&format!("http://{addr}"), "node-a");
-    probe.recorder = Some(recorder.clone());
-    let prober = env.prober();
-
-    let outcome = tokio::time::timeout(Duration::from_millis(150), run(&prober, probe)).await;
-
-    assert!(outcome.is_err());
-    assert_eq!(recorder.list().len(), 1);
-    assert_eq!(recorder.list()[0].exit, exit_name("node-a"));
 }
 
 #[tokio::test]

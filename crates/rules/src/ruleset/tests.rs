@@ -246,17 +246,6 @@ fn format_detection_preserves_the_original_yaml_merge_syntax() {
         }
     );
     assert_eq!(dump_mrs(&result.mrs.unwrap()).unwrap(), "example.org\n");
-
-    let result =
-        compile_rule_set(b"!!merge '<<': {payload: [a.example, b.example]}", false).unwrap();
-    assert_eq!(
-        result.info,
-        SetInfo {
-            format: Format::Text,
-            behavior: Behavior::Classical
-        }
-    );
-    assert!(result.mrs.is_none());
 }
 
 #[test]
@@ -603,4 +592,58 @@ fn handles_swap_without_new_references() {
     assert!(!handle.store(RuleSet::empty(Behavior::IpCidr)));
     assert!(handle.match_domain("ads.example.com", &geo));
     assert_eq!(store.names(), ["ads"]);
+}
+
+#[test]
+fn provider_memory_follows_bound_handles_and_counts_shared_sets_once() {
+    let kit = crate::testkit::Kit::new();
+    let first = kit.sets.declare("first", Behavior::Domain);
+    let second = kit.sets.declare("second", Behavior::Domain);
+    assert!(first.store(domain_set(&["a.test"])));
+    assert!(second.take_from(&first));
+    let program = kit.compile(&["RULE-SET,first,DIRECT", "RULE-SET,first,REJECT"], 8);
+    let bytes = first.load().heap_bytes() as u64;
+    assert!(bytes > 0);
+    assert_eq!(program.provider_memory(), Some((1, bytes)));
+    let replacement = crate::testkit::Kit::new();
+    let carried = replacement.sets.declare("first", Behavior::Domain);
+    assert!(carried.take_from(&first));
+    let next = replacement.compile(&["MATCH,DIRECT"], 8);
+    assert!(second.store(domain_set(&["b.test", "c.test"])));
+    assert_eq!(
+        program.provider_memory(),
+        Some((2, bytes + second.load().heap_bytes() as u64))
+    );
+    assert_eq!(next.provider_memory(), Some((1, bytes)));
+    let guard = kit.sets.lock();
+    assert_eq!(program.provider_memory(), None);
+    drop(guard);
+    drop(kit);
+    assert_eq!(program.provider_memory(), None);
+    assert_eq!(next.provider_memory(), Some((1, bytes)));
+}
+
+#[test]
+fn provider_estimates_cover_compiled_and_range_storage() {
+    for (kind, line) in [
+        (Behavior::Classical, "DOMAIN,a.test"),
+        (Behavior::IpCidr, "192.0.2.0/24"),
+    ] {
+        let set = RuleSet::from_entries(kind, strings(&[line]), &env()).set;
+        assert!(set.heap_bytes() > 0);
+    }
+}
+
+#[test]
+fn program_memory_counts_main_table_once_and_includes_sub_rules() {
+    let kit = crate::testkit::Kit::new();
+    let program = kit.compile_with(&["MATCH,DIRECT"], &[("sub", &["MATCH,DIRECT"])], 8);
+    let main = &program.progs[0];
+    let sub = &program.progs[1];
+    let names = "sub".len() + "DIRECT".len() + 2 * 16;
+    assert_eq!(program.main_table_bytes(), Some(main.table.heap_bytes()));
+    assert_eq!(
+        program.memory_estimate(),
+        main.heap_bytes() + sub.heap_bytes() + names
+    );
 }

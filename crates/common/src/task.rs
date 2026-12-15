@@ -40,6 +40,10 @@ impl std::fmt::Debug for Tasks {
 }
 
 impl Tasks {
+    pub fn metrics(&self) -> tokio::runtime::RuntimeMetrics {
+        self.handle.metrics()
+    }
+
     /// Tasks spawned through this run on `handle`, also when spawned from a `Drop` outside it.
     pub fn new(tracker: TaskTracker, stop: CancellationToken, handle: Handle) -> Self {
         Tasks {

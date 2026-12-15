@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use concord_common::mesh::TAILSCALE;
-use concord_common::packet::PacketSession;
+use concord_common::packet::{PacketSession, UdpIp, UdpTarget};
 use concord_common::{
     Address, CoreError, DialCx, DialEnv, DnsMode, Found, Initiator, Network, Outbound, candidates,
 };
@@ -11,7 +11,7 @@ use concord_group::Touch;
 use tokio::time::Instant;
 
 use crate::flow::FlowState;
-use crate::route::{Decision, take_ip};
+use crate::route::{Decision, MeshClaim, take_ip};
 use crate::runtime::Runtime;
 
 /// One attempt's target, where it came from, and the environment it is dialed in.
@@ -35,6 +35,13 @@ impl Prepared {
         match &self.aim {
             Aim::Given(dst) => dst,
             Aim::Found(found) => found.target(),
+        }
+    }
+
+    pub(crate) fn udp_target(&self, decision: &Decision) -> UdpTarget<&Address> {
+        UdpTarget {
+            addr: self.dst(),
+            exit: decision.claimed_ip().is_none(),
         }
     }
 
@@ -67,17 +74,19 @@ pub(crate) enum Via {
 }
 
 impl Via {
-    pub(crate) async fn associate(
+    pub(crate) async fn associate<'a>(
         self,
         leaf: &dyn Outbound,
         cx: &DialCx<'_>,
-        hint: &Address,
-    ) -> io::Result<Arc<dyn PacketSession>> {
+        target: UdpTarget<&'a Address>,
+    ) -> io::Result<(Arc<dyn PacketSession>, UdpTarget<&'a Address>)> {
         if self != Via::Tailscale {
-            return leaf.associate(cx, hint).await;
+            return leaf.associate_target(cx, target).await;
         }
         let inner = cx.enter(&leaf.info().name)?;
-        cx.env.nodes.associate_via(TAILSCALE, &inner, hint).await
+        let nodes = &cx.env.nodes;
+        let wire = nodes.associate_via(TAILSCALE, &inner, target.addr).await?;
+        Ok((wire, target))
     }
 }
 
@@ -101,7 +110,7 @@ pub(crate) fn stream_target(
     flow.remote_address()
 }
 
-pub(crate) fn hosts_address(runtime: &Runtime, host: &str) -> Option<IpAddr> {
+fn hosts_address(runtime: &Runtime, host: &str) -> Option<IpAddr> {
     let (Some(node), true) = runtime.dns.hosts().search(host, false) else {
         return None;
     };
@@ -114,33 +123,36 @@ pub(crate) async fn datagram_target(
     state: &FlowState,
     decision: &mut Decision,
     deadline: Instant,
-) -> io::Result<(SocketAddr, Via)> {
+) -> io::Result<(UdpTarget, Via)> {
     let pure = decision.aim(state);
     let prepared = prepare(runtime, state, decision, pure).await?;
-    let address = match prepared.dst() {
-        Address::Socket(addr) => *addr,
+    let UdpTarget { addr, exit } = prepared.udp_target(decision);
+    let target = match addr {
+        Address::Socket(addr) => UdpTarget { addr: *addr, exit },
         Address::Domain(host, port) => {
             let cx = state.dial_cx(&prepared.env, decision, deadline)?;
             let own = decision.leaf.resolve_udp(&cx, host).await;
-            let ip = match (own, state.dst_ip) {
+            let UdpIp { addr: ip, exit } = match (own, state.dst_ip) {
                 (Some(ip), _) => ip?,
-                (None, Some(ip)) => ip,
+                (None, Some(ip)) => ip.into(),
                 (None, None) => {
                     let version = decision.leaf.info().ip_version;
-                    let looking = runtime.dns_lookup(state, host, version, Initiator::Other);
-                    let ips = looking.await?;
-                    let first = ips.first(version);
-                    first.ok_or_else(|| CoreError::IpNotFound(host.to_string()))?
+                    let lookup = runtime.dns_lookup(state, host, version, Initiator::Other);
+                    let first = lookup.await?.first(version);
+                    let ip = first.ok_or_else(|| CoreError::IpNotFound(host.to_string()))?;
+                    ip.into()
                 }
             };
-            SocketAddr::new(ip, *port)
+            let addr = SocketAddr::new(ip, *port);
+            UdpTarget { addr, exit }
         }
     };
-    Ok((address, prepared.via))
+    Ok((target, prepared.via))
 }
 
 enum Target {
     Send(Aim, Via),
+    Carried(SocketAddr),
     /// The joined network holds this address of the attempt's target, for this owner.
     Mesh(IpAddr, Arc<str>),
 }
@@ -154,19 +166,20 @@ pub(crate) async fn prepare(
     dst: Address,
 ) -> io::Result<Prepared> {
     let env = runtime.env_for(flow);
-    match judge(runtime, flow, &env, decision.leaf.as_ref(), dst).await? {
-        Target::Send(aim, via) => Ok(Prepared { aim, via, env }),
+    let (aim, via) = match judge(runtime, flow, &env, decision.leaf.as_ref(), dst).await? {
+        Target::Send(aim, via) => (aim, via),
+        Target::Carried(addr) => {
+            decision.claim = Some(MeshClaim::Addr(addr.ip()));
+            (Aim::Given(Address::Socket(addr)), Via::Tailscale)
+        }
         Target::Mesh(ip, owner) => {
             let taken = take_ip(flow, runtime, flow.host.as_deref(), Touch::No, ip, owner)?;
             *decision = taken.pending(decision.http_pending);
             let aim = Aim::Given(Address::Socket(SocketAddr::new(ip, flow.port)));
-            Ok(Prepared {
-                aim,
-                via: Via::Leaf,
-                env,
-            })
+            (aim, Via::Leaf)
         }
-    }
+    };
+    Ok(Prepared { aim, via, env })
 }
 
 /// Only a leaf that dials from the device ([Outbound::dials_here]) is judged, on the addresses
@@ -194,10 +207,10 @@ async fn judge(
         }
         // A datagram the network does not take on its own is still carried by it when the
         // proxy it was given is DIRECT and the network holds its address.
-        let carried =
-            mesh.is_none() && flow.meta.network == Network::Udp && env.mesh_policy(&dst).is_some();
-        let via = if carried { Via::Tailscale } else { Via::Device };
-        return Ok(Target::Send(Aim::Given(dst), via));
+        if mesh.is_none() && flow.meta.network == Network::Udp && env.mesh_policy(&dst).is_some() {
+            return Ok(Target::Carried(addr));
+        }
+        return Ok(Target::Send(Aim::Given(dst), Via::Device));
     }
     let subnets = mesh.filter(|mesh| mesh.has_subnets());
     let routed = |ip| Some((ip, subnets?.subnet(ip)?));

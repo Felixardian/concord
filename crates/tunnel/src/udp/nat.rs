@@ -12,7 +12,7 @@ pub(super) enum FlowSlot {
 pub(super) struct BoundFlow {
     flow: Arc<Flow>,
     session: Arc<Session>,
-    target: SocketAddr,
+    target: UdpTarget,
 }
 
 pub(super) struct FlowInit {
@@ -23,6 +23,29 @@ pub(super) struct FlowInit {
     pub(super) state: FlowState,
     pub(super) reply: Arc<dyn UdpReply>,
     pub(super) epoch: CloseEpoch,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectionMemory {
+    pub open: usize,
+    pub udp_flows: usize,
+    pub nat_slots: usize,
+    pub record_bytes: Option<u64>,
+    pub udp_state_bytes: Option<u64>,
+}
+
+impl ConnectionMemory {
+    fn new(open: usize, udp_flows: usize, nat_slots: usize) -> Self {
+        let bytes = |count: usize, size: usize| (count as u64).checked_mul(size as u64);
+        Self {
+            open,
+            udp_flows,
+            nat_slots,
+            record_bytes: bytes(open, size_of::<concord_common::ConnRecord>()),
+            udp_state_bytes: bytes(udp_flows, size_of::<Flow>())
+                .and_then(|flows| flows.checked_add(bytes(nat_slots, size_of::<SessionSlot>())?)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -48,6 +71,10 @@ impl Drop for EndNotice<'_> {
 }
 
 impl UdpNat {
+    pub(crate) fn memory_usage(&self, open: usize) -> ConnectionMemory {
+        ConnectionMemory::new(open, self.flows.len(), self.slots.len())
+    }
+
     pub(super) fn now(&self) -> u32 {
         self.clock.load(Ordering::Relaxed)
     }
@@ -401,7 +428,7 @@ pub(super) fn bind_flow_to_session(
     flow: Arc<Flow>,
     id: &FlowId,
     session: Arc<Session>,
-    target: SocketAddr,
+    target: UdpTarget,
     reply: &Arc<dyn UdpReply>,
 ) -> Option<BoundFlow> {
     let _occupant;
@@ -421,7 +448,7 @@ pub(super) fn bind_flow_to_session(
     flows.insert(id.clone(), Arc::downgrade(&flow));
     drop(guard);
     let restore = id.dst.ip().and_then(|origin| {
-        let (ip, origin) = (unmap(target.ip()), unmap(origin));
+        let (ip, origin) = (unmap(target.addr.ip()), unmap(origin));
         session.map_target(ip, origin).then_some((ip, origin))
     });
     session.update_reply(reply);
@@ -477,9 +504,9 @@ pub(super) async fn connect_and_flush(
     id: &FlowId,
     spec: &session::SessionSpec<'_>,
 ) -> io::Result<()> {
-    let session = session_for(inner, runtime, spec).await?;
-    let bound = bind_flow_to_session(flow.clone(), id, session, spec.target, spec.reply)
-        .ok_or_else(aborted)?;
+    let (session, target) = session_for(inner, runtime, spec).await?;
+    let bound =
+        bind_flow_to_session(flow.clone(), id, session, target, spec.reply).ok_or_else(aborted)?;
     flush_bound(inner, &bound)
         .await
         .then_some(())
@@ -491,7 +518,6 @@ pub(super) async fn connect_and_flush(
 /// A datagram the wire is not ready for waits in the session's overflow, as any other does.
 pub(super) async fn flush_bound(inner: &Arc<Inner>, bound: &BoundFlow) -> bool {
     let flow = &bound.flow;
-    let target = Address::Socket(bound.target);
     loop {
         let batch = {
             let mut pending = lock(&flow.pending);
@@ -509,7 +535,7 @@ pub(super) async fn flush_bound(inner: &Arc<Inner>, bound: &BoundFlow) -> bool {
             std::mem::take(&mut pending.queue)
         };
         for queued in batch {
-            if !dispatch(inner, &bound.session, queued, &target) {
+            if !dispatch(inner, &bound.session, queued, bound.target) {
                 return false;
             }
         }
@@ -518,5 +544,23 @@ pub(super) async fn flush_bound(inner: &Arc<Inner>, bound: &BoundFlow) -> bool {
             .last_active
             .store(inner.nat.now(), Ordering::Relaxed);
         consume_budget().await;
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn connection_memory_sizes_each_record_and_slot_once() {
+        let usage = ConnectionMemory::new(2, 3, 5);
+        assert_eq!(
+            usage.record_bytes,
+            Some(2 * size_of::<concord_common::ConnRecord>() as u64)
+        );
+        assert_eq!(
+            usage.udp_state_bytes,
+            Some((3 * size_of::<Flow>() + 5 * size_of::<SessionSlot>()) as u64)
+        );
     }
 }

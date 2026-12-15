@@ -619,8 +619,15 @@ past about a thousand the emulator's main loop spins in `select` and the whole d
 
 `tools/api-bench` measures the control API rather than the data path, against an engine in the same process over the
 local socket: `wire` the bytes `connection.watch` sends for 1000 connections idle and under churn, `rtt` the
-round-trip percentiles of a few cheap methods, and `subs` the memory each idle subscription holds. Run it in release
+round-trip percentiles of a few cheap methods, and `subs` the change in process RSS per live idle subscription. Run it in release
 (`cargo run --release -p api-bench -- wire`) on Linux or macOS; it needs Unix sockets.
+
+`subs` opens 200 streams in a fresh session for each of `route.watch`, `log.watch` and `connection.watch`.
+It reports attempts, successful opens, errors and live subscriptions separately. A failed request stops the round.
+Only a complete round with all streams still live yields an average. The RSS change includes both ends of the socket.
+
+Discard earlier single-session RSS averages that counted 5000 route or log requests or 2000 connection requests
+under the 200-request limit. They included refused requests in the divisor and the cost of handling errors in RSS.
 
 ## Gost peers
 

@@ -1,6 +1,6 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use arc_swap::ArcSwapOption;
 use concord_common::sync::lock;
@@ -268,6 +268,9 @@ pub struct RouteProgram {
     pub(crate) stats_active: AtomicBool,
     pub(crate) stats: ArcSwapOption<RuleStats>,
     pub(crate) stats_toggle: Mutex<()>,
+    pub(crate) compiled_bytes: usize,
+    // A retired program must not keep unreferenced providers alive for diagnostics.
+    pub(crate) providers: Weak<RuleSetStore>,
 }
 
 impl RouteProgram {
@@ -329,6 +332,10 @@ impl RouteProgram {
             (Some(stats), Some(main)) => stats.snapshot(main, self.pass_target),
             _ => vec![RuleActivity::default(); self.len()],
         }
+    }
+
+    pub fn main_table_bytes(&self) -> Option<usize> {
+        self.progs.first().map(|p| p.table.heap_bytes())
     }
 
     pub fn len(&self) -> usize {
@@ -407,7 +414,7 @@ impl RouteProgram {
         })
     }
 
-    pub fn memory_estimate(&self) -> usize {
+    pub(crate) fn compiled_bytes(&self) -> usize {
         self.progs.iter().map(Prog::heap_bytes).sum::<usize>()
             + self.targets.iter().map(|t| t.len() + 16).sum::<usize>()
             + self
@@ -416,11 +423,19 @@ impl RouteProgram {
                 .map(|t| t.len() + 16)
                 .sum::<usize>()
             + self.url_set.heap_bytes()
+    }
+
+    pub fn memory_estimate(&self) -> usize {
+        self.compiled_bytes
             + self
                 .stats
                 .load()
                 .as_deref()
                 .map_or(0, RuleStats::heap_bytes)
+    }
+
+    pub fn provider_memory(&self) -> Option<(usize, u64)> {
+        self.providers.upgrade()?.memory_usage()
     }
 
     pub(crate) fn target_name(&self, id: u32) -> &str {

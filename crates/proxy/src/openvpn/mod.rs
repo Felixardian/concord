@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use concord_common::error::context;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, HostResolver, Initiator, LookupIps, Outbound,
-    OutboundInfo, OutboundKind, PacketSession, Tasks,
+    OutboundInfo, OutboundKind, PacketSession, Tasks, UdpIp,
 };
 use concord_config::proxy::{OpenVpnOpts, ProxyDef};
 use concord_net::dial_found;
@@ -32,7 +32,7 @@ use concord_net::dial_found;
 use self::config::Config;
 use self::tunnel::Tunnel;
 use crate::ctx::{BuildCtx, BuildError};
-use crate::node::{Egress, info_for};
+use crate::node::Egress;
 use crate::session_slot::SessionSlot;
 use crate::stack::IpStream;
 
@@ -166,7 +166,7 @@ impl Outbound for OpenVpn {
         let session = session::open(
             tunnel,
             self.shared.clone(),
-            cx.env.resolver.clone(),
+            cx.env.session_resolver().clone(),
             cx.initiator,
         )?;
         if let Address::Domain(host, _) = hint {
@@ -175,7 +175,7 @@ impl Outbound for OpenVpn {
         Ok(Arc::new(session))
     }
 
-    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<IpAddr>> {
+    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<UdpIp>> {
         let shared = &self.shared;
         if shared.config.dns.is_empty() {
             return None;
@@ -189,6 +189,7 @@ impl Outbound for OpenVpn {
         Some(
             resolved
                 .await
+                .map(Into::into)
                 .map_err(|err| context(err, "can't resolve ip")),
         )
     }
@@ -206,10 +207,11 @@ pub(crate) fn build(
     ctx: &BuildCtx,
 ) -> Result<Arc<dyn Outbound>, BuildError> {
     let config = Config::new(opts)?;
+    let egress = Egress::new(&def.name, &def.common);
     Ok(Arc::new(OpenVpn {
         shared: Arc::new(Shared {
-            info: info_for(def, OutboundKind::OpenVpn, &opts.server, opts.port, true),
-            egress: Egress::new(&def.name, &def.common),
+            info: egress.info(OutboundKind::OpenVpn, &opts.server, opts.port, true),
+            egress,
             config: Arc::new(config),
             slot: SessionSlot::default(),
             tasks: ctx.tasks.clone(),

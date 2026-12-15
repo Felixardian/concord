@@ -440,3 +440,85 @@ async fn a_provider_node_replaces_an_excluded_proxy_of_the_group() {
     provider.side_load(list.as_bytes()).await.expect("loads");
     assert_eq!(members(&rig, "g"), ["n1"]);
 }
+
+#[tokio::test]
+async fn udp_state_and_smart_retry_follow_the_outermost_udp_decision() {
+    let rig = Rig::new(&config(
+        "  - {name: s, type: smart, disable-udp: true, proxies: [a, b], url: 'http://t.test/'}
+  - {name: lb, type: load-balance, proxies: [s]}
+  - {name: off, type: select, disable-udp: true, proxies: [lb]}
+  - {name: top, type: select, proxies: [lb]}
+  - {name: muted, type: select, disable-udp: true, proxies: [DIRECT]}
+",
+    ));
+    assert!(!rig.out.node_states(Some(&["muted".into()]))[0].udp);
+    for (name, expected) in [("off", false), ("lb", true), ("top", true), ("s", false)] {
+        let states = rig.out.node_states(Some(&[name.to_string()]));
+        assert_eq!(states[0].udp, expected, "{name}");
+        let Resolved::Route { chain, udp, .. } = rig.resolve(name) else {
+            panic!("no route through {name}");
+        };
+        assert_eq!(udp, expected, "{name}");
+        let member = rig.out.smart_member(&chain).unwrap();
+        let (retry, _) = rig
+            .out
+            .smart_retry(&chain, &Rig::flow("example.com"), None, &[member])
+            .unwrap();
+        assert!(
+            matches!(retry, Resolved::Route { udp, .. } if udp == expected),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn smart_retry_keeps_the_outer_group_when_a_provider_shadows_it() {
+    let rig = Rig::new(&format!(
+        "{NODES}proxy-providers:
+  p: {{type: file, path: p.yaml}}
+proxy-groups:
+  - {{name: s, type: smart, disable-udp: true, proxies: [a, b], url: 'http://t.test/'}}
+  - {{name: lb, type: load-balance, proxies: [s]}}
+"
+    ));
+    let first = rig.resolve("lb");
+    let expected_exit = rig.out.exit_identity(&first).unwrap();
+    let Resolved::Route {
+        chain, udp: true, ..
+    } = first
+    else {
+        panic!("expected a UDP-capable route");
+    };
+    let member = rig.out.smart_member(&chain).unwrap();
+    let provider = rig.out.provider("p").unwrap();
+    for kind in ["direct", "easytier"] {
+        let body = format!("proxies: [{{name: lb, type: {kind}}}]");
+        provider.side_load(body.into_bytes()).await.unwrap();
+        assert!(rig.out.group("lb").is_none());
+        let (retry, _) = rig
+            .out
+            .smart_retry(
+                &chain,
+                &Rig::flow("example.com"),
+                None,
+                std::slice::from_ref(&member),
+            )
+            .unwrap();
+        let Resolved::Route {
+            chain: retried,
+            udp,
+            exit_group,
+            ..
+        } = retry
+        else {
+            panic!("expected a retry");
+        };
+        let names: Vec<_> = retried.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            (udp, exit_group.as_deref(), rig.out.exit_of_chains(&names)),
+            (true, Some("lb"), Some(expected_exit.clone())),
+            "{kind}"
+        );
+        assert_eq!(&names[1..], ["s", "lb"]);
+    }
+}

@@ -33,9 +33,9 @@ belongs in `.agents/`.
 
 ## Highest Priority Rules
 
-- Every bench item is to beat or tie Go (mihomo). A change lands when its target metric improves against `main` in the
-  same run and nothing it measures gets worse; gaps `main` already had do not block it. The full standard is in
-  `performance.md`.
+- Every bench item is to beat or tie Go (mihomo; sing-box on the TUN path). A change lands when its target metric
+  improves against `main` in the same run and nothing it measures gets worse; gaps `main` already had do not block it.
+  The full standard is in `performance.md`.
 - Fix causes with the idiomatic Rust and tokio mechanism. Forced yields, spinning or busy loops, extra copies or
   allocations that only shift timing, arbitrary socket-buffer caps, and global timer or sysctl changes are not fixes,
   even when a benchmark improves. An experiment that moves a number is evidence until its cause is known.

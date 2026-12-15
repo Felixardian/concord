@@ -218,6 +218,163 @@ async fn the_tailnets_own_lookups_do_not_ask_the_tailnet() {
     assert!(lock(&tailnet.asked).is_empty());
 }
 
+fn listening(
+    cfg: &concord_config::dns::DnsConfig,
+    deps: crate::ResolverDeps,
+) -> Arc<crate::Resolver> {
+    with_listener(cfg, deps, &HostsConfig::default())
+}
+
+fn with_listener(
+    cfg: &concord_config::dns::DnsConfig,
+    deps: crate::ResolverDeps,
+    hosts: &HostsConfig,
+) -> Arc<crate::Resolver> {
+    let addr = concord_config::net::listen_address(&cfg.listen).unwrap();
+    crate::Resolver::replacing(cfg, hosts, deps, None, Some(Arc::new(move || Some(addr)))).unwrap()
+}
+
+#[tokio::test]
+async fn mesh_self_dns_direct_can_follow_the_main_policy() {
+    let listener = serve_tcp(answer_with(Ipv4Addr::new(192, 0, 2, 5))).await;
+    let mut cfg = fake_ip_config("rcode://refused".into());
+    cfg.listen = listener.addr.to_string();
+    cfg.proxy_server_nameserver = vec![up(&listener.tcp_url())];
+    cfg.direct_nameserver = cfg.nameserver.clone();
+    cfg.direct_nameserver_follow_policy = true;
+    cfg.nameserver_policy = vec![PolicyEntry {
+        key: PolicyKey::Domain("direct.example".into()),
+        servers: vec![up(&listener.tcp_url())],
+    }];
+    let deps = || wired(&Tailnet::running(), &UdpDialer::new(&[]));
+    let resolver = listening(&cfg, deps());
+    let unbound = crate::Resolver::new(&cfg, &HostsConfig::default(), deps()).unwrap();
+    for view in [resolver.unscripted(), unbound.outside_mesh()] {
+        let found = view
+            .lookup("direct.example", IpVersion::Ipv4, Initiator::Direct)
+            .await
+            .unwrap();
+        assert_eq!(found.v4, [ip("192.0.2.5")]);
+    }
+    assert_eq!(listener.hits(), 2);
+    let err = resolver
+        .outside_mesh()
+        .lookup("direct.example", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("dns.listen"), "{err}");
+    let target = serve_tcp(answer_with(Ipv4Addr::new(192, 0, 2, 5))).await;
+    cfg.use_hosts = true;
+    cfg.nameserver = vec![up(&target.tcp_url())];
+    let hosts = HostsConfig {
+        entries: vec![HostEntry {
+            domain: "direct.example".into(),
+            value: ConfigHostValue::Domain("target.example".into()),
+        }],
+    };
+    let resolver = with_listener(&cfg, deps(), &hosts);
+    let found = resolver
+        .outside_mesh()
+        .lookup("direct.example", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .unwrap();
+    assert_eq!(found.v4, [ip("192.0.2.5")]);
+    assert_eq!(target.hits(), 1);
+    assert_eq!(listener.hits(), 2);
+}
+
+#[tokio::test]
+async fn mesh_self_dns_only_redirects_the_matching_proxy_policy_upstream() {
+    let main = serve_tcp(answer_with(Ipv4Addr::new(192, 0, 2, 1))).await;
+    let other = serve_tcp(answer_with(Ipv4Addr::new(198, 18, 0, 9))).await;
+    let listener = serve_tcp(answer_with(Ipv4Addr::new(198, 18, 0, 4))).await;
+    let mut cfg = fake_ip_config(main.tcp_url());
+    cfg.listen = format!(":{}", listener.addr.port());
+    cfg.proxy_server_nameserver = vec![up(&other.tcp_url())];
+    cfg.proxy_server_nameserver_policy = vec![PolicyEntry {
+        key: PolicyKey::Domain("headscale.example".into()),
+        servers: vec![up(&listener.tcp_url())],
+    }];
+    let resolver = listening(&cfg, wired(&Tailnet::running(), &UdpDialer::new(&[])));
+    let own = resolver.outside_mesh();
+    let lookup = |host| own.lookup(host, IpVersion::Ipv4, Initiator::Proxy);
+    assert_eq!(
+        lookup("headscale.example").await.unwrap().v4,
+        [ip("192.0.2.1")]
+    );
+    assert_eq!(lookup("derp.example").await.unwrap().v4, [ip("198.18.0.9")]);
+    assert_eq!(listener.hits(), 0);
+    let ordinary = resolver
+        .lookup("headscale.example", IpVersion::Ipv4, Initiator::Proxy)
+        .await
+        .unwrap();
+    assert_eq!(ordinary.v4, [ip("198.18.0.4")]);
+    cfg.enhanced_mode = EnhancedMode::RedirHost;
+    let plain = listening(&cfg, wired(&Tailnet::running(), &UdpDialer::new(&[])));
+    let ordinary = plain
+        .outside_mesh()
+        .lookup("headscale.example", IpVersion::Ipv4, Initiator::Proxy)
+        .await
+        .unwrap();
+    assert_eq!(ordinary.v4, [ip("198.18.0.4")]);
+}
+
+#[tokio::test]
+async fn mesh_self_dns_reports_a_recursive_main_and_keeps_other_servers() {
+    let listener = serve_udp(answer_with(Ipv4Addr::new(198, 18, 0, 4)), Duration::ZERO).await;
+    let mut cfg = fake_ip_config(listener.udp_url());
+    cfg.listen = listener.addr.to_string();
+    cfg.proxy_server_nameserver = cfg.nameserver.clone();
+    let resolver = listening(&cfg, wired(&Tailnet::running(), &UdpDialer::new(&[])));
+    let err = resolver
+        .outside_mesh()
+        .lookup("control.example", IpVersion::Ipv4, Initiator::Proxy)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("dns.listen"), "{err}");
+    let other = serve_udp(answer_with(Ipv4Addr::new(192, 0, 2, 2)), Duration::ZERO).await;
+    for in_proxy in [true, false] {
+        let mut mixed = cfg.clone();
+        if in_proxy {
+            mixed.proxy_server_nameserver.push(up(&other.udp_url()));
+        } else {
+            mixed.nameserver.push(up(&other.udp_url()));
+        }
+        let resolver = listening(&mixed, wired(&Tailnet::running(), &UdpDialer::new(&[])));
+        let found = resolver
+            .outside_mesh()
+            .lookup("control.example", IpVersion::Ipv4, Initiator::Proxy)
+            .await
+            .unwrap();
+        assert_eq!(found.v4, [ip("192.0.2.2")]);
+    }
+    assert_eq!(listener.hits(), 0);
+}
+
+#[tokio::test]
+async fn mesh_self_dns_does_not_redirect_an_address_at_a_remote_proxy() {
+    let proxy = serve_udp(answer_with(Ipv4Addr::new(192, 0, 2, 3)), Duration::ZERO).await;
+    let mut cfg = fake_ip_config("rcode://refused".into());
+    cfg.listen = proxy.addr.to_string();
+    cfg.proxy_server_nameserver = vec![up(&format!("{}#hop", proxy.udp_url()))];
+    let dialer = UdpDialer::new(&["hop"]);
+    let deps = crate::ResolverDeps {
+        own_dialer: Arc::downgrade(&dialer) as std::sync::Weak<dyn crate::UpstreamTunnel>,
+        ..wired(&Tailnet::running(), &UdpDialer::new(&[]))
+    };
+    let resolver = listening(&cfg, deps);
+    let found = resolver
+        .outside_mesh()
+        .lookup("derp.example", IpVersion::Ipv4, Initiator::Proxy)
+        .await
+        .unwrap();
+    assert_eq!(found.v4, [ip("192.0.2.3")]);
+    assert_eq!(
+        dialer.asked(),
+        [("hop".to_string(), Address::Socket(proxy.addr))]
+    );
+}
+
 #[tokio::test]
 async fn an_upstream_on_the_tailnet_is_reached_through_it() {
     let tailnet = Tailnet::running();
@@ -857,4 +1014,497 @@ async fn waited_guarded_name_withdrawn_on_settle_fails_while_cold_start_unsettle
     cold.notify.notify_waiters();
     let cold_res = cold_task.await.unwrap().unwrap();
     assert_eq!(cold_res.v4, vec![Ipv4Addr::new(10, 9, 0, 1)]);
+}
+
+#[tokio::test]
+async fn mesh_self_dns_system_default_and_direct_keep_the_wrappers() {
+    use hickory_proto::rr::rdata::opt::EdnsCode;
+    let listener = serve_udp(answer_with(Ipv4Addr::new(198, 18, 0, 4)), Duration::ZERO).await;
+    let main = serve_udp(
+        Arc::new(|req| {
+            if crate::msg::msg_domain(req) == "ecs.example" {
+                req.edns.as_ref()?.option(EdnsCode::Subnet)?;
+            }
+            answer_with(Ipv4Addr::new(192, 0, 2, 1))(req)
+        }),
+        Duration::ZERO,
+    )
+    .await;
+    let mut cfg = fake_ip_config(main.udp_url());
+    cfg.listen = listener.addr.to_string();
+    cfg.direct_nameserver = vec![up(&format!(
+        "{}#ecs=192.0.2.0/24&disable-ipv6=true",
+        listener.udp_url()
+    ))];
+    cfg.proxy_server_nameserver = vec![up("system://")];
+    cfg.default_nameserver = vec![up(&listener.udp_url())];
+    let resolver = listening(&cfg, wired(&Tailnet::running(), &UdpDialer::new(&[])));
+    resolver.set_system_servers(vec![listener.addr]);
+    for (host, source) in [
+        ("system.example", Initiator::Proxy),
+        ("ecs.example", Initiator::Direct),
+    ] {
+        let lookup = || {
+            resolver
+                .own
+                .as_ref()
+                .unwrap()
+                .lookup(host, IpVersion::Ipv4, source)
+        };
+        let (one, two) = tokio::join!(lookup(), lookup());
+        for found in [one, two, lookup().await] {
+            assert_eq!(found.unwrap().v4, [ip("192.0.2.1")]);
+        }
+    }
+    assert!(
+        resolver
+            .own
+            .as_ref()
+            .unwrap()
+            .lookup("disabled.example", IpVersion::Ipv6, Initiator::Direct)
+            .await
+            .is_err()
+    );
+    let ordinary = resolver
+        .default
+        .lookup_v4("bootstrap.example", Initiator::Other)
+        .await
+        .unwrap();
+    assert_eq!(ordinary.v4, [ip("198.18.0.4")]);
+    let found = resolver
+        .own
+        .as_ref()
+        .unwrap()
+        .default
+        .lookup_v4("bootstrap.example", Initiator::Other)
+        .await
+        .unwrap();
+    assert_eq!(found.v4, [ip("192.0.2.1")]);
+    assert_eq!(main.hits(), 3);
+    assert_eq!(listener.hits(), 1);
+    assert!(resolver.find_host_by_ip(ip("192.0.2.1")).is_none());
+}
+
+#[tokio::test]
+async fn mesh_self_dns_internal_answers_skip_mapping_and_synthesis() {
+    let listener = serve_udp(answer_with(Ipv4Addr::new(198, 18, 0, 4)), Duration::ZERO).await;
+    let main = serve_udp(
+        Arc::new(|req| {
+            if req.queries[0].query_type == RecordType::HTTPS {
+                return https_ech(Some(ECH.to_vec()))(req);
+            }
+            let mut resp = crate::msg::empty_answer(req);
+            resp.answers.push(crate::msg::aaaa_record(
+                &req.queries[0].name,
+                60,
+                "2001:db8::2".parse().unwrap(),
+            ));
+            Some(resp)
+        }),
+        Duration::ZERO,
+    )
+    .await;
+    let mut cfg = fake_ip_config(main.udp_url());
+    cfg.listen = listener.addr.to_string();
+    cfg.proxy_server_nameserver = vec![up(&listener.udp_url())];
+    cfg.use_hosts = true;
+    let hosts = HostsConfig {
+        entries: vec![HostEntry {
+            domain: "fixed.example".into(),
+            value: ConfigHostValue::Ips(vec![ip("192.0.2.7")]),
+        }],
+    };
+    for enabled in [true, false] {
+        cfg.ipv6 = enabled;
+        let resolver = with_listener(
+            &cfg,
+            wired(&Tailnet::running(), &UdpDialer::new(&[])),
+            &hosts,
+        );
+        let own = resolver.own.as_ref().unwrap();
+        let group = own.proxy.as_ref().unwrap();
+        let query = query_bytes("v6.example", RecordType::AAAA);
+        assert!(
+            parse(&resolver.handle_query(&query, Initiator::App).await.unwrap())
+                .answers
+                .is_empty()
+        );
+        let answer = group
+            .exchange(&parse(&query), Initiator::Proxy)
+            .await
+            .unwrap();
+        assert_eq!(answer.answers.len(), usize::from(enabled));
+        if enabled {
+            assert_eq!(crate::msg::answer_ips(&answer), [ip("2001:db8::2")]);
+        }
+        assert_eq!(
+            own.resolve_ech("ech.example", Initiator::Proxy)
+                .await
+                .unwrap(),
+            ECH
+        );
+        assert!(own.find_host_by_ip(ip("192.0.2.7")).is_none());
+        let fixed = group
+            .lookup_v4("fixed.example", Initiator::Proxy)
+            .await
+            .unwrap();
+        assert_eq!(fixed.v4, [ip("192.0.2.7")]);
+        assert!(resolver.find_host_by_ip(ip("192.0.2.7")).is_none());
+        assert!(own.find_host_by_ip(ip("192.0.2.7")).is_none());
+        assert_eq!(
+            first_a(&ask_a(&resolver, "fixed.example").await),
+            Some(ip("192.0.2.7"))
+        );
+        assert!(resolver.find_host_by_ip(ip("192.0.2.7")).is_some());
+    }
+    assert_eq!(main.hits(), 3);
+    assert_eq!(listener.hits(), 0);
+}
+
+#[tokio::test]
+async fn mesh_self_dns_real_a_skips_reverse_mapping() {
+    let listener = serve_udp(answer_with(Ipv4Addr::new(198, 18, 0, 4)), Duration::ZERO).await;
+    let main = serve_udp(answer_with(Ipv4Addr::new(192, 0, 2, 1)), Duration::ZERO).await;
+    let mut cfg = fake_ip_config(main.udp_url());
+    cfg.listen = listener.addr.to_string();
+    cfg.proxy_server_nameserver = vec![up(&listener.udp_url())];
+    let host = "real.example";
+    cfg.fake_ip_filter = vec![host.into()];
+    let resolver = listening(&cfg, wired(&Tailnet::running(), &UdpDialer::new(&[])));
+    let own = resolver.own.as_ref().unwrap();
+    let real = ip("192.0.2.1");
+    let found = own
+        .lookup(host, IpVersion::Ipv4, Initiator::Proxy)
+        .await
+        .unwrap();
+    assert_eq!(found.v4, [real]);
+    assert_eq!(main.hits(), 1);
+    assert!(own.find_host_by_ip(real).is_none());
+    assert!(resolver.find_host_by_ip(real).is_none());
+    assert_eq!(first_a(&ask_a(&resolver, host).await), Some(real));
+    assert_eq!(resolver.find_host_by_ip(real).as_deref(), Some(host));
+    assert!(own.find_host_by_ip(real).is_none());
+    assert_eq!(main.hits(), 2);
+    assert_eq!(listener.hits(), 0);
+}
+
+#[tokio::test]
+async fn mesh_self_dns_tcp_keeps_the_internal_error() {
+    check_tcp_loop(false).await;
+}
+
+#[tokio::test]
+async fn mesh_self_dns_truncated_udp_keeps_the_internal_error() {
+    check_tcp_loop(true).await;
+}
+
+async fn check_tcp_loop(truncated: bool) {
+    use concord_common::{SockOpts, SocketFactory};
+    struct RefuseTcp {
+        inner: Arc<dyn SocketFactory>,
+        attempts: Mutex<Vec<SocketAddr>>,
+    }
+    #[async_trait]
+    impl SocketFactory for RefuseTcp {
+        async fn connect_tcp(
+            &self,
+            addr: SocketAddr,
+            _: &SockOpts,
+        ) -> std::io::Result<tokio::net::TcpStream> {
+            lock(&self.attempts).push(addr);
+            Err(std::io::ErrorKind::ConnectionRefused.into())
+        }
+        fn bind_udp(
+            &self,
+            peer: IpAddr,
+            opts: &SockOpts,
+        ) -> std::io::Result<tokio::net::UdpSocket> {
+            self.inner.bind_udp(peer, opts)
+        }
+    }
+    let bootstrap = serve_udp(
+        Arc::new(|req| {
+            let mut reply = crate::msg::empty_answer(req);
+            for addr in [Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2)] {
+                reply
+                    .answers
+                    .push(crate::msg::a_record(&req.queries[0].name, 60, addr));
+            }
+            Some(reply)
+        }),
+        Duration::ZERO,
+    )
+    .await;
+    let other = serve_udp(answer_with(Ipv4Addr::new(192, 0, 2, 2)), Duration::ZERO).await;
+    for mixed in [false, true] {
+        let published = Arc::new(AtomicBool::new(!truncated));
+        let publish = published.clone();
+        let listener = serve_udp(
+            Arc::new(move |req| {
+                publish.store(true, Ordering::SeqCst);
+                let mut reply = crate::msg::empty_answer(req);
+                reply.metadata.truncation = true;
+                Some(reply)
+            }),
+            Duration::ZERO,
+        )
+        .await;
+        let addr = listener.addr;
+        let port = addr.port();
+        let (main, proxy) = if truncated {
+            (listener.udp_url(), format!("udp://ns.example:{port}"))
+        } else {
+            (format!("tcp://ns.example:{port}"), listener.udp_url())
+        };
+        let mut cfg = fake_ip_config(main);
+        cfg.default_nameserver = vec![up(&bootstrap.udp_url())];
+        cfg.proxy_server_nameserver = vec![up(&proxy)];
+        if mixed {
+            cfg.proxy_server_nameserver.push(up(&other.udp_url()));
+        }
+        let mut deps = wired(&Tailnet::running(), &UdpDialer::new(&[]));
+        deps.ipv6 = false;
+        let sockets = Arc::new(RefuseTcp {
+            inner: deps.sockets,
+            attempts: Mutex::default(),
+        });
+        deps.sockets = sockets.clone();
+        let resolver = crate::Resolver::replacing(
+            &cfg,
+            &HostsConfig::default(),
+            deps,
+            None,
+            Some(Arc::new(move || {
+                published.load(Ordering::SeqCst).then_some(addr)
+            })),
+        )
+        .unwrap();
+        let result = resolver
+            .outside_mesh()
+            .lookup("control.example", IpVersion::Ipv4, Initiator::Proxy)
+            .await;
+        let attempts = lock(&sockets.attempts);
+        if mixed {
+            assert_eq!(result.unwrap().v4, [ip("192.0.2.2")]);
+        } else {
+            assert_eq!(listener.hits(), usize::from(truncated));
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string().contains("dns.listen"),
+                "{err}, dials: {attempts:?}"
+            );
+        }
+        assert!(attempts.is_empty(), "{attempts:?}");
+    }
+}
+
+#[tokio::test]
+async fn mesh_self_dns_checks_the_resolved_peer_and_the_tcp_retry() {
+    let published = Arc::new(AtomicBool::new(false));
+    let publish = published.clone();
+    let listener = serve_udp(
+        Arc::new(move |req| {
+            publish.store(true, Ordering::SeqCst);
+            let mut reply = crate::msg::empty_answer(req);
+            reply.metadata.truncation = true;
+            Some(reply)
+        }),
+        Duration::ZERO,
+    )
+    .await;
+    let bootstrap = serve_udp(answer_with(Ipv4Addr::LOCALHOST), Duration::ZERO).await;
+    let main = serve_udp(answer_with(Ipv4Addr::new(192, 0, 2, 1)), Duration::ZERO).await;
+    let mut cfg = fake_ip_config(main.udp_url());
+    cfg.default_nameserver = vec![up(&bootstrap.udp_url())];
+    cfg.proxy_server_nameserver = vec![up(&format!(
+        "udp://resolver.example:{}",
+        listener.addr.port()
+    ))];
+    let addr = SocketAddr::new(ip("::ffff:127.0.0.1"), listener.addr.port());
+    let mut wiring = wired(&Tailnet::running(), &UdpDialer::new(&[]));
+    wiring.ipv6 = false;
+    let resolver = crate::Resolver::replacing(
+        &cfg,
+        &HostsConfig::default(),
+        wiring,
+        None,
+        Some(Arc::new(move || {
+            published.load(Ordering::SeqCst).then_some(addr)
+        })),
+    )
+    .unwrap();
+    for name in ["retry.example", "next.example"] {
+        let got = resolver
+            .outside_mesh()
+            .lookup(name, IpVersion::Ipv4, Initiator::Proxy)
+            .await
+            .unwrap();
+        assert_eq!(got.v4, [ip("192.0.2.1")]);
+    }
+    assert_eq!(listener.hits(), 1);
+    assert_eq!(bootstrap.hits(), 1);
+    assert_eq!(main.hits(), 2);
+}
+
+#[tokio::test]
+async fn mesh_self_dns_fallback_and_main_use_the_alias_target() {
+    let listener = serve_udp(answer_with(Ipv4Addr::new(198, 18, 0, 4)), Duration::ZERO).await;
+    let target = serve_udp(answer_with(Ipv4Addr::new(192, 0, 2, 1)), Duration::ZERO).await;
+    for fallback in [false, true] {
+        let mut cfg = fake_ip_config(listener.udp_url());
+        cfg.listen = listener.addr.to_string();
+        cfg.use_hosts = true;
+        if fallback {
+            cfg.fallback = cfg.nameserver.clone();
+            cfg.nameserver = vec![up("rcode://refused")];
+            cfg.fallback_filter.domain = vec!["alias.example".into()];
+        }
+        cfg.nameserver_policy = vec![PolicyEntry {
+            key: PolicyKey::Domain("target.example".into()),
+            servers: vec![up(&target.udp_url())],
+        }];
+        let hosts = HostsConfig {
+            entries: vec![HostEntry {
+                domain: "alias.example".into(),
+                value: ConfigHostValue::Domain("target.example".into()),
+            }],
+        };
+        let resolver = with_listener(
+            &cfg,
+            wired(&Tailnet::running(), &UdpDialer::new(&[])),
+            &hosts,
+        );
+        let group = &resolver.own.as_ref().unwrap().main;
+        let query = parse(&query_bytes("alias.example", RecordType::A));
+        let response = group.exchange(&query, Initiator::Proxy).await.unwrap();
+        assert_eq!(response.metadata.id, query.metadata.id);
+        assert_eq!(response.queries, query.queries);
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(response.answers[0].record_type(), RecordType::CNAME);
+        assert_eq!(first_a(&response), Some(ip("192.0.2.1")));
+    }
+    assert_eq!(listener.hits(), 0);
+    assert_eq!(target.hits(), 2);
+}
+
+#[tokio::test]
+async fn mesh_self_dns_default_cannot_reenter_the_same_main_question() {
+    let listener = serve_udp(answer_with(Ipv4Addr::LOCALHOST), Duration::ZERO).await;
+    for via in ["", "#DIRECT"] {
+        let mut cfg = fake_ip_config(format!("tcp://ns.example:53{via}"));
+        cfg.listen = listener.addr.to_string();
+        cfg.default_nameserver = vec![up(&listener.udp_url())];
+        let dialer = UdpDialer::new(&["DIRECT"]);
+        let mut wiring = wired(&Tailnet::running(), &dialer);
+        wiring.own_dialer = wiring.dialer.clone();
+        wiring.ipv6 = false;
+        let resolver = listening(&cfg, wiring);
+        let err = resolver
+            .outside_mesh()
+            .lookup("test.example", IpVersion::Ipv4, Initiator::Rule)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("dns.listen"), "{err}");
+        assert!(dialer.connects().is_empty());
+    }
+    assert_eq!(listener.hits(), 0);
+}
+
+#[tokio::test]
+async fn mesh_self_dns_routed_dns_still_reaches_the_chosen_dialer() {
+    let server = serve_udp(answer_with(Ipv4Addr::new(192, 0, 2, 3)), Duration::ZERO).await;
+    for (fragment, via) in [
+        ("#DIRECT", "DIRECT"),
+        ("#RULES", crate::RESPECT_RULES),
+        ("", crate::RESPECT_RULES),
+    ] {
+        let dialer = UdpDialer::new(&["DIRECT"]);
+        let mut cfg = fake_ip_config(format!("{}{fragment}", server.udp_url()));
+        cfg.listen = server.addr.to_string();
+        cfg.respect_rules = fragment.is_empty();
+        let mut deps = wired(&Tailnet::running(), &dialer);
+        deps.own_dialer = deps.dialer.clone();
+        let resolver = listening(&cfg, deps);
+        assert_eq!(
+            lookup_v4(resolver.own.as_ref().unwrap(), "routed.example")
+                .await
+                .unwrap(),
+            [ip("192.0.2.3")]
+        );
+        assert_eq!(
+            dialer.asked(),
+            [(via.to_owned(), Address::Socket(server.addr))]
+        );
+    }
+    assert_eq!(server.hits(), 3);
+}
+
+#[tokio::test]
+async fn mesh_self_dns_requires_a_compatible_address_and_port() {
+    let external = serve_tcp(answer_with(Ipv4Addr::new(192, 0, 2, 20))).await;
+    let main = serve_tcp(answer_with(Ipv4Addr::new(192, 0, 2, 10))).await;
+    let mut cfg = fake_ip_config(main.tcp_url());
+    cfg.proxy_server_nameserver = vec![up(&external.tcp_url())];
+    let port = external.addr.port();
+    for addr in [
+        format!("127.0.0.1:{}", port - 1),
+        format!("127.0.0.2:{port}"),
+        format!("[::1]:{port}"),
+    ] {
+        cfg.listen = addr;
+        let resolver = listening(&cfg, wired(&Tailnet::running(), &UdpDialer::new(&[])));
+        let found = resolver
+            .outside_mesh()
+            .lookup("control.example", IpVersion::Ipv4, Initiator::Proxy)
+            .await
+            .unwrap();
+        assert_eq!(found.v4, [ip("192.0.2.20")]);
+    }
+    assert_eq!(main.hits(), 0);
+    assert_eq!(external.hits(), 3);
+}
+
+#[tokio::test]
+async fn mesh_self_dns_a_distinct_question_or_outbound_is_not_a_loop() {
+    use concord_common::dial::{DnsHop, THROUGH};
+    use hickory_proto::rr::DNSClass;
+    let listener = serve_udp(answer_with(Ipv4Addr::new(198, 18, 0, 4)), Duration::ZERO).await;
+    let mut cfg = fake_ip_config("rcode://name_error".into());
+    cfg.listen = listener.addr.to_string();
+    cfg.proxy_server_nameserver = vec![up(&listener.udp_url())];
+    cfg.use_hosts = true;
+    let hosts = HostsConfig {
+        entries: vec![HostEntry {
+            domain: "alias.example".into(),
+            value: ConfigHostValue::Domain("target.example".into()),
+        }],
+    };
+    let query = parse(&query_bytes("alias.example", RecordType::A));
+    let key = |name, kind, class| {
+        let mut req = parse(&query_bytes(name, kind));
+        req.queries[0].query_class = class;
+        Arc::<str>::from(crate::msg::cache_key(&req.queries[0]))
+    };
+    for hop in [
+        DnsHop::Listener(key("other.example", RecordType::A, DNSClass::IN)),
+        DnsHop::Listener(key("target.example", RecordType::AAAA, DNSClass::IN)),
+        DnsHop::Listener(key("target.example", RecordType::A, DNSClass::CH)),
+        DnsHop::Outbound(key("target.example", RecordType::A, DNSClass::IN)),
+    ] {
+        let resolver = with_listener(
+            &cfg,
+            wired(&Tailnet::running(), &UdpDialer::new(&[])),
+            &hosts,
+        );
+        let group = resolver.own.as_ref().unwrap().proxy.as_ref().unwrap();
+        let reply = THROUGH
+            .scope(Arc::from([hop]), group.exchange(&query, Initiator::Proxy))
+            .await
+            .unwrap();
+        assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
+        assert_eq!(reply.queries, query.queries);
+        assert_eq!(reply.metadata.id, query.metadata.id);
+        assert_eq!(reply.answers[0].record_type(), RecordType::CNAME);
+    }
+    assert_eq!(listener.hits(), 0);
 }

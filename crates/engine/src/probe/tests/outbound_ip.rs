@@ -2,20 +2,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use concord_common::sync::lock;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 
 use crate::probe::outbound_ip::mentions_ip;
-use crate::probe::testing::{FakeEnv, Resp, Server, exit_name, handler, serve, serve_fn};
-use crate::probe::{OutboundIpResult, Prober, RouteHit};
-
-fn hit(host: &str, proxy: &str, exit: &str) -> RouteHit {
-    RouteHit {
-        host: host.into(),
-        proxy: proxy.into(),
-        exit: exit.into(),
-    }
-}
+use crate::probe::testing::{FakeEnv, Resp, Server, handler, serve, serve_fn};
+use crate::probe::{OutboundIpResult, Prober};
 
 fn urls(servers: &[&Server]) -> Vec<String> {
     servers.iter().map(|server| server.url("")).collect()
@@ -31,6 +24,9 @@ async fn takes_the_first_usable_answer() {
     let slow = serve_fn(|_| Resp::ok("slow").delayed(Duration::from_millis(400))).await;
     let empty = serve_fn(|_| Resp::status(204)).await;
     let quick = serve_fn(|_| Resp::ok("ip=203.0.113.7")).await;
+    for (server, node) in [(&slow, "slow"), (&empty, "empty"), (&quick, "quick")] {
+        lock(&env.routes).insert(server.addr.to_string(), vec![node.to_string()]);
+    }
 
     let answer = lookup(
         &env.prober(),
@@ -43,7 +39,7 @@ async fn takes_the_first_usable_answer() {
     assert_eq!(answer.error, None, "{answer:?}");
     assert_eq!(answer.body, "ip=203.0.113.7");
     assert_eq!(answer.url, quick.url(""));
-    assert_eq!(answer.chains, ["node-a"]);
+    assert_eq!(answer.chains, ["quick"]);
 }
 
 #[tokio::test]
@@ -213,62 +209,43 @@ async fn an_empty_source_list_is_a_failure_with_the_stamp() {
         error,
         core_epoch,
         route_version,
-        hits,
-        node_hits,
     } = answer;
     assert_eq!((url, body, delay), (String::new(), String::new(), 0));
-    assert!(chains.is_empty() && hits.is_empty() && node_hits.is_empty());
+    assert!(chains.is_empty());
     assert_eq!(error, Some("failed"));
     assert_eq!((core_epoch, route_version), (7, 42));
 }
 
 #[tokio::test]
-async fn the_answer_carries_the_stamp_and_the_exit_it_reached() {
+async fn the_answer_carries_the_stamp() {
     let env = FakeEnv::new(&["node-a", "DIRECT"]);
     env.set_stamp(7, 42);
     let server = serve_fn(|_| Resp::ok("ip=203.0.113.7")).await;
-    let host = server.addr.to_string();
 
     let routed = lookup(&env.prober(), "", &urls(&[&server]), 4000).await;
     assert_eq!((routed.core_epoch, routed.route_version), (7, 42));
-    assert_eq!(routed.hits, [hit(&host, "", &exit_name("DIRECT"))]);
-    assert_eq!(
-        routed.node_hits,
-        [hit(&host, "DIRECT", &exit_name("DIRECT"))]
-    );
-
-    let pinned = lookup(&env.prober(), "node-a", &urls(&[&server]), 4000).await;
-    assert_eq!(pinned.hits, [hit(&host, "node-a", &exit_name("node-a"))]);
 }
 
 #[tokio::test]
-async fn a_failed_lookup_still_names_its_exit() {
+async fn a_refused_or_unknown_node_is_a_failure() {
     let env = FakeEnv::new(&["node-a"]);
     let dead = serve_fn(|_| Resp::ok("")).await;
     let sources = urls(&[&dead]);
-    let host = dead.addr.to_string();
     env.refuse.store(true, Ordering::SeqCst);
 
     let failed = lookup(&env.prober(), "node-a", &sources, 2000).await;
     assert_eq!(failed.error, Some("failed"));
-    assert_eq!(failed.hits, [hit(&host, "node-a", &exit_name("node-a"))]);
 
     let missing = lookup(&env.prober(), "gone", &sources, 2000).await;
-    assert_eq!(missing.hits, [hit("", "gone", "")]);
+    assert_eq!(missing.error, Some("failed"));
 }
 
 #[tokio::test]
-async fn the_node_under_a_group_is_reported_beside_the_target() {
+async fn the_chains_name_the_node_under_a_group() {
     let env = FakeEnv::new(&["group-x", "node-of-group-x"]);
     let server = serve_fn(|_| Resp::ok("ip=203.0.113.7")).await;
-    let host = server.addr.to_string();
 
     let answer = lookup(&env.prober(), "group-x", &urls(&[&server]), 4000).await;
 
     assert_eq!(answer.chains, ["node-of-group-x", "group-x"]);
-    assert_eq!(
-        answer.node_hits,
-        [hit(&host, "node-of-group-x", &exit_name("node-of-group-x"))]
-    );
-    assert_eq!(answer.hits[0].proxy, "group-x");
 }

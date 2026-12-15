@@ -211,7 +211,8 @@ func (s *FileStore) ReadState(id ipn.StateKey) ([]byte, error) {
 func (s *FileStore) WriteState(id ipn.StateKey, bs []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if bytes.Equal(s.cache[id], bs) {
+	old, present := s.cache[id]
+	if bytes.Equal(old, bs) {
 		return nil
 	}
 	if bs == nil {
@@ -220,10 +221,18 @@ func (s *FileStore) WriteState(id ipn.StateKey, bs []byte) error {
 		s.cache[id] = bytes.Clone(bs)
 	}
 	bs, err := json.MarshalIndent(s.cache, "", "  ")
-	if err != nil {
-		return err
+	if err == nil {
+		err = atomicfile.WriteFile(s.path, bs, 0600)
 	}
-	return atomicfile.WriteFile(s.path, bs, 0600)
+	if err != nil {
+		// Concord: an uncommitted value would make a retry of the same write a no-op.
+		if present {
+			s.cache[id] = old
+		} else {
+			delete(s.cache, id)
+		}
+	}
+	return err
 }
 
 func (s *FileStore) All() iter.Seq2[ipn.StateKey, []byte] {

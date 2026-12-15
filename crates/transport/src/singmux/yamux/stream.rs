@@ -8,47 +8,14 @@ use std::task::{Context, Poll, ready};
 use concord_common::sync::lock;
 use concord_common::{BoxRead, BoxWrite, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, TryAcquireError, oneshot};
 use tokio::time::Instant;
-use tokio_util::sync::PollSender;
+use tokio_util::sync::PollSemaphore;
 
 use super::{
     Core, End, Entry, FLAG_FIN, Half, MAX_MESSAGE, Outbound, STREAM_TIMEOUT, TYPE_DATA,
     TYPE_WINDOW_UPDATE, close_expired, header, return_credit,
 };
-
-enum Slot<'a> {
-    Reserved(mpsc::Permit<'a, Outbound>),
-    Polled(&'a mut PollSender<Outbound>),
-}
-
-impl Core {
-    fn emit_fin(&self, entry: &Arc<Entry>, slot: Slot<'_>) -> io::Result<()> {
-        let mut flow = lock(&entry.flow);
-        let end = match flow.end {
-            End::Live { local, remote_open } if local != Half::Closed => {
-                entry.after_fin(Half::Closed, remote_open)
-            }
-            // Both halves dropped with the FIN still to queue; only a reset withdraws it.
-            End::Dropped => flow.end,
-            End::Gone(kind) if kind != io::ErrorKind::ConnectionReset => flow.end,
-            _ => return Ok(()),
-        };
-        let frame = header(TYPE_WINDOW_UPDATE, FLAG_FIN, entry.sid, 0);
-        match slot {
-            Slot::Reserved(permit) => permit.send(frame.into()),
-            Slot::Polled(sender) => sender
-                .send_item(frame.into())
-                .map_err(|_| io::ErrorKind::BrokenPipe)?,
-        }
-        flow.end = end;
-        drop(flow);
-        if matches!(end, End::Gone(_)) {
-            self.remove(entry);
-        }
-        Ok(())
-    }
-}
 
 struct Shared {
     core: Arc<Core>,
@@ -60,7 +27,7 @@ impl Drop for Shared {
         let mut flow = lock(&self.entry.flow);
         match flow.end {
             End::Live {
-                local: Half::Closing | Half::Closed,
+                local: Half::Closed,
                 remote_open: true,
             } => {
                 flow.end = End::Dropped;
@@ -90,7 +57,7 @@ struct YamuxRead {
 
 struct YamuxWrite {
     shared: Arc<Shared>,
-    sender: PollSender<Outbound>,
+    room: PollSemaphore,
     /// `Some` while an accepted frame is not known to have reached the connection, holding
     /// the writer's answer once one is asked for.
     unflushed: Option<Option<oneshot::Receiver<()>>>,
@@ -103,12 +70,12 @@ pub(super) struct YamuxStream {
 
 impl YamuxStream {
     pub(super) fn new(core: Arc<Core>, entry: Arc<Entry>) -> Self {
-        let sender = PollSender::new(core.tx.clone());
+        let room = PollSemaphore::new(core.room.clone());
         let shared = Arc::new(Shared { core, entry });
         YamuxStream {
             write: YamuxWrite {
                 shared: shared.clone(),
-                sender,
+                room,
                 unflushed: None,
             },
             read: YamuxRead { shared },
@@ -142,6 +109,34 @@ impl Drop for YamuxRead {
     }
 }
 
+impl YamuxWrite {
+    fn queue_fin(&self, place: Option<OwnedSemaphorePermit>) -> io::Result<()> {
+        let Shared { core, entry } = &*self.shared;
+        let mut flow = lock(&entry.flow);
+        let End::Live {
+            local: Half::Open,
+            remote_open,
+        } = flow.end
+        else {
+            return Ok(());
+        };
+        let fin = header(TYPE_WINDOW_UPDATE, FLAG_FIN, entry.sid, 0);
+        // Shutdown already has a place. Drop cannot wait for one.
+        match place.map_or_else(|| core.room.clone().try_acquire_owned(), Ok) {
+            Ok(place) => core.enqueue(place, fin)?,
+            Err(TryAcquireError::NoPermits) => core.control(fin)?,
+            Err(TryAcquireError::Closed) => return Ok(()),
+        }
+        flow.end = entry.after_fin(Half::Closed, remote_open);
+        let retired = matches!(flow.end, End::Gone(_));
+        drop(flow);
+        if retired {
+            core.remove(entry);
+        }
+        Ok(())
+    }
+}
+
 impl AsyncWrite for YamuxWrite {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -156,7 +151,7 @@ impl AsyncWrite for YamuxWrite {
         loop {
             let refused = lock(&entry.flow).write_error();
             if let Some(kind) = refused {
-                this.sender.abort_send();
+                this.room = PollSemaphore::new(this.shared.core.room.clone());
                 return Poll::Ready(Err(kind.into()));
             }
             let window = entry.send_window.load(Ordering::Relaxed);
@@ -164,12 +159,10 @@ impl AsyncWrite for YamuxWrite {
                 let want = u32::try_from(data.len()).unwrap_or(u32::MAX);
                 let take = window.min(MAX_MESSAGE).min(want);
                 let n = usize::try_from(take).unwrap_or(0);
-                ready!(this.sender.poll_reserve(cx)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                let place = ready!(this.room.poll_acquire(cx)).ok_or(io::ErrorKind::BrokenPipe)?;
                 let mut frame = header(TYPE_DATA, 0, entry.sid, take);
                 frame.extend_from_slice(data.get(..n).unwrap_or_default());
-                this.sender
-                    .send_item(frame.into())
-                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                this.shared.core.enqueue(place, frame)?;
                 this.unflushed = Some(None);
                 entry.send_window.fetch_sub(take, Ordering::Relaxed);
                 return Poll::Ready(Ok(n));
@@ -191,11 +184,10 @@ impl AsyncWrite for YamuxWrite {
             match &mut this.unflushed {
                 None => return Poll::Ready(Ok(())),
                 Some(None) => {
-                    ready!(this.sender.poll_reserve(cx)).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    let place =
+                        ready!(this.room.poll_acquire(cx)).ok_or(io::ErrorKind::BrokenPipe)?;
                     let (done, answer) = oneshot::channel();
-                    this.sender
-                        .send_item(Outbound::Flushed(done))
-                        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    this.shared.core.enqueue(place, Outbound::Flushed(done))?;
                     this.unflushed = Some(Some(answer));
                 }
                 Some(Some(answer)) => {
@@ -219,13 +211,11 @@ impl AsyncWrite for YamuxWrite {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if lock(&this.shared.entry.flow).write_error().is_none() {
-            ready!(this.sender.poll_reserve(cx)).map_err(|_| io::ErrorKind::BrokenPipe)?;
-            let Shared { core, entry } = &*this.shared;
-            core.emit_fin(entry, Slot::Polled(&mut this.sender))?;
-            this.sender.abort_send();
+            let place = ready!(this.room.poll_acquire(cx)).ok_or(io::ErrorKind::BrokenPipe)?;
+            this.queue_fin(Some(place))?;
             this.unflushed = Some(None);
         } else if this.unflushed.is_none() {
-            this.sender.abort_send();
+            this.room = PollSemaphore::new(this.shared.core.room.clone());
         }
         Pin::new(this).poll_flush(cx)
     }
@@ -233,31 +223,9 @@ impl AsyncWrite for YamuxWrite {
 
 impl Drop for YamuxWrite {
     fn drop(&mut self) {
-        let Shared { core, entry } = &*self.shared;
-        {
-            let mut flow = lock(&entry.flow);
-            match &mut flow.end {
-                End::Live { local, .. } if *local == Half::Open => *local = Half::Closing,
-                _ => return,
-            }
+        if self.queue_fin(None).is_err() {
+            self.shared.core.close();
         }
-        match core.tx.try_reserve() {
-            Ok(permit) => {
-                let _ = core.emit_fin(entry, Slot::Reserved(permit));
-                return;
-            }
-            Err(mpsc::error::TrySendError::Closed(())) => return core.close(),
-            Err(mpsc::error::TrySendError::Full(())) => {}
-        }
-        let (core, entry) = (core.clone(), entry.clone());
-        self.shared.core.tasks.spawn_detached(async move {
-            match core.tx.reserve().await {
-                Ok(permit) => {
-                    let _ = core.emit_fin(&entry, Slot::Reserved(permit));
-                }
-                Err(_) => core.close(),
-            }
-        });
     }
 }
 

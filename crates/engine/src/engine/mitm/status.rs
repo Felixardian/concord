@@ -2,20 +2,16 @@
 
 use concord_config::mitm::module::{ModuleOff, NetworkDef, ResourceKind};
 use concord_config::mitm::modules::{AppliedModule, ModuleProblem, RefusedRule, host_network};
-use serde::Serialize;
 
 use super::store::ResourceStore;
 pub use super::store::{FailureReason, FetchFailure, ResourceState};
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct ModuleStatus {
     pub name: String,
     pub enabled: bool,
     pub in_force: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<ModuleProblem>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub off: Option<ModuleOff>,
     pub resources: Vec<ResourceStatus>,
     /// Rules left out of the profile, by the module line that wrote them.
@@ -24,16 +20,13 @@ pub struct ModuleStatus {
     pub host_network: NetworkDef,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct ResourceStatus {
     pub url: String,
     pub kind: ResourceKind,
     pub lines: Vec<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     pub state: ResourceState,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<FetchFailure>,
 }
 

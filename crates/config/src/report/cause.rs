@@ -1,8 +1,5 @@
-//! Every notice that can reach the `warning` level is a [`Cause`], with the platforms where it
-//! does; elsewhere it is read at `info`. A new cause needs the core to do otherwise with the same
-//! profile than mihomo does, or something the profile declares for a feature the core has to be
-//! dropped, refused or skipped so that none of it takes effect. A key that neither mihomo nor the
-//! core reads there is noted at `info`.
+//! A warning requires a different outcome on this platform, an error in mihomo too,
+//! or a declaration lost entirely in a Concord-only feature.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
@@ -105,6 +102,7 @@ causes! {
     MitmLine: "mitm_line", All;
     TunAddress: "unsupported_key", Desktop;
     TunCapture: "unsupported_key", Linux;
+    TunInvalid: "unsupported_key", All;
     TunDnsMode: "unsupported_key", Desktop;
 }
 

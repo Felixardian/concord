@@ -25,7 +25,7 @@ held to and what goes wrong when measuring.
   - memory only has to be reasonable: no higher than Go, no growth with connection count or run time, and the same
     order as `main`. A change in memory against `main` that meets this is recorded in the review entry and as a known
     gap and does not block, nor does it call for a rerun;
-  - correctness tests and the full gate pass, and the bench tier the change's reach calls for ran (below).
+  - the checks Test Scope in `commands.md` gives it pass, and the bench tier the change's reach calls for ran (below).
   Gaps against Go that `main` already had are known gaps; they do not block the change. A change that lands with any
   metric worse than `main` (under a rule below, or a reasonable memory change) records each such regression, with its
   numbers, when it lands (Known Gaps, below).
@@ -87,7 +87,7 @@ held to and what goes wrong when measuring.
   layout, a shared crate, the build) before deciding; the change is not rejected on the number alone.
 - **An unpredicted regression under 5%** in a case the change reaches is measured once more on that case before it
   is recorded as open. One that repeats is recorded; one that does not is noted in the review entry.
-- **A correctness fix** lands on the full gate, its regression test and an argument from the
+- **A correctness fix** lands on its Test Scope checks, its regression test and an argument from the
   protocol specification or a mainstream implementation, when it changes only the faulty path. A benchmark
   regression the changed code cannot plausibly cause (no mechanism found in the code) is recorded as a known gap and
   measured again after landing; it does not block. One with a plausible mechanism is
@@ -152,15 +152,15 @@ Measure in layers, cheapest first; only the last layer decides landing.
    (`--fresh-cores`), with low-noise signals beside CPU: TCP segment size and non-data segments per wire MB from the
    sockets (the report's `far_*` and `near_*` metrics), read and write sizes. A state the server enters or not (small segments under `tcp-multi`) shows in one window per round;
    CPU averages need many. Put two or three variants in one run as separate `--core` arms instead of one run each.
-3. **Landing gate** (the standard above). The full gate and the bench tier its reach calls for, once, on the change
-   that survived the first two layers.
+3. **Landing gate** (the standard above). The Test Scope checks and the bench tier its reach calls for, once, on the
+   change that survived the first two layers.
 
 Keep CPU rounds for the landing gate. A change that removes work the counts can see (a copy, a
 system call, an allocation or a wake per MB) is screened by those counts, which settle in one or two rounds; its
 CPU and throughput are read once, in the landing gate, not first in a CPU screen of ten or more rounds. A change
-whose code path is shown equivalent, such as a refactor off the hot path, lands on that argument and the full gate
-alone. Before a candidate is frozen, run a short smoke on every case its reach names, so a regression against `main`
-shows while the candidate can still change rather than in the landing matrix. Several fixes the counts have
+whose code path is shown equivalent, such as a refactor off the hot path, lands on that argument and its Test Scope
+checks alone. Before a candidate is frozen, run a short smoke on every case its reach names, so a regression against
+`main` shows while the candidate can still change rather than in the landing matrix. Several fixes the counts have
 screened may share one landing gate. Latency tails, fairness and the slowest flow, and throughput set by kernel or
 peer feedback have no count that stands in for them; they are measured. A count that does not track the cost the
 change claims to remove settles nothing: batching ciphertext into fewer send calls did not lower CPU per GB.

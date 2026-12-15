@@ -16,7 +16,7 @@ pub(super) struct SessionSpec<'a> {
     pub(super) live: &'a LiveOptions,
     pub(super) reply: &'a Arc<dyn UdpReply>,
     pub(super) scope: Option<&'a CancellationToken>,
-    pub(super) target: SocketAddr,
+    pub(super) target: UdpTarget,
     pub(super) via: Via,
     pub(super) closes: u64,
     /// When the attempt that made the spec runs out.
@@ -32,7 +32,7 @@ fn session_key(spec: &SessionSpec<'_>) -> SessionKey {
     let multi = decision.leaf.multi_destination_udp();
     let exit = match spec.via {
         Via::Device => Exit::Device {
-            v6: spec.target.is_ipv6(),
+            v6: spec.target.addr.is_ipv6(),
         },
         Via::Leaf => Exit::Leaf,
         Via::Tailscale => Exit::Tailscale,
@@ -67,13 +67,18 @@ pub(super) async fn session_for(
     inner: &Arc<Inner>,
     runtime: &Arc<Runtime>,
     spec: &SessionSpec<'_>,
-) -> io::Result<Arc<Session>> {
+) -> io::Result<(Arc<Session>, UdpTarget)> {
     let keyed = Keyed::of(spec);
     let key = keyed.key();
     let guard = loop {
         let wait = match inner.nat.slots.entry(key.clone()) {
             Entry::Occupied(entry) => match entry.get() {
-                SessionSlot::Ready(s) => return Ok(s.clone()),
+                SessionSlot::Ready(s) => {
+                    let session = s.clone();
+                    drop(entry);
+                    let target = session.inner.admit_udp(spec.target)?;
+                    return Ok((session, target));
+                }
                 SessionSlot::Connecting(done) => done.clone(),
             },
             Entry::Vacant(entry) => {
@@ -86,7 +91,7 @@ pub(super) async fn session_for(
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
     };
-    let associated = match associate(inner, runtime, spec).await {
+    let (associated, target) = match associate(inner, runtime, spec).await {
         Ok(session) => session,
         Err(AssociateError::PreDial(err)) => return Err(err),
         Err(AssociateError::Dial(err)) => {
@@ -104,7 +109,7 @@ pub(super) async fn session_for(
     if !guard.publish_once(session.clone()) {
         return Err(aborted());
     }
-    Ok(session)
+    Ok((session, target))
 }
 
 /// Owned exclusively by the single initializer that inserted `SessionSlot::Connecting`.
@@ -164,7 +169,7 @@ fn create(inner: &Arc<Inner>, keyed: Keyed<'_>, mut wire: PendingWire) -> Option
     tracing::info!("{}", decision.match_text(state, spec.live));
 
     let destination = server_host(&leaf.info().addr);
-    let mut record = new_record(state, decision, destination, Some(spec.target.ip()));
+    let mut record = new_record(state, decision, destination, Some(spec.target.addr.ip()));
     let scope = spec.scope.cloned();
     if let Some(scope) = &scope {
         let record = Arc::get_mut(&mut record).expect("a new record has one owner");
@@ -180,7 +185,7 @@ fn create(inner: &Arc<Inner>, keyed: Keyed<'_>, mut wire: PendingWire) -> Option
         inner: wire.0.take().expect("the new session takes the wire once"),
         registration,
         reply,
-        first_target: spec.target,
+        first_target: spec.target.addr,
         restore: Restores::default(),
         flows: Mutex::new(Some(HashMap::new())),
         last_active: AtomicU32::new(now),
@@ -213,7 +218,7 @@ pub(super) async fn associate(
     inner: &Arc<Inner>,
     runtime: &Runtime,
     spec: &SessionSpec<'_>,
-) -> Result<Arc<dyn PacketSession>, AssociateError> {
+) -> Result<(Arc<dyn PacketSession>, UdpTarget), AssociateError> {
     let (state, leaf) = (spec.state, &spec.decision.leaf);
     let deadline = spec.deadline;
     if spec.via == Via::Device {
@@ -231,14 +236,17 @@ pub(super) async fn associate(
         .with_source(state.meta.src)
         .with_trace(Some(&state.timing));
     state.timing.mark(ConnStep::DialStart);
-    let hint = Address::Socket(spec.target);
-    let associating = spec.via.associate(leaf.as_ref(), &cx, &hint);
-    let session = timeout_at(deadline, associating)
+    let UdpTarget { addr, exit } = spec.target;
+    let hint = &Address::Socket(addr);
+    let hint = UdpTarget { addr: hint, exit };
+    let associating = spec.via.associate(leaf.as_ref(), &cx, hint);
+    let (session, target) = timeout_at(deadline, associating)
         .await
         .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut)))
         .map_err(AssociateError::Dial)?;
     state.timing.mark(ConnStep::DialEnd);
-    Ok(session)
+    let exit = target.exit;
+    Ok((session, UdpTarget { addr, exit }))
 }
 
 fn report_dial_failed(inner: &Inner, runtime: &Runtime, spec: &SessionSpec<'_>, err: &io::Error) {
@@ -265,24 +273,24 @@ pub(super) fn send(
     inner: &Arc<Inner>,
     session: &Arc<Session>,
     payload: UdpPayload<'_>,
-    target: SocketAddr,
+    target: UdpTarget,
 ) {
     session
         .last_active
         .store(inner.nat.now(), Ordering::Relaxed);
-    if session.inner.batches()
+    if target.exit
+        && session.inner.batches()
         && session.overflow.idle()
-        && stage(inner, session, payload.as_slice(), target)
+        && stage(inner, session, payload.as_slice(), target.addr)
     {
         return;
     }
     if is_staged(session) {
         flush_batch(inner);
     }
-    let target = Address::Socket(target);
-    let waiting = |payload: UdpPayload<'_>| [(Queued::unsent(payload.as_slice()), target.clone())];
+    let waiting = |payload: UdpPayload<'_>| [(Queued::unsent(payload.as_slice()), target)];
     if let Some(payload) = session.overflow.claim(payload, waiting) {
-        start(inner, session, payload.into_packet(), &target);
+        start(inner, session, payload.into_packet(), target);
     }
 }
 
@@ -292,12 +300,9 @@ pub(super) fn dispatch(
     inner: &Arc<Inner>,
     session: &Arc<Session>,
     queued: Queued,
-    target: &Address,
+    target: UdpTarget,
 ) -> bool {
-    match session
-        .overflow
-        .claim(queued, |queued| [(queued, target.clone())])
-    {
+    match session.overflow.claim(queued, |queued| [(queued, target)]) {
         Some(queued) => start(inner, session, queued.into_packet(), target),
         None => true,
     }
@@ -309,24 +314,24 @@ fn start(
     inner: &Arc<Inner>,
     session: &Arc<Session>,
     mut packet: PacketBuf,
-    target: &Address,
+    target: UdpTarget,
 ) -> bool {
     if session.cancelled() {
         session.overflow.clear();
         return false;
     }
     let bytes = packet.len() as u64;
-    let unsent = match poll_inline(|cx| session.inner.poll_send(cx, &mut packet, target)) {
+    let unsent = match poll_inline(|cx| session.inner.poll_target(cx, &mut packet, target)) {
         Poll::Ready(Ok(())) => {
             session.registration.tracked().uploaded(bytes);
             None
         }
-        Poll::Ready(Err(err)) if send_failed(inner, session, target, &err) => {
+        Poll::Ready(Err(err)) if send_failed(inner, session, target.addr, &err) => {
             session.overflow.clear();
             return false;
         }
         Poll::Ready(Err(_)) => None,
-        Poll::Pending => Some((Queued::Polled(packet), target.clone())),
+        Poll::Pending => Some((Queued::Polled(packet), target)),
     };
     hand_over(inner, session, unsent.into_iter());
     true
@@ -345,7 +350,7 @@ pub(super) fn poll_inline<T>(poll: impl FnMut(&mut Context<'_>) -> Poll<T>) -> P
 /// last waker of a pending send, as a UDP socket does, so nothing else polls one.
 #[derive(Default)]
 pub(super) struct Overflow {
-    pub(super) queue: Mutex<VecDeque<(Queued, Address)>>,
+    pub(super) queue: Mutex<VecDeque<(Queued, UdpTarget)>>,
     /// Written only under `queue`.
     held: AtomicBool,
 }
@@ -357,7 +362,7 @@ impl Overflow {
     }
 
     /// Hands `datagrams` back with the right to poll, or queues them behind its holder.
-    pub(super) fn claim<T, I: IntoIterator<Item = (Queued, Address)>>(
+    pub(super) fn claim<T, I: IntoIterator<Item = (Queued, UdpTarget)>>(
         &self,
         datagrams: T,
         waiting: impl FnOnce(T) -> I,
@@ -373,7 +378,7 @@ impl Overflow {
 
     /// Puts what the holder could not send ahead of what queued behind it. True when something
     /// waits, and the right passes to the drain task the caller then starts.
-    fn hand_over(&self, unsent: impl DoubleEndedIterator<Item = (Queued, Address)>) -> bool {
+    fn hand_over(&self, unsent: impl DoubleEndedIterator<Item = (Queued, UdpTarget)>) -> bool {
         let mut queue = lock(&self.queue);
         for datagram in unsent.rev() {
             queue.push_front(datagram);
@@ -385,7 +390,7 @@ impl Overflow {
     }
 
     /// `None` ends the drain.
-    fn pop(&self) -> Option<(Queued, Address)> {
+    fn pop(&self) -> Option<(Queued, UdpTarget)> {
         let mut queue = lock(&self.queue);
         let next = queue.pop_front();
         if next.is_none() {
@@ -405,7 +410,7 @@ impl Overflow {
 pub(super) fn hand_over(
     inner: &Arc<Inner>,
     session: &Arc<Session>,
-    unsent: impl DoubleEndedIterator<Item = (Queued, Address)>,
+    unsent: impl DoubleEndedIterator<Item = (Queued, UdpTarget)>,
 ) {
     if session.overflow.hand_over(unsent) {
         let task = drain_overflow(inner.clone(), session.clone());
@@ -422,11 +427,17 @@ async fn drain_overflow(inner: Arc<Inner>, session: Arc<Session>) {
         let mut packet = queued.into_packet();
         let bytes = packet.len() as u64;
         // Not `send_packet`: its second attempt would start in the same poll, unchecked.
-        let send = session.inner.send(&mut packet, &target);
+        let wire = &session.inner;
+        let dst = Address::Socket(target.addr);
+        let send = if target.exit {
+            wire.send(&mut packet, &dst)
+        } else {
+            Box::pin(poll_fn(|cx| wire.poll_target(cx, &mut packet, target)))
+        };
         match until_cancelled(&closed, send).await {
             None => return session.overflow.clear(),
             Some(Ok(())) => session.registration.tracked().uploaded(bytes),
-            Some(Err(err)) if send_failed(&inner, &session, &target, &err) => return,
+            Some(Err(err)) if send_failed(&inner, &session, target.addr, &err) => return,
             Some(Err(_)) => {}
         }
     }
@@ -446,13 +457,6 @@ pub(super) fn send_failed(
     session.end(ConnEnd::of_error(err));
     retire(inner, session);
     true
-}
-
-pub(super) fn is_gone(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
-    )
 }
 
 /// The receive loop is parked on the dead session and only wakes on cancel, so the

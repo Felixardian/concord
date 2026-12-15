@@ -34,7 +34,7 @@ use self::underlay::{Queues, Underlay, Wire};
 use crate::addr_codec::SOCKS;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::StreamSession;
-use crate::node::{Egress, info_for, resolve_server};
+use crate::node::{Egress, resolve_server};
 use crate::session_slot::{Resets, Ticket, overtaken};
 use crate::util::lock;
 
@@ -68,21 +68,13 @@ impl Pool {
     fn pick(&self, factor: usize) -> Option<Arc<dyn Wire>> {
         let mut underlays = lock(&self.underlays);
         underlays.live.retain(|wire| !wire.is_closed());
-        let active: Vec<_> = underlays
-            .live
-            .iter()
-            .filter(|wire| wire.usable())
-            .cloned()
-            .collect();
         if factor == 0 {
             return None;
         }
+        let active: Vec<_> = underlays.live.iter().filter(|wire| wire.usable()).collect();
         let reuse = active.len() * factor;
         let pick = rand::rng().random_range(0..=reuse);
-        (pick < reuse)
-            .then(|| active.get(pick / factor))
-            .flatten()
-            .cloned()
+        active.get(pick / factor).copied().cloned()
     }
 
     fn ticket(&self) -> Ticket {
@@ -341,15 +333,10 @@ fn construct(def: &ProxyDef, opts: &MieruOpts, ctx: &BuildCtx) -> Result<Mieru, 
         ))
     })?;
     let addr_port = ports.0;
+    let egress = Egress::new(&def.name, &def.common);
     Ok(Mieru {
-        info: info_for(
-            def,
-            OutboundKind::Mieru,
-            &opts.server,
-            addr_port,
-            def.common.udp,
-        ),
-        egress: Egress::new(&def.name, &def.common),
+        info: egress.info(OutboundKind::Mieru, &opts.server, addr_port, def.common.udp),
+        egress,
         server: opts.server.clone(),
         ports,
         datagram: opts.transport == "UDP",

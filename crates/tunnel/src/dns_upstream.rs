@@ -16,7 +16,7 @@ use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel}
 use crate::flow::{FlowState, MeshUse};
 use crate::route::Decision;
 use crate::runtime::{Inner, LiveOptions, Runtime};
-use crate::target::{hosts_address, stream_target};
+use crate::target::stream_target;
 use crate::tcp;
 
 /// The runtime a config's dialers dial in. While the config is being built it has none,
@@ -175,31 +175,27 @@ impl UpstreamDialer for Dialing {
     }
 }
 
-/// Whether a DNS upstream's connection has to be routed again as an address: an L3 outbound
-/// given a name would look it up with this resolver.
-pub(crate) fn wants_address(runtime: &Runtime, flow: &FlowState, decision: &Decision) -> bool {
-    let hosted = || {
-        let host = flow.host.as_deref();
-        host.and_then(|host| hosts_address(runtime, host)).is_some()
-    };
-    decision.leaf.info().kind.is_l3()
-        && matches!(flow.meta.dst, Address::Domain(..))
-        && decision.claimed_target(flow).is_none()
-        && !hosted()
+pub(crate) struct Upstream<'a> {
+    pub lookup: &'a dyn UpstreamLookup,
+    pub selected: Option<Address>,
 }
 
-/// As [stream_target], but an L3 outbound keeps the address a DNS upstream's connection was
-/// given even when the DNS mapping has since named it.
-pub(crate) fn upstream_target(
-    runtime: &Runtime,
-    flow: &mut FlowState,
-    decision: &Decision,
-) -> Address {
-    if decision.leaf.info().kind.is_l3()
-        && matches!(flow.meta.dst, Address::Socket(_))
-        && decision.claimed_target(flow).is_none()
-    {
-        return flow.meta.dst.clone();
+impl Upstream<'_> {
+    /// None asks for bootstrap. Only the hosts pick is shared across different exits.
+    pub fn aim(&mut self, rt: &Runtime, flow: &mut FlowState, via: &Decision) -> Option<Address> {
+        if let Some(claimed) = via.claimed_target(flow) {
+            return Some(claimed);
+        }
+        let l3 = via.leaf.info().kind.is_l3();
+        if l3 && matches!(flow.meta.dst, Address::Socket(_)) {
+            return Some(flow.meta.dst.clone());
+        }
+        let dst = self
+            .selected
+            .get_or_insert_with(|| stream_target(rt, flow, via));
+        (!l3 || dst.ip().is_some()).then(|| dst.clone())
     }
-    stream_target(runtime, flow, decision)
 }
+
+#[cfg(test)]
+mod tests;

@@ -290,8 +290,20 @@ impl Core {
         Some(SessionSlot { core: self.clone() })
     }
 
-    pub(crate) fn scripts_paused(&self) -> bool {
-        self.shared.pressure.level() >= PRESSURE_NO_SCRIPTS
+    pub(crate) fn check_script_pressure(&self, kind: ScriptKind) -> Result<(), &'static str> {
+        match kind {
+            // Skipping a routing script could bypass what it rejects.
+            ScriptKind::Rule | ScriptKind::Dns => return Ok(()),
+            ScriptKind::HttpRequest
+            | ScriptKind::HttpResponse
+            | ScriptKind::Cron
+            | ScriptKind::Event
+            | ScriptKind::Generic => {}
+        }
+        if self.shared.pressure.level() >= PRESSURE_NO_SCRIPTS {
+            return Err("scripts are paused, memory is short");
+        }
+        Ok(())
     }
 
     pub async fn invoke(
@@ -303,21 +315,8 @@ impl Core {
         let Some(slot) = self.shared.script_pool.enter(script.timeout).await else {
             return Err(ScriptError("every script slot stayed taken".to_string()));
         };
-        // Asked with the slot held, so a script that waited for one does not start either. A
-        // `rule` or `dns` script runs regardless: skipping it could route around what it rejects.
-        let routes = match script.kind {
-            ScriptKind::Rule | ScriptKind::Dns => true,
-            ScriptKind::HttpRequest
-            | ScriptKind::HttpResponse
-            | ScriptKind::Cron
-            | ScriptKind::Event
-            | ScriptKind::Generic => false,
-        };
-        if !routes && self.scripts_paused() {
-            return Err(ScriptError(
-                "scripts are paused, memory is short".to_string(),
-            ));
-        }
+        self.check_script_pressure(script.kind)
+            .map_err(|reason| ScriptError(reason.into()))?;
         invocation.name.clone_from(&script.name);
         invocation.path.clone_from(&script.path);
         invocation.kind = script.kind.name().to_string();
@@ -372,7 +371,7 @@ impl MitmEngine {
         shared
             .script_pool
             .configure(limits.script_memory as usize, limits.script_concurrency);
-        shared.jq.slots.set_slots(limits.script_concurrency);
+        shared.jq.slots.set_limit(limits.script_concurrency);
         shared
             .bodies
             .set_limit(usize::try_from(limits.body_buffer).unwrap_or(1));
@@ -450,7 +449,7 @@ impl MitmEngine {
             tracing::debug!("[MITM] {server_name} offers no protocol served here, relayed as is");
             return declined(peeker);
         }
-        let Some(_slot) = core.enter_session() else {
+        let Some(slot) = core.enter_session() else {
             return declined(peeker);
         };
         let session = Session::new(
@@ -502,7 +501,11 @@ impl MitmEngine {
             Ok(Ok(tls)) => {
                 session.decrypted();
                 let h2 = tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
-                session.serve_until_retired(tls, h2, ca.retired()).await;
+                let retired = ca.retired().clone();
+                return Offer::Serve(Box::pin(async move {
+                    let _slot = slot;
+                    session.serve_until_retired(tls, h2, &retired).await;
+                }));
             }
             Ok(Err(err)) if refused_certificate(&err) => {
                 session.refused();
@@ -617,12 +620,15 @@ impl ConnInterceptor for MitmEngine {
             Sniffed::Other => return declined(peeker),
             Sniffed::Http => {}
         }
-        let Some(_slot) = core.enter_session() else {
+        let Some(slot) = core.enter_session() else {
             return declined(peeker);
         };
         let session = Session::new(core.clone(), Scheme::Http, host_of(flow), flow.clone());
-        session.serve(peeker.into_replay(), false).await;
-        Offer::Taken
+        let io = peeker.into_replay();
+        Offer::Serve(Box::pin(async move {
+            let _slot = slot;
+            session.serve(io, false).await;
+        }))
     }
 
     fn drop_quic(&self, flow: &InterceptFlow) -> bool {

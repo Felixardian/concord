@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -7,7 +7,6 @@ use http::{HeaderMap, HeaderValue};
 
 use crate::probe::ctx::{Ctx, ProbeError};
 use crate::probe::fetch::{ProbeRequest, ProbeResult};
-use crate::probe::hits::HitRecorder;
 use crate::probe::rules::{
     self, Patterns, bilibili_status, chatgpt_ios_status, tiktok_region, tiktok_status,
     youtube_region,
@@ -61,13 +60,11 @@ where
 {
     let patterns = Box::leak(Box::new(Patterns::new()));
     let ctx = Box::leak(Box::new(Ctx::new(Duration::from_secs(30))));
-    let hits = Box::leak(Box::new(Arc::new(HitRecorder::default())));
     let env = Box::leak(Box::new(ServiceEnv {
         requester: script,
         ctx,
         proxy: "node-a",
         timeout: Duration::from_secs(5),
-        hits,
         patterns,
     }));
     rule(env).await
@@ -626,6 +623,5 @@ async fn the_service_env_sends_the_browser_agent_unless_overridden() {
     );
     assert_eq!(seen[0].proxy, "node-a");
     assert_eq!(seen[0].timeout, Duration::from_secs(5));
-    assert!(seen[0].recorder.is_some());
     assert!(seen[1].headers.iter().any(|(name, _)| name == "User-Agent"));
 }

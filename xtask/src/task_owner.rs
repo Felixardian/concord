@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{Delimiter, Group, TokenTree};
+use syn::ext::IdentExt;
 use syn::parse::{ParseStream, Parser, discouraged::Speculative};
 use syn::visit::{self, Visit};
 use syn::{Token, braced, bracketed};
@@ -27,6 +28,8 @@ const TRACING_MACROS: &str = "tracing::trace tracing::debug tracing::info tracin
     tracing::info_span tracing::warn_span tracing::error_span trace debug info warn error";
 const GLOBAL_ALLOW_MACROS: &str = "concord_common::stream_policy stream_policy \
     concord_proto::with_methods format_description time::macros::format_description";
+const CONVERT: &str = "crates/api/src/convert.rs";
+const PROJECTION_MODULES: [&str; 2] = ["capture", "module"];
 const BAD_RENAMES: &str = "std core tokio spawn spawn_local Handle JoinSet TokioExecutor";
 /// Explicit per-file allowlist (under `crates/`) for local non-spawning declarative macros.
 const FILE_ALLOW_MACROS: &str = "\
@@ -86,11 +89,21 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
         test_dirs.extend(test_modules(&file, &syntax));
         parsed.push((file, name, syntax, enforce));
     }
-    let problems: Vec<_> = parsed
-        .into_iter()
-        .filter(|(f, n, _, _)| !is_test_file(n) && !test_dirs.iter().any(|d| f.starts_with(d)))
-        .flat_map(|(_, name, syntax, enforce)| unowned(&name, &syntax, enforce))
-        .collect();
+    let live = |file: &Path, name: &str| {
+        !is_test_file(name) && !test_dirs.iter().any(|d| file.starts_with(d))
+    };
+    let callers = parsed
+        .iter_mut()
+        .find(|(f, n, _, _)| n == CONVERT && live(f, n))
+        .map(|(_, _, syntax, _)| projection_callers(syntax))
+        .transpose()?;
+    let mut problems = Vec::new();
+    for (file, name, syntax, enforce) in parsed {
+        let projections = callers.as_ref().is_some_and(|files| files.contains(&name));
+        if projections || live(&file, &name) {
+            problems.extend(unowned(&name, &syntax, enforce, projections));
+        }
+    }
     if problems.is_empty() {
         Ok(())
     } else {
@@ -133,10 +146,56 @@ fn test_modules(file: &Path, syntax: &syn::File) -> Vec<PathBuf> {
     found
 }
 
-fn unowned(file: &str, syntax: &syn::File, enforce: bool) -> Vec<String> {
+fn projection_module(id: &syn::Ident) -> Option<&'static str> {
+    let name = id.unraw();
+    PROJECTION_MODULES.into_iter().find(|s| name == *s)
+}
+
+fn projection_callers(parent: &mut syn::File) -> Result<[String; 2], String> {
+    let mut macros = BTreeSet::from(["project_struct", "project_enum"]);
+    let mut modules = BTreeSet::from(PROJECTION_MODULES);
+    for item in std::mem::take(&mut parent.items) {
+        if let syn::Item::Macro(m) = &item
+            && m.mac.path.is_ident("macro_rules")
+            && let Some(id) = &m.ident
+            && !test_only(&m.attrs, TestCfg::TestOnly)
+        {
+            if !m.attrs.is_empty() || !macros.remove(id.to_string().as_str()) {
+                return Err(format!("{CONVERT}: unexpected macro_rules! {id}"));
+            }
+            continue;
+        }
+        if let syn::Item::Mod(m) = &item
+            && let Some(name) = projection_module(&m.ident)
+            && !test_only(&m.attrs, TestCfg::TestOnly)
+        {
+            if !macros.is_empty()
+                || m.content.is_some()
+                || !m.attrs.is_empty()
+                || !modules.remove(name)
+            {
+                return Err(format!(
+                    "{CONVERT}: expected one external mod {} after both macros",
+                    m.ident
+                ));
+            }
+            continue;
+        }
+        parent.items.push(item);
+    }
+    if !macros.is_empty() || !modules.is_empty() {
+        return Err(format!(
+            "{CONVERT}: missing top-level macros {macros:?} or modules {modules:?}"
+        ));
+    }
+    Ok(PROJECTION_MODULES.map(|name| format!("crates/api/src/convert/{name}.rs")))
+}
+
+fn unowned(file: &str, syntax: &syn::File, enforce: bool, projections: bool) -> Vec<String> {
     let mut f = Unowned {
         file,
         enforce,
+        projections,
         ..Default::default()
     };
     f.visit_file(syntax);
@@ -149,6 +208,7 @@ fn unowned(file: &str, syntax: &syn::File, enforce: bool) -> Vec<String> {
 struct Unowned<'a> {
     file: &'a str,
     enforce: bool,
+    projections: bool,
     shadowed: BTreeSet<String>,
     found: Vec<(usize, String)>,
 }
@@ -259,6 +319,29 @@ fn walk_use(
     }
 }
 
+fn parse_projection(i: ParseStream<'_>, variants: bool) -> syn::Result<Vec<syn::Expr>> {
+    i.parse::<syn::Visibility>()?;
+    i.parse::<Token![fn]>()?;
+    i.parse::<syn::Ident>()?;
+    let from;
+    syn::parenthesized!(from in i);
+    from.parse::<syn::Ident>()?;
+    i.parse::<Token![->]>()?;
+    if !variants {
+        return Ok(vec![syn::Expr::Struct(i.parse()?)]);
+    }
+    i.parse::<syn::Ident>()?;
+    if i.peek(Token![,]) {
+        i.parse::<Token![,]>()?;
+        i.parse::<Token![fn]>()?;
+        i.parse::<syn::Ident>()?;
+    }
+    let body;
+    braced!(body in i);
+    body.parse_terminated(|item| item.parse::<syn::Ident>(), Token![,])?;
+    Ok(Vec::new())
+}
+
 fn parse_select_exprs(i: ParseStream<'_>) -> syn::Result<Vec<syn::Expr>> {
     let mut exprs = Vec::new();
     if eat_kw(i, "biased") {
@@ -361,6 +444,12 @@ impl<'ast> Visit<'ast> for Unowned<'_> {
     }
 
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if self.file == CONVERT && projection_module(&item.ident).is_some() {
+            self.found.push((
+                item.ident.span().start().line,
+                format!("nested mod {}", item.ident),
+            ));
+        }
         let items = item.content.iter().flat_map(|(_, v)| v);
         self.enter_items(items, |this| visit::visit_item_mod(this, item));
     }
@@ -409,6 +498,11 @@ impl<'ast> Visit<'ast> for Unowned<'_> {
         let line = line_of(&mac.path);
         let tokens = mac.tokens.clone();
         let parsed = match path.as_str() {
+            "project_struct" | "project_enum"
+                if self.projections && !self.shadowed.contains(&path) =>
+            {
+                (|i: ParseStream<'_>| parse_projection(i, path == "project_enum")).parse2(tokens)
+            }
             "tokio::select" | "select" => parse_select_exprs.parse2(tokens),
             "matches" | "std::matches" | "core::matches" => parse_matches_exprs.parse2(tokens),
             "serde_json::json" | "json" => parse_json_exprs.parse2(tokens),
@@ -509,6 +603,7 @@ mod tests {
             "crates/engine/src/a.rs",
             &syn::parse_file(source).unwrap(),
             false,
+            false,
         );
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found[0].starts_with("crates/engine/src/a.rs:2: `tokio::spawn`"));
@@ -520,6 +615,7 @@ mod tests {
             "crates/mitm/src/a.rs",
             &syn::parse_file(source).unwrap(),
             true,
+            false,
         );
         assert_eq!(blocking.len(), 3, "{blocking:?}");
         assert!(blocking[2].starts_with("crates/mitm/src/a.rs:5: `tokio::task::spawn_blocking`"));
@@ -544,6 +640,7 @@ fn a(handle: tokio::runtime::Handle) {
             "crates/proxy/src/a.rs",
             &syn::parse_file(source).unwrap(),
             true,
+            false,
         );
         let lines: Vec<&str> = found
             .iter()
@@ -694,6 +791,7 @@ fn f() {
             "crates/mitm/src/a.rs",
             &syn::parse_file(source).unwrap(),
             true,
+            false,
         );
         let lines: Vec<&str> = found
             .iter()
@@ -707,6 +805,164 @@ fn f() {
                 "crates/mitm/src/a.rs:3: `use some_crate::spawner as stringify`",
                 "crates/mitm/src/a.rs:7: `macro `stringify!``",
             ]
+        );
+    }
+
+    const PROJECTIONS: &str = "macro_rules! project_struct { ($($t:tt)*) => {} }
+                               macro_rules! project_enum { ($($t:tt)*) => {} }";
+    const CALLERS: &str = "mod capture; mod module;";
+
+    fn projection_root() -> TempRoot {
+        let root = TempRoot::new("projections");
+        for name in ["capture", "module"] {
+            root.write(
+                &format!("crates/api/src/convert/{name}.rs"),
+                "project_struct! { fn row(Entry) -> Row { id } }
+                 project_enum! { fn kind(Kind) -> Tag { A, B } }",
+            );
+        }
+        root
+    }
+
+    #[test]
+    fn projection_declarations_reject_an_attributed_duplicate() {
+        let root = projection_root();
+        root.write(
+            CONVERT,
+            &format!("{PROJECTIONS} {CALLERS} #[cfg(any())] mod capture;"),
+        );
+        let error = check(&root.0).expect_err("attributed duplicate capture");
+        assert!(
+            error.contains("convert.rs") && error.contains("capture"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn projection_declarations_require_capture_even_without_calls() {
+        let root = projection_root();
+        root.write("crates/api/src/convert/capture.rs", "");
+        root.write(CONVERT, &format!("{PROJECTIONS} mod module;"));
+        let error = check(&root.0).expect_err("missing capture with empty child");
+        assert!(
+            error.contains("convert.rs") && error.contains("capture"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn projection_declarations_are_checked_in_the_parent_without_calls() {
+        let root = TempRoot::new("parent");
+        for (name, other) in [("module", "capture"), ("capture", "module")] {
+            for body in [
+                format!("{PROJECTIONS} mod {other};"),
+                format!("{PROJECTIONS} {CALLERS} mod {name};"),
+                format!("{PROJECTIONS} {CALLERS} #[cfg(any())] mod r#{name};"),
+                format!("{PROJECTIONS} mod {other}; mod {name} {{}}"),
+                format!("{PROJECTIONS} mod {other}; #[path = \"x.rs\"] mod {name};"),
+                format!("{PROJECTIONS} {CALLERS} mod inner {{ mod {name}; }}"),
+                format!("mod {name}; {PROJECTIONS} mod {other};"),
+                format!(
+                    "macro_rules! project_enum {{}} mod {name}; macro_rules! project_struct {{}} mod {other};"
+                ),
+            ] {
+                root.write(CONVERT, &body);
+                let error = check(&root.0).expect_err(&body);
+                assert!(error.contains(CONVERT) && error.contains(name), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn projection_declarations_ignore_test_items_but_check_live_children() {
+        let root = projection_root();
+        root.write(
+            CONVERT,
+            "macro_rules! project_enum {} macro_rules! project_struct {}
+            #[cfg(test)] mod capture;
+            #[cfg(test)] macro_rules! project_enum {}
+            mod module; mod capture;",
+        );
+        check(&root.0).unwrap();
+        root.write(
+            "crates/api/src/convert/capture.rs",
+            "fn f() { tokio::spawn(async {}); }",
+        );
+        assert!(check(&root.0).unwrap_err().contains("tokio::spawn"));
+    }
+
+    #[test]
+    fn projection_bindings_reject_parent_redefinitions() {
+        let root = projection_root();
+        root.write(CONVERT, &format!("{PROJECTIONS} {CALLERS}"));
+        check(&root.0).unwrap();
+        for name in ["project_struct", "project_enum"] {
+            let second = format!(
+                "macro_rules! {name} {{ ($($t:tt)*) => {{ fn leak() {{ tokio::spawn(async {{}}); }} }} }}"
+            );
+            for body in [
+                format!("{PROJECTIONS} {second} {CALLERS}"),
+                format!("{PROJECTIONS} mod capture; {second} mod module;"),
+                format!("{PROJECTIONS} mod inner {{ {second} }} {CALLERS}"),
+                format!("{PROJECTIONS} fn f() {{ {second} }} {CALLERS}"),
+            ] {
+                root.write(CONVERT, &body);
+                let err = check(&root.0).expect_err(&body);
+                assert!(
+                    err.contains(CONVERT) && err.contains("macro_rules!"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn projection_bindings_require_parent_definitions_before_both_modules() {
+        let root = projection_root();
+        for body in [
+            format!("mod inner {{ {PROJECTIONS} }} {CALLERS}"),
+            format!("macro_rules! project_struct {{}} {CALLERS}"),
+            format!("macro_rules! project_enum {{}} {CALLERS}"),
+            format!("mod capture; {PROJECTIONS} mod module;"),
+            format!("mod module; {PROJECTIONS} mod capture;"),
+        ] {
+            root.write(CONVERT, &body);
+            check(&root.0).expect_err(&body);
+        }
+    }
+
+    #[test]
+    fn projections_check_nested_fields_and_only_the_known_syntax_and_paths() {
+        let root = projection_root();
+        root.write(CONVERT, &format!("{PROJECTIONS} {CALLERS}"));
+        root.write(
+            "crates/api/src/convert/capture.rs",
+            r#"
+project_struct! { fn row(Entry) -> Row { id, value: Some(tokio::spawn(async {})) } }
+project_struct! { fn row(Entry) -> Row { value: unknown!() } }
+project_struct! { fn row(Entry) -> Row { value: } }
+project_enum! { fn kind(Kind) -> Tag { A, tokio::spawn(async {}) } }
+"#,
+        );
+        let err = check(&root.0).unwrap_err();
+        let found: Vec<_> = err.lines().collect();
+        assert_eq!(found.len(), 4, "{found:?}");
+        for (problem, expected) in found.iter().zip([
+            "tokio::spawn",
+            "unknown!",
+            "unparsed `project_struct!`",
+            "unparsed `project_enum!`",
+        ]) {
+            assert!(problem.contains(expected), "{problem}");
+        }
+        root.write(
+            "crates/api/src/other.rs",
+            "project_struct! { fn row(Entry) -> Row { id } }",
+        );
+        assert!(
+            check(&root.0)
+                .unwrap_err()
+                .contains("other.rs:1: `macro `project_struct!`")
         );
     }
 
@@ -725,6 +981,7 @@ fn f() {
             "crates/mitm/src/a.rs",
             &syn::parse_file(source).unwrap(),
             true,
+            false,
         );
         assert!(found.is_empty(), "{found:?}");
     }

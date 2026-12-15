@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 pub use concord_config::mitm::MitmSection as RawConfig;
 use concord_config::mitm::text::quote;
-use concord_config::mitm::{
-    HostEntryDef, IssueKind, Items, LineError, MitmDef, MitmLine, Read, ScriptDef,
+use concord_config::mitm::{HostEntryDef, Items, LineError, MitmDef, MitmLine, Read, ScriptDef};
+use concord_proto::types::MitmIssueKind;
+pub use concord_proto::types::{
+    MitmIssue as Issue, MitmLineEntry as LineEntry, MitmValidateResult as Validation,
 };
-use serde::Serialize;
 
 use crate::hostlist::{HostList, hosts_view};
 use crate::limits::{Limits, script_slot_bytes};
@@ -18,13 +19,6 @@ use crate::rules::{
 use crate::script::{CheckedScript, NewPrograms, ScriptHost};
 use crate::sources::SourceList;
 use crate::view::{LineView, SourcesView};
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Issue {
-    pub index: usize,
-    pub kind: IssueKind,
-    pub message: String,
-}
 
 pub struct ParseEnv {
     pub resources: ResourceDir,
@@ -222,10 +216,12 @@ impl Config {
             "hostname-disabled",
             &def.hostname_disabled,
             visit,
-            |read, _| {
-                self.hosts.remove_entries(&read.items);
-                items(read, hosts_view(read))
-            },
+            |read, _| items(read, hosts_view(read)),
+        );
+        self.hosts.remove_entries(
+            def.hostname_disabled
+                .iter()
+                .flat_map(|line| &line.read.items),
         );
         each(
             "skip-server-cert-verify-hostname",
@@ -436,7 +432,10 @@ impl PreparedCandidate {
         env: &ParseEnv,
         prepared: &PreparedResources,
     ) -> Self {
-        let mut validation = Validation::default();
+        let mut validation = Validation {
+            issues: BTreeMap::new(),
+            views: BTreeMap::new(),
+        };
         let limits = match resolved {
             Ok(limits) => limits,
             Err(err) => {
@@ -446,7 +445,7 @@ impl PreparedCandidate {
                     .or_default()
                     .push(Issue {
                         index: 0,
-                        kind: IssueKind::Syntax,
+                        kind: MitmIssueKind::Syntax,
                         message: err.to_string(),
                     });
                 Limits::defaults()
@@ -466,13 +465,16 @@ impl PreparedCandidate {
             prepared,
             &mut newly_compiled,
             &mut |key, index, text, origin, read| {
+                let wire_index = u32::try_from(index).unwrap_or(u32::MAX);
                 if let Some(err) = read.error {
-                    let line = format!("{key} {}: {err}", quote(text));
+                    let quoted = quote(text);
                     errors.push(LineIssue {
                         error: SectionError {
                             text: match origin {
-                                Some(module) => format!("module {module}: {line}"),
-                                None => line,
+                                Some(module) => {
+                                    format!("module {module} line {index}: {key} {quoted}: {err}")
+                                }
+                                None => format!("{key}[{index}] {quoted}: {err}"),
                             },
                             message: err.message.clone(),
                             module: origin.map(Arc::from),
@@ -485,8 +487,8 @@ impl PreparedCandidate {
                         .entry(key.to_string())
                         .or_default()
                         .push(Issue {
-                            index,
-                            kind: err.kind,
+                            index: wire_index,
+                            kind: crate::view::issue_kind(err.kind),
                             message: err.message,
                         });
                 }
@@ -495,7 +497,10 @@ impl PreparedCandidate {
                         .views
                         .entry(key.to_string())
                         .or_default()
-                        .push(LineEntry { index, view });
+                        .push(LineEntry {
+                            index: wire_index,
+                            view,
+                        });
                 }
             },
         ));
@@ -520,20 +525,6 @@ impl PreparedCandidate {
             validation,
         }
     }
-}
-
-/// By list, the lines that cannot be read, and how each line in force reads; a line some of
-/// whose items apply is in both.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct Validation {
-    pub issues: BTreeMap<String, Vec<Issue>>,
-    pub views: BTreeMap<String, Vec<LineEntry>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct LineEntry {
-    pub index: usize,
-    pub view: LineView,
 }
 
 #[cfg(test)]
@@ -585,7 +576,7 @@ mod tests {
         let issues = check(&raw, &env).issues;
         let want = vec![Issue {
             index: 1,
-            kind: IssueKind::Invalid,
+            kind: MitmIssueKind::Invalid,
             message: "\"bad host\": unsupported character U+0020".to_string(),
         }];
         assert_eq!(issues, BTreeMap::from([("hostname".to_string(), want)]));
@@ -623,6 +614,33 @@ mod tests {
     }
 
     #[test]
+    fn disabled_host_lines_match_removing_each_line_in_turn() {
+        let (_home, env) = env();
+        let raw = RawConfig {
+            hostname: lines(&[
+                "-a.test, a.test, a.test:0",
+                "b.test, c.test, *.test, b.test",
+            ]),
+            hostname_disabled: lines(&[
+                "a.test:0, bad host",
+                "# note",
+                "b.test, b.test",
+                "-a.test",
+            ]),
+            ..RawConfig::default()
+        };
+        let (mut expected, _) = HostList::parse(&raw.hostname);
+        for line in &raw.hostname_disabled {
+            expected.remove(&HostList::parse(std::slice::from_ref(line)).0);
+        }
+        let (config, errors) = parse_candidate(raw, &env);
+        assert_eq!(config.hosts, expected);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("hostname-disabled"));
+        assert!(errors[0].contains("bad host"));
+    }
+
+    #[test]
     fn parse_names_the_bad_line() {
         let (_home, env) = env();
         let raw = RawConfig {
@@ -633,7 +651,7 @@ mod tests {
         let (_, errors) = parse_candidate(raw, &env);
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert!(
-            errors[0].contains("url-rewrite \"broken\""),
+            errors[0].contains("url-rewrite[3] \"broken\""),
             "{}",
             errors[0]
         );
@@ -653,9 +671,58 @@ mod tests {
         let candidate = PreparedCandidate::prepare(def, &env, &std::collections::HashMap::new());
         let errors = candidate.compiled.applied.errors(false);
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].starts_with("map-local"), "{}", errors[0]);
+        assert!(errors[0].starts_with("map-local[0] "), "{}", errors[0]);
         let (_, errors) = parse_candidate(raw, &env);
         assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    #[test]
+    fn module_errors_name_their_source_lines_and_missing_files() {
+        use concord_config::mitm::module::{Environment, ModuleInput, read_module};
+
+        let (_home, env) = env();
+        let text = r#"[Map Local]
+^https://a\.test/ data-type=file data="https://alice:secret@cdn.test:8443/private?key=value#fragment"
+# same host, different file
+^https://a\.test/ data-type=file data="https://cdn.test:8443/other""#;
+        let mut def = read_module(
+            text,
+            &ModuleInput {
+                arguments: &BTreeMap::new(),
+                attachments: &BTreeMap::new(),
+                environment: &Environment {
+                    system: String::new(),
+                    language: String::new(),
+                },
+            },
+        )
+        .section(text);
+        def.mark_origin(&"Sample".into());
+        let candidate = PreparedCandidate::prepare(def, &env, &std::collections::HashMap::new());
+        let errors = candidate.compiled.applied.section_errors();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        let files = [
+            "https://alice:secret@cdn.test:8443/private?key=value#fragment",
+            "https://cdn.test:8443/other",
+        ];
+        for ((error, number), file) in errors.iter().zip([2, 4]).zip(files) {
+            assert_eq!(error.line, number);
+            assert!(
+                error
+                    .text
+                    .starts_with(&format!("module Sample line {number}: map-local")),
+                "{error:?}"
+            );
+            assert_eq!(
+                error.message,
+                format!(r#"data "{file}" has not been downloaded"#)
+            );
+            assert!(error.text.contains(&error.message), "{error:?}");
+        }
+        assert_eq!(
+            candidate.validation.issues["map-local"][0].message,
+            errors[0].message
+        );
     }
 
     #[test]
@@ -667,12 +734,13 @@ mod tests {
             ..RawConfig::default()
         };
         let mut def = MitmDef::read(&raw);
+        def.map_local[0].index = 12;
         def.mark_origin(&"Sample (7)".into());
         let candidate = PreparedCandidate::prepare(def, &env, &std::collections::HashMap::new());
         let errors = candidate.compiled.applied.errors(false);
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(
-            errors[0].starts_with("module Sample (7): map-local"),
+            errors[0].starts_with("module Sample (7) line 12: map-local"),
             "{}",
             errors[0]
         );

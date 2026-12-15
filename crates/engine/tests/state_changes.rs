@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{
-    Change, CoreEvent, CoreOptions, EventSink, GeneralChange, Origin, StateChange, TunnelMode,
+    Change, CoreEvent, CoreOptions, EventSink, FindProcessMode, LogLevel, Origin, StateChange,
+    TunnelMode,
 };
 use concord_engine::{Engine, EngineConfig, SetupRequest, TunPatch, UpdateRequest};
 use concord_platform::NativePlatform;
@@ -125,6 +126,7 @@ async fn changes_carry_their_origin_and_are_numbered_in_the_order_they_took_effe
         .await
         .unwrap();
     assert_eq!(moved, start + 2);
+    let general = rig.engine.general().await.unwrap();
     assert_eq!(
         rig.wait_taken(2).await,
         [
@@ -139,10 +141,7 @@ async fn changes_carry_their_origin_and_are_numbered_in_the_order_they_took_effe
             StateChange {
                 seq: start + 2,
                 origin: Origin::Host,
-                change: Change::General(GeneralChange {
-                    mode: Some(TunnelMode::Global),
-                    ..GeneralChange::default()
-                }),
+                change: Change::General(Box::new(general.clone())),
             },
         ]
     );
@@ -163,7 +162,7 @@ async fn changes_carry_their_origin_and_are_numbered_in_the_order_they_took_effe
     );
     assert!(rig.taken().is_empty());
 
-    let general = rig.engine.general().await.unwrap();
+    assert_eq!(general, rig.engine.general().await.unwrap());
     assert_eq!(general.seq, start + 2);
     assert_eq!(general.mode, TunnelMode::Global);
     assert_eq!(
@@ -349,51 +348,76 @@ rules:
     rig.engine.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_setting_the_general_view_reports_is_part_of_a_change() {
-    let rig = Rig::new(SELECT).await;
-    let _ = rig.wait_taken(1).await;
-    let mut request = mode("rule");
-    request.tun = Some(TunPatch {
-        enable: false,
-        device: Some("utun-k".into()),
-        auto_route: Some(false),
-    });
-    request.authentication = Some(vec!["user:pass".into()]);
-    request.geo_auto_update = Some(true);
-    request.geo_update_interval = Some(12);
-    request.geox_url =
-        BTreeMap::from([("mmdb".to_string(), "http://127.0.0.1:1/mmdb".to_string())]);
-    rig.engine
-        .update_as(Origin::Controller, request)
-        .await
-        .unwrap();
+/// Every setting `update` can move that a host keeps, each patched alone.
+fn patches() -> Vec<(&'static str, UpdateRequest)> {
+    fn patch(
+        name: &'static str,
+        set: impl FnOnce(&mut UpdateRequest),
+    ) -> (&'static str, UpdateRequest) {
+        let mut request = UpdateRequest::default();
+        set(&mut request);
+        (name, request)
+    }
+    let cidrs = || Some(vec!["192.168.0.0/16".parse().unwrap()]);
+    vec![
+        patch("mode", |r| r.mode = Some(TunnelMode::Global)),
+        patch("log-level", |r| r.log_level = Some(LogLevel::Debug)),
+        patch("allow-lan", |r| r.allow_lan = Some(true)),
+        patch("bind-address", |r| {
+            r.bind_address = Some("127.0.0.1".into())
+        }),
+        patch("lan-allowed-ips", |r| r.lan_allowed_ips = cidrs()),
+        patch("lan-disallowed-ips", |r| r.lan_disallowed_ips = cidrs()),
+        patch("ipv6", |r| r.ipv6 = Some(false)),
+        patch("tcp-concurrent", |r| r.tcp_concurrent = Some(true)),
+        patch("find-process-mode", |r| {
+            r.find_process_mode = Some(FindProcessMode::Always)
+        }),
+        patch("unified-delay", |r| r.unified_delay = Some(true)),
+        patch("authentication", |r| {
+            r.authentication = Some(vec!["user:pass".into()])
+        }),
+        patch("geo-auto-update", |r| r.geo_auto_update = Some(true)),
+        patch("geo-update-interval", |r| r.geo_update_interval = Some(12)),
+        patch("geox-url", |r| {
+            r.geox_url
+                .insert("mmdb".into(), "http://127.0.0.1:1/mmdb".into());
+        }),
+        patch("tun", |r| {
+            r.tun = Some(TunPatch {
+                enable: false,
+                device: Some("utun-k".into()),
+                auto_route: Some(false),
+            });
+        }),
+    ]
+}
 
-    let changes = rig.wait_taken(1).await;
-    let [
-        StateChange {
-            origin: Origin::Controller,
-            change: Change::General(general),
-            ..
-        },
-    ] = changes.as_slice()
-    else {
-        panic!("one general change expected, got {changes:?}");
-    };
-    assert_eq!(general.tun_device.as_deref(), Some("utun-k"));
-    assert_eq!(general.tun_auto_route, Some(false));
-    assert_eq!(general.authentication, Some(vec!["user".to_string()]));
-    assert_eq!(general.geo_auto_update, Some(true));
-    assert_eq!(general.geo_update_interval, Some(12));
-    assert_eq!(
-        general
-            .geox_url
-            .as_ref()
-            .and_then(|urls| urls.get("mmdb"))
-            .map(String::as_str),
-        Some("http://127.0.0.1:1/mmdb")
-    );
-    assert_eq!(general.mode, None);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_setting_a_patch_moves_is_a_change_carrying_the_settings_in_force() {
+    let rig = Rig::new(SELECT).await;
+    let mut seq = rig.wait_taken(1).await[0].seq;
+    for (name, request) in patches() {
+        let before = rig.engine.general().await.unwrap();
+        let answered = rig
+            .engine
+            .update_as(Origin::Controller, request)
+            .await
+            .unwrap();
+        seq += 1;
+        assert_eq!(answered, seq, "{name} moved nothing");
+        let after = rig.engine.general().await.unwrap();
+        assert_ne!(before, after, "{name}");
+        assert_eq!(
+            rig.wait_taken(1).await,
+            [StateChange {
+                seq,
+                origin: Origin::Controller,
+                change: Change::General(Box::new(after)),
+            }],
+            "{name}"
+        );
+    }
     rig.engine.shutdown().await;
 }
 

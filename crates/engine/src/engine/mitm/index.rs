@@ -4,7 +4,7 @@ use std::sync::Arc;
 use concord_config::mitm::modules::{
     AppliedModule, MANAGED_DIR, MANAGED_SUBDIR, MITM_DIR, RESOURCES_DIR,
 };
-use concord_group::FetchErrorKind;
+use concord_download::FetchErrorKind;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ResourceError;
@@ -149,8 +149,7 @@ impl Index {
 }
 
 /// Where one remote file stands for `mitm.moduleStatus`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceState {
     Ok,
     Fetching,

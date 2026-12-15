@@ -192,19 +192,13 @@ async fn a_listener_routes_by_its_proxy_and_by_its_name() {
     rig.engine.shutdown().await;
 }
 
-#[cfg(feature = "server")]
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
-#[cfg(feature = "server")]
 const VLESS_X25519_PRIVATE: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo";
-#[cfg(feature = "server")]
 const VLESS_X25519_PUBLIC: &str = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo";
-#[cfg(feature = "server")]
 const VLESS_MLKEM_SEED: &str =
     "6aaN3HzKy_py6HhMZIkuWHCyiegfTKOlu0i4P1yOg9w_L_GhB6V4TdsiJZxUe1wSjctVIYnY7SmZe6SyXZd8Iw";
-#[cfg(feature = "server")]
 const VLESS_MLKEM_CLIENT: &str = "17SeDRB-xdzALZUSwFzLEsTI2ykn4tOsjXUAMLY4VJMmhIgqyYPNH-ZcDkxk7BZujypclwt8z7wQbdOQO3yLa0oay0KKz5GoR_MTzTTJyGMPwyRFzxQ-EQQVjAWrU7EJAzwsKOUA-tNkVaRcdWgUabiHRokLNNRNTAyZYzc6cxo9i1Rw9tOX_swegjDKSNYYVuE2BHASW-EyVjdGpkETknuvNVeUwaMRpzxzJwFuLxQDv3cpvuOH8XxxsxQU6rp7nCWXcAtbLxVQ6RxoF-xnChyU6yEuIviZLmkqkdSs9HmtegMhptZ1vdUMIsu2VypniXghtgW_WImUEPTOYSeUx2BVNXJDgvQnoIVTXzBvXBa2d9wkKvNFzNsAMKp2FByly3GvS8Ee3ZmB-Nof7UAJ5VzMu6OX2wOtAL0AEkC0zLQCzuh3NqIVyHV6WaUUvItFGlO9DiwNplOI_lCg9nS_y1k89ig-qaNTqVV1p9mIGAWHu0tk27Vl95bItyGt5QhsLVcmhXQqS9cI6YouX9o9DuklEsG8VReCKGbKU_V6jSK023An7hpJPHEIdzeRkxetl3fCrzOA3uKBTEqKEabL95vH5VpKXkSbOAsGGnc-CJcHKSIrJWqLNQMujARyooegeal4X-dCtAUB81EdxpRxBtFgwlN_nbm7OmkH8WfDAYtL3QBtBycx7KxhWrR5Wzq-mMIUaCmVZTMBbPUy-nt89qNS_oNeFcJxtOKCytpUIeVeQ-INoKeyKGofKXcoAaQBjHwEzAsRbMZ2hxkBCuJrnmkL-3YvOLg38gAbAvXKsTBoChGG0pBtZUejKOJgnXsFpCFmo-UDfEpveTpyYVEE8dNz-MUQ50m0HXYh-WJcZMZMnDpHEEG65IqipNoP-rRxhPyzO6PE8JMZxgSjbYZYF8PE0_F6XRkw-tNeWJoWXYLHxaIp8FMmkhu5fGuBAax5PRnPbErA_kBvf2M-IFw9XcdHB1ta_uqoxWAIkpNxKupWLLdPhPoOXJOfaaW3SCZuPmQDI4dK-dEupKQreUmVG0FYwKAoqmmjTjN9ngG-tiQjwgAKswBdtwSroec4dwpB_2Mr0dRSHzMpALdXiOZ8pKMv4hQ4KsK4MIVHImNeJNmv-mAr4hKtPXSypGOEtAYRvfygnpez4TADnQaccxEqLrtcfOgvLxITWaNTc1iX3bywt2BBbOlWkbQyfylRJndDj8EsfVFhRVQWbhPAjYxfLNtl_tGijusCNrVRpxykSDHCoWNpWFRWIGeqOmlv15U5sZUuckxKe6UcufgJfCKeSyMb6iaNaipVuJB2_9wRQRwO53PDCFAWfaSS2otKRfFj-2CGoxK8AixGoAVKkpWmqpp77cmnreRQjeVh7tBDtmwHeeKM_aBoGtgeJmgXNqcvxOIMx-tJ8VQqLudlnlmAFobJDIyxubW1jyRw9kjIwouAa0Vw3VYwXzOiOcKmZWw9BjE0Bko7EPLFocSTfrgy2_AxFrinJ9M91UYkO-Cfu6ueW8xV56hkLjGFsbRA_gJt2bsHMA6nx2n0fpsEzk_56G9ErgAcgB09IlvXyImrciY";
 
-#[cfg(feature = "server")]
 fn protocol_cases(port: u16) -> Vec<(String, String, Option<&'static str>)> {
     let ss = |cipher: &str, server: &str, users: &str, client: &str| {
         (
@@ -383,7 +377,6 @@ fn protocol_cases(port: u16) -> Vec<(String, String, Option<&'static str>)> {
     cases
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protocol_listeners_serve_concord_clients_over_tcp_and_udp() {
     let tcp = tcp_echo().await;
@@ -398,7 +391,6 @@ async fn protocol_listeners_serve_concord_clients_over_tcp_and_udp() {
     }
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shadow_tls_listeners_serve_concord_clients_past_a_real_handshake() {
     let tcp = tcp_echo().await;
@@ -450,7 +442,6 @@ async fn shadow_tls_listeners_serve_concord_clients_past_a_real_handshake() {
     }
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shadow_tls_handshake_that_comes_back_to_its_listener_goes_no_further() {
     let port = port_to_bind_later();
@@ -476,7 +467,6 @@ async fn a_shadow_tls_handshake_that_comes_back_to_its_listener_goes_no_further(
     rig.engine.shutdown().await;
 }
 
-#[cfg(feature = "server")]
 fn client_hello(sni: &str) -> Vec<u8> {
     let name = sni.as_bytes();
     let u16_of = |n: usize| u16::try_from(n).unwrap().to_be_bytes();
@@ -502,7 +492,6 @@ fn client_hello(sni: &str) -> Vec<u8> {
 }
 
 /// `users` are the users of the TCP flows, then of the UDP ones.
-#[cfg(feature = "server")]
 async fn serves_a_concord_client(
     listener: &str,
     client: &str,
@@ -543,7 +532,6 @@ async fn serves_a_concord_client(
     rig.engine.shutdown().await;
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quic_listener_whose_obfuscation_changes_serves_the_new_key_after_a_reload() {
     let _ = tracing_subscriber::fmt()
@@ -576,7 +564,6 @@ async fn a_quic_listener_whose_obfuscation_changes_serves_the_new_key_after_a_re
     rig.engine.shutdown().await;
 }
 
-#[cfg(feature = "server")]
 async fn echoed(rig: &Rig, target: SocketAddr) -> std::io::Result<TcpStream> {
     let mut stream = socks_connect(rig.mixed, target).await?;
     stream.write_all(b"ping").await?;
@@ -591,7 +578,6 @@ async fn echoed(rig: &Rig, target: SocketAddr) -> std::io::Result<TcpStream> {
 }
 
 /// Every flow the rig has listed, a failed dial among them, and how each ended.
-#[cfg(feature = "server")]
 fn flows(rig: &Rig) -> String {
     lock(&rig.events.seen)
         .iter()
@@ -611,7 +597,6 @@ fn flows(rig: &Rig) -> String {
 
 /// A TLS 1.3 echo server, so that a Vision flow to it hands both directions to the socket,
 /// and the records it read and wrote.
-#[cfg(feature = "server")]
 async fn tls13_echo() -> (
     SocketAddr,
     rustls_pki_types::CertificateDer<'static>,
@@ -647,7 +632,6 @@ async fn tls13_echo() -> (
     (addr, made.cert.der().clone(), seen)
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_vision_listener_carries_an_inner_tls13_connection_both_ways() {
     let (echo, inner, echoed) = tls13_echo().await;
@@ -719,7 +703,6 @@ async fn a_vision_listener_carries_an_inner_tls13_connection_both_ways() {
     rig.engine.shutdown().await;
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trojan_ss_option_runs_without_tls() {
     use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -856,7 +839,6 @@ async fn trojan_ss_option_runs_without_tls() {
     drop(conn);
     rig.engine.shutdown().await;
 }
-#[cfg(feature = "server")]
 async fn realm_http(
     port: u16,
     method: &str,
@@ -890,7 +872,6 @@ async fn realm_http(
     (status, body.to_owned())
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hysteria2_realm_listener_serves_register_and_deregister() {
     let port = port_to_bind_later();
@@ -990,7 +971,6 @@ async fn hysteria2_realm_listener_serves_register_and_deregister() {
     rig.engine.shutdown().await;
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hysteria2_realm_opts_and_gecko_round_trip() {
     const COOKIE: u32 = 0x2112_A442;
@@ -1115,7 +1095,6 @@ async fn hysteria2_realm_opts_and_gecko_round_trip() {
     rig.engine.shutdown().await;
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_inflight_punch() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1295,7 +1274,6 @@ async fn hysteria2_realm_reload_releases_port_with_unreachable_realm_and_infligh
     rig.engine.shutdown().await;
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jls_listeners_serve_concord_clients_and_fall_back_strangers() {
     let tcp = tcp_echo().await;
@@ -1425,7 +1403,6 @@ async fn jls_listeners_serve_concord_clients_and_fall_back_strangers() {
     rig.engine.shutdown().await;
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vless_decryption_vision_direct_and_restart_ticket_recovery() {
     let (echo, inner, echoed) = tls13_echo().await;
@@ -1522,7 +1499,6 @@ async fn vless_decryption_vision_direct_and_restart_ticket_recovery() {
     server2.engine.shutdown().await;
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ech_listeners_serve_concord_clients_with_retry_vision_and_mtls() {
     let tcp = tcp_echo().await;
@@ -1630,7 +1606,6 @@ async fn ech_listeners_serve_concord_clients_with_retry_vision_and_mtls() {
     rig.engine.shutdown().await;
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shadowquic_listener_serves_concord_clients_and_falls_back_strangers() {
     let tcp = tcp_echo().await;
@@ -1737,7 +1712,7 @@ async fn shadowquic_listener_serves_concord_clients_and_falls_back_strangers() {
 }
 
 // Linux routes all of 127.0.0.0/8 to loopback, so a reply's default source is another address.
-#[cfg(all(feature = "server", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shadowquic_wildcard_listener_answers_a_stranger_from_the_address_it_reached() {
     let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -1775,7 +1750,6 @@ async fn shadowquic_wildcard_listener_answers_a_stranger_from_the_address_it_rea
     rig.engine.shutdown().await;
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shadowquic_multi_port_fallback_nat_rebinding_and_bulk_upload() {
     let tcp = tcp_echo().await;
@@ -1983,7 +1957,6 @@ async fn shadowquic_multi_port_fallback_nat_rebinding_and_bulk_upload() {
     fallback_task.abort();
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vless_xhttp_listeners_serve_all_modes_and_rebind_after_stop() {
     let tcp = tcp_echo().await;

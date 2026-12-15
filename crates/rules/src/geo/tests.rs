@@ -464,3 +464,34 @@ fn oversized_mmdb_and_asn_local_reads_preserve_budget_exceeded_source() {
         assert_eq!(budget.map(|b| b.limit), Some(DEFAULT_GEO_LIMIT), "{err}");
     }
 }
+
+#[test]
+fn geo_memory_tracks_loaded_sources_and_live_matchers_only() {
+    let (dir, store) = store();
+    write_probe_databases(dir.path());
+    assert_eq!(store.memory_usage().ip_source_bytes, None);
+    for file in [GeoFile::Mmdb, GeoFile::Asn] {
+        store.reload(file).unwrap();
+    }
+    let len = |name: &str| std::fs::read(dir.path().join(name)).unwrap().len();
+    assert_eq!(
+        store.memory_usage().ip_source_bytes,
+        Some(len("geoip.metadb"))
+    );
+    assert_eq!(store.memory_usage().asn_source_bytes, Some(len("ASN.mmdb")));
+    let file = dir.path().join("GeoSite.dat");
+    std::fs::write(&file, site("cn", &[(0, "plain", &[])])).unwrap();
+    let slot = store.site_slot("cn").unwrap();
+    let alias = store.site_slot("CN").unwrap();
+    let (count, before) = store.memory_usage().sites.unwrap();
+    assert_eq!(count, 1);
+    assert!(before > 0);
+    let guard = store.lock();
+    assert_eq!(store.memory_usage().sites, None);
+    drop(guard);
+    std::fs::write(&file, site("cn", &[(0, "much-longer-text", &[])])).unwrap();
+    store.reload(GeoFile::GeoSite).unwrap();
+    assert!(store.memory_usage().sites.unwrap().1 > before);
+    drop((slot, alias));
+    assert_eq!(store.memory_usage().sites, Some((0, 0)));
+}

@@ -105,7 +105,7 @@ impl Session {
         target: &mut Target,
         script: &Arc<Script>,
     ) {
-        if target.http1 || self.core.scripts_paused() {
+        if target.http1 || self.core.check_script_pressure(script.kind).is_err() {
             return;
         }
         let host = out.url.host.clone();
@@ -173,7 +173,7 @@ impl Session {
         target: &mut Target,
         script: &Arc<Script>,
     ) -> Result<(), ReplyError> {
-        if self.core.scripts_paused() {
+        if self.core.check_script_pressure(script.kind).is_err() {
             return Ok(());
         }
         let host = &sent.url.host;

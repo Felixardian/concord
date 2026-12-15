@@ -14,8 +14,8 @@ use super::server::{OnMuxStream, serve_session};
 use super::wire::client_stream;
 use super::{MuxProtocol, MuxStreamKind};
 
-/// Below every timer a served session or its streams set, so a session still running at it
-/// is waiting only for bytes the peer never sends.
+/// Below all timers for sessions compared across fragmentations. The h2mux server's
+/// initial SETTINGS can time out sooner, and its outcomes are excluded from comparison.
 const DEADLINE: Duration = Duration::from_secs(4);
 /// Below the fewest streams any session holds before it refuses or queues one (h2mux's 250
 /// concurrent), so with fewer, which streams are served cannot hang on when handlers ran.

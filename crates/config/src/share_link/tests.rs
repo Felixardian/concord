@@ -409,6 +409,27 @@ fn a_non_utf8_line_inside_base64_does_not_fail_the_subscription() {
 }
 
 #[test]
+fn folded_subscriptions_match_plain_lines_in_both_alphabets() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+
+    let bytes = subscription_with_gbk_lines();
+    let expected = decode_subscription_bytes(&bytes).unwrap();
+    for alphabet in [STANDARD, URL_SAFE_NO_PAD] {
+        let encoded = alphabet.encode(&bytes);
+        let folded = encoded
+            .as_bytes()
+            .chunks(7)
+            .collect::<Vec<_>>()
+            .join(&b"\r\n"[..]);
+        for input in [encoded.as_bytes(), &folded] {
+            let wrapped = [&b" \n"[..], input, b"\r "].concat();
+            assert_eq!(decode_subscription_bytes(&wrapped).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn subscriptions_accept_url_safe_base64() {
     use base64::Engine as _;
     let text = "trojan://a@x.example:443#\u{9999}\u{6e2f}>>\ntrojan://b@y.example:443#\u{65e5}\u{672c}??\n";

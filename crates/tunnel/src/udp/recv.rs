@@ -102,14 +102,7 @@ pub(super) fn take_batch(
         let reply = session.reply.load();
         let mut backlog = Vec::new();
         for (payload, from) in batch.iter() {
-            let from = arrived(
-                inner,
-                session,
-                tracked,
-                answered,
-                payload.len(),
-                &Address::from(from),
-            );
+            let from = arrived(inner, session, tracked, answered, payload.len(), from);
             if session.cancelled() {
                 return Poll::Ready(None);
             }
@@ -309,7 +302,7 @@ impl ReplySource for Adopted {
                         return false;
                     }
                     bytes += payload.len() as u64;
-                    let from = answer_from(session, &mut answered, now, &Address::from(from));
+                    let from = answer_from(session, &mut answered, now, from);
                     delivered(session, out.put(payload, &from))
                 });
                 drop(answered);

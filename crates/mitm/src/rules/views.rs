@@ -6,8 +6,8 @@ use super::{BodyAction, BodyRewrite, HeaderEdit, HeaderRewrite, MapLocal, UrlRew
 use crate::heads::HeadConditions;
 use crate::pattern::Pattern;
 use crate::view::{
-    BodyReplacementView, BodyRewriteView, HeaderRewriteView, HeaderView, LineView, MapLocalView,
-    Phase, UrlRewriteView,
+    self, BodyReplacementView, BodyRewriteView, HeaderRewriteView, HeaderView, LineView,
+    MapLocalView, UrlRewriteView,
 };
 
 fn source(pattern: &Pattern) -> String {
@@ -38,7 +38,7 @@ impl UrlRewrite {
     pub(crate) fn view(&self) -> LineView {
         LineView::UrlRewrite(UrlRewriteView {
             pattern: source(&self.pattern),
-            action: self.action,
+            action: view::url_action(self.action),
             replacement: (!self.action.rejects()).then(|| self.replacement.clone()),
             request_head: self.head.as_ref().map(source),
         })
@@ -49,7 +49,7 @@ impl HeaderRewrite {
     pub(crate) fn view(&self) -> LineView {
         let (request_head, response_head) = self.conditions.sources();
         let mut view = HeaderRewriteView {
-            phase: Phase::of(self.response),
+            phase: view::phase(self.response),
             pattern: source(&self.pattern),
             request_head,
             response_head,
@@ -80,7 +80,7 @@ impl HeaderRewrite {
 
     /// The edit as its line writes it after the URL pattern, for the capture's action detail.
     pub(crate) fn note(&self) -> String {
-        let keyword = self.edit.action().name();
+        let keyword = view::header_keyword(self.edit.action());
         match &self.edit {
             HeaderEdit::Add(name, text) | HeaderEdit::Replace(name, text) => format!(
                 "{keyword} {} {}",
@@ -117,7 +117,7 @@ impl BodyRewrite {
             BodyAction::Jq(jq) => (Vec::new(), Some(jq.code().to_string())),
         };
         LineView::BodyRewrite(BodyRewriteView {
-            phase: Phase::of(self.response),
+            phase: view::phase(self.response),
             pattern: source(&self.pattern),
             request_head,
             response_head,
@@ -157,7 +157,7 @@ pub(super) fn map_local_view(
     LineView::MapLocal(MapLocalView {
         pattern: source(&rule.pattern),
         request_head: rule.conditions.request.as_ref().map(source),
-        data_type,
+        data_type: view::data_type(data_type),
         data: data.to_string(),
         status: (!request).then(|| rule.status.as_u16()),
         headers: header

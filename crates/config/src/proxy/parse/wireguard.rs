@@ -1,6 +1,9 @@
 use super::*;
 
 pub(super) fn parse_wireguard(f: &mut Fields<'_>) -> R<WireGuardOpts> {
+    // workers selects a Go implementation detail, and allowed-ips belongs to each peer.
+    f.has("workers");
+    f.has("allowed-ips");
     let private_key = f.req_string("private-key")?;
     let mut out = WireGuardOpts {
         ip: f.string("ip")?,
@@ -95,6 +98,10 @@ pub(super) fn parse_wireguard(f: &mut Fields<'_>) -> R<WireGuardOpts> {
             reserved,
             allowed_ips: Vec::new(),
         });
+    } else {
+        for key in ["server", "port", "public-key", "pre-shared-key"] {
+            f.has(key);
+        }
     }
     Ok(out)
 }

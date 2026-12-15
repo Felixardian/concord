@@ -6,7 +6,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use concord_config::provider::{ProxyProviderDef, parse_proxy_provider};
+use concord_config::provider::ProxyProviderDef;
+use concord_config::{LoadOptions, RawConfig, load_raw};
 use serde_json::{Value, json};
 
 struct Counting;
@@ -39,7 +40,13 @@ fn selecting_proxies_does_not_recompile_the_definition_filters() {
         else {
             unreachable!()
         };
-        parse_proxy_provider("p", &mapping).unwrap()
+        let mut raw = RawConfig::default();
+        raw.proxy_providers.insert("p".into(), mapping);
+        load_raw(raw, &LoadOptions::default())
+            .unwrap()
+            .proxy_providers
+            .pop()
+            .unwrap()
     }
 
     let simple = definition("hk", "jp");

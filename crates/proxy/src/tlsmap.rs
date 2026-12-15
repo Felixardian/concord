@@ -37,7 +37,9 @@ impl EchLookup for EnvEch {
         } else {
             &self.query_server_name
         };
-        env.resolver.resolve_ech(name, Initiator::Proxy).await
+        env.session_resolver()
+            .resolve_ech(name, Initiator::Proxy)
+            .await
     }
 }
 

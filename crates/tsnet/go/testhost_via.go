@@ -20,6 +20,7 @@ const (
 )
 
 type testViaOps struct {
+	prepare  func(addr string) bool
 	readable func()
 	open     func(flags int32, addr string, timeout int64) int64
 	// status answers 0 (open) when nil.
@@ -110,6 +111,14 @@ func currentTestViaOps() *testViaOps {
 	ops := testViaCur
 	testViaMu.RUnlock()
 	return ops
+}
+
+//export cts_test_go_prepare
+func cts_test_go_prepare(a *C.char, l C.size_t) C.int32_t {
+	if ops := currentTestViaOps(); ops != nil && ops.prepare != nil && ops.prepare(C.GoStringN(a, C.int(l))) {
+		return 1
+	}
+	return 0
 }
 
 //export cts_test_go_via_open

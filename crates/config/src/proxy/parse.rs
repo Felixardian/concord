@@ -54,8 +54,12 @@ pub const T1_PROXY_TYPES: &[&str] = &[
 ];
 pub const T2_PROXY_TYPES: &[&str] = &["tailscale", "easytier", "zerotier", "sudoku", "trusttunnel"];
 
+const T0_NETWORKS: &[&str] = &["ws", "grpc", "h2", "http"];
+const T1_NETWORKS: &[&str] = &["xhttp", "httpupgrade"];
 const T2_NETWORKS: &[&str] = &["mkcp", "kcp", "mekya"];
 const T2_TLS_KEYS: &[&str] = &["restls-opts", "tlsmirror-opts"];
+const T0_SS_PLUGINS: &[&str] = &["obfs", "v2ray-plugin"];
+const T1_SS_PLUGINS: &[&str] = &["shadow-tls", "jls", "gost-plugin"];
 const T2_SS_PLUGINS: &[&str] = &["restls", "kcptun"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,9 +80,9 @@ impl Capabilities {
                 .chain(T1_PROXY_TYPES)
                 .copied()
                 .collect(),
-            transports: vec!["ws", "grpc", "h2", "http", "xhttp", "httpupgrade"],
+            transports: [T0_NETWORKS, T1_NETWORKS].concat(),
             rule_types: crate::rule::rule_type_names().collect(),
-            ss_plugins: vec!["obfs", "v2ray-plugin", "shadow-tls", "jls", "gost-plugin"],
+            ss_plugins: [T0_SS_PLUGINS, T1_SS_PLUGINS].concat(),
             ech: true,
             smux: true,
         }
@@ -87,9 +91,9 @@ impl Capabilities {
     pub fn tier0() -> Capabilities {
         Capabilities {
             proxy_types: T0_PROXY_TYPES.to_vec(),
-            transports: vec!["ws", "grpc", "h2", "http"],
+            transports: T0_NETWORKS.to_vec(),
             rule_types: crate::rule::T0_RULE_TYPES.to_vec(),
-            ss_plugins: vec!["obfs", "v2ray-plugin"],
+            ss_plugins: T0_SS_PLUGINS.to_vec(),
             ech: false,
             smux: false,
         }
@@ -123,11 +127,23 @@ pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyParse> {
     let Some(Value::String(type_name)) = map.get("type") else {
         return Err(ConfigError::new("missing type"));
     };
-    let mut f = Fields::new(map, "", true);
+    let mut f = Fields::tracked(map, true);
     f.require("name");
     let name = f.string("name")?;
     match parse_typed(&mut f, type_name, caps) {
         Ok((kind, common, smux)) => {
+            // Provider overrides can set these even on protocols that do not read them.
+            f.note_unknown(|key| {
+                matches!(
+                    key,
+                    "type"
+                        | "udp-over-tcp"
+                        | "skip-cert-verify"
+                        | "up"
+                        | "down"
+                        | "name-cert-verify"
+                )
+            });
             let ignored = f.take_ignored();
             f.finish()?;
             Ok(ProxyParse::Ok(Box::new(ProxyDef {
@@ -247,6 +263,9 @@ fn parse_vmess(f: &mut Fields<'_>, caps: &Capabilities) -> R<VmessOpts> {
     let mut tls = tls_opts(f, "servername", caps)?;
     tls.enabled = f.boolean("tls")?;
     let network = f.string("network")?;
+    // Templates may keep these VMess options when a different network is selected.
+    f.has("mekya-opts");
+    f.has("mkcp-opts");
     let transport = transport(f, &network, caps)?;
     let (packet_addr, xudp, packet_encoding) = packet_fields(f)?;
     Ok(VmessOpts {
@@ -878,8 +897,8 @@ mod tests {
                 json!({"name": "w", "type": "vmess", "server": "x", "port": 1, "uuid": "u", "cipher": "auto",
                        "network": "ws", "ws-path": "/p", "ws-headers": {"Host": "h"}}),
                 vec![
-                    "ws-path is ignored: it was removed and ws-opts.path is not set, so the path is /",
-                    "ws-headers is ignored: it was removed and ws-opts.headers is not set",
+                    "ws-path is ignored: it was removed. WebSocket uses ws-opts.path",
+                    "ws-headers is ignored: it was removed. WebSocket uses ws-opts.headers",
                 ],
             ),
             (
@@ -913,6 +932,7 @@ mod tests {
         let base = json!({"name": "n", "type": "vmess", "server": "x", "port": 1, "uuid": "u", "cipher": "auto"});
         for (key, value) in [
             ("network", json!("mkcp")),
+            ("network", json!("mekya")),
             ("network", json!("kcp")),
             ("restls-opts", json!({})),
             ("tlsmirror-opts", json!({})),

@@ -25,7 +25,7 @@ use self::stream::CodecStream;
 use crate::addr_codec::{MAX_ADDR_LEN, SOCKS};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::{Encoder, Opener, UdpRelay};
-use crate::node::{Link, info_for};
+use crate::node::Link;
 
 struct ShadowsocksR {
     info: OutboundInfo,
@@ -142,8 +142,7 @@ pub(crate) fn build(
     )?;
     let link = Link::plain(def, &opts.server, opts.port, &ctx.tasks);
     Ok(Arc::new(ShadowsocksR {
-        info: info_for(
-            def,
+        info: link.egress.info(
             OutboundKind::ShadowsocksR,
             &opts.server,
             opts.port,

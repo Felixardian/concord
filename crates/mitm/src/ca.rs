@@ -20,7 +20,6 @@ use rustls::crypto::aws_lc_rs;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 use tokio::sync::watch;
@@ -64,14 +63,12 @@ fn read_error(err: io::Error) -> CaError {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct CertificateInfo {
     pub pem: String,
     pub fingerprint: String,
     pub subject: String,
-    #[serde(rename = "not-before", with = "time::serde::rfc3339")]
     pub not_before: OffsetDateTime,
-    #[serde(rename = "not-after", with = "time::serde::rfc3339")]
     pub not_after: OffsetDateTime,
 }
 
@@ -87,6 +84,7 @@ struct Leaf {
 
 #[derive(Default)]
 struct LeafCache {
+    der_bytes: usize,
     leaves: HashMap<String, (Arc<Leaf>, u64)>,
     tick: u64,
 }
@@ -106,7 +104,11 @@ impl LeafCache {
 
     fn insert(&mut self, host: String, leaf: Arc<Leaf>, size: usize) {
         self.tick += 1;
-        self.leaves.insert(host, (leaf, self.tick));
+        let bytes = leaf.der.len();
+        if let Some((old, _)) = self.leaves.insert(host, (leaf, self.tick)) {
+            self.der_bytes -= old.der.len();
+        }
+        self.der_bytes += bytes;
         while self.leaves.len() > size.max(1) {
             let oldest = self
                 .leaves
@@ -114,7 +116,11 @@ impl LeafCache {
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(host, _)| host.clone());
             match oldest {
-                Some(host) => self.leaves.remove(&host),
+                Some(host) => {
+                    if let Some((old, _)) = self.leaves.remove(&host) {
+                        self.der_bytes -= old.der.len();
+                    }
+                }
                 None => break,
             };
         }
@@ -561,6 +567,12 @@ impl Authority {
         }
     }
 
+    pub(crate) fn leaf_memory(&self) -> Option<(usize, usize)> {
+        let state = self.state.load();
+        let cache = state.ca.ready()?.leaves.try_lock().ok()?;
+        Some((cache.leaves.len(), cache.der_bytes))
+    }
+
     /// Sizes the leaf cache of the CA in use and of every one read or made after it.
     pub fn set_cache_size(&self, size: usize) {
         self.cache_size.store(size, Ordering::Relaxed);
@@ -925,6 +937,28 @@ mod tests {
             x509_parser::certificate::X509Certificate::from_der(ca.cert_der.as_ref()).unwrap();
         assert_eq!(leaf.issuer().as_raw(), root.subject().as_raw());
         verifies(&ca, "a.example.com");
+    }
+
+    #[test]
+    fn leaf_memory_does_not_load_a_ca_and_tracks_replacement_and_eviction() {
+        let (_dir, home) = home();
+        let authority = Authority::new(home);
+        assert_eq!(authority.leaf_memory(), None);
+        assert!(unread(&authority));
+        authority.set_cache_size(1);
+        let ca = authority.renew().unwrap();
+        assert_eq!(authority.leaf_memory(), Some((0, 0)));
+        ca.leaf("a.test").unwrap();
+        let replacement = Arc::new(ca.issue("a.test", OffsetDateTime::now_utc()).unwrap());
+        ca.cache_leaf("a.test".into(), replacement.clone());
+        assert_eq!(authority.leaf_memory(), Some((1, replacement.der.len())));
+        let b = ca.leaf("longer.test").unwrap();
+        assert_eq!(authority.leaf_memory(), Some((1, b.der.len())));
+        let guard = lock(&ca.leaves);
+        assert_eq!(authority.leaf_memory(), None);
+        drop(guard);
+        authority.renew().unwrap();
+        assert_eq!(authority.leaf_memory(), Some((0, 0)));
     }
 
     #[test]

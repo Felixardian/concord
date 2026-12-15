@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::condition::{Match, scoped};
 use super::lexer::Token;
 use super::{Cursor, Out, Refusal, Scope, condition, unreadable};
-use crate::mitm::text::{canonical_header, decode_base64};
+use crate::mitm::text::{canonical_header, decode_base64, quote};
 use crate::mitm::{
     BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef,
     MapLocalBody, MapLocalDef, UrlAction, UrlRewriteDef,
@@ -356,7 +356,7 @@ impl Action<'_> {
                     .ok_or_else(|| unreadable("expected a header value"))?,
             )?;
             HeaderValue::from_str(&text)
-                .map_err(|_| unreadable(format!("invalid header value {text:?}")))
+                .map_err(|_| unreadable(format!("invalid header value {}", quote(&text))))
         };
         let edits = match (verb, args.len()) {
             ("add", 2) => vec![HeaderEditDef::Add(name, value(1)?)],

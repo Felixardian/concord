@@ -20,6 +20,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Server
 use sha1::Sha1;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 struct Decoy {
     config: Arc<ServerConfig>,
@@ -128,12 +129,14 @@ async fn serve(
     io: TcpStream,
     upstream: impl Fn() -> BoxStream + Sync,
     dialed: Dialed,
+    decided: oneshot::Sender<()>,
 ) -> io::Result<Option<Option<String>>> {
     let dial = |target: &HandshakeTarget| -> io::Result<BoxStream> {
         lock(&dialed).push(target.clone());
         Ok(upstream())
     };
-    let Some(ShadowTlsAccepted { mut stream, user }) = server.accept(io, &dial).await? else {
+    let Some(ShadowTlsAccepted { mut stream, user }) = server.accept(io, &dial, decided).await?
+    else {
         return Ok(None);
     };
     let mut buf = [0u8; 8192];
@@ -176,6 +179,7 @@ async fn through(version: ShadowTlsVersion, client_version: u8, password: &str) 
         far,
         upstream,
         dialed.clone(),
+        oneshot::channel().0,
     ));
     let mut io = client(client_version, password, &decoy)
         .apply(Box::new(near), "decoy.test", &Default::default())
@@ -215,6 +219,7 @@ async fn stranger(version: ShadowTlsVersion, lines: usize) -> io::Result<Option<
         far,
         upstream,
         Dialed::default(),
+        oneshot::channel().0,
     ));
     decoy.browse(near, lines).await;
     served.await.unwrap()
@@ -239,6 +244,7 @@ async fn a_v3_client_with_another_password_reaches_only_the_handshake_server() {
         far,
         upstream,
         Dialed::default(),
+        oneshot::channel().0,
     ));
     let applied = client(3, "three", &decoy)
         .apply(Box::new(near), "decoy.test", &Default::default())
@@ -318,6 +324,7 @@ fn signed_record(password: &str, server_random: &[u8], payload: &[u8]) -> Vec<u8
 
 struct Scripted {
     dialed: Dialed,
+    settled: oneshot::Receiver<()>,
     /// The handshake server's ends, in the order they were dialed.
     upstreams: Arc<Mutex<Vec<DuplexStream>>>,
 }
@@ -330,8 +337,10 @@ fn scripted(
     Scripted,
     tokio::task::JoinHandle<io::Result<Option<Option<String>>>>,
 ) {
+    let (decided, settled) = oneshot::channel();
     let scripted = Scripted {
         dialed: Dialed::default(),
+        settled,
         upstreams: Arc::default(),
     };
     let upstreams = scripted.upstreams.clone();
@@ -345,6 +354,7 @@ fn scripted(
         io,
         upstream,
         scripted.dialed.clone(),
+        decided,
     ));
     (scripted, served)
 }
@@ -365,7 +375,7 @@ async fn v3_over(strict: bool, tls13: bool) -> Option<Vec<u8>> {
     let (mut near, far) = tcp_pair().await;
     let mut options = options(ShadowTlsVersion::V3);
     options.strict_mode = strict;
-    let (scripted, served) = scripted(options, far);
+    let (mut scripted, served) = scripted(options, far);
     near.write_all(&client_hello("decoy.test", Some("one")))
         .await
         .unwrap();
@@ -375,9 +385,19 @@ async fn v3_over(strict: bool, tls13: bool) -> Option<Vec<u8>> {
     upstream.write_all(&server_hello(tls13)).await.unwrap();
     let mut answered = vec![0u8; server_hello(tls13).len()];
     near.read_exact(&mut answered).await.unwrap();
+    if !strict || tls13 {
+        assert_eq!(
+            scripted.settled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+    }
     near.write_all(&signed_record("one", &[5; 32], b"request"))
         .await
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), scripted.settled)
+        .await
+        .expect("the decision waited for the connection to close")
+        .unwrap_err();
     if strict && !tls13 {
         let mut relayed = vec![0u8; signed_record("one", &[5; 32], b"request").len()];
         upstream.read_exact(&mut relayed).await.unwrap();
@@ -429,7 +449,14 @@ async fn v3_dials(
     near.write_all(&client_hello(sni, signed.then_some("two")))
         .await
         .unwrap();
-    drop(scripted.upstream().await);
+    let upstream = scripted.upstream().await;
+    if !signed {
+        tokio::time::timeout(Duration::from_secs(5), scripted.settled)
+            .await
+            .expect("an unsigned hello kept the permit during fallback")
+            .unwrap_err();
+    }
+    drop(upstream);
     drop(near);
     let _ = served.await.unwrap();
     let dialed = lock(&scripted.dialed);

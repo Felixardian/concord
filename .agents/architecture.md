@@ -28,7 +28,7 @@ The exact edges are in `xtask/src/layers.rs`. From the bottom up:
 | OS | `platform` | The `Platform` trait a host implements (`protect`, process lookup, default interface) and native system calls (sockopts, splice, tproxy, rlimits, owned mmap buffers) |
 | Sockets and crypto | `net`, `tls`, `netstack` | Socket factory, dialing, loopback guard, the relay; rustls and BoringSSL backends, fingerprints, REALITY, ECH; the user-space TCP/IP stack shared by TUN and WireGuard |
 | Links | `transport`, `quic`, `proxy` | ws, gRPC, h2, xhttp, obfs, ShadowTLS, sing-mux; QUIC for the outbounds and DNS: the quinn runtime on the engine's tasks, QUIC over a `PacketSession`, socket obfuscation and port hopping, congestion controllers, shared connections and streams; the outbound protocols and how a node's link is composed; behind `server`, the protocol servers a listener runs |
-| Services | `dns`, `group` | Resolver, upstreams, fake-ip, cache; groups, providers, health checks |
+| Services | `download`, `dns`, `group` | HTTP client and bounded resource downloads; resolver, upstreams, fake-ip, cache; groups, providers, health checks |
 | Pipeline | `tunnel` | Pre-handle, sniff, route, dial, track, relay; UDP NAT; connection table |
 | Edges | `inbound`, `tun`, `mitm` | mixed/http/socks/redir/tproxy listeners, a profile's named listeners and tunnels, and the sockets protocol servers run on; TUN device, routes and stack driver; MITM, scripts, capture |
 | Root | `engine` | Composition, lifecycle, apply, background tasks, state that outlives a config |
@@ -37,8 +37,11 @@ The exact edges are in `xtask/src/layers.rs`. From the bottom up:
 
 Inversions that keep it acyclic: inbound and tun hand flows to the tunnel through `FlowHandler`; proxy dials named
 nodes (`dialer-proxy` may name a group) through `NodeDialer`; DNS dials through the tunnel with `dns::UpstreamTunnel`,
-which the tunnel implements over the runtime of the resolver's config and guards against loops; providers download through `group::Fetcher`; MITM is offered
-flows through `common::intercept`, and the engine's default-on `mitm` feature links it.
+which the tunnel implements over the runtime of the resolver's config and guards against loops; providers download through `download::Fetcher`; MITM is offered
+flows through `common::intercept`, and the engine links both MITM and the protocol servers.
+
+The MITM crate uses the leaf crate `proto` for validation views and script output. Capture records and module state
+remain with their producers until `api` converts the snapshots.
 
 The control crates take what they need below `api` from the crate that owns it: `common`'s `sync`, `Tasks` and the
 `ConnRecord`s the controller writes `/connections` from, and the platform's clock for the controller's timestamps.
@@ -60,7 +63,7 @@ The control crates take what they need below `api` from the crate that owns it: 
    `no_retry` error or descriptor exhaustion. A failed dial is not retried; it is reported to the url-test, fallback
    and load-balance groups on the chain. A chain through a smart group is the exception (`tunnel/src/smart.rs`):
    after a node-level failure (a timeout, a refused connect or another node error, not a target refusal) the
-   group's next member is dialed, at most two more within the same 5 s, ejected members last. An attempt that a
+   group's next member is dialed, at most four more within the same 5 s, ejected members last. An attempt that a
    member not yet tried, not ejected and with a route could still follow is bounded by the RTO of its member's
    connect time (at least 1 s); a member that ran out of that bound while another then connected is reported as
    failed. A group a selection holds on one member is not
@@ -74,7 +77,13 @@ The control crates take what they need below `api` from the crate that owns it: 
    stack moves bytes itself with no relay task. After one side's EOF the relay shuts the other's write side and runs
    until the open direction ends on its own, with no timer.
 
-A config apply builds a new `tunnel::Runtime` and swaps it in; flows already running keep the old one.
+A config apply builds a new `tunnel::Runtime` and swaps it in. A TCP flow routes, dials and retries with its original
+runtime. After setting up the smart group tap, if any, the flow releases the runtime before relaying. DNS
+messages, dynamic ECH lookups and new XHTTP uploads that need a dial use the current runtime. Internal flows
+keep a weak reference to their original restricted resolver. When MITM takes
+over, the flow releases its runtime before driving the session in the same task. The session keeps the section's
+`Core`, so a replaced `MitmEngine` can drop before the session ends. An upstream route holds its own runtime
+while it can still dial, including a possible retry on a reused connection.
 
 ## UDP
 

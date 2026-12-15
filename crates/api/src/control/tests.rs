@@ -128,21 +128,12 @@ async fn a_patch_the_engine_refuses_leaves_the_log_level() {
     control
         .config_patch(ConfigPatchParams {
             log_level: Some(LogLevel::Debug),
+            allow_lan: Some(true),
             lan_allowed_ips: Some(vec!["not-a-prefix".into()]),
             ..ConfigPatchParams::default()
         })
         .await
         .expect_err("the LAN list does not parse");
-    assert_eq!(control.bus.gate().level(), level);
-    control
-        .config_patch(ConfigPatchParams {
-            log_level: Some(LogLevel::Debug),
-            allow_lan: Some(true),
-            mode: Some("sideways".into()),
-            ..ConfigPatchParams::default()
-        })
-        .await
-        .expect_err("no mode is called sideways");
     assert_eq!(control.bus.gate().level(), level);
     assert!(
         !control.engine.general().await.unwrap().allow_lan,

@@ -31,7 +31,7 @@ use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::{Decoded, Decoder, Encoder, StreamSession};
 use crate::lazy::{HeadFirst, Kick};
 use crate::link::{Flavor, LinkSpec, build_link};
-use crate::node::{Link, info_for};
+use crate::node::Link;
 use crate::v2ray::{
     PACKET_ADDR_MAGIC, PacketEncoding, XudpReceiver, XudpSender, parse_packet_encoding, user_id,
 };
@@ -199,13 +199,9 @@ pub(crate) fn build(
     )?;
     let mode = vless_udp_mode(opts);
     Ok(Arc::new(Vless {
-        info: info_for(
-            def,
-            OutboundKind::Vless,
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: link
+            .egress
+            .info(OutboundKind::Vless, &opts.server, opts.port, def.common.udp),
         link,
         user: user_id(&opts.uuid),
         vision,

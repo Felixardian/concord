@@ -409,9 +409,10 @@ impl TailnetSlot {
         {
             return Ok((state.generation, launch.clone()));
         }
-        Err(state.phase.refusal().unwrap_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "tailscale mesh is not running")
-        }))
+        Err(match state.phase.refusal() {
+            Some(reason) => io::Error::new(io::ErrorKind::NotConnected, reason),
+            None => io::Error::new(io::ErrorKind::NotConnected, "tailscale mesh is not running"),
+        })
     }
 
     pub(crate) fn is_live_gen(&self, generation: u64) -> bool {
@@ -563,6 +564,12 @@ impl TailnetSlot {
 
     #[cfg(test)]
     pub(crate) fn retire(&self) -> Arc<FrozenClaims> {
+        if let Some(attempt) = self.declare_teardown(TeardownEvent::Admin {
+            target: ClosingTarget::Retired,
+            reason: None,
+        }) {
+            attempt.revoke();
+        }
         let (frozen, deferred) = self.retire_deferred();
         deferred.run();
         frozen

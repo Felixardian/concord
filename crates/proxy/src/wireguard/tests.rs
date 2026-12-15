@@ -357,7 +357,7 @@ async fn names_resolve_through_the_tunnel_when_asked() {
     assert_eq!(got.as_slice(), b"ping");
 
     let ip = outbound.resolve_udp(&cx, "echo.example").await;
-    assert_eq!(ip.unwrap().unwrap(), IpAddr::from(SERVER_TUNNEL_IP));
+    assert_eq!(ip.unwrap().unwrap().addr, IpAddr::from(SERVER_TUNNEL_IP));
 }
 
 #[tokio::test]

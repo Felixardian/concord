@@ -172,21 +172,21 @@ pub(crate) struct ScriptPool {
 /// trees share `quota` bytes.
 #[derive(Clone)]
 pub(crate) struct JqGate {
-    pub slots: ScriptPool,
+    pub slots: Arc<BodyPool>,
     pub memory: Arc<BodyPool>,
     quota: usize,
 }
 
 /// Held by a `jq` thread until it exits.
 pub(crate) struct JqPermit {
-    _slot: ScriptPermit,
+    _slot: BodyPermit,
     _memory: BodyPermit,
 }
 
 impl JqGate {
     pub fn new(concurrency: usize, quota: usize) -> Self {
         Self {
-            slots: ScriptPool::slots(concurrency),
+            slots: BodyPool::new(concurrency),
             memory: BodyPool::new(quota),
             quota,
         }
@@ -196,7 +196,7 @@ impl JqGate {
     /// than the whole quota takes all of it, so it runs alone.
     pub async fn enter(&self, tree: usize, wait: Duration) -> Option<JqPermit> {
         let admission = async {
-            let slot = self.slots.enter(wait).await?;
+            let slot = self.slots.acquire(1).await?;
             let memory = self.memory.acquire(tree.min(self.quota)).await?;
             Some(JqPermit {
                 _slot: slot,
@@ -224,21 +224,16 @@ pub(crate) fn script_slot_bytes(pool_bytes: usize, concurrency: usize) -> usize 
 }
 
 impl ScriptPool {
+    pub fn usage(&self) -> ((u64, u64), (u64, u64)) {
+        (self.slots.usage(), self.bytes.usage())
+    }
+
     pub fn new(pool_bytes: usize, concurrency: usize) -> Self {
         Self {
             slots: BodyPool::new(concurrency),
             bytes: BodyPool::new(pool_bytes),
             slot_bytes: Arc::new(AtomicUsize::new(script_slot_bytes(pool_bytes, concurrency))),
         }
-    }
-
-    /// A counting gate: one byte per slot.
-    pub fn slots(limit: usize) -> Self {
-        Self::new(limit, limit)
-    }
-
-    pub fn set_slots(&self, limit: usize) {
-        self.configure(limit, limit);
     }
 
     pub fn configure(&self, pool_bytes: usize, concurrency: usize) {

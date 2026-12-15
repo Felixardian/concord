@@ -10,7 +10,7 @@ use crate::addr::{Address, IpVersion, Network};
 use crate::dns_relay::DnsHijack;
 use crate::error::CoreError;
 use crate::event::{EventSink, Initiator};
-use crate::packet::PacketSession;
+use crate::packet::{PacketSession, UdpIp, UdpTarget};
 use crate::stream::BoxStream;
 use crate::stream::RawSocket;
 use crate::timing::{ConnStep, ConnTiming};
@@ -159,6 +159,14 @@ pub trait Outbound: Send + Sync + 'static {
         hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>>;
 
+    async fn associate_target<'a>(
+        &self,
+        cx: &DialCx<'_>,
+        target: UdpTarget<&'a Address>,
+    ) -> io::Result<(Arc<dyn PacketSession>, UdpTarget<&'a Address>)> {
+        Ok((self.associate(cx, target.addr).await?, target))
+    }
+
     /// False for protocols that bind a UDP session to one destination, such as
     /// plain vmess. The tunnel then keeps one session per destination.
     fn multi_destination_udp(&self) -> bool {
@@ -180,7 +188,7 @@ pub trait Outbound: Send + Sync + 'static {
 
     /// The node's own answer for a UDP destination name, mihomo's per-adapter
     /// `ResolveUDP`; `None` leaves it to the engine's resolver.
-    async fn resolve_udp(&self, _cx: &DialCx<'_>, _host: &str) -> Option<io::Result<IpAddr>> {
+    async fn resolve_udp(&self, _cx: &DialCx<'_>, _host: &str) -> Option<io::Result<UdpIp>> {
         None
     }
 }
@@ -377,6 +385,11 @@ pub trait HostResolver: Send + Sync {
             "this resolver does not look up ECH configs",
         ))
     }
+    /// The resolver to use after the dial, if subsequent queries follow configuration changes.
+    fn for_session(&self) -> Option<&Arc<dyn HostResolver>> {
+        None
+    }
+
     /// The core's own DNS server answers, mihomo's `resolver.ServeMsg`, for the `dns` outbound.
     fn dns_server(&self) -> Option<&dyn DnsHijack> {
         None
@@ -411,6 +424,10 @@ pub struct DialEnv {
 }
 
 impl DialEnv {
+    pub fn session_resolver(&self) -> &Arc<dyn HostResolver> {
+        self.resolver.for_session().unwrap_or(&self.resolver)
+    }
+
     /// The policy that carries `peer` when the joined network holds it: no socket of the
     /// device's own reaches it. `None` for every other peer, and when no network is joined.
     pub fn mesh_policy(&self, peer: &Address) -> Option<&'static str> {
@@ -424,7 +441,7 @@ pub struct DialCx<'a> {
     pub deadline: Option<Instant>,
     source: Option<SocketAddr>,
     parent: Option<&'a DialCx<'a>>,
-    node: &'a str,
+    node: Option<&'a Arc<str>>,
     barred: Option<&'a str>,
     trace: Option<&'a ConnTiming>,
     found: Option<&'a Found>,
@@ -444,7 +461,7 @@ impl<'a> DialCx<'a> {
             deadline,
             source: None,
             parent: None,
-            node: "",
+            node: None,
             barred: None,
             trace: None,
             found: None,
@@ -528,12 +545,13 @@ impl<'a> DialCx<'a> {
     }
 
     /// A `dialer-proxy` loop through a group only shows at run time, when the
-    /// group's pick closes the circle.
-    pub fn enter(&'a self, node: &'a str) -> io::Result<DialCx<'a>> {
+    /// group's pick closes the circle. A node shares its name allocation with its dialer,
+    /// while nodes of different providers may have the same name.
+    pub fn enter(&'a self, node: &'a Arc<str>) -> io::Result<DialCx<'a>> {
         self.admits(node)?;
         let mut seen = Some(self);
         while let Some(cx) = seen {
-            if cx.node == node {
+            if cx.node.is_some_and(|seen| Arc::ptr_eq(seen, node)) {
                 return Err(CoreError::DialerLoop(node.to_string()).into());
             }
             seen = cx.parent;
@@ -544,7 +562,7 @@ impl<'a> DialCx<'a> {
             deadline: self.deadline,
             source: self.source,
             parent: Some(self),
-            node,
+            node: Some(node),
             barred: self.barred,
             trace: self.trace,
             found: None,

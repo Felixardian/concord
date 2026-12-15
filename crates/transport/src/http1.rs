@@ -340,8 +340,7 @@ pub(crate) fn percent_decode(input: &(impl AsRef<[u8]> + ?Sized)) -> io::Result<
             let hi = bytes.get(idx + 1).and_then(|b| hex_val(*b));
             let lo = bytes.get(idx + 2).and_then(|b| hex_val(*b));
             let (Some(hi), Some(lo)) = (hi, lo) else {
-                let input = String::from_utf8_lossy(bytes);
-                return Err(invalid(format!("invalid URL escape in {input:?}")));
+                return Err(invalid("invalid URL escape"));
             };
             out.push((hi << 4) | lo);
             idx += 3;

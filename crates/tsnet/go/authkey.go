@@ -29,12 +29,12 @@ func (n *node) withholdAuthKey(store ipn.StateStore, key string) bool {
 }
 
 func (n *node) retireAuthKey() error {
-	if n.authKey == "" {
-		return nil
+	if n.authKey != "" {
+		if err := ipn.WriteState(n.server.Store, retiredAuthKey, hashAuthKey(n.authKey)); err != nil {
+			return fmt.Errorf("retiring the auth key: %w", err)
+		}
 	}
-	if err := ipn.WriteState(n.server.Store, retiredAuthKey, hashAuthKey(n.authKey)); err != nil {
-		return fmt.Errorf("retiring the auth key: %w", err)
-	}
+	n.signingIn.Store(false)
 	return nil
 }
 
@@ -44,10 +44,10 @@ func (n *node) retireAuthKeyOnceIn(state ipn.State) {
 	default:
 		return
 	}
-	if !n.signingIn.Swap(false) {
+	if !n.signingIn.Load() {
 		return
 	}
 	if err := n.retireAuthKey(); err != nil {
-		n.emit(C.CTS_EVENT_LOG, "tailscale: "+err.Error()+"; the next start sends it again")
+		n.emit(C.CTS_EVENT_LOG, "tailscale: "+err.Error()+". The next start may send it again")
 	}
 }

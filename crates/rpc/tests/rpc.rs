@@ -118,8 +118,11 @@ impl ControlService for Mock {
         }
     }
 
-    async fn core_stats(&self, _params: Empty) -> Result<CoreStats, ApiError> {
-        Ok(CoreStats { rss: 42 })
+    async fn core_stats(&self, _params: CoreStatsParams) -> Result<CoreStats, ApiError> {
+        Ok(CoreStats {
+            rss: 42,
+            ..CoreStats::default()
+        })
     }
 
     async fn core_init(&self, params: CoreInitParams) -> Result<Empty, ApiError> {

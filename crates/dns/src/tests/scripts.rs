@@ -12,8 +12,8 @@ use hickory_proto::rr::RecordType;
 use super::support::*;
 use crate::Resolver;
 
-struct Answers {
-    runs: AtomicUsize,
+pub(crate) struct Answers {
+    pub(crate) runs: AtomicUsize,
     answer: DnsScriptAnswer,
     generation: AtomicU64,
 }
@@ -40,7 +40,7 @@ fn ip(text: &str) -> IpAddr {
     text.parse().unwrap()
 }
 
-fn scripted(upstream: &str, answer: DnsScriptAnswer) -> (Arc<Resolver>, Arc<Answers>) {
+pub(crate) fn scripted(upstream: &str, answer: DnsScriptAnswer) -> (Arc<Resolver>, Arc<Answers>) {
     let hooks = Arc::new(Answers {
         runs: AtomicUsize::new(0),
         answer,
@@ -60,7 +60,7 @@ fn scripted(upstream: &str, answer: DnsScriptAnswer) -> (Arc<Resolver>, Arc<Answ
     (resolver, hooks)
 }
 
-async fn v4(resolver: &Resolver, host: &str) -> Vec<IpAddr> {
+pub(crate) async fn v4(resolver: &Resolver, host: &str) -> Vec<IpAddr> {
     resolver
         .lookup(host, IpVersion::Ipv4, Initiator::App)
         .await
@@ -92,6 +92,26 @@ async fn a_script_s_addresses_answer_and_are_kept_for_their_ttl_with_one_run_for
     assert_eq!(crate::msg::answer_ips(&reply), vec![ip("192.0.2.7")]);
     assert_eq!(reply.answers.first().map(|record| record.ttl), Some(60));
     assert_eq!(upstream.hits(), 0);
+}
+
+#[tokio::test]
+async fn an_unscripted_lookup_passes_a_script_entry_without_running_it() {
+    let upstream = serve_udp(answer_with(Ipv4Addr::new(192, 0, 2, 1)), Duration::ZERO).await;
+    let (resolver, hooks) = scripted(
+        &upstream.udp_url(),
+        DnsScriptAnswer::Addresses {
+            ips: vec![ip("192.0.2.2")],
+            ttl: None,
+        },
+    );
+    let answer = resolver
+        .unscripted()
+        .lookup("a.picked.test", IpVersion::Ipv4, Initiator::App)
+        .await
+        .unwrap();
+    assert_eq!(answer.v4, [ip("192.0.2.1")]);
+    assert_eq!(hooks.runs.load(Ordering::SeqCst), 0);
+    assert_eq!(v4(&resolver, "a.picked.test").await, [ip("192.0.2.2")]);
 }
 
 #[tokio::test]
@@ -141,7 +161,7 @@ async fn the_servers_a_script_names_answer_in_place_of_the_nameservers() {
     assert_eq!(upstream.hits(), 0);
 }
 
-async fn ask_a(resolver: &Resolver, host: &str) -> hickory_proto::op::Message {
+pub(crate) async fn ask_a(resolver: &Resolver, host: &str) -> hickory_proto::op::Message {
     parse(
         &resolver
             .handle_query(&query_bytes(host, RecordType::A), Initiator::App)
@@ -378,4 +398,41 @@ async fn scripted_answers_and_replies_are_bounded_at_4096_distinct_domains() {
     assert_eq!(running, 0);
     assert_eq!(answers, 4096);
     assert_eq!(replies, 4096);
+}
+
+#[tokio::test]
+async fn ordinary_script_selected_listener_still_receives_the_query() {
+    let listener = serve_udp(answer_with(Ipv4Addr::new(198, 18, 0, 4)), Duration::ZERO).await;
+    let main = serve_udp(answer_with(Ipv4Addr::new(192, 0, 2, 10)), Duration::ZERO).await;
+    let hooks = Arc::new(Answers {
+        runs: AtomicUsize::new(0),
+        answer: DnsScriptAnswer::Servers(vec![listener.addr]),
+        generation: AtomicU64::new(0),
+    });
+    let hosts = HostsConfig {
+        entries: vec![HostEntry {
+            domain: "picked.test".into(),
+            value: HostValue::Script("pick".into()),
+        }],
+    };
+    let mut deps = deps(&Arc::new(Sink::default()));
+    deps.scripts = hooks.clone();
+    let mut config = super::fake_ip_config(main.udp_url());
+    config.use_hosts = true;
+    let addr = listener.addr;
+    let resolver = Resolver::replacing(
+        &config,
+        &hosts,
+        deps,
+        None,
+        Some(Arc::new(move || Some(addr))),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::msg::answer_ips(&ask_a(&resolver, "picked.test").await),
+        [ip("198.18.0.4")]
+    );
+    assert_eq!(hooks.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(listener.hits(), 1);
+    assert_eq!(main.hits(), 0);
 }

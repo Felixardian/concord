@@ -1,9 +1,6 @@
-//! Domain patterns in mihomo's syntax, shared by the rule sets and DNS as mihomo shares
-//! `component/trie/domain.go` (`ValidAndSplitDomain`) and `component/wildcard`.
+//! Domain pattern validation and wildcard matching in mihomo's syntax.
 
 use std::fmt;
-
-use concord_common::domain::lowercase;
 
 /// Why a domain pattern is refused, in mihomo's words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,15 +88,6 @@ pub fn check(domain: &str) -> Result<(), Fault> {
     Ok(())
 }
 
-/// Lower-cases and splits a pattern. An empty first label is the `.example.com` form.
-pub fn valid_and_split(domain: &str) -> Result<Vec<String>, InvalidDomain> {
-    check(domain).map_err(|reason| InvalidDomain {
-        domain: domain.to_string(),
-        reason,
-    })?;
-    Ok(lowercase(domain).split('.').map(str::to_string).collect())
-}
-
 /// `*` matches any run of bytes, `?` exactly one byte. With `fold` the text is
 /// compared ASCII-lowercased against a pattern that is already lowercase.
 pub fn wildcard_match(pattern: &[u8], text: &[u8], fold: bool) -> bool {
@@ -185,16 +173,6 @@ mod tests {
         ] {
             assert_eq!(check(bad), Err(fault), "{bad:?}");
         }
-        assert_eq!(
-            valid_and_split("+.Example.COM").unwrap(),
-            ["+", "example", "com"]
-        );
-        assert_eq!(valid_and_split(".a.com").unwrap(), ["", "a", "com"]);
-    }
-
-    #[test]
-    fn a_pattern_is_lowered_a_rune_at_a_time() {
-        assert_eq!(valid_and_split("+.ΟΔΟΣ").unwrap(), ["+", "οδοσ"]);
     }
 
     fn m(pattern: &str, text: &str) -> bool {

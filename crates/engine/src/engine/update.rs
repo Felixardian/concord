@@ -4,9 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use concord_common::sync::lock;
-use concord_common::{
-    Change, CoreOptions, FindProcessMode, GeneralChange, LogLevel, Origin, TunnelMode,
-};
+use concord_common::{Change, CoreOptions, FindProcessMode, LogLevel, Origin, TunnelMode};
 use concord_config::general::General;
 use concord_config::net::IpCidr;
 
@@ -14,7 +12,6 @@ use super::{Engine, Outcome};
 use crate::LifeTicket;
 use crate::apply::Applied;
 use crate::error::Failure;
-use crate::views::GeneralView;
 
 pub struct TunPatch {
     pub enable: bool,
@@ -233,7 +230,7 @@ impl Engine {
         on_committed: Option<super::OnCommitted>,
     ) -> u64 {
         let applied = state.as_mut().expect("checked before the hand-over");
-        let before = self.general_view(applied, 0);
+        let before = self.settings(applied);
         let general = &mut applied.general;
         if let Some(port) = request.mixed_port {
             general.mixed_port = port;
@@ -324,10 +321,12 @@ impl Engine {
         } else if moved {
             self.route.moved();
         }
-        let change = changed(&before, &self.general_view(applied, 0));
+        let changed = before != self.settings(applied);
         let mut seq = self.intent.lock().await;
-        if !change.is_empty() {
-            self.publish_change(&mut seq, origin, Change::General(change));
+        if changed {
+            // `publish_change` gives the change the next `seq`.
+            let general = Box::new(self.general_view(applied, *seq + 1));
+            self.publish_change(&mut seq, origin, Change::General(general));
         }
         if let Some(on_committed) = on_committed {
             on_committed(Outcome::Installed {
@@ -361,34 +360,6 @@ impl Engine {
     /// Takes effect on the listeners at the next reconcile, which every apply and patch runs.
     pub fn set_host_credential(&self, line: &str) {
         *lock(&self.host_credential) = concord_inbound::parse_credential(line);
-    }
-}
-
-/// What `update` moved of the settings a host keeps.
-fn changed(before: &GeneralView, after: &GeneralView) -> GeneralChange {
-    fn moved<T: PartialEq + Clone>(before: &T, after: &T) -> Option<T> {
-        (before != after).then(|| after.clone())
-    }
-    GeneralChange {
-        mode: moved(&before.mode, &after.mode),
-        log_level: moved(&before.log_level, &after.log_level),
-        allow_lan: moved(&before.allow_lan, &after.allow_lan),
-        ipv6: moved(&before.ipv6, &after.ipv6),
-        mixed_port: moved(&before.mixed_port, &after.mixed_port),
-        tcp_concurrent: moved(&before.tcp_concurrent, &after.tcp_concurrent),
-        find_process_mode: moved(&before.find_process_mode, &after.find_process_mode),
-        unified_delay: moved(&before.unified_delay, &after.unified_delay),
-        authentication: moved(&before.users, &after.users),
-        geo_auto_update: moved(&before.geo_auto_update, &after.geo_auto_update),
-        geo_update_interval: moved(&before.geo_update_interval, &after.geo_update_interval),
-        geox_url: moved(&before.geox_url, &after.geox_url).map(|urls| {
-            urls.into_iter()
-                .map(|(key, url)| (key.to_string(), url))
-                .collect()
-        }),
-        tun_enable: moved(&before.tun.enable, &after.tun.enable),
-        tun_device: moved(&before.tun.device, &after.tun.device),
-        tun_auto_route: moved(&before.tun.auto_route, &after.tun.auto_route),
     }
 }
 
@@ -470,7 +441,6 @@ impl Engine {
             self.install_merged_options(merged_options);
             let retiring = state.as_ref().map(|old| old.stop.clone());
             globals.put_in_force(&self.shared);
-            #[cfg(feature = "server")]
             if let Some(old) = state.as_ref() {
                 old.carried.retire_untaken(&applied.carried);
             }

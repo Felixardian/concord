@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::intercept::{
-    ConnTag, DialFailure, InterceptFlow, Route, RouteDecision, RoutePlan, RuleLabel, Upstream,
-    UpstreamDialer, UpstreamRequest,
+    ConnTag, DialFailure, InterceptFlow, Offer, Route, RouteDecision, RoutePlan, RuleLabel,
+    Upstream, UpstreamDialer, UpstreamRequest,
 };
 use concord_common::{Address, ConnTiming, FlowMeta, InboundInfo, InboundKind, Network, Tasks};
 use concord_mitm::{Mitm, MitmEnv, PrepareTarget, RawConfig, UtcClock};
@@ -197,7 +197,11 @@ async fn per_exchange(body: usize, rules: serde_json::Value) -> Counts {
     let (mut client, server) = tokio::io::duplex(64 << 10);
     let interceptor = mitm.interceptor();
     tokio::spawn(async move {
-        interceptor.offer(&flow, Box::new(server), Vec::new()).await;
+        let Offer::Serve(session) = interceptor.offer(&flow, Box::new(server), Vec::new()).await
+        else {
+            panic!("expected an HTTP session");
+        };
+        session.await;
     });
 
     let path = format!("/{}", "p".repeat(PATH_LEN - 1));

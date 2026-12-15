@@ -125,7 +125,7 @@ macro_rules! with_methods {
             { kind: rpc, fun: core_hello, name: "core.hello", exec: Inline, params: $crate::types::HelloParams, result: $crate::types::HelloResult, event: (), policy: None, cap: None }
             { kind: unary, fun: core_init, name: "core.init", exec: Serial, params: $crate::types::CoreInitParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: core_release_memory, name: "core.releaseMemory", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
-            { kind: unary, fun: core_stats, name: "core.stats", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::CoreStats, event: (), policy: None, cap: None }
+            { kind: unary, fun: core_stats, name: "core.stats", exec: Concurrent, params: $crate::types::CoreStatsParams, result: $crate::types::CoreStats, event: (), policy: None, cap: None }
             { kind: unary, fun: core_capabilities, name: "core.capabilities", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Capabilities, event: (), policy: None, cap: None }
             { kind: unary, fun: core_set_pressure, name: "core.setPressure", exec: Concurrent, params: $crate::types::SetPressureParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: core_last_warnings, name: "core.lastWarnings", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::WarningList, event: (), policy: None, cap: None }
@@ -200,7 +200,6 @@ macro_rules! with_methods {
             { kind: unary, fun: mesh_login, name: "mesh.login", exec: Serial, params: $crate::types::MeshParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: mesh_ping, name: "mesh.ping", exec: Concurrent, params: $crate::types::MeshPingParams, result: $crate::types::MeshPingResult, event: (), policy: None, cap: None }
 
-            { kind: unary, fun: route_check, name: "route.check", exec: Concurrent, params: $crate::types::RouteCheckParams, result: $crate::types::RouteCheckResult, event: (), policy: None, cap: None }
             { kind: unary, fun: probe_outbound_ip, name: "probe.outboundIp", exec: Concurrent, params: $crate::types::OutboundIpParams, result: $crate::types::OutboundIp, event: (), policy: None, cap: None }
             { kind: unary, fun: probe_services, name: "probe.services", exec: Concurrent, params: $crate::types::ServicesParams, result: $crate::types::ServiceList, event: (), policy: None, cap: None }
 

@@ -23,6 +23,8 @@ pub struct FakeEnv {
     pub trust: Mutex<Arc<TrustStore>>,
     pub dials: Mutex<Vec<(String, Option<String>)>>,
     pub hosts: Mutex<HashMap<String, SocketAddr>>,
+    /// The chains a dial to a target reports, where the proxy alone does not decide them.
+    pub routes: Mutex<HashMap<String, Vec<String>>>,
     pub refuse: AtomicBool,
 }
 
@@ -35,6 +37,7 @@ impl FakeEnv {
             trust: Mutex::new(TrustStore::from_parts(Vec::new(), b"", Vec::new())),
             dials: Mutex::new(Vec::new()),
             hosts: Mutex::new(HashMap::new()),
+            routes: Mutex::new(HashMap::new()),
             refuse: AtomicBool::new(false),
         })
     }
@@ -46,10 +49,6 @@ impl FakeEnv {
     pub fn set_stamp(&self, epoch: u64, version: u64) {
         *lock(&self.stamp) = RouteStamp { epoch, version };
     }
-}
-
-pub fn exit_name(name: &str) -> String {
-    format!("{name:?} Test {name}.example:1")
 }
 
 #[async_trait]
@@ -67,13 +66,14 @@ impl ProbeEnv for FakeEnv {
                 .ok_or_else(|| io::Error::other("unmapped host"))?,
         };
         let stream = TcpStream::connect(addr).await?;
-        let chains = match proxy {
+        let routed = lock(&self.routes).get(&target.to_string()).cloned();
+        let chains = routed.unwrap_or_else(|| match proxy {
             Some(name) if name.starts_with("group-") => {
                 vec![format!("node-of-{name}"), name.to_string()]
             }
             Some(name) => vec![name.to_string()],
             None => vec!["DIRECT".to_string()],
-        };
+        });
         Ok(Dialed {
             stream: Box::new(stream),
             chains,
@@ -82,23 +82,6 @@ impl ProbeEnv for FakeEnv {
 
     fn knows(&self, proxy: &str) -> bool {
         lock(&self.known).iter().any(|known| known == proxy)
-    }
-
-    fn exit_through(&self, _target: &str, proxy: Option<&str>) -> Option<String> {
-        let name = proxy.unwrap_or("DIRECT");
-        if proxy.is_some() && !self.knows(name) {
-            return None;
-        }
-        Some(exit_name(name))
-    }
-
-    fn exit_of_chains(&self, chains: &[String]) -> Option<String> {
-        let balancer = chains
-            .iter()
-            .skip(1)
-            .rev()
-            .find(|name| name.starts_with("lb-"));
-        Some(exit_name(balancer.or(chains.first())?))
     }
 
     fn stamp(&self) -> RouteStamp {

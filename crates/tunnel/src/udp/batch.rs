@@ -293,11 +293,8 @@ fn send_held(inner: &Arc<Inner>, bytes: &[u8], staged: &[Staged], sessions: &[He
     }
 }
 
-fn waiting(datagram: &Datagram<'_>) -> (Queued, Address) {
-    (
-        Queued::Bytes(datagram.payload.into()),
-        Address::Socket(datagram.dst),
-    )
+fn waiting(datagram: &Datagram<'_>) -> (Queued, UdpTarget) {
+    (Queued::Bytes(datagram.payload.into()), datagram.dst.into())
 }
 
 pub(super) fn send_batch(inner: &Arc<Inner>, session: &Arc<Session>, datagrams: &[Datagram<'_>]) {

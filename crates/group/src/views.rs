@@ -43,11 +43,6 @@ pub struct ProxyViews {
     pub proxies: Vec<(Arc<str>, ProxyView)>,
 }
 
-enum Routable<'a> {
-    Leaf(&'a Arc<Leaf>),
-    Group(&'a Arc<Group>),
-}
-
 fn node_view(leaf: &Leaf) -> NodeView {
     NodeView {
         name: leaf.name().clone(),
@@ -90,52 +85,41 @@ impl Outbounds {
         }
     }
 
-    fn visit_routable(&self, mut visit: impl FnMut(Routable<'_>)) {
-        let mut shadowed = std::collections::HashSet::new();
+    fn visit_routable(&self, mut visit: impl FnMut(Node)) {
+        let mut shadowed = std::collections::HashMap::new();
         let mut from_providers = Vec::new();
         for provider in self.providers() {
-            for item in provider.nodes().items() {
-                if let Item::Live(Node::Leaf(leaf)) = item
-                    && shadowed.insert(leaf.name().clone())
+            for item in provider.nodes().winners() {
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    shadowed.entry(item.name().clone())
                 {
-                    from_providers.push(leaf.clone());
+                    slot.insert(matches!(item, Item::Ghost(_)));
+                    if let Item::Live(node) = item {
+                        from_providers.push(node.clone());
+                    }
                 }
             }
         }
         for name in self.node_order() {
-            if shadowed.contains(name) {
-                continue;
-            }
-            if let Some(Entry::Leaf(leaf)) = self.table().get(name) {
-                visit(Routable::Leaf(leaf));
+            if !shadowed.contains_key(name)
+                && let Some(Entry::Leaf(leaf)) = self.table().get(name)
+            {
+                visit(Node::Leaf(leaf.clone()));
             }
         }
-        for leaf in &from_providers {
-            visit(Routable::Leaf(leaf));
+        for node in from_providers {
+            visit(node);
         }
         for group in self.groups() {
-            if shadowed.contains(group.name()) {
-                continue;
-            }
-            visit(Routable::Group(group));
-        }
-    }
-
-    fn routable_names(&self) -> Vec<Arc<str>> {
-        let flow = dummy_flow(Address::new("", 0), Network::Tcp);
-        let mut names = Vec::new();
-        self.visit_routable(|item| match item {
-            Routable::Leaf(leaf) => names.push(leaf.name().clone()),
-            Routable::Group(group) => {
-                // Keep the selection side effects (`now`) of `group_view` in the same order
-                // without building member display lists or view strings.
-                if !matches!(group.policy(), Policy::LoadBalance(_)) {
-                    let _ = group.now(&flow);
+            match shadowed.get(group.name()) {
+                None => visit(Node::Group(group.clone())),
+                // A quarantined name hides the row but still settles the group's stale pick.
+                Some(true) => {
+                    group.now(&dummy_flow(Address::new("", 0), Network::Tcp));
                 }
-                names.push(group.name().clone());
+                Some(false) => {}
             }
-        });
-        names
+        }
     }
 
     /// What `proxy.list` shows: group names in config order with the built-in
@@ -153,11 +137,11 @@ impl Outbounds {
         }
 
         let mut proxies: Vec<(Arc<str>, ProxyView)> = Vec::new();
-        self.visit_routable(|item| match item {
-            Routable::Leaf(leaf) => {
+        self.visit_routable(|item| match &item {
+            Node::Leaf(leaf) => {
                 proxies.push((leaf.name().clone(), ProxyView::Node(node_view(leaf))))
             }
-            Routable::Group(group) => proxies.push((
+            Node::Group(group) => proxies.push((
                 group.name().clone(),
                 ProxyView::Group(self.group_view(group)),
             )),
@@ -176,17 +160,16 @@ pub struct NodeStateView {
 impl Outbounds {
     /// Every routable name when `names` is `None`; unknown names are left out.
     pub fn node_states(&self, names: Option<&[String]>) -> Vec<NodeStateView> {
-        let listed: Vec<Arc<str>> = match names {
-            Some(names) => names.iter().map(|name| Arc::from(name.as_str())).collect(),
-            None => self.routable_names(),
-        };
-        listed
-            .into_iter()
-            .filter_map(|name| {
-                let node = self.node(&name)?;
-                Some(self.state_of(&node))
-            })
-            .collect()
+        if let Some(names) = names {
+            return names
+                .iter()
+                .filter_map(|name| self.node(name))
+                .map(|node| self.state_of(&node))
+                .collect();
+        }
+        let mut states = Vec::new();
+        self.visit_routable(|node| states.push(self.state_of(&node)));
+        states
     }
 
     fn state_of(&self, node: &Node) -> NodeStateView {
@@ -221,21 +204,5 @@ impl Outbounds {
                 _ => None,
             })
             .collect()
-    }
-
-    /// A group carries UDP when the member it would use now does.
-    fn udp_of(&self, node: &Node) -> bool {
-        let flow = dummy_flow(Address::new("", 0), Network::Tcp);
-        let mut node = node.clone();
-        for _ in 0..=self.table().len() {
-            match node {
-                Node::Leaf(leaf) => return leaf.info().udp,
-                Node::Group(group) => match self.node(&group.now(&flow)) {
-                    Some(next) => node = next,
-                    None => return false,
-                },
-            }
-        }
-        false
     }
 }

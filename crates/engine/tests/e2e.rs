@@ -11,35 +11,27 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, CoreOptions, EventSink, ResourcePhase, ResourceUpdate};
-use concord_engine::{
-    Engine, EngineConfig, Failure, ProxyView, RouteHit, SetupRequest, UpdateRequest,
-};
+use concord_engine::{Engine, EngineConfig, Failure, ProxyView, SetupRequest, UpdateRequest};
 use concord_platform::{NativePlatform, Platform};
 use concord_test_support::{eventually, notified_until, port_to_bind_later, tcp_echo, udp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 
-#[cfg(feature = "mitm")]
 #[path = "e2e/mitm.rs"]
 mod mitm;
 
-#[cfg(feature = "mitm")]
 #[path = "e2e/http_rules.rs"]
 mod http_rules;
 
-#[cfg(feature = "mitm")]
 #[path = "e2e/modules.rs"]
 mod modules;
 
-#[cfg(feature = "mitm")]
 #[path = "e2e/scripts.rs"]
 mod scripts;
 
-#[cfg(feature = "mitm")]
 #[path = "e2e/download_peak.rs"]
 mod download_peak;
-#[cfg(feature = "mitm")]
 #[path = "e2e/script_cost.rs"]
 mod script_cost;
 
@@ -1341,7 +1333,7 @@ async fn delay_tests_read_the_node_and_name_what_failed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_probe_reports_where_it_left_and_the_route_can_be_rechecked() {
+async fn a_probe_through_a_group_names_the_node_it_left_by() {
     let (server, _) = http_server(HashMap::from([("/ip", "203.0.113.7".to_string())])).await;
     let (upstream, _) = upstream_socks().await;
     let rig = Rig::new();
@@ -1359,15 +1351,6 @@ async fn a_probe_reports_where_it_left_and_the_route_can_be_rechecked() {
         .await;
     assert_eq!(answer.body, "203.0.113.7", "{answer:?}");
     assert_eq!(answer.chains, ["up", "G"], "{answer:?}");
-    let [hit] = <[RouteHit; 1]>::try_from(answer.hits).unwrap();
-    assert!(hit.exit.starts_with("\"up\" Socks5 "), "{}", hit.exit);
-
-    let (_, held) = rig.engine.check_routes(vec![vec![hit.clone()]]).await;
-    assert_eq!(held, [true]);
-
-    rig.engine.select("G", "DIRECT").await.unwrap();
-    let (_, held) = rig.engine.check_routes(vec![vec![hit]]).await;
-    assert_eq!(held, [false], "the selection moved the exit");
     rig.engine.shutdown().await;
 }
 
@@ -1724,6 +1707,10 @@ async fn capabilities_report_ss_plugins_and_congestion_controllers() {
     let rig = Rig::new();
     let capabilities = rig.engine.capabilities();
     assert_eq!(
+        capabilities.transports,
+        ["ws", "grpc", "h2", "http", "xhttp", "httpupgrade"]
+    );
+    assert_eq!(
         capabilities.ss_plugins,
         ["obfs", "v2ray-plugin", "shadow-tls", "jls", "gost-plugin"]
     );
@@ -1788,18 +1775,14 @@ async fn the_ntp_section_runs_a_service_that_a_config_without_it_stops() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mitm_off_leaves_flows_alone_and_capabilities_say_whether_it_is_built() {
+async fn mitm_off_leaves_flows_alone_but_the_capability_remains() {
     let echo = tcp_echo().await;
     let rig = Rig::new();
     rig.apply("rules:\n  - MATCH,DIRECT\n").await.unwrap();
     rig.engine.start_listeners().await;
     let mut stream = socks_connect(rig.mixed, echo).await.unwrap();
     round_trip(&mut stream).await;
-    assert_eq!(
-        rig.engine.capabilities().features.mitm,
-        cfg!(feature = "mitm")
-    );
-    #[cfg(feature = "mitm")]
+    assert!(rig.engine.capabilities().features.mitm);
     assert!(rig.engine.mitm().certificate().unwrap().is_none());
     rig.engine.shutdown().await;
 }

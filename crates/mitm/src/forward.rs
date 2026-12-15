@@ -393,6 +393,10 @@ impl Session {
             let (mut conn, reused) = self
                 .connection_for(&key, target.http1, cap, routed.as_mut())
                 .await?;
+            let can_retry = reused && attempt == 0;
+            if !can_retry {
+                routed = None;
+            }
             adapt(
                 &mut request,
                 conn.is_h2(),
@@ -434,7 +438,7 @@ impl Session {
                     return Ok((response, upgrade, sent));
                 }
                 Err(mut err) => match err.take_message() {
-                    Some(returned) if reused && attempt == 0 => {
+                    Some(returned) if can_retry => {
                         request = returned;
                         attempt += 1;
                     }

@@ -6,13 +6,13 @@ use std::future::Future;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use aws_lc_rs::digest;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use concord_common::serve::HANDSHAKE_TIMEOUT;
 use concord_common::{BoxStream, PeekedStream, Tasks};
 use h2::server::SendResponse;
@@ -38,6 +38,8 @@ const SETTINGS_FRAME: u8 = 0x4;
 /// Go's `firstSettingsTimeout` (`net/http/internal/http2/server.go:59`): how long the
 /// client's SETTINGS may trail its preface.
 pub(crate) const FIRST_SETTINGS: Duration = Duration::from_secs(2);
+/// x/net/http2 rejects more settings than this, or a repeated identifier (server.go:1618).
+const MAX_SETTINGS: usize = 100;
 /// mihomo's `http.Server{IdleTimeout}` for these carriers (`listener/sing_vmess/server.go:96`,
 /// `listener/sing_vless/server.go:86`, `listener/trojan/server.go:82`), which Go's HTTP/2
 /// server runs from the last stream's close (`server.go:804-806`, `:1590-1595`).
@@ -205,7 +207,6 @@ pub async fn accept(
             return Err(invalid("HTTP/2 is not served"));
         }
         let settings_deadline = deadline.min(Instant::now() + FIRST_SETTINGS);
-        first_settings(&mut stream, &mut head, settings_deadline).await?;
         let stream: BoxStream = Box::new(PeekedStream::new(head, stream));
         tasks.spawn(serve_h2(
             stream,
@@ -337,25 +338,6 @@ fn decode_early_data(value: &[u8]) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(url_safe).ok()
 }
 
-/// Reads the frame header after the preface, which must open a SETTINGS frame
-/// (RFC 9113 §3.4), as Go refuses any other first frame (`server.go:1442-1446`).
-async fn first_settings(
-    stream: &mut BoxStream,
-    head: &mut Vec<u8>,
-    settings_deadline: Instant,
-) -> io::Result<()> {
-    let mut frame = [0u8; 9];
-    timeout_at(settings_deadline, stream.read_exact(&mut frame))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no HTTP/2 SETTINGS"))??;
-    let [.., kind, _, a, b, c, d] = frame;
-    if kind != SETTINGS_FRAME || [a, b, c, d] != [0; 4] {
-        return Err(invalid("the first HTTP/2 frame is not SETTINGS"));
-    }
-    head.extend_from_slice(&frame);
-    Ok(())
-}
-
 pub(crate) fn server_builder() -> h2::server::Builder {
     let mut builder = h2::server::Builder::new();
     builder
@@ -379,17 +361,76 @@ async fn idle(open: &mut watch::Receiver<usize>) {
     }
 }
 
+pub(crate) enum H2Deadline {
+    Preface(Instant),
+    Settings(Instant),
+}
+
+enum FirstFrame {
+    Preface {
+        left: usize,
+        settings_by: Option<Instant>,
+    },
+    Settings {
+        deadline: Pin<Box<Sleep>>,
+        partial: Vec<u8>,
+    },
+    Done,
+}
+
+/// h2 checks standard setting values but accepts other frame types first. Also enforce
+/// x/net's count, duplicate and NO_RFC7540_PRIORITIES checks before admitting a stream.
+fn complete_settings(mut frame: impl Buf) -> io::Result<bool> {
+    if frame.remaining() < 9 {
+        return Ok(false);
+    }
+    let len = frame.get_uint(3) as usize;
+    let kind = frame.get_u8();
+    let ack = frame.get_u8() & 1 != 0;
+    let stream = frame.get_u32() & 0x7fff_ffff;
+    if kind != SETTINGS_FRAME || stream != 0 || (ack && len != 0) || !len.is_multiple_of(6) {
+        return Err(invalid("invalid initial HTTP/2 SETTINGS header"));
+    }
+    let mut ids = [0; MAX_SETTINGS];
+    let ids = ids
+        .get_mut(..len / 6)
+        .ok_or_else(|| invalid("too many HTTP/2 settings"))?;
+    if frame.remaining() < len {
+        return Ok(false);
+    }
+    for id in ids.iter_mut() {
+        *id = frame.get_u16();
+        let value = frame.get_u32();
+        if *id == 9 && value > 1 {
+            return Err(invalid("invalid SETTINGS_NO_RFC7540_PRIORITIES"));
+        }
+    }
+    ids.sort_unstable();
+    if ids.array_windows().any(|[a, b]| a == b) {
+        return Err(invalid("duplicate initial HTTP/2 setting"));
+    }
+    Ok(true)
+}
+
 /// Bounds stalled writes on an HTTP/2 server transport: if `poll_write` or `poll_flush`
 /// makes no forward progress for [`HANDSHAKE_TIMEOUT`], fail with `TimedOut` so the server
 /// tears down the connection and drops any queued response frames in `h2`'s send buffer.
 struct WriteTimeoutStream {
     inner: BoxStream,
     stall: Option<Pin<Box<Sleep>>>,
+    first: FirstFrame,
 }
 
 impl WriteTimeoutStream {
-    fn new(inner: BoxStream) -> Self {
-        WriteTimeoutStream { inner, stall: None }
+    fn new(inner: BoxStream, settings_by: Option<Instant>) -> Self {
+        Self {
+            inner,
+            stall: None,
+            first: FirstFrame::Preface {
+                left: H2_PREFACE.len(),
+                settings_by,
+            },
+        }
     }
 
     fn poll_stall(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -428,7 +469,44 @@ impl AsyncRead for WriteTimeoutStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        let this = self.get_mut();
+        let inner = Pin::new(&mut this.inner);
+        let before = buf.filled().len();
+        let mut settings_start = before;
+        match &mut this.first {
+            FirstFrame::Done => return inner.poll_read(cx, buf),
+            FirstFrame::Preface { left, settings_by } => {
+                // h2 flushes the server SETTINGS before reading the client magic.
+                ready!(inner.poll_read(cx, buf))?;
+                settings_start += *left;
+                *left = settings_start.saturating_sub(buf.filled().len());
+                if *left == 0 {
+                    let until = settings_by.unwrap_or_else(|| Instant::now() + FIRST_SETTINGS);
+                    this.first = FirstFrame::Settings {
+                        deadline: Box::pin(tokio::time::sleep_until(until)),
+                        partial: Vec::new(),
+                    };
+                }
+            }
+            FirstFrame::Settings { deadline, .. } => {
+                if deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+                }
+                ready!(inner.poll_read(cx, buf))?;
+            }
+        }
+        if let FirstFrame::Settings { partial, .. } = &mut this.first {
+            let bytes = buf.filled().get(settings_start..).unwrap_or_default();
+            match complete_settings(Buf::chain(partial.as_slice(), bytes)) {
+                Ok(true) => this.first = FirstFrame::Done,
+                Ok(false) => partial.extend_from_slice(bytes),
+                Err(err) => {
+                    buf.set_filled(before);
+                    return Poll::Ready(Err(err));
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -494,10 +572,15 @@ pub(crate) fn count_stream(count: &OpenStreams) -> Counted {
 pub(crate) async fn serve_h2_streams(
     builder: h2::server::Builder,
     stream: BoxStream,
-    handshake_deadline: Instant,
+    deadline: H2Deadline,
     mut on_request: impl FnMut(http::Request<h2::RecvStream>, SendResponse<Bytes>, &OpenStreams),
 ) {
-    let handshake = builder.handshake::<_, Bytes>(WriteTimeoutStream::new(stream));
+    // Gun and XHTTP already read the magic to distinguish HTTP/2 from HTTP/1.
+    let (handshake_deadline, settings_by) = match deadline {
+        H2Deadline::Preface(by) => (by, None),
+        H2Deadline::Settings(by) => (by, Some(by)),
+    };
+    let handshake = builder.handshake::<_, Bytes>(WriteTimeoutStream::new(stream, settings_by));
     let Ok(Ok(mut connection)) = timeout_at(handshake_deadline, handshake).await else {
         return;
     };
@@ -571,7 +654,13 @@ async fn serve_h2(
             let body = H2Body::new(send, Incoming::Body(body)).holding(count_stream(count));
             on_stream(gun_framed(body), AuthHandle::noop());
         };
-    serve_h2_streams(server_builder(), stream, handshake_deadline, on_request).await;
+    serve_h2_streams(
+        server_builder(),
+        stream,
+        H2Deadline::Settings(handshake_deadline),
+        on_request,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -843,22 +932,83 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn settings_read_with_the_preface_are_checked_in_full() {
+        for extra in [4, 9, 14, 15] {
+            for value in [2, 1] {
+                let frame = [0, 0, 6, SETTINGS_FRAME, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, value];
+                let wire = [H2_PREFACE.as_slice(), &frame].concat();
+                let (mut client, server) = tokio::io::duplex(64);
+                let mut stream = WriteTimeoutStream::new(Box::new(server), None);
+                client.write_all(&wire).await.unwrap();
+                let mut got = vec![0; wire.len()];
+                let (first, rest) = got.split_at_mut(H2_PREFACE.len() + extra);
+                let result = async {
+                    stream.read_exact(first).await?;
+                    stream.read_exact(rest).await
+                }
+                .await;
+                if value == 2 {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                } else {
+                    result.unwrap();
+                    assert_eq!(got, wire);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    client.write_all(b"x").await.unwrap();
+                    assert_eq!(stream.read_u8().await.unwrap(), b'x');
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gun_and_xhttp_bound_the_whole_first_settings_frame() {
+        for (carrier, delay) in [(grpc("g"), 0), (carriers(None, None, true), 14)] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let tasks = Tasks::current(Default::default(), Default::default());
+            let on_stream: OnStream = Arc::new(|_, _| panic!("incomplete SETTINGS"));
+            let start = Instant::now();
+            let (accepted, ()) = tokio::join!(
+                accept(Box::new(server), &carrier, &tasks, on_stream),
+                async {
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    client.write_all(H2_PREFACE).await.unwrap();
+                    client
+                        .write_all(&[0, 0, 6, SETTINGS_FRAME, 0, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                },
+            );
+            accepted.unwrap();
+            let limit = start + Duration::from_secs(15.min(delay + 2));
+            tokio::time::sleep_until(limit - Duration::from_millis(500)).await;
+            client.write_all(&[0, 3, 0, 0, 0]).await.unwrap();
+            timeout_at(
+                limit + Duration::from_millis(100),
+                client.read_to_end(&mut Vec::new()),
+            )
+            .await
+            .expect("the SETTINGS body outlived its deadline")
+            .unwrap();
+            assert!(Instant::now() >= limit);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_client_that_sends_only_the_preface_is_closed() {
         let (mut client, server) = tokio::io::duplex(4096);
         client.write_all(H2_PREFACE).await.unwrap();
+        let start = Instant::now();
+        let tasks = Tasks::current(Default::default(), Default::default());
         let on_stream: OnStream = Arc::new(|_, _| panic!("no stream was opened"));
-        let err = accept(
-            Box::new(server),
-            &grpc("g"),
-            &Tasks::current(Default::default(), Default::default()),
-            on_stream,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        let mut rest = Vec::new();
-        client.read_to_end(&mut rest).await.unwrap();
-        assert!(rest.is_empty());
+        accept(Box::new(server), &grpc("g"), &tasks, on_stream)
+            .await
+            .unwrap();
+        let mut header = [0; 9];
+        client.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[3], SETTINGS_FRAME);
+        assert!(start.elapsed() < FIRST_SETTINGS);
+        client.read_to_end(&mut Vec::new()).await.unwrap();
+        assert!((FIRST_SETTINGS..Duration::from_millis(2100)).contains(&start.elapsed()));
     }
 
     #[tokio::test]
@@ -1041,10 +1191,13 @@ mod tests {
             concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
         }
 
-        let mut ok_stream = WriteTimeoutStream::new(Box::new(VectoredStallStream {
-            block: false,
-            vectored_calls: 0,
-        }));
+        let mut ok_stream = WriteTimeoutStream::new(
+            Box::new(VectoredStallStream {
+                block: false,
+                vectored_calls: 0,
+            }),
+            None,
+        );
         assert!(ok_stream.is_write_vectored());
         let bufs = [IoSlice::new(b"head"), IoSlice::new(b"payload")];
         let written =
@@ -1053,10 +1206,13 @@ mod tests {
                 .unwrap();
         assert_eq!(written, 11);
 
-        let mut stalled = WriteTimeoutStream::new(Box::new(VectoredStallStream {
-            block: true,
-            vectored_calls: 0,
-        }));
+        let mut stalled = WriteTimeoutStream::new(
+            Box::new(VectoredStallStream {
+                block: true,
+                vectored_calls: 0,
+            }),
+            None,
+        );
         assert!(stalled.is_write_vectored());
         let start = tokio::time::Instant::now();
         let err = std::future::poll_fn(|cx| Pin::new(&mut stalled).poll_write_vectored(cx, &bufs))
@@ -1177,102 +1333,27 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn h2_handshake_shares_first_settings_and_accept_deadline() {
-        use tokio_util::sync::CancellationToken;
-        use tokio_util::task::TaskTracker;
-
-        // Case 1: 1.5 s before 9-byte SETTINGS header + stalled server SETTINGS flush -> closes at 2 s.
-        let carriers = HttpCarriers {
-            ws_path: None,
-            grpc_service_name: Some("grpc".to_owned()),
-            xhttp: None,
-        };
-        let tracker = TaskTracker::new();
-        let token = CancellationToken::new();
-        let tasks = Tasks::current(tracker.clone(), token.clone());
-        let on_stream: OnStream = Arc::new(|_, _| panic!("timed-out H2 must not open stream"));
-
-        // Tiny 8 B duplex stalls h2::server::handshake's server SETTINGS flush while client never reads.
-        let (mut client, server) = tokio::io::duplex(8);
-        let accept_task = tokio::spawn({
-            let carriers = carriers.clone();
-            let tasks = tasks.clone();
-            let on_stream = on_stream.clone();
-            async move { accept(Box::new(server), &carriers, &tasks, on_stream).await }
-        });
-
-        let preface_writer = tokio::spawn(async move {
-            client.write_all(H2_PREFACE).await.unwrap();
-            client
-        });
-        let mut client = preface_writer.await.unwrap();
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
-        tokio::time::advance(Duration::from_millis(1500)).await;
-        let settings_writer = tokio::spawn(async move {
-            client
-                .write_all(&[0, 0, 0, SETTINGS_FRAME, 0, 0, 0, 0, 0])
-                .await
-                .unwrap();
-            client
-        });
-        accept_task.await.unwrap().unwrap();
-        let _client = settings_writer.await.unwrap();
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(tracker.len(), 1);
-
-        tokio::time::advance(Duration::from_millis(400)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(tracker.len(), 1, "H2 handshake closed too early");
-
-        tokio::time::advance(Duration::from_millis(200)).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            tracker.is_empty(),
-            "H2 handshake must share FIRST_SETTINGS deadline with first_settings header read"
-        );
-        drop(_client);
-
-        // Case 2: 14 s spent before preface + SETTINGS header -> only 1 s left under 15 s cap.
-        let (mut client, server) = tokio::io::duplex(8);
-        let accept_task =
-            tokio::spawn(
-                async move { accept(Box::new(server), &carriers, &tasks, on_stream).await },
+        for delay in [Duration::ZERO, Duration::from_secs(14)] {
+            let tracker = tokio_util::task::TaskTracker::new();
+            let tasks = Tasks::current(tracker.clone(), Default::default());
+            let on_stream: OnStream = Arc::new(|_, _| panic!("stalled H2 opened a stream"));
+            // The server cannot flush its SETTINGS into eight bytes while the client never reads.
+            let (mut client, server) = tokio::io::duplex(8);
+            let start = Instant::now();
+            let carrier = grpc("g");
+            let (accepted, ()) = tokio::join!(
+                accept(Box::new(server), &carrier, &tasks, on_stream),
+                async {
+                    tokio::time::sleep(delay).await;
+                    client.write_all(H2_PREFACE).await.unwrap();
+                },
             );
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(14)).await;
-        let writer = tokio::spawn(async move {
-            client.write_all(H2_PREFACE).await.unwrap();
-            client
-                .write_all(&[0, 0, 0, SETTINGS_FRAME, 0, 0, 0, 0, 0])
-                .await
-                .unwrap();
-            client
-        });
-        accept_task.await.unwrap().unwrap();
-        let _client = writer.await.unwrap();
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
+            accepted.unwrap();
+            tracker.close();
+            tracker.wait().await;
+            let limit = HANDSHAKE_TIMEOUT.min(delay + FIRST_SETTINGS);
+            assert!((limit..limit + Duration::from_millis(100)).contains(&start.elapsed()));
         }
-        assert_eq!(tracker.len(), 1);
-
-        tokio::time::advance(Duration::from_millis(900)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(tracker.len(), 1, "H2 handshake closed before 15 s cap");
-
-        tokio::time::advance(Duration::from_millis(200)).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            tracker.is_empty(),
-            "H2 handshake must respect outer 15 s HANDSHAKE_TIMEOUT cap"
-        );
-        drop(_client);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use concord_common::shared;
 use concord_common::sync::lock;
@@ -9,9 +10,10 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{MuxSession, SingMuxClient};
 use crate::DialScope;
-use crate::h2io::StreamGuard;
+use crate::h2io::{StreamGuard, reserve_stream};
 
-type Dial = BoxFuture<'static, Arc<Dialed>>;
+type Dialed = Result<Arc<dyn MuxSession>, Arc<io::Error>>;
+type Dial = BoxFuture<'static, Dialed>;
 
 tokio::task_local! {
     /// Set while a session is being dialed. A dial made on the way, through another mux node, must
@@ -20,25 +22,20 @@ tokio::task_local! {
     static DIALING: ();
 }
 
-struct Dialed {
-    session: Result<Arc<dyn MuxSession>, Arc<io::Error>>,
-    /// A stream held for each caller that was waiting, so the session does not look idle before
-    /// they have opened theirs.
-    reserved: Mutex<Vec<StreamGuard>>,
-}
-
 /// A session being dialed. The callers waiting for it hold the dial and run it, so it is dropped
 /// with the last of them.
 struct Dialing {
     id: u64,
     dial: WeakShared<Dial>,
+    /// Each waiter holds its own guard against the same count the session will use.
+    reserved: Arc<AtomicUsize>,
     /// Cancels the dial when a reset takes it out of the pool.
     _cancel: DropGuard,
 }
 
 #[derive(Default)]
 pub(super) struct SessionPool {
-    pub(super) sessions: Vec<Arc<dyn MuxSession>>,
+    sessions: Vec<Arc<dyn MuxSession>>,
     dialing: Vec<Dialing>,
     dials: u64,
 }
@@ -70,9 +67,9 @@ fn reset_during_dial() -> io::Error {
     )
 }
 
-enum Pick {
-    Ready(Arc<dyn MuxSession>),
-    Dialing(Shared<Dial>),
+enum Pick<'a> {
+    Ready(&'a Arc<dyn MuxSession>),
+    Dialing(Shared<Dial>, &'a Arc<AtomicUsize>),
 }
 
 impl SingMuxClient {
@@ -81,29 +78,23 @@ impl SingMuxClient {
     pub(super) async fn offer(
         self: &Arc<Self>,
         scope: &DialScope,
-    ) -> io::Result<(Arc<dyn MuxSession>, Option<StreamGuard>)> {
-        let dial = {
+    ) -> io::Result<(Arc<dyn MuxSession>, StreamGuard)> {
+        let (dial, guard) = {
             let mut pool = lock(&self.pool);
             pool.prune();
             match self.select(&pool) {
-                Some(Pick::Ready(session)) => {
-                    let guard = session.reserve();
-                    return Ok((session, guard));
-                }
-                Some(Pick::Dialing(dial)) => dial,
+                Some(Pick::Ready(session)) => return Ok((session.clone(), session.reserve())),
+                Some(Pick::Dialing(dial, reserved)) => (dial, reserve_stream(reserved)),
                 None => self.start_dial(&mut pool, scope.clone()),
             }
         };
-        let dialed = dial.await;
-        match &dialed.session {
-            Ok(session) => Ok((session.clone(), lock(&dialed.reserved).pop())),
-            Err(err) => Err(shared(err)),
-        }
+        let session = dial.await.map_err(|err| shared(&err))?;
+        Ok((session, guard))
     }
 
     /// The session to use among those in the pool, none when another should be dialed. One still
     /// being dialed has as many streams as it has callers waiting.
-    fn select(&self, pool: &SessionPool) -> Option<Pick> {
+    fn select<'a>(&self, pool: &'a SessionPool) -> Option<Pick<'a>> {
         let brutal = self.opts.brutal.is_some();
         // A session that may have gone silent gets no new stream, unless it is brutal's only one.
         let ready = pool
@@ -112,12 +103,12 @@ impl SingMuxClient {
             .filter(|session| {
                 session.can_take_new_request() && (brutal || !session.reset_unanswered())
             })
-            .map(|session| (session.streams(), Pick::Ready(session.clone())));
+            .map(|session| (session.streams(), Pick::Ready(session)));
         let nested = DIALING.try_with(|_| ()).is_ok();
         let dialing = pool.dialing.iter().filter_map(|dialing| {
             let dial = dialing.dial.upgrade().filter(|_| !nested)?;
-            let waiting = dial.strong_count()? - 1;
-            Some((waiting, Pick::Dialing(dial)))
+            let waiting = dialing.reserved.load(Ordering::Relaxed);
+            Some((waiting, Pick::Dialing(dial, &dialing.reserved)))
         });
         let mut candidates = ready.chain(dialing);
         if brutal {
@@ -134,14 +125,21 @@ impl SingMuxClient {
         reuse.then_some(pick)
     }
 
-    fn start_dial(self: &Arc<Self>, pool: &mut SessionPool, scope: DialScope) -> Shared<Dial> {
+    fn start_dial(
+        self: &Arc<Self>,
+        pool: &mut SessionPool,
+        scope: DialScope,
+    ) -> (Shared<Dial>, StreamGuard) {
         pool.dials += 1;
         let id = pool.dials;
+        let reserved = Arc::default();
+        let guard = reserve_stream(&reserved);
+        let streams = reserved.clone();
         let client = self.clone();
         let cancel = CancellationToken::new();
         let cancelled = cancel.clone();
-        let dial = async move {
-            let session = DIALING.scope((), client.new_session(&scope));
+        let dial = concord_common::dial::inherit(async move {
+            let session = DIALING.scope((), client.new_session(&scope, streams));
             let session = tokio::time::timeout(client.opts.tcp_timeout, session);
             let made = match cancelled.run_until_cancelled(session).await {
                 Some(Ok(made)) => made,
@@ -149,45 +147,31 @@ impl SingMuxClient {
                 None => Err(reset_during_dial()),
             };
             client.settle(id, made)
-        }
+        })
         .boxed()
         .shared();
         let cancel = cancel.drop_guard();
         pool.dialing.extend(dial.downgrade().map(|dial| Dialing {
             id,
             dial,
+            reserved,
             _cancel: cancel,
         }));
-        dial
+        (dial, guard)
     }
 
-    fn settle(&self, id: u64, made: io::Result<Arc<dyn MuxSession>>) -> Arc<Dialed> {
+    fn settle(&self, id: u64, made: io::Result<Arc<dyn MuxSession>>) -> Dialed {
         let mut pool = lock(&self.pool);
-        let ours = pool
-            .dialing
-            .iter()
-            .position(|dialing| dialing.id == id)
-            .map(|at| pool.dialing.remove(at));
-        let mut reserved = Vec::new();
-        let session = made.and_then(|session| {
-            // A reset on another thread can take the entry while the dial is being finished.
-            let Some(ours) = ours else {
-                session.close();
-                return Err(reset_during_dial());
-            };
-            let waiting = ours
-                .dial
-                .upgrade()
-                .and_then(|dial| dial.strong_count())
-                .map_or(0, |handles| handles - 1);
-            reserved.extend((0..waiting).filter_map(|_| session.reserve()));
-            pool.sessions.push(session.clone());
-            Ok(session)
-        });
-        Arc::new(Dialed {
-            session: session.map_err(Arc::new),
-            reserved: Mutex::new(reserved),
-        })
+        let at = pool.dialing.iter().position(|dialing| dialing.id == id);
+        let ours = at.map(|at| pool.dialing.remove(at));
+        let session = made.map_err(Arc::new)?;
+        // A reset on another thread can take the entry while the dial is being finished.
+        if ours.is_none() {
+            session.close();
+            return Err(Arc::new(reset_during_dial()));
+        }
+        pool.sessions.push(session.clone());
+        Ok(session)
     }
 }
 

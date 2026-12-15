@@ -61,13 +61,13 @@ async fn through(proxy: u16, target: u16) -> TcpStream {
 }
 
 struct Rig {
-    engine: Arc<Engine>,
+    control: Arc<Control>,
     proxy: u16,
     target: u16,
     _home: tempfile::TempDir,
 }
 
-async fn boot(sink: Arc<dyn concord_common::EventSink>) -> Rig {
+async fn boot() -> Rig {
     let home = tempfile::tempdir().unwrap();
     let proxy = concord_test_support::port_to_bind_later();
     std::fs::write(
@@ -75,11 +75,13 @@ async fn boot(sink: Arc<dyn concord_common::EventSink>) -> Rig {
         format!("mixed-port: {proxy}\nlog-level: silent\nrules:\n  - MATCH,DIRECT\n"),
     )
     .unwrap();
+    let bus = EventBus::new();
     let engine = Engine::new(EngineConfig {
-        sink,
+        sink: bus.clone(),
         android: false,
         platform: Arc::new(NativePlatform::new()),
     });
+    let control = Control::new(engine.clone(), bus, ControlOptions::default());
     engine
         .init_async(home.path().to_str().unwrap(), 0)
         .await
@@ -94,7 +96,7 @@ async fn boot(sink: Arc<dyn concord_common::EventSink>) -> Rig {
         .unwrap();
     engine.start_listeners().await;
     Rig {
-        engine,
+        control,
         proxy,
         target: echo_target().await,
         _home: home,
@@ -144,14 +146,16 @@ struct Peer {
     responses: mpsc::UnboundedReceiver<Value>,
     bytes: Arc<AtomicU64>,
     next: u64,
+    reader: tokio::task::JoinHandle<()>,
+    server: tokio::task::JoinHandle<()>,
 }
 
 impl Peer {
-    async fn connect(control: Arc<Control>, dir: &Path) -> Peer {
+    async fn connect(control: Arc<Control>, dir: &Path) -> (Peer, Value) {
         let socket = dir.join(format!("{}.sock", rand_suffix()));
         let listener = UnixListener::bind(&socket).unwrap();
         let address = socket.to_str().unwrap().to_string();
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             let mut connection = dial(&address).await.unwrap();
             initiate(&mut connection, &bench_token()).await.unwrap();
             let server = Server::new(control);
@@ -164,7 +168,7 @@ impl Peer {
         let bytes = Arc::new(AtomicU64::new(0));
         let (feed, responses) = mpsc::unbounded_channel();
         let counted = bytes.clone();
-        tokio::spawn(async move {
+        let reader = tokio::spawn(async move {
             while let Ok(Some(Incoming::Message(message))) = reader.recv().await {
                 counted.fetch_add(message.len() as u64 + 4, Ordering::Relaxed);
                 if message.windows(5).any(|w| w == b"\"id\":") {
@@ -177,30 +181,52 @@ impl Peer {
             responses,
             bytes,
             next: 0,
+            reader,
+            server,
         };
-        peer.call(
-            "core.hello",
-            json!({"protocol": {"min": 1, "max": 1}, "client": {"name": "bench", "version": "0"}}),
-        )
-        .await;
-        peer
+        let hello = peer
+            .call(
+                "core.hello",
+                json!({"protocol": {"min": 1, "max": 1}, "client": {"name": "bench", "version": "0"}}),
+            )
+            .await
+            .expect("core.hello failed");
+        (peer, hello)
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Value {
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
         self.next += 1;
         let id = self.next;
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.writer
             .send(serde_json::to_vec(&message).unwrap())
             .await
-            .ok()
-            .unwrap();
-        loop {
-            let response = self.responses.recv().await.unwrap();
-            if response["id"] == json!(id) {
-                return response;
+            .map_err(|err| json!(format!("{err:?}")))?;
+        while let Some(mut response) = self.responses.recv().await {
+            let Some(reply_id) = response.get("id") else {
+                continue;
+            };
+            if reply_id.as_u64() != Some(id) || response.get("error").is_some() {
+                return Err(response);
             }
+            return response.get_mut("result").map(Value::take).ok_or(response);
         }
+        Err(json!("session closed"))
+    }
+
+    async fn watch(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+        let result = self.call(method, params).await?;
+        if result["sub"].as_u64().is_none() {
+            return Err(json!({"missing subscription": result}));
+        }
+        Ok(result)
+    }
+
+    async fn close(self) {
+        drop(self.writer);
+        self.reader.abort();
+        let _ = self.reader.await;
+        self.server.await.unwrap();
     }
 }
 
@@ -216,26 +242,22 @@ fn per_second(bytes: u64, window: Duration) -> f64 {
 }
 
 async fn wire() {
-    let bus = EventBus::new();
-    let rig = boot(bus.clone()).await;
-    let control = Control::new(rig.engine.clone(), bus, ControlOptions::default());
+    let rig = boot().await;
     let dir = tempfile::tempdir().unwrap();
-    let mut peer = Peer::connect(control, dir.path()).await;
+    let (mut peer, _) = Peer::connect(rig.control.clone(), dir.path()).await;
     let mut load = Load::open(&rig, CONNECTIONS).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let before = peer.bytes.load(Ordering::Relaxed);
     let opened = peer
-        .call(
+        .watch(
             "connection.watch",
             json!({"credit": 1000, "maxBatchMs": 100}),
         )
-        .await;
+        .await
+        .expect("connection.watch failed");
     let snapshot = peer.bytes.load(Ordering::Relaxed) - before;
     assert_eq!(
-        opened["result"]["snapshot"]["connections"]
-            .as_array()
-            .unwrap()
-            .len(),
+        opened["snapshot"]["connections"].as_array().unwrap().len(),
         CONNECTIONS
     );
     println!(
@@ -255,7 +277,7 @@ async fn wire() {
         CHURN_PER_TICK * 10
     );
     drop(load);
-    rig.engine.shutdown().await;
+    rig.control.shutdown().await;
 }
 
 fn percentile(sorted: &[Duration], share: f64) -> Duration {
@@ -263,19 +285,17 @@ fn percentile(sorted: &[Duration], share: f64) -> Duration {
 }
 
 async fn rtt() {
-    let bus = EventBus::new();
-    let rig = boot(bus.clone()).await;
-    let control = Control::new(rig.engine.clone(), bus, ControlOptions::default());
+    let rig = boot().await;
     let dir = tempfile::tempdir().unwrap();
-    let mut peer = Peer::connect(control, dir.path()).await;
+    let (mut peer, _) = Peer::connect(rig.control.clone(), dir.path()).await;
     for method in ["core.lastWarnings", "core.stats", "proxy.groups"] {
         for _ in 0..1000 {
-            peer.call(method, Value::Null).await;
+            peer.call(method, Value::Null).await.unwrap();
         }
         let mut samples = Vec::new();
         for _ in 0..20_000 {
             let started = Instant::now();
-            peer.call(method, Value::Null).await;
+            peer.call(method, Value::Null).await.unwrap();
             samples.push(started.elapsed());
         }
         samples.sort();
@@ -287,48 +307,46 @@ async fn rtt() {
             samples[samples.len() - 1]
         );
     }
-    rig.engine.shutdown().await;
+    rig.control.shutdown().await;
+}
+
+async fn subscribe(peer: &mut Peer, method: &str, target: usize) -> Result<usize, (usize, Value)> {
+    for opened in 0..target {
+        peer.watch(method, json!({}))
+            .await
+            .map_err(|err| (opened, err))?;
+    }
+    Ok(target)
+}
+
+fn subscription_summary(opened: Result<usize, (usize, Value)>, live: usize, grown: u64) -> String {
+    match opened {
+        Ok(n) if live == n && live > 0 => format!(
+            "attempted={n} opened={n} errors=0 live={live}, RSS grew by {} KiB, {:.0} bytes each",
+            grown / 1024,
+            grown as f64 / live as f64
+        ),
+        Ok(n) => format!("attempted={n} opened={n} errors=0 live={live}, invalid sample"),
+        Err((n, err)) => format!("attempted={} opened={n} errors=1 live={live}, {err}", n + 1),
+    }
 }
 
 async fn subs() {
-    let bus = EventBus::new();
-    let rig = boot(bus.clone()).await;
-    let control = Control::new(rig.engine.clone(), bus, ControlOptions::default());
+    let rig = boot().await;
     let dir = tempfile::tempdir().unwrap();
-    let mut peer = Peer::connect(control, dir.path()).await;
-    for (method, params, count) in [
-        ("route.watch", json!({}), 5000usize),
-        ("log.watch", json!({}), 5000),
-        ("connection.watch", json!({}), 2000),
-    ] {
+    for method in ["route.watch", "log.watch", "connection.watch"] {
+        let (mut peer, _) = Peer::connect(rig.control.clone(), dir.path()).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let before = concord_platform::resident_memory();
-        let mut ids = Vec::new();
-        for _ in 0..count {
-            let answer = peer.call(method, params.clone()).await;
-            ids.push(answer["id"].clone());
-        }
+        let opened = subscribe(&mut peer, method, 200).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let grown = concord_platform::resident_memory().saturating_sub(before);
-        println!(
-            "{method}: {count} idle subscriptions grew RSS by {} KiB, {:.0} bytes each",
-            grown / 1024,
-            grown as f64 / count as f64
-        );
-        for id in ids {
-            peer.writer
-                .send(
-                    serde_json::to_vec(
-                        &json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": id}}),
-                    )
-                    .unwrap(),
-                )
-                .await
-                .ok()
-                .unwrap();
-        }
+        let live = rig.control.bus().subscribers();
+        println!("{method}: {}", subscription_summary(opened, live, grown));
+        peer.close().await;
+        assert_eq!(rig.control.bus().subscribers(), 0);
     }
-    rig.engine.shutdown().await;
+    rig.control.shutdown().await;
 }
 
 #[tokio::main]
@@ -339,5 +357,57 @@ pub async fn main() {
         Some("rtt") => rtt().await,
         Some("subs") => subs().await,
         _ => eprintln!("usage: api-bench wire | rtt | subs"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hello_and_the_first_state_snapshot_agree_after_boot() {
+        let rig = boot().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut peer, hello) = Peer::connect(rig.control.clone(), dir.path()).await;
+        let state = peer.watch("engine.state", json!({})).await.unwrap();
+        assert_eq!(hello["engine"]["state"], "running");
+        assert_eq!(state["snapshot"], hello["engine"]);
+        peer.close().await;
+        rig.control.shutdown().await;
+    }
+
+    #[test]
+    fn averages_require_a_complete_live_sample() {
+        assert!(subscription_summary(Ok(2), 2, 1024).contains("512 bytes each"));
+        assert!(!subscription_summary(Ok(2), 1, 1024).contains("bytes each"));
+        assert!(!subscription_summary(Ok(0), 0, 1024).contains("bytes each"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_subscription_invalidates_the_sample_and_releases_the_session() {
+        let rig = boot().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut peer, _) = Peer::connect(rig.control.clone(), dir.path()).await;
+        let (opened, refusal) = subscribe(&mut peer, "route.watch", 201).await.unwrap_err();
+        assert_eq!(opened, 200);
+        assert_eq!(refusal["id"], 202);
+        assert_eq!(refusal["error"]["code"], -32016);
+        assert_eq!(refusal["error"]["data"]["target"], "session");
+        let live = rig.control.bus().subscribers();
+        assert_eq!(live, opened);
+        let summary = subscription_summary(Err((opened, refusal)), live, 1024);
+        assert!(summary.contains("attempted=201 opened=200 errors=1 live=200"));
+        assert!(!summary.contains("bytes each"));
+        peer.close().await;
+        assert_eq!(rig.control.bus().subscribers(), 0);
+
+        let (mut peer, _) = Peer::connect(rig.control.clone(), dir.path()).await;
+        assert!(peer.watch("core.stats", json!({})).await.is_err());
+        assert_eq!(subscribe(&mut peer, "unknown", 1).await.unwrap_err().0, 0);
+        assert_eq!(subscribe(&mut peer, "log.watch", 2).await.unwrap(), 2);
+        assert_eq!(rig.control.bus().subscribers(), 2);
+        peer.close().await;
+        assert_eq!(rig.control.bus().subscribers(), 0);
+        rig.control.shutdown().await;
     }
 }

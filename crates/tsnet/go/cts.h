@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define CTS_ABI_VERSION 11
+#define CTS_ABI_VERSION 12
 
 #define CTS_CONTROL_OK 0
 #define CTS_CONTROL_FAILED 1
@@ -163,8 +163,10 @@ typedef struct cts_callbacks {
     void (*dns_answer)(void *user, uint64_t id, const uint8_t *msg, size_t len, const char *err,
                        size_t err_len);
     /* Resolves a control or DERP host the way Concord resolves a proxy server's: writes its
-       addresses to out as text, one per line, and returns the length written, or -1. Blocks. */
-    int64_t (*lookup)(void *user, const char *host, size_t host_len, char *out, size_t out_cap);
+       addresses to out as text, one per line, and returns the length written, or -1. Blocks.
+       Family is 4 for IPv4, 6 for IPv6, or 0 for both. */
+    int64_t (*lookup)(void *user, const char *host, size_t host_len, int32_t family,
+                      char *out, size_t out_cap);
     /* Whether Concord logs at debug now, which is when tsnet's own log is worth sending. */
     int32_t (*verbose)(void *user);
     /* The node's own connections that Concord carries; see via.go. None of these waits: where a
@@ -206,7 +208,8 @@ typedef struct cts_callbacks {
    gone), cts_serve_peerapi (a stream a peer opened to the PeerAPI, as a conn id and the two
    "ip:port" ends; the node owns the conn from a 0, and -1 leaves it with the caller),
    cts_conn_ready (a conn of conn_open's or cts_serve_peerapi's can go on in the CTS_IO_*
-   directions given; any thread may call it, at any time), cts_link_changed and cts_stop. */
+   directions given; any thread may call it, at any time), cts_link_changed and cts_stop.
+   Optional cts_runtime_bytes reports Go memory less released heap, or -1 if unavailable. */
 
 static inline void cts_call_readable(const cts_callbacks *cb) { cb->readable(cb->user); }
 
@@ -224,8 +227,8 @@ static inline void cts_call_event(const cts_callbacks *cb, int32_t kind, const c
 }
 
 static inline int64_t cts_call_lookup(const cts_callbacks *cb, const char *host, size_t host_len,
-                                      char *out, size_t out_cap) {
-    return cb->lookup(cb->user, host, host_len, out, out_cap);
+                                      int32_t family, char *out, size_t out_cap) {
+    return cb->lookup(cb->user, host, host_len, family, out, out_cap);
 }
 
 static inline int32_t cts_call_verbose(const cts_callbacks *cb) { return cb->verbose(cb->user); }

@@ -10,7 +10,7 @@ use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
 use concord_common::sync::lock;
 use concord_common::{ResourceKind, ResourcePhase, ResourceUpdate};
 use concord_config::mitm::modules::stored_name_of;
-use concord_group::Spilled;
+use concord_download::Spilled;
 use concord_mitm::{Mitm, SectionError};
 use tokio_util::sync::CancellationToken;
 

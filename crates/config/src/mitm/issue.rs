@@ -1,11 +1,8 @@
 use std::fmt;
 
-use serde::Serialize;
-
 /// What is wrong with a line of the section, for a host that marks lines by kind; the
 /// message says the rest to a person.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IssueKind {
     Syntax,
     Missing,

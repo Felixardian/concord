@@ -3,7 +3,7 @@
 use std::io;
 use std::sync::Arc;
 
-use super::{HeldName, PublishedView, TailnetSlot, ViewPermit};
+use super::{HeldName, PublishedView, TailnetSlot};
 use crate::tunnel::{DNS_TIMEOUT, ExchangeErr, Tunnel};
 
 /// Why a name the network held got no answer from it.
@@ -20,64 +20,90 @@ impl From<io::Error> for NameErr {
 }
 
 impl TailnetSlot {
-    /// Judges the name again at every later view, so one withdrawn meanwhile is not waited
-    /// for. `waited` is set when a view held the name back before settling it.
+    /// Consume the first verdict even if its successor has already been published.
     pub(crate) async fn ask_name<T, F>(
         &self,
         host: &str,
         deadline: tokio::time::Instant,
-        waited: &mut bool,
-        ask: impl Fn(Arc<Tunnel>, Arc<PublishedView>, ViewPermit) -> F,
+        mut held: HeldName,
+        mut on_wait: impl FnMut(),
+        ask: impl Fn(Arc<Tunnel>, Arc<PublishedView>) -> F,
     ) -> Result<T, NameErr>
     where
         F: Future<Output = Result<T, ExchangeErr>>,
     {
         loop {
-            let view = self.view();
-            match view.judge_name(host).held().ok_or(NameErr::Withdrawn)? {
+            match held {
                 HeldName::Refuse => return Err(NameErr::Refused),
                 HeldName::Wait(rev) => {
-                    *waited = true;
+                    on_wait();
                     self.wait_view_after(rev, deadline).await?;
                 }
-                HeldName::Answer(permit) => match self.ready_tunnel(permit)? {
-                    Some(tunnel) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
-                        }
-                        match ask(tunnel, view, permit).await {
-                            Ok(answer) => return Ok(answer),
-                            Err(ExchangeErr::StaleRev) => {
-                                self.wait_view_after(permit.rev, deadline).await?;
+                HeldName::Answer(view) => {
+                    let permit = view.permit();
+                    match self.ready_tunnel(permit)? {
+                        Some(tunnel) => {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
                             }
-                            Err(ExchangeErr::Io(err)) => return Err(err.into()),
+                            match ask(tunnel, view).await {
+                                Ok(answer) => return Ok(answer),
+                                Err(ExchangeErr::StaleRev) => {
+                                    self.wait_view_after(permit.rev, deadline).await?;
+                                }
+                                Err(ExchangeErr::Io(err)) => return Err(err.into()),
+                            }
+                        }
+                        None => {
+                            self.wait_view_after(permit.rev, deadline)
+                                .await
+                                .map_err(|err| match err.kind() {
+                                    io::ErrorKind::TimedOut => self.not_running(),
+                                    _ => err,
+                                })?
                         }
                     }
-                    None => self
-                        .wait_view_after(permit.rev, deadline)
-                        .await
-                        .map_err(|err| match err.kind() {
-                            io::ErrorKind::TimedOut => self.not_running(),
-                            _ => err,
-                        })?,
-                },
+                }
             }
+            held = self
+                .view()
+                .held_name(host)
+                .map_err(|_| NameErr::Withdrawn)?;
         }
     }
 
-    pub(crate) async fn answer(&self, host: &str, query: &[u8]) -> io::Result<Vec<u8>> {
+    pub(crate) fn answer(
+        &self,
+        host: &str,
+        query: &[u8],
+    ) -> impl Future<Output = io::Result<Vec<u8>>> {
+        let held = self.view().held_name(host);
         let deadline = tokio::time::Instant::now() + DNS_TIMEOUT;
-        self.ask_name(host, deadline, &mut false, |tunnel, _, permit| async move {
-            tunnel.exchange_admitted(permit.rev, query).await
-        })
-        .await
-        .map_err(|err| match err {
-            NameErr::Refused => self.refuse_error("tailnet name is currently unavailable"),
-            NameErr::Withdrawn => io::Error::new(
-                io::ErrorKind::NotConnected,
-                "tailnet no longer claims this name",
-            ),
-            NameErr::Io(err) => err,
-        })
+        async move {
+            let result =
+                match held {
+                    Ok(first) => {
+                        self.ask_name(
+                            host,
+                            deadline,
+                            first,
+                            || {},
+                            |tunnel, view| async move {
+                                tunnel.exchange_admitted(view.rev, query).await
+                            },
+                        )
+                        .await
+                    }
+                    Err(_) => Err(NameErr::Withdrawn),
+                };
+            result.map_err(|err| match err {
+                NameErr::Refused => self.refuse_error("tailnet name is currently unavailable"),
+                NameErr::Withdrawn => io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "tailnet no longer claims this name",
+                ),
+                NameErr::Io(err) => err,
+            })
+        }
     }
 }

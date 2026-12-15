@@ -107,6 +107,22 @@ pub enum LogLevel {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
+pub enum TunnelMode {
+    Rule,
+    Global,
+    Direct,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FindProcessMode {
+    Always,
+    Strict,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
 pub enum Network {
     Tcp,
     Udp,
@@ -119,13 +135,6 @@ dto! {
         /// Whether the listeners were running when `epoch` last moved.
         #[serde(default)]
         pub running: bool,
-    }
-
-    pub struct RouteHit {
-        pub host: String,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        pub proxy: String,
-        pub exit: String,
     }
 }
 

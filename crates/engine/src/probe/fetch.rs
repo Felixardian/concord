@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use concord_common::redirect::{MAX_REDIRECTS, is_redirect_status, strip_cross_origin};
 use concord_common::{Address, BoxStream};
-use concord_group::http::Target;
+use concord_download::http::Target;
 use concord_tls::{TlsConnector, TlsOptions};
 use futures_util::{Stream, StreamExt};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
@@ -19,8 +19,7 @@ use tokio::time::Instant;
 use url::{Position, Url};
 
 use super::ctx::{Ctx, ProbeError};
-use super::hits::{DialLog, HitRecorder, RouteHit};
-use super::{DEFAULT_PROBE_TIMEOUT, ProbeEnv, Prober};
+use super::{DEFAULT_PROBE_TIMEOUT, Dialed, Prober};
 
 const SCAN_OVERLAP: usize = 256;
 const BODY_HEADERS: [&str; 5] = [
@@ -44,7 +43,6 @@ pub struct ProbeRequest {
     pub no_redirect: bool,
     /// Sees the latest frame of the body and 256 bytes before it.
     pub until: Option<Until>,
-    pub recorder: Option<Arc<HitRecorder>>,
 }
 
 pub type Until = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -61,7 +59,6 @@ impl ProbeRequest {
             max_body: 0,
             no_redirect: false,
             until: None,
-            recorder: None,
         }
     }
 }
@@ -78,7 +75,6 @@ pub struct ProbeResult {
     pub core_epoch: u64,
     pub route_version: u64,
     pub headers: HeaderMap,
-    pub hits: Vec<RouteHit>,
     pub(super) lower_body: OnceLock<String>,
 }
 
@@ -132,38 +128,6 @@ impl From<io::Error> for Fail {
     }
 }
 
-/// Records the hits when the probe ends, including when its future is dropped.
-struct HitGuard {
-    env: Arc<dyn ProbeEnv>,
-    log: Arc<DialLog>,
-    proxy: String,
-    recorder: Option<Arc<HitRecorder>>,
-    finished: bool,
-}
-
-impl HitGuard {
-    fn collect(&self) -> Vec<RouteHit> {
-        let hits = self.log.hits(&*self.env, &self.proxy);
-        if let Some(recorder) = &self.recorder {
-            recorder.add(&hits);
-        }
-        hits
-    }
-
-    fn finish(mut self) -> Vec<RouteHit> {
-        self.finished = true;
-        self.collect()
-    }
-}
-
-impl Drop for HitGuard {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.collect();
-        }
-    }
-}
-
 pub(super) async fn acquire(slots: &Arc<Semaphore>, ctx: &Ctx) -> Option<OwnedSemaphorePermit> {
     if ctx.err().is_some() {
         return None;
@@ -195,6 +159,7 @@ struct Head {
     headers: HeaderMap,
     url: Url,
     body: Incoming,
+    chains: Vec<String>,
     _sender: http1::SendRequest<Full<Bytes>>,
 }
 
@@ -209,27 +174,10 @@ impl Prober {
             ..ProbeResult::default()
         };
         if !req.proxy.is_empty() && !self.env.knows(&req.proxy) {
-            let hits = vec![RouteHit {
-                proxy: req.proxy.clone(),
-                ..RouteHit::default()
-            }];
-            if let Some(recorder) = &req.recorder {
-                recorder.add(&hits);
-            }
             let message = format!("proxy {:?} is not part of the applied config", req.proxy);
-            let mut result = result.failed(ProbeError::Failed, message);
-            result.hits = hits;
-            return Some(result);
+            return Some(result.failed(ProbeError::Failed, message));
         }
 
-        let log = Arc::new(DialLog::default());
-        let guard = HitGuard {
-            env: self.env.clone(),
-            log: log.clone(),
-            proxy: req.proxy.clone(),
-            recorder: req.recorder.clone(),
-            finished: false,
-        };
         let timeout = if req.timeout.is_zero() {
             DEFAULT_PROBE_TIMEOUT
         } else {
@@ -238,31 +186,29 @@ impl Prober {
         let _slot = acquire(&self.slots, &parent.child(timeout)).await?;
 
         let ctx = parent.child(timeout);
-        let fetched = self.fetch(&ctx, &req, &log).await;
+        let fetched = self.fetch(&ctx, &req).await;
         ctx.cancel();
-        let mut result = match fetched {
+        Some(match fetched {
             Ok(fetched) => ProbeResult {
                 status: fetched.status,
                 delay: fetched.delay,
                 body: fetched.body,
                 url: fetched.url,
-                chains: log.last_chains(),
+                chains: fetched.chains,
                 headers: fetched.headers,
                 ..result
             },
             Err(fail) => result.failed(fail.kind, fail.message),
-        };
-        result.hits = guard.finish();
-        Some(result)
+        })
     }
 
-    async fn fetch(&self, ctx: &Ctx, req: &ProbeRequest, log: &DialLog) -> Result<Fetched, Fail> {
+    async fn fetch(&self, ctx: &Ctx, req: &ProbeRequest) -> Result<Fetched, Fail> {
         let start = Instant::now();
         let head = tokio::select! {
             stop = ctx.done() => {
                 return Err(Fail { kind: stop.kind(), message: stop.message().to_string() });
             }
-            head = self.exchange(ctx, req, log) => head?,
+            head = self.exchange(ctx, req) => head?,
         };
         let delay = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
 
@@ -284,19 +230,20 @@ impl Prober {
             delay,
             body: String::from_utf8_lossy(&body).into_owned(),
             url,
+            chains: head.chains,
             headers: head.headers,
         })
     }
 
-    async fn exchange(&self, ctx: &Ctx, req: &ProbeRequest, log: &DialLog) -> Result<Head, Fail> {
+    async fn exchange(&self, ctx: &Ctx, req: &ProbeRequest) -> Result<Head, Fail> {
         let mut hop = HopTarget::parse(&req.url)?;
         let mut headers = req.headers.clone();
         let mut method = req.method.clone();
         let mut body = Bytes::from(req.body.clone());
         let mut hops = 0;
         loop {
-            let (sender, response) = self
-                .round_trip(ctx, &req.proxy, log, &hop, &method, &headers, &body)
+            let (sender, response, chains) = self
+                .round_trip(ctx, &req.proxy, &hop, &method, &headers, &body)
                 .await?;
             let (parts, incoming) = response.into_parts();
             let next = if req.no_redirect {
@@ -310,6 +257,7 @@ impl Prober {
                     headers: parts.headers,
                     url: hop.url,
                     body: incoming,
+                    chains,
                     _sender: sender,
                 });
             };
@@ -335,18 +283,24 @@ impl Prober {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "one hop of a request, kept flat")]
+    /// The chains are those of the connection this hop was sent on.
     async fn round_trip(
         &self,
         ctx: &Ctx,
         proxy: &str,
-        log: &DialLog,
         hop: &HopTarget,
         method: &Method,
         headers: &[(String, String)],
         body: &Bytes,
-    ) -> Result<(http1::SendRequest<Full<Bytes>>, Response<Incoming>), Fail> {
-        let stream = self.dial(log, proxy, &hop.target.address()).await?;
+    ) -> Result<
+        (
+            http1::SendRequest<Full<Bytes>>,
+            Response<Incoming>,
+            Vec<String>,
+        ),
+        Fail,
+    > {
+        let Dialed { stream, chains } = self.dial(proxy, &hop.target.address()).await?;
         let io: BoxStream = if hop.target.tls {
             let connector = TlsConnector::new(
                 TlsOptions {
@@ -394,18 +348,15 @@ impl Prober {
             );
         }
         let response = sender.send_request(request).await.map_err(Fail::failed)?;
-        Ok((sender, response))
+        Ok((sender, response, chains))
     }
 
-    async fn dial(&self, log: &DialLog, proxy: &str, address: &Address) -> Result<BoxStream, Fail> {
-        let index = log.track(&address.to_string());
+    async fn dial(&self, proxy: &str, address: &Address) -> Result<Dialed, Fail> {
         let pinned = (!proxy.is_empty()).then_some(proxy);
         if pinned.is_none() {
             self.env.resumed().await;
         }
-        let dialed = self.env.dial(address, pinned).await?;
-        log.settle(index, dialed.chains);
-        Ok(dialed.stream)
+        Ok(self.env.dial(address, pinned).await?)
     }
 }
 
@@ -414,6 +365,7 @@ struct Fetched {
     delay: i64,
     body: String,
     url: String,
+    chains: Vec<String>,
     headers: HeaderMap,
 }
 

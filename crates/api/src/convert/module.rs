@@ -1,302 +1,17 @@
-use std::collections::BTreeMap;
-
 use concord_engine::mitm_types::{
-    ArgumentDef, ArgumentKind, BodyReplacementView, BodyRewriteView, DataType, DomainEntry,
-    FailureReason, FetchFailure, HeaderAction, HeaderRewriteView, HeaderView, HostEntryView,
-    HostsView, IgnoreReason, IgnoredView, InlineRule, Issue, IssueKind, LineEntry, LineView,
-    ListEdit, MapLocalView, ModuleFormat, ModuleMeta, ModuleOff, ModuleProblem, ModuleRule,
-    ModuleStatus, ModuleView, NetworkDef, Phase, Policy, ProviderKind, RefusedRule, ResourceDef,
-    ResourceKind, ResourceState, ResourceStatus, RuleSetDef, RuleSetSource, RuleView, ScriptView,
-    ScriptViewKind, SourceEntryView, SourcesView, UrlAction, UrlRewriteView, Validation,
+    ArgumentDef, ArgumentKind, DomainEntry, FailureReason, FetchFailure, IgnoreReason, IgnoredView,
+    InlineRule, ListEdit, ModuleFormat, ModuleMeta, ModuleOff, ModuleProblem, ModuleRule,
+    ModuleStatus, ModuleView, NetworkDef, Policy, ProviderKind, RefusedRule, ResourceDef,
+    ResourceKind, ResourceState, ResourceStatus, RuleSetDef, RuleSetSource, RuleView,
 };
 use concord_proto::types::{
-    MitmArgumentKind, MitmBodyReplacement, MitmBodyRewrite, MitmDataType, MitmDomainEntry,
-    MitmFetchFailure, MitmFetchFailureReason, MitmHeader, MitmHeaderAction, MitmHeaderRewrite,
-    MitmHostEntry, MitmHosts, MitmIgnoreReason, MitmIssue, MitmIssueKind, MitmLineEntry,
-    MitmLineView, MitmListEdit, MitmMapLocal, MitmModuleArgument, MitmModuleFormat,
-    MitmModuleIgnored, MitmModuleInlineRule, MitmModuleMeta, MitmModuleNetwork, MitmModuleOff,
-    MitmModulePolicy, MitmModuleProblem, MitmModuleResource, MitmModuleResourceStatus,
-    MitmModuleRule, MitmModuleRuleSet, MitmModuleStatus, MitmModuleStatusList, MitmModuleView,
-    MitmPhase, MitmRefusedRule, MitmResourceKind, MitmResourceState, MitmRuleProviderKind,
-    MitmRuleSetSource, MitmScript, MitmScriptKind, MitmSourceEntry, MitmSources, MitmUrlAction,
-    MitmUrlRewrite, MitmValidateResult,
+    MitmArgumentKind, MitmDomainEntry, MitmFetchFailure, MitmFetchFailureReason, MitmIgnoreReason,
+    MitmListEdit, MitmModuleArgument, MitmModuleFormat, MitmModuleIgnored, MitmModuleInlineRule,
+    MitmModuleMeta, MitmModuleNetwork, MitmModuleOff, MitmModulePolicy, MitmModuleProblem,
+    MitmModuleResource, MitmModuleResourceStatus, MitmModuleRule, MitmModuleRuleSet,
+    MitmModuleStatus, MitmModuleStatusList, MitmModuleView, MitmRefusedRule, MitmResourceKind,
+    MitmResourceState, MitmRuleProviderKind, MitmRuleSetSource,
 };
-
-fn index(value: usize) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
-}
-
-fn by_list<T, U>(lists: BTreeMap<String, Vec<T>>, each: fn(T) -> U) -> BTreeMap<String, Vec<U>> {
-    lists
-        .into_iter()
-        .map(|(list, items)| (list, items.into_iter().map(each).collect()))
-        .collect()
-}
-
-pub fn validation(validation: Validation) -> MitmValidateResult {
-    let Validation { issues, views } = validation;
-    MitmValidateResult {
-        issues: by_list(issues, issue),
-        views: by_list(views, line_entry),
-    }
-}
-
-fn issue(issue: Issue) -> MitmIssue {
-    let Issue {
-        index: at,
-        kind,
-        message,
-    } = issue;
-    MitmIssue {
-        index: index(at),
-        kind: issue_kind(kind),
-        message,
-    }
-}
-
-fn issue_kind(kind: IssueKind) -> MitmIssueKind {
-    match kind {
-        IssueKind::Syntax => MitmIssueKind::Syntax,
-        IssueKind::Missing => MitmIssueKind::Missing,
-        IssueKind::Unknown => MitmIssueKind::Unknown,
-        IssueKind::Unsupported => MitmIssueKind::Unsupported,
-        IssueKind::Invalid => MitmIssueKind::Invalid,
-        IssueKind::Pattern => MitmIssueKind::Pattern,
-        IssueKind::Jq => MitmIssueKind::Jq,
-        IssueKind::Resource => MitmIssueKind::Resource,
-        IssueKind::Script => MitmIssueKind::Script,
-    }
-}
-
-fn line_entry(entry: LineEntry) -> MitmLineEntry {
-    let LineEntry { index: at, view } = entry;
-    MitmLineEntry {
-        index: index(at),
-        view: line_view(view),
-    }
-}
-
-fn line_view(view: LineView) -> MitmLineView {
-    match view {
-        LineView::UrlRewrite(view) => MitmLineView::UrlRewrite(url_rewrite(view)),
-        LineView::HeaderRewrite(view) => MitmLineView::HeaderRewrite(header_rewrite(view)),
-        LineView::BodyRewrite(view) => MitmLineView::BodyRewrite(body_rewrite(view)),
-        LineView::MapLocal(view) => MitmLineView::MapLocal(map_local(view)),
-        LineView::Script(view) => MitmLineView::Script(script(view)),
-        LineView::Hosts(view) => MitmLineView::Hosts(hosts(view)),
-        LineView::Sources(view) => MitmLineView::Sources(sources(view)),
-    }
-}
-
-fn phase(phase: Phase) -> MitmPhase {
-    match phase {
-        Phase::Request => MitmPhase::Request,
-        Phase::Response => MitmPhase::Response,
-    }
-}
-
-fn url_action(action: UrlAction) -> MitmUrlAction {
-    match action {
-        UrlAction::Header => MitmUrlAction::Header,
-        UrlAction::Redirect302 => MitmUrlAction::Redirect302,
-        UrlAction::Redirect307 => MitmUrlAction::Redirect307,
-        UrlAction::Reject => MitmUrlAction::Reject,
-        UrlAction::Reject200 => MitmUrlAction::Reject200,
-        UrlAction::RejectImg => MitmUrlAction::RejectImg,
-        UrlAction::RejectDict => MitmUrlAction::RejectDict,
-        UrlAction::RejectArray => MitmUrlAction::RejectArray,
-    }
-}
-
-fn url_rewrite(view: UrlRewriteView) -> MitmUrlRewrite {
-    let UrlRewriteView {
-        pattern,
-        action,
-        replacement,
-        request_head,
-    } = view;
-    MitmUrlRewrite {
-        pattern,
-        action: url_action(action),
-        replacement,
-        request_head,
-    }
-}
-
-fn header_action(action: HeaderAction) -> MitmHeaderAction {
-    match action {
-        HeaderAction::Add => MitmHeaderAction::HeaderAdd,
-        HeaderAction::Del => MitmHeaderAction::HeaderDel,
-        HeaderAction::Replace => MitmHeaderAction::HeaderReplace,
-        HeaderAction::ReplaceRegex => MitmHeaderAction::HeaderReplaceRegex,
-        HeaderAction::TextReplace => MitmHeaderAction::HeaderTextReplace,
-    }
-}
-
-fn header_rewrite(view: HeaderRewriteView) -> MitmHeaderRewrite {
-    let HeaderRewriteView {
-        phase: at,
-        pattern,
-        request_head,
-        response_head,
-        action,
-        name,
-        value,
-        regex,
-        replacement,
-    } = view;
-    MitmHeaderRewrite {
-        phase: phase(at),
-        pattern,
-        request_head,
-        response_head,
-        action: header_action(action),
-        name,
-        value,
-        regex,
-        replacement,
-    }
-}
-
-fn body_rewrite(view: BodyRewriteView) -> MitmBodyRewrite {
-    let BodyRewriteView {
-        phase: at,
-        pattern,
-        request_head,
-        response_head,
-        replacements,
-        jq,
-    } = view;
-    MitmBodyRewrite {
-        phase: phase(at),
-        pattern,
-        request_head,
-        response_head,
-        replacements: replacements
-            .into_iter()
-            .map(|pair| {
-                let BodyReplacementView { regex, replacement } = pair;
-                MitmBodyReplacement { regex, replacement }
-            })
-            .collect(),
-        jq,
-    }
-}
-
-fn data_type(data_type: DataType) -> MitmDataType {
-    match data_type {
-        DataType::Text => MitmDataType::Text,
-        DataType::TinyGif => MitmDataType::TinyGif,
-        DataType::Base64 => MitmDataType::Base64,
-        DataType::File => MitmDataType::File,
-    }
-}
-
-fn map_local(view: MapLocalView) -> MitmMapLocal {
-    let MapLocalView {
-        pattern,
-        request_head,
-        data_type: kind,
-        data,
-        status,
-        headers,
-        content_type,
-    } = view;
-    MitmMapLocal {
-        pattern,
-        request_head,
-        data_type: data_type(kind),
-        data,
-        status,
-        headers: headers
-            .into_iter()
-            .map(|header| {
-                let HeaderView { name, value } = header;
-                MitmHeader { name, value }
-            })
-            .collect(),
-        content_type,
-    }
-}
-
-fn script_kind(kind: ScriptViewKind) -> MitmScriptKind {
-    match kind {
-        ScriptViewKind::HttpRequest => MitmScriptKind::HttpRequest,
-        ScriptViewKind::HttpResponse => MitmScriptKind::HttpResponse,
-        ScriptViewKind::Cron => MitmScriptKind::Cron,
-        ScriptViewKind::Event => MitmScriptKind::Event,
-        ScriptViewKind::Generic => MitmScriptKind::Generic,
-        ScriptViewKind::Rule => MitmScriptKind::Rule,
-        ScriptViewKind::Dns => MitmScriptKind::Dns,
-    }
-}
-
-fn script(view: ScriptView) -> MitmScript {
-    let ScriptView {
-        name,
-        kind,
-        path,
-        pattern,
-        request_head,
-        response_head,
-        cronexp,
-        event,
-        requires_body,
-        binary_body,
-        max_size,
-        timeout_ms,
-    } = view;
-    MitmScript {
-        name,
-        kind: script_kind(kind),
-        path,
-        pattern,
-        request_head,
-        response_head,
-        cronexp,
-        event,
-        requires_body,
-        binary_body,
-        max_size,
-        timeout_ms,
-    }
-}
-
-fn hosts(view: HostsView) -> MitmHosts {
-    let HostsView { entries } = view;
-    MitmHosts {
-        entries: entries
-            .into_iter()
-            .map(|entry| {
-                let HostEntryView {
-                    host,
-                    port,
-                    exclude,
-                    reason,
-                } = entry;
-                MitmHostEntry {
-                    host,
-                    port,
-                    exclude,
-                    reason,
-                }
-            })
-            .collect(),
-    }
-}
-
-fn sources(view: SourcesView) -> MitmSources {
-    let SourcesView { entries } = view;
-    MitmSources {
-        entries: entries
-            .into_iter()
-            .map(|entry| {
-                let SourceEntryView { network, exclude } = entry;
-                MitmSourceEntry { network, exclude }
-            })
-            .collect(),
-    }
-}
 
 pub fn module_view(view: ModuleView) -> MitmModuleView {
     let ModuleView {
@@ -322,8 +37,8 @@ pub fn module_view(view: ModuleView) -> MitmModuleView {
         resources: resources.into_iter().map(resource).collect(),
         declared_scripts,
         asks_consent,
-        issues: by_list(issues, issue),
-        views: by_list(views, line_entry),
+        issues,
+        views,
         rules: rules.into_iter().map(rule).collect(),
         rule_sets: rule_sets.into_iter().map(rule_set).collect(),
         network: network(asked),
@@ -331,45 +46,18 @@ pub fn module_view(view: ModuleView) -> MitmModuleView {
     }
 }
 
-fn module_format(format: ModuleFormat) -> MitmModuleFormat {
-    match format {
-        ModuleFormat::Surge => MitmModuleFormat::Surge,
-        ModuleFormat::Loon => MitmModuleFormat::Loon,
-        ModuleFormat::QuantumultX => MitmModuleFormat::QuantumultX,
-        ModuleFormat::Stash => MitmModuleFormat::Stash,
+project_enum! {
+    fn module_format(ModuleFormat) -> MitmModuleFormat { Surge, Loon, QuantumultX, Stash }
+}
+
+project_struct! {
+    fn module_meta(ModuleMeta) -> MitmModuleMeta {
+        name, desc, author, icon, homepage, category, system, requirement, arguments_desc,
     }
 }
 
-fn module_meta(meta: ModuleMeta) -> MitmModuleMeta {
-    let ModuleMeta {
-        name,
-        desc,
-        author,
-        icon,
-        homepage,
-        category,
-        system,
-        requirement,
-        arguments_desc,
-    } = meta;
-    MitmModuleMeta {
-        name,
-        desc,
-        author,
-        icon,
-        homepage,
-        category,
-        system,
-        requirement,
-        arguments_desc,
-    }
-}
-
-fn module_off(off: ModuleOff) -> MitmModuleOff {
-    match off {
-        ModuleOff::Requirement => MitmModuleOff::Requirement,
-        ModuleOff::RequirementUnreadable => MitmModuleOff::RequirementUnreadable,
-    }
+project_enum! {
+    fn module_off(ModuleOff) -> MitmModuleOff { Requirement, RequirementUnreadable }
 }
 
 fn argument(argument: ArgumentDef) -> MitmModuleArgument {
@@ -397,21 +85,12 @@ fn argument(argument: ArgumentDef) -> MitmModuleArgument {
     }
 }
 
-fn resource_kind(kind: ResourceKind) -> MitmResourceKind {
-    match kind {
-        ResourceKind::Script => MitmResourceKind::Script,
-        ResourceKind::MapLocal => MitmResourceKind::MapLocal,
-        ResourceKind::Jq => MitmResourceKind::Jq,
-    }
+project_enum! {
+    fn resource_kind(ResourceKind) -> MitmResourceKind { Script, MapLocal, Jq }
 }
 
-fn resource(resource: ResourceDef) -> MitmModuleResource {
-    let ResourceDef { url, kind, lines } = resource;
-    MitmModuleResource {
-        url,
-        kind: resource_kind(kind),
-        lines,
-    }
+project_struct! {
+    fn resource(ResourceDef) -> MitmModuleResource { url, kind: resource_kind(kind), lines }
 }
 
 fn rule(view: RuleView) -> MitmModuleRule {
@@ -472,17 +151,8 @@ fn rule_set(set: RuleSetDef) -> MitmModuleRuleSet {
     }
 }
 
-fn list_edit(edit: ListEdit) -> MitmListEdit {
-    let ListEdit {
-        replace,
-        before,
-        after,
-    } = edit;
-    MitmListEdit {
-        replace,
-        before,
-        after,
-    }
+project_struct! {
+    fn list_edit(ListEdit) -> MitmListEdit { replace, before, after }
 }
 
 fn domain_entries(entries: Vec<DomainEntry>) -> Vec<MitmDomainEntry> {
@@ -499,24 +169,13 @@ fn domain_entries(entries: Vec<DomainEntry>) -> Vec<MitmDomainEntry> {
         .collect()
 }
 
-fn network(network: NetworkDef) -> MitmModuleNetwork {
-    let NetworkDef {
-        nameserver,
-        default_nameserver,
-        fake_ip_filter,
-        nameserver_policy,
-        hosts: entries,
-        route_address,
-        route_exclude_address,
-        bypass_domain,
-        lines,
-    } = network;
-    MitmModuleNetwork {
+project_struct! {
+    fn network(NetworkDef) -> MitmModuleNetwork {
         nameserver: nameserver.map(list_edit),
         default_nameserver: default_nameserver.map(list_edit),
         fake_ip_filter: fake_ip_filter.map(list_edit),
         nameserver_policy: domain_entries(nameserver_policy),
-        hosts: domain_entries(entries),
+        hosts: domain_entries(hosts),
         route_address,
         route_exclude_address: route_exclude_address.map(list_edit),
         bypass_domain: bypass_domain.map(list_edit),
@@ -524,42 +183,17 @@ fn network(network: NetworkDef) -> MitmModuleNetwork {
     }
 }
 
-fn ignore_reason(reason: IgnoreReason) -> MitmIgnoreReason {
-    match reason {
-        IgnoreReason::Section => MitmIgnoreReason::Section,
-        IgnoreReason::AppOnly => MitmIgnoreReason::AppOnly,
-        IgnoreReason::Proxies => MitmIgnoreReason::Proxies,
-        IgnoreReason::Setting => MitmIgnoreReason::Setting,
-        IgnoreReason::ManagedCa => MitmIgnoreReason::ManagedCa,
-        IgnoreReason::Requirement => MitmIgnoreReason::Requirement,
-        IgnoreReason::RequirementUnreadable => MitmIgnoreReason::RequirementUnreadable,
-        IgnoreReason::ScriptType => MitmIgnoreReason::ScriptType,
-        IgnoreReason::Event => MitmIgnoreReason::Event,
-        IgnoreReason::Disabled => MitmIgnoreReason::Disabled,
-        IgnoreReason::FinalRule => MitmIgnoreReason::FinalRule,
-        IgnoreReason::DeviceRule => MitmIgnoreReason::DeviceRule,
-        IgnoreReason::RuleType => MitmIgnoreReason::RuleType,
-        IgnoreReason::Policy => MitmIgnoreReason::Policy,
-        IgnoreReason::NestedRuleSet => MitmIgnoreReason::NestedRuleSet,
-        IgnoreReason::Reflect => MitmIgnoreReason::Reflect,
-        IgnoreReason::SkipVerifyAll => MitmIgnoreReason::SkipVerifyAll,
-        IgnoreReason::NoAttachment => MitmIgnoreReason::NoAttachment,
-        IgnoreReason::Unreadable => MitmIgnoreReason::Unreadable,
-        IgnoreReason::Condition => MitmIgnoreReason::Condition,
-        IgnoreReason::RuntimeValue => MitmIgnoreReason::RuntimeValue,
+project_enum! {
+    fn ignore_reason(IgnoreReason) -> MitmIgnoreReason {
+        Section, AppOnly, Proxies, Setting, ManagedCa, Requirement, RequirementUnreadable,
+        ScriptType, Event, Disabled, FinalRule, DeviceRule, RuleType, Policy, NestedRuleSet,
+        Reflect, SkipVerifyAll, NoAttachment, Unreadable, Condition, RuntimeValue,
     }
 }
 
-fn ignored_line(ignored: IgnoredView) -> MitmModuleIgnored {
-    let IgnoredView {
-        line,
-        text,
-        reason,
-        detail,
-    } = ignored;
-    MitmModuleIgnored {
-        line,
-        text,
+project_struct! {
+    fn ignored_line(IgnoredView) -> MitmModuleIgnored {
+        line, text,
         reason: ignore_reason(reason),
         detail,
     }
@@ -650,84 +284,77 @@ fn fetch_failure(failure: FetchFailure) -> MitmFetchFailure {
 
 #[cfg(test)]
 mod tests {
+    use concord_proto::types::{
+        MitmBodyReplacement, MitmBodyRewrite, MitmDataType, MitmHeader, MitmHeaderAction,
+        MitmHeaderRewrite, MitmHostEntry, MitmHosts, MitmIssue, MitmIssueKind, MitmLineEntry,
+        MitmLineView, MitmMapLocal, MitmPhase, MitmScript, MitmScriptKind, MitmSourceEntry,
+        MitmSources, MitmUrlAction, MitmUrlRewrite, MitmValidateResult,
+    };
     use serde::Serialize;
-    use serde_json::Value;
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
 
     use super::*;
 
-    /// The config crate writes an absent option as `null` where the wire type leaves it out,
-    /// which a client reads the same.
     fn wire(value: impl Serialize) -> Value {
-        fn drop_nulls(value: &mut Value) {
-            match value {
-                Value::Object(map) => {
-                    map.retain(|_, item| !item.is_null());
-                    map.values_mut().for_each(drop_nulls);
-                }
-                Value::Array(items) => items.iter_mut().for_each(drop_nulls),
-                _ => {}
-            }
-        }
-        let mut value = serde_json::to_value(value).unwrap();
-        drop_nulls(&mut value);
-        value
+        serde_json::to_value(value).unwrap()
     }
 
     fn some(text: &str) -> Option<String> {
         Some(text.to_string())
     }
 
-    fn entries() -> BTreeMap<String, Vec<LineEntry>> {
+    fn entries() -> BTreeMap<String, Vec<MitmLineEntry>> {
         let views = vec![
-            LineView::UrlRewrite(UrlRewriteView {
+            MitmLineView::UrlRewrite(MitmUrlRewrite {
                 pattern: "^http://a".into(),
-                action: UrlAction::Redirect302,
+                action: MitmUrlAction::Redirect302,
                 replacement: some("https://a"),
                 request_head: some("X: 1"),
             }),
-            LineView::UrlRewrite(UrlRewriteView {
+            MitmLineView::UrlRewrite(MitmUrlRewrite {
                 pattern: "^http://b".into(),
-                action: UrlAction::RejectImg,
+                action: MitmUrlAction::RejectImg,
                 replacement: None,
                 request_head: None,
             }),
-            LineView::HeaderRewrite(HeaderRewriteView {
-                phase: Phase::Response,
+            MitmLineView::HeaderRewrite(MitmHeaderRewrite {
+                phase: MitmPhase::Response,
                 pattern: "p".into(),
                 request_head: some("a"),
                 response_head: some("b"),
-                action: HeaderAction::ReplaceRegex,
+                action: MitmHeaderAction::HeaderReplaceRegex,
                 name: some("X-A"),
                 value: None,
                 regex: some("r"),
                 replacement: some("s"),
             }),
-            LineView::BodyRewrite(BodyRewriteView {
-                phase: Phase::Request,
+            MitmLineView::BodyRewrite(MitmBodyRewrite {
+                phase: MitmPhase::Request,
                 pattern: "p".into(),
                 request_head: None,
                 response_head: None,
-                replacements: vec![BodyReplacementView {
+                replacements: vec![MitmBodyReplacement {
                     regex: "a".into(),
                     replacement: "b".into(),
                 }],
                 jq: some(".a"),
             }),
-            LineView::MapLocal(MapLocalView {
+            MitmLineView::MapLocal(MitmMapLocal {
                 pattern: "p".into(),
                 request_head: None,
-                data_type: DataType::TinyGif,
+                data_type: MitmDataType::TinyGif,
                 data: String::new(),
                 status: Some(200),
-                headers: vec![HeaderView {
+                headers: vec![MitmHeader {
                     name: "X-A".into(),
                     value: "1".into(),
                 }],
                 content_type: "image/gif".into(),
             }),
-            LineView::Script(ScriptView {
+            MitmLineView::Script(MitmScript {
                 name: "s".into(),
-                kind: ScriptViewKind::Cron,
+                kind: MitmScriptKind::Cron,
                 path: "s.js".into(),
                 pattern: None,
                 request_head: None,
@@ -739,15 +366,15 @@ mod tests {
                 max_size: Some(1024),
                 timeout_ms: 5000,
             }),
-            LineView::Hosts(HostsView {
+            MitmLineView::Hosts(MitmHosts {
                 entries: vec![
-                    HostEntryView {
+                    MitmHostEntry {
                         host: "*.a.test".into(),
                         port: Some(443),
                         exclude: true,
                         reason: None,
                     },
-                    HostEntryView {
+                    MitmHostEntry {
                         host: "a .test".into(),
                         port: None,
                         exclude: false,
@@ -755,8 +382,8 @@ mod tests {
                     },
                 ],
             }),
-            LineView::Sources(SourcesView {
-                entries: vec![SourceEntryView {
+            MitmLineView::Sources(MitmSources {
+                entries: vec![MitmSourceEntry {
                     network: "10.0.0.0/8".into(),
                     exclude: false,
                 }],
@@ -764,25 +391,60 @@ mod tests {
         ];
         [(
             "url-rewrite".to_string(),
-            views
-                .into_iter()
-                .enumerate()
-                .map(|(index, view)| LineEntry { index, view })
+            (0..)
+                .zip(views)
+                .map(|(index, view)| MitmLineEntry { index, view })
                 .collect(),
         )]
         .into()
     }
 
-    fn issues() -> BTreeMap<String, Vec<Issue>> {
+    fn entries_wire() -> Value {
+        let views = json!([
+            {"type": "urlRewrite", "pattern": "^http://a", "action": "302",
+                "replacement": "https://a", "requestHead": "X: 1"},
+            {"type": "urlRewrite", "pattern": "^http://b", "action": "reject-img"},
+            {"type": "headerRewrite", "phase": "response", "pattern": "p", "requestHead": "a",
+                "responseHead": "b", "action": "header-replace-regex", "name": "X-A",
+                "regex": "r", "replacement": "s"},
+            {"type": "bodyRewrite", "phase": "request", "pattern": "p",
+                "replacements": [{"regex": "a", "replacement": "b"}], "jq": ".a"},
+            {"type": "mapLocal", "pattern": "p", "dataType": "tiny-gif", "data": "",
+                "status": 200, "headers": [{"name": "X-A", "value": "1"}],
+                "contentType": "image/gif"},
+            {"type": "script", "name": "s", "kind": "cron", "path": "s.js",
+                "cronexp": "* * * * *", "requiresBody": true, "binaryBody": false,
+                "maxSize": 1024, "timeoutMs": 5000},
+            {"type": "hosts", "entries": [
+                {"host": "*.a.test", "port": 443, "exclude": true},
+                {"host": "a .test", "exclude": false,
+                    "reason": "unsupported character U+0020"}]},
+            {"type": "sources", "entries": [{"network": "10.0.0.0/8", "exclude": false}]},
+        ]);
+        let Value::Array(views) = views else {
+            unreachable!()
+        };
+        let entries = views.into_iter().enumerate();
+        let entries: Vec<Value> = entries
+            .map(|(index, view)| json!({"index": index, "view": view}))
+            .collect();
+        json!({"url-rewrite": entries})
+    }
+
+    fn issues() -> BTreeMap<String, Vec<MitmIssue>> {
         [(
             "script".to_string(),
-            vec![Issue {
+            vec![MitmIssue {
                 index: 3,
-                kind: IssueKind::Resource,
+                kind: MitmIssueKind::Resource,
                 message: "missing".into(),
             }],
         )]
         .into()
+    }
+
+    fn issues_wire() -> Value {
+        json!({"script": [{"index": 3, "kind": "resource", "message": "missing"}]})
     }
 
     fn network_def() -> NetworkDef {
@@ -808,18 +470,33 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_validation_reaches_the_wire_as_the_mitm_crate_writes_it() {
-        let read = || Validation {
-            issues: issues(),
-            views: entries(),
-        };
-        assert_eq!(wire(validation(read())), wire(read()));
+    fn network_wire() -> Value {
+        let edit = json!({"replace": true, "before": ["1.1.1.1"], "after": ["8.8.8.8"]});
+        json!({
+            "nameserver": edit,
+            "fakeIpFilter": edit,
+            "nameserverPolicy": [{"domain": "a.test", "values": ["1.1.1.1"]}],
+            "routeAddress": ["10.0.0.0/8"],
+            "bypassDomain": edit,
+            "lines": [4],
+        })
     }
 
     #[test]
-    fn a_module_view_reaches_the_wire_as_the_mitm_crate_writes_it() {
-        let read = || ModuleView {
+    fn a_validation_reaches_the_wire() {
+        let read = MitmValidateResult {
+            issues: issues(),
+            views: entries(),
+        };
+        assert_eq!(
+            wire(read),
+            json!({"issues": issues_wire(), "views": entries_wire()})
+        );
+    }
+
+    #[test]
+    fn a_module_view_reaches_the_wire() {
+        let read = ModuleView {
             format: ModuleFormat::QuantumultX,
             meta: ModuleMeta {
                 name: some("m"),
@@ -939,62 +616,136 @@ mod tests {
                 detail: some("panel"),
             }],
         };
-        assert_eq!(wire(module_view(read())), wire(read()));
+        let expected = json!({
+            "format": "quantumult-x",
+            "meta": {"name": "m", "argumentsDesc": "a"},
+            "off": {"reason": "requirementUnreadable"},
+            "arguments": [
+                {"name": "a", "kind": {"type": "select", "options": ["x", "y"]},
+                    "number": false, "default": "x", "label": "A", "line": 2},
+                {"name": "b", "kind": {"type": "switch"}, "number": true, "default": "true",
+                    "desc": "B", "line": 3},
+            ],
+            "resources": [{"url": "https://a.test/s.js", "kind": "map-local", "lines": [5, 6]}],
+            "declaredScripts": [7],
+            "asksConsent": true,
+            "issues": issues_wire(),
+            "views": entries_wire(),
+            "rules": [
+                {"line": 8, "rule": "DOMAIN,a.test", "policy": {"builtin": "REJECT"},
+                    "noResolve": true, "extendedMatching": false},
+                {"line": 9, "rule": "SCRIPT,s", "policy": {"named": "Proxy"},
+                    "noResolve": false, "extendedMatching": true, "requiresResolve": true},
+            ],
+            "ruleSets": [
+                {"name": "mitm-1", "domain": true,
+                    "source": {"type": "url", "url": "https://a.test/set", "interval": 86400},
+                    "provider": {"behavior": "domain", "format": "text"}},
+                {"name": "mitm-2", "domain": false,
+                    "source": {"type": "url", "url": "https://a.test/other"}},
+                {"name": "mitm-3", "domain": false, "source": {"type": "inline",
+                    "rules": [{"line": 10, "rule": "DOMAIN,b.test"}]}},
+                {"name": "mitm-4", "domain": false,
+                    "source": {"type": "builtin", "rules": ["IP-CIDR,10.0.0.0/8"]}},
+                {"name": "mitm-5", "domain": false,
+                    "source": {"type": "file", "file": "set.list"}},
+            ],
+            "network": network_wire(),
+            "ignored": [
+                {"line": 11, "text": "[Panel]", "reason": "appOnly", "detail": "panel"},
+            ],
+        });
+        assert_eq!(wire(module_view(read)), expected);
     }
 
     #[test]
-    fn a_module_status_reaches_the_wire_as_the_engine_writes_it() {
-        let read = || {
-            vec![
-                ModuleStatus {
-                    name: "a".into(),
-                    enabled: true,
-                    in_force: false,
-                    problem: Some(ModuleProblem::Unreadable {
-                        detail: "gone".into(),
-                    }),
-                    off: Some(ModuleOff::Requirement),
-                    resources: vec![
-                        ResourceStatus {
-                            url: "https://a.test/s.js".into(),
-                            kind: ResourceKind::Script,
-                            lines: vec![2],
-                            file: some("ab12.js"),
-                            state: ResourceState::Failed,
-                            error: Some(FetchFailure::new(
-                                FailureReason::Http,
-                                Some(404),
-                                "not found",
-                            )),
-                        },
-                        ResourceStatus {
-                            url: "https://a.test/j".into(),
-                            kind: ResourceKind::Jq,
-                            lines: vec![3],
-                            file: None,
-                            state: ResourceState::Fetching,
-                            error: None,
-                        },
-                    ],
-                    refused_rules: vec![RefusedRule {
-                        line: 4,
-                        detail: "no outbound".into(),
-                    }],
-                    host_network: network_def(),
-                },
-                ModuleStatus {
-                    name: "b".into(),
-                    enabled: false,
-                    in_force: false,
-                    problem: Some(ModuleProblem::Duplicate),
-                    off: None,
-                    resources: Vec::new(),
-                    refused_rules: Vec::new(),
-                    host_network: NetworkDef::default(),
-                },
-            ]
+    fn module_formats_and_an_explicit_zero_interval_reach_the_wire() {
+        for (format, name) in [
+            (ModuleFormat::Surge, "surge"),
+            (ModuleFormat::Loon, "loon"),
+            (ModuleFormat::QuantumultX, "quantumult-x"),
+            (ModuleFormat::Stash, "stash"),
+        ] {
+            assert_eq!(wire(module_format(format)), name);
+        }
+        let set = RuleSetDef {
+            name: "test".into(),
+            domain: false,
+            provider: None,
+            source: RuleSetSource::Url {
+                url: "https://a.test/set".into(),
+                interval: Some(0),
+            },
         };
-        let expected = serde_json::json!({ "modules": wire(read()) });
-        assert_eq!(wire(module_status(read())), expected);
+        assert_eq!(wire(rule_set(set))["source"]["interval"], 0);
+    }
+
+    #[test]
+    fn a_module_status_reaches_the_wire() {
+        let read = vec![
+            ModuleStatus {
+                name: "a".into(),
+                enabled: true,
+                in_force: false,
+                problem: Some(ModuleProblem::Unreadable {
+                    detail: "gone".into(),
+                }),
+                off: Some(ModuleOff::Requirement),
+                resources: vec![
+                    ResourceStatus {
+                        url: "https://a.test/s.js".into(),
+                        kind: ResourceKind::Script,
+                        lines: vec![2],
+                        file: some("ab12.js"),
+                        state: ResourceState::Failed,
+                        error: Some(FetchFailure::new(
+                            FailureReason::Http,
+                            Some(404),
+                            "not found",
+                        )),
+                    },
+                    ResourceStatus {
+                        url: "https://a.test/j".into(),
+                        kind: ResourceKind::Jq,
+                        lines: vec![3],
+                        file: None,
+                        state: ResourceState::Fetching,
+                        error: None,
+                    },
+                ],
+                refused_rules: vec![RefusedRule {
+                    line: 4,
+                    detail: "no outbound".into(),
+                }],
+                host_network: network_def(),
+            },
+            ModuleStatus {
+                name: "b".into(),
+                enabled: false,
+                in_force: false,
+                problem: Some(ModuleProblem::Duplicate),
+                off: None,
+                resources: Vec::new(),
+                refused_rules: Vec::new(),
+                host_network: NetworkDef::default(),
+            },
+        ];
+        let expected = json!({"modules": [
+            {"name": "a", "enabled": true, "inForce": false,
+                "problem": {"reason": "unreadable", "detail": "gone"},
+                "off": {"reason": "requirement"},
+                "resources": [
+                    {"url": "https://a.test/s.js", "kind": "script", "lines": [2],
+                        "file": "ab12.js", "state": "failed",
+                        "error": {"reason": "http", "status": 404, "detail": "not found"}},
+                    {"url": "https://a.test/j", "kind": "jq", "lines": [3], "state": "fetching"},
+                ],
+                "refusedRules": [{"line": 4, "detail": "no outbound"}],
+                "hostNetwork": network_wire()},
+            {"name": "b", "enabled": false, "inForce": false,
+                "problem": {"reason": "duplicate"}, "resources": [], "refusedRules": [],
+                "hostNetwork": {}},
+        ]});
+        assert_eq!(wire(module_status(read)), expected);
     }
 }

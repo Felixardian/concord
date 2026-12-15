@@ -112,17 +112,6 @@ pub(super) fn yaml_document(buf: &[u8]) -> YamlDocument {
     }
 }
 
-fn rule_set_entries(buf: &[u8]) -> (Format, Vec<String>) {
-    if let YamlDocument::Entries(entries) = yaml_document(buf) {
-        return (Format::Yaml, entries);
-    }
-    let text = String::from_utf8_lossy(buf);
-    (
-        Format::Text,
-        lines::text_items(&text).map(str::to_string).collect(),
-    )
-}
-
 /// What a line is in a list that declares no behavior.
 pub(super) enum BareLine {
     Rule,
@@ -239,13 +228,11 @@ pub(super) fn classify(entries: &[String]) -> Result<(Behavior, Vec<String>), Co
 }
 
 fn encode_keys(behavior: Behavior, keys: &[String]) -> Result<Vec<u8>, CompileSetError> {
-    let joined = keys.join("\n");
-    let lines: Vec<&str> = lines::text_items(&joined).collect();
     match behavior {
         Behavior::Domain => {
             let mut builder = DomainSetBuilder::new();
             let mut count = 0u64;
-            for line in &lines {
+            for line in keys {
                 if insert_domain(&mut builder, line).is_none() {
                     count += 1;
                 }
@@ -256,7 +243,7 @@ fn encode_keys(behavior: Behavior, keys: &[String]) -> Result<Vec<u8>, CompileSe
         Behavior::IpCidr => {
             let mut set = IpCidrSet::new();
             let mut count = 0u64;
-            for line in &lines {
+            for line in keys {
                 if set.add_str(line) {
                     count += 1;
                 }
@@ -272,26 +259,30 @@ fn encode_keys(behavior: Behavior, keys: &[String]) -> Result<Vec<u8>, CompileSe
 }
 
 pub fn compile_rule_set(buf: &[u8], allow_empty: bool) -> Result<CompiledRuleSet, CompileSetError> {
-    if mrs::is_zstd(buf) {
-        for (behavior, mrs_behavior) in MRS_CANDIDATES {
-            match nonempty_mrs(buf, mrs_behavior) {
-                Ok(_) => {
-                    return Ok(CompiledRuleSet {
-                        info: SetInfo {
-                            behavior,
-                            format: Format::Mrs,
-                        },
-                        mrs: None,
-                    });
-                }
-                Err(FormatError::Budget(exceeded)) => return Err(exceeded.into()),
-                Err(FormatError::Message(_)) => {}
-            }
-        }
-        return Err(CompileSetError::Invalid);
+    let (format, entries) = super::detect::rule_set_entries(buf)?;
+    if format == Format::Mrs {
+        return Ok(CompiledRuleSet {
+            info: inspect_mrs(buf)?,
+            mrs: None,
+        });
     }
-    let (format, entries) = rule_set_entries(buf);
     compile_entries(format, &entries, allow_empty)
+}
+
+pub(super) fn inspect_mrs(buf: &[u8]) -> Result<SetInfo, CompileSetError> {
+    for (behavior, mrs_behavior) in MRS_CANDIDATES {
+        match nonempty_mrs(buf, mrs_behavior) {
+            Ok(_) => {
+                return Ok(SetInfo {
+                    behavior,
+                    format: Format::Mrs,
+                });
+            }
+            Err(FormatError::Budget(exceeded)) => return Err(exceeded.into()),
+            Err(FormatError::Message(_)) => {}
+        }
+    }
+    Err(CompileSetError::Invalid)
 }
 
 pub(super) fn compile_entries(

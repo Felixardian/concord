@@ -737,7 +737,6 @@ dependencies = [
  "futures-util",
  "hyper",
  "pin-project-lite",
- "serde",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -794,6 +793,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "concord-download"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "concord-common",
+ "concord-platform",
+ "concord-tls",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "concord-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -817,14 +836,12 @@ dependencies = [
  "bytes",
  "concord-common",
  "concord-config",
+ "concord-download",
  "concord-platform",
  "concord-proxy",
  "concord-tls",
  "futures-util",
  "http",
- "http-body-util",
- "hyper",
- "hyper-util",
  "indexmap",
  "md-5",
  "serde_json",
@@ -834,7 +851,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "url",
 ]
 
 [[package]]

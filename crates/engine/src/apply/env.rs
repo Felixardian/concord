@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use concord_common::mesh::{MeshClaims, StateFile, TAILSCALE};
-use concord_common::{DialEnv, HostResolver, NodeDialer, Outbound, SockOpts};
+use concord_common::{DialEnv, NodeDialer, Outbound, SockOpts};
 use concord_config::general::General;
 use concord_config::mesh::TailscaleMesh;
 use concord_config::{ConfigError, Profile};
@@ -114,7 +114,7 @@ pub(super) fn dial_env(
     opts: &SockOpts,
 ) -> EnvFactory {
     let sockets = shared.sockets.clone();
-    let resolver: Arc<dyn HostResolver> = dns.clone();
+    let resolver = dns.for_dial(Some(shared.tunnel.live_dns()));
     let events = shared.events.clone();
     let opts = opts.clone();
     let mesh = globals.mesh.clone();

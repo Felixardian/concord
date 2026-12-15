@@ -1,7 +1,5 @@
 use std::{ops::Deref, sync::Arc};
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
 pub const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 
 /// A delay test's URL as a node's history is keyed by it: trimmed and never blank.
@@ -29,40 +27,18 @@ impl Deref for TestUrl {
     }
 }
 
-fn read_test_url<'de, D: Deserializer<'de>>(de: D) -> Result<Option<TestUrl>, D::Error> {
-    Ok(TestUrl::new(&String::deserialize(de)?))
-}
-
-fn write_test_url<S: Serializer>(url: &Option<TestUrl>, ser: S) -> Result<S::Ok, S::Error> {
-    ser.serialize_str(url.as_deref().unwrap_or_default())
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CoreOptions {
     /// An empty one keeps the URL in force.
-    #[serde(
-        rename = "test-url",
-        deserialize_with = "read_test_url",
-        serialize_with = "write_test_url"
-    )]
     pub test_url: Option<TestUrl>,
-    #[serde(rename = "skip-cert-verify")]
     pub skip_cert_verify: bool,
     /// Milliseconds; zero keeps the timeout in force.
-    #[serde(rename = "delay-test-timeout")]
     pub delay_test_timeout: i64,
-    #[serde(rename = "mitm-capture")]
     pub mitm_capture: bool,
-    #[serde(rename = "mitm-trusted-ca")]
     pub mitm_trusted_ca: Option<String>,
-    #[serde(rename = "memory-watchdog")]
     pub memory_watchdog: Option<bool>,
-    #[serde(rename = "memory-limit")]
     pub memory_limit: Option<u64>,
-    #[serde(rename = "memory-safety-margin")]
     pub memory_safety_margin: Option<u64>,
-    #[serde(rename = "memory-report-only")]
     pub memory_report_only: Option<bool>,
 }
 
@@ -72,8 +48,7 @@ impl CoreOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TunnelMode {
     #[default]
     Rule,
@@ -99,10 +74,7 @@ impl TunnelMode {
     }
 }
 
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LogLevel {
     Debug,
     #[default]
@@ -139,8 +111,7 @@ impl LogLevel {
 }
 
 /// `strict` looks a process up only when a rule asks for it; `always` looks it up for every flow.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FindProcessMode {
     Always,
     #[default]

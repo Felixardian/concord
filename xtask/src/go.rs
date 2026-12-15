@@ -39,10 +39,14 @@ pub fn check() -> Result<(), String> {
     run(&dir, &["vet", "-tags", &shipped, "."])?;
     run(&dir, &["vet", "-tags", &tested, "."])?;
     run(&dir, &["test", "-count=1", "-tags", &tested, "."])?;
-    run_ffi_test(&root)
+    run_ffi_test(&root, FFI_EXIT_NODE_TEST)?;
+    run_ffi_test(
+        &root,
+        "engine::mesh_tests::direct_system_dials_query_only_the_requested_family",
+    )
 }
 
-fn run_ffi_test(root: &Path) -> Result<(), String> {
+fn run_ffi_test(root: &Path, test: &str) -> Result<(), String> {
     let output = Command::new(env!("CARGO"))
         .current_dir(root)
         .args([
@@ -51,13 +55,13 @@ fn run_ffi_test(root: &Path) -> Result<(), String> {
             "-p",
             "concord-engine",
             "--lib",
-            FFI_EXIT_NODE_TEST,
+            test,
             "--",
             "--ignored",
             "--exact",
         ])
         .output()
-        .map_err(|err| format!("cargo test {FFI_EXIT_NODE_TEST}: {err}"))?;
+        .map_err(|err| format!("cargo test {test}: {err}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !stdout.is_empty() {
@@ -67,9 +71,9 @@ fn run_ffi_test(root: &Path) -> Result<(), String> {
         if !stderr.is_empty() {
             eprint!("{stderr}");
         }
-        return Err(format!("FFI test {FFI_EXIT_NODE_TEST} failed"));
+        return Err(format!("FFI test {test} failed"));
     }
-    verify_ffi_test_output(FFI_EXIT_NODE_TEST, &stdout)
+    verify_ffi_test_output(test, &stdout)
 }
 
 fn verify_ffi_test_output(test_name: &str, stdout: &str) -> Result<(), String> {

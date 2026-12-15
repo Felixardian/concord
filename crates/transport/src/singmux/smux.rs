@@ -2,7 +2,7 @@ use std::collections::{HashMap, hash_map};
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -21,6 +21,7 @@ mod writer;
 use self::writer::{FrameWriter, Port, put_frame};
 use super::MuxSession;
 use super::inbox::Inbox;
+use crate::h2io::{StreamGuard, reserve_stream};
 use crate::http1::invalid;
 
 const VERSION: u8 = 1;
@@ -135,25 +136,26 @@ impl Drop for CloseOnDrop {
 }
 
 pub(super) struct SmuxSession {
+    reserved: Arc<AtomicUsize>,
     core: Arc<Core>,
     task: Option<JoinHandle<()>>,
 }
 
 impl SmuxSession {
-    pub fn new(io: BoxStream, tasks: &Tasks) -> Self {
-        Self::start(io, Mode::Shared, FIRST_STREAM_ID, None, tasks)
+    pub fn client(io: BoxStream, tasks: &Tasks, reserved: Arc<AtomicUsize>) -> Self {
+        Self::start(io, Mode::Shared, FIRST_STREAM_ID, None, tasks, reserved)
     }
 
     /// A session that takes the streams its peer opens, as `smux.Server`, holding at most
     /// [`ACCEPT_BACKLOG`] of them [unclaimed](SmuxStream::claim).
     pub(super) fn server(io: BoxStream, tasks: &Tasks) -> (Self, mpsc::Receiver<SmuxStream>) {
         let (queue, accepted) = mpsc::channel(ACCEPT_BACKLOG);
-        let accept = Accept {
+        let accept = Some(Accept {
             queue,
             unclaimed: Arc::new(Quota::new(ACCEPT_BACKLOG as u64)),
-        };
+        });
         let first_id = FIRST_SERVER_STREAM_ID;
-        let session = Self::start(io, Mode::Shared, first_id, Some(accept), tasks);
+        let session = Self::start(io, Mode::Shared, first_id, accept, tasks, Arc::default());
         (session, accepted)
     }
 
@@ -162,7 +164,7 @@ impl SmuxSession {
         let mode = Mode::Single {
             fin_sent: AtomicBool::new(false),
         };
-        Self::start(io, mode, FIRST_STREAM_ID, None, tasks)
+        Self::start(io, mode, FIRST_STREAM_ID, None, tasks, Arc::default())
     }
 
     fn start(
@@ -171,6 +173,7 @@ impl SmuxSession {
         first_id: u32,
         accept: Option<Accept>,
         tasks: &Tasks,
+        reserved: Arc<AtomicUsize>,
     ) -> Self {
         let (read, write) = Box::new(io).into_split();
         let core = Arc::new(Core {
@@ -194,6 +197,7 @@ impl SmuxSession {
             }
         });
         SmuxSession {
+            reserved,
             core,
             task: Some(task),
         }
@@ -319,7 +323,11 @@ impl Drop for SmuxSession {
 }
 
 impl MuxSession for SmuxSession {
-    fn open(&self) -> BoxFuture<'_, io::Result<BoxStream>> {
+    fn reserve(&self) -> StreamGuard {
+        reserve_stream(&self.reserved)
+    }
+
+    fn open_reserved(&self, guard: StreamGuard) -> BoxFuture<'_, io::Result<BoxStream>> {
         Box::pin(async move {
             if self.core.is_closed() {
                 return Err(io::ErrorKind::BrokenPipe.into());
@@ -343,6 +351,7 @@ impl MuxSession for SmuxSession {
                         .send_control(|out| put_frame(out, CMD_SYN, id, &[]));
                     if sent.is_ok() {
                         live.streams.insert(id, inbox.clone());
+                        drop(guard);
                     }
                     sent
                 }
@@ -355,9 +364,9 @@ impl MuxSession for SmuxSession {
     }
 
     fn streams(&self) -> usize {
-        lock(&self.core.live)
-            .as_ref()
-            .map_or(0, |live| live.streams.len())
+        lock(&self.core.live).as_ref().map_or(0, |live| {
+            live.streams.len() + self.reserved.load(Ordering::Relaxed)
+        })
     }
 
     fn is_closed(&self) -> bool {
@@ -587,6 +596,12 @@ mod tests {
 
     use super::writer::{DEPTH, MAX_CONTROL};
     use super::*;
+
+    impl SmuxSession {
+        fn new(io: BoxStream, tasks: &Tasks) -> Self {
+            Self::client(io, tasks, Arc::default())
+        }
+    }
 
     fn frame(cmd: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();

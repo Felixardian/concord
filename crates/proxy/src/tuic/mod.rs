@@ -25,7 +25,7 @@ use self::udp::{Relay, TuicPackets, UdpMode};
 use self::wire::Version;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
-use crate::node::{Egress, info_for};
+use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, node_crypto};
 use crate::uot;
 
@@ -285,7 +285,10 @@ pub(crate) fn build(
         },
     });
     Ok(Arc::new(Tuic {
-        info: info_for(def, OutboundKind::Tuic, &opts.server, opts.port, true),
+        info: shared
+            .link
+            .egress
+            .info(OutboundKind::Tuic, &opts.server, opts.port, true),
         shared,
         tcp: Pool::default(),
         udp: Pool::default(),

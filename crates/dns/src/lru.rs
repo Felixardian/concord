@@ -42,6 +42,12 @@ impl<K, V, const N: usize> Lists<K, V, N> {
         }
     }
 
+    fn storage_bytes(&self, index: &HashMap<K, usize>) -> u64 {
+        (self.nodes.capacity() * size_of::<Node<K, V>>()
+            + self.free.capacity() * size_of::<usize>()
+            + index.capacity() * size_of::<(K, usize)>()) as u64
+    }
+
     fn node(&self, idx: usize) -> Option<&Node<K, V>> {
         self.nodes.get(idx)
     }
@@ -152,7 +158,14 @@ impl<K: Hash + Eq + Clone, V> LruCache<K, V> {
         }
     }
 
-    #[cfg(test)]
+    pub(crate) fn storage_bytes(&self) -> u64 {
+        self.lists.storage_bytes(&self.index)
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub fn len(&self) -> usize {
         self.index.len()
     }
@@ -261,7 +274,14 @@ impl<K: Hash + Eq + Clone, V> ArcCache<K, V> {
         self.target = 0;
     }
 
-    #[cfg(test)]
+    pub(crate) fn storage_bytes(&self) -> u64 {
+        self.lists.storage_bytes(&self.index)
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub fn len(&self) -> usize {
         self.lists.len[T1] + self.lists.len[T2]
     }
@@ -408,6 +428,12 @@ mod tests {
         assert_eq!(cache.get(&0), Some(&0));
         assert_eq!(cache.get(&1), Some(&1));
         assert!(cache.len() <= 4);
+        assert!(cache.index.len() > cache.len());
+        let bytes = cache.storage_bytes();
+        assert!(bytes > 0);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.storage_bytes() > 0);
     }
 
     #[test]

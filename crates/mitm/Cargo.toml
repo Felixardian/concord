@@ -20,6 +20,7 @@ testing = []
 concord-common = { workspace = true, features = ["io", "hyper"] }
 concord-config = { workspace = true }
 concord-platform = { workspace = true }
+concord-proto = { workspace = true }
 concord-tls = { workspace = true }
 tokio = { workspace = true, features = ["fs", "net", "time", "io-util", "macros", "rt", "sync"] }
 tokio-util = { workspace = true, features = ["io"] }
@@ -53,7 +54,7 @@ rand = { workspace = true }
 flate2 = { workspace = true }
 brotli-decompressor = { workspace = true }
 ruzstd = { workspace = true }
-time = { workspace = true, features = ["serde-well-known"] }
+time = { workspace = true }
 url = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

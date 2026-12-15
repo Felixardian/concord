@@ -32,7 +32,7 @@ use self::session::{ClientSession, Session};
 use crate::addr_codec::SOCKS;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::simple_link;
-use crate::node::{Link, info_for};
+use crate::node::Link;
 use crate::session_slot::overtaken;
 use crate::uot;
 
@@ -171,8 +171,7 @@ fn build_node(
     let mut password = [0u8; 32];
     password.copy_from_slice(&Sha256::digest(opts.password.as_bytes()));
     Ok(Arc::new(AnyTls {
-        info: info_for(
-            def,
+        info: link.egress.info(
             OutboundKind::AnyTls,
             &opts.server,
             opts.port,

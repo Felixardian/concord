@@ -23,12 +23,15 @@ pub fn build_outbound(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound
 
 fn build_kind(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound>, BuildError> {
     match &def.kind {
-        ProxyKind::Direct(_) => Ok(Arc::new(Direct::new(
-            direct::info_of(def),
-            Some(Egress::new(&def.name, &def.common)),
-            ctx.loopback.clone(),
-            ctx.tasks.clone(),
-        ))),
+        ProxyKind::Direct(_) => {
+            let egress = Egress::new(&def.name, &def.common);
+            Ok(Arc::new(Direct::new(
+                direct::info_of(&egress),
+                Some(egress),
+                ctx.loopback.clone(),
+                ctx.tasks.clone(),
+            )))
+        }
         ProxyKind::Reject(_) => Ok(Arc::new(Reject::new(&def.name, OutboundKind::Reject))),
         ProxyKind::Dns(_) => Ok(Arc::new(Dns::new(&def.name, ctx.tasks.clone()))),
         ProxyKind::Rematch(opts) => Ok(Arc::new(crate::rematch::Rematch::new(&def.name, opts))),

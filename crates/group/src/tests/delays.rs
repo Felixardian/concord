@@ -63,6 +63,22 @@ async fn a_timeout_is_minus_one_and_a_failure_minus_two() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_dial_error_at_the_probe_deadline_is_a_timeout() {
+    let rig = Rig::new(CONFIG);
+    let node = rig.book.get("a");
+    node.fail.store(true, Ordering::SeqCst);
+    node.set_delay(500);
+    for (budget, expected) in [(8000, -2), (500, -1)] {
+        let result = rig
+            .out
+            .test_delay("a", key(TEST_URL), Duration::from_millis(budget))
+            .await;
+        assert_eq!(result.value, expected);
+        assert_eq!(rig.events.delays().last().unwrap().2, expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unknown_node_fails_at_once_with_no_event() {
     let rig = Rig::new(CONFIG);
     let result = rig
@@ -107,6 +123,31 @@ async fn unified_delay_times_the_second_request_on_the_same_connection() {
     rig.test("a").await;
     assert_eq!(rig.book.get("a").requests.load(Ordering::SeqCst), 3);
     assert_eq!(connects(&rig, "a"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_second_probe_reports_the_configured_url() {
+    use tracing::instrument::WithSubscriber as _;
+
+    let url = "http://user:secret@probe.test:8080/token?key=value#fragment";
+    let rig = Rig::new(&url_test("").replace(TEST_URL, url));
+    rig.defaults.unified.store(true, Ordering::SeqCst);
+    // Switching protocols ends HTTP on this connection after the first response.
+    rig.book.get("a").status.store(101, Ordering::SeqCst);
+    let configured = rig.out.group("u").unwrap().url().clone();
+    let warnings = super::providers::WarnCapture::default();
+    let result = rig
+        .out
+        .test_delay("a", configured, Duration::from_secs(5))
+        .with_subscriber(warnings.clone())
+        .await;
+    assert_eq!(result.url, url);
+    assert!(result.value > 0);
+    let log = warnings.messages().join("\n");
+    assert!(
+        log.contains(&format!("second response from {url}:")),
+        "{log}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

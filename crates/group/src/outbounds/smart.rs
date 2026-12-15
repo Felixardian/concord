@@ -5,7 +5,7 @@ use std::time::Duration;
 use concord_common::{CoreError, FlowMeta, Network, is_refused};
 use concord_platform::is_local_exhaustion;
 
-use super::{Entry, Outbounds, Resolved};
+use super::{Chains, Outbounds, Resolved, non_route};
 use crate::group::{Group, Members, Touch};
 use crate::node::Node;
 use crate::smart::{FailKind, Owner, SmartFlow, Stamp, run};
@@ -63,9 +63,7 @@ impl Outbounds {
             .enumerate()
             .skip(1)
             .filter_map(|(position, name)| {
-                let Some(Entry::Group(group)) = self.table.get(name) else {
-                    return None;
-                };
+                let group = self.chain_group(name)?;
                 Some(OnChain {
                     chain,
                     position,
@@ -202,6 +200,7 @@ impl Outbounds {
             Stamp::now(),
             members.nodes().iter().map(Node::name),
             tried,
+            |i| matches!(members.nodes().get(i), Some(Node::Leaf(n)) if non_route(n).is_none()),
         );
         if !self.has_route(&members, &live, meta, host) {
             return None;
@@ -243,7 +242,7 @@ impl Outbounds {
         order.iter().any(|&index| {
             members.nodes().get(index).is_some_and(|node| {
                 matches!(
-                    self.walk(node.clone(), meta, host, Touch::No),
+                    self.walk_with(node.clone(), meta, host, Touch::No, Chains::Skip),
                     Resolved::Route { .. }
                 )
             })
@@ -275,15 +274,15 @@ impl Outbounds {
             else {
                 continue;
             };
-            let outer_groups: Vec<Arc<Group>> =
-                outer.iter().filter_map(|name| self.group(name)).collect();
+            let mut outer_groups = outer.iter().rev().filter_map(|name| self.chain_group(name));
             let exit_group = outer_groups
-                .iter()
-                .rev()
+                .clone()
                 .find(|group| group.is_load_balance())
                 .map(|group| group.name().clone())
                 .or(exit_group);
-            let udp = udp && !outer_groups.iter().any(|group| group.blocks_udp());
+            let udp = outer_groups
+                .find_map(|group| group.udp_decision())
+                .unwrap_or(udp);
             let route = Resolved::Route {
                 leaf,
                 chain: walked.iter().chain(outer).cloned().collect(),

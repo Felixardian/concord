@@ -1206,7 +1206,6 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     );
 
     // 4. ModuleResources::open ignores hard-linked module-resources.json and reads single-link.
-    #[cfg(feature = "mitm")]
     {
         use crate::engine::mitm::ModuleResources;
         let store_dir = tempfile::tempdir().unwrap();
@@ -1298,7 +1297,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     let rp_store = Arc::new(RuleSetStore::new());
     let make_providers = || {
         RuleProviders::new(
-            std::slice::from_ref(&def),
+            vec![def.clone()],
             &rp_store,
             &engine.shared.geo,
             home.clone(),
@@ -2052,7 +2051,6 @@ async fn reapply_held_at_tun<'a>(
     (held, reapplying)
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_listener_takes_a_tightened_login_before_the_mitm_index_is_written() {
     let modules = |listed: usize| {
@@ -2275,7 +2273,6 @@ async fn a_host_apply_still_reading_its_file_holds_up_no_shutdown() {
     assert!(refused.is_err(), "{refused:?}");
 }
 
-#[cfg(feature = "server")]
 fn vmess_listeners(name: &str, extra: &str) -> String {
     format!(
         "listeners:
@@ -2290,7 +2287,6 @@ fn vmess_listeners(name: &str, extra: &str) -> String {
     )
 }
 
-#[cfg(feature = "server")]
 async fn replays_of(
     engine: &Engine,
     keep: concord_proxy::server::Keep,
@@ -2298,7 +2294,6 @@ async fn replays_of(
     engine.state.lock().await.as_ref()?.carried.replays(&keep)
 }
 
-#[cfg(feature = "server")]
 #[tokio::test]
 async fn a_listeners_replays_last_as_long_as_the_config_names_it() {
     let engine = bare_engine();
@@ -2340,7 +2335,6 @@ async fn a_listeners_replays_last_as_long_as_the_config_names_it() {
 }
 
 /// The certificate a QUIC listener on `port` presents, whatever it is signed by.
-#[cfg(feature = "server")]
 async fn quic_certificate(port: u16) -> Vec<u8> {
     #[derive(Debug)]
     struct AnyCertificate;
@@ -2411,7 +2405,6 @@ async fn quic_certificate(port: u16) -> Vec<u8> {
     certificates[0].to_vec()
 }
 
-#[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_listener_keeps_its_certificate_across_reloads_but_not_into_the_next_lifetime() {
     let tuic = |port: u16| {
@@ -2477,7 +2470,6 @@ async fn a_delay_test_before_any_config_names_the_url_it_would_have_tested() {
 }
 
 /// A directory where the module index belongs makes every write of it fail.
-#[cfg(feature = "mitm")]
 pub(super) fn block_index(index: &std::path::Path) -> std::path::PathBuf {
     let aside = index.with_extension("aside");
     std::fs::rename(index, &aside).unwrap();
@@ -2485,7 +2477,6 @@ pub(super) fn block_index(index: &std::path::Path) -> std::path::PathBuf {
     aside
 }
 
-#[cfg(feature = "mitm")]
 pub(super) fn unblock_index(index: &std::path::Path, aside: &std::path::Path) {
     std::fs::remove_dir(index).unwrap();
     std::fs::rename(aside, index).unwrap();
@@ -2521,4 +2512,142 @@ async fn inspecting_a_rule_set_names_its_type_and_compiles_nothing() {
     assert_eq!((info.behavior, info.format), ("ipcidr", "text"));
     assert!(!rules.join("ips.mrs").exists());
     assert!(engine.inspect_rule_set("../ips", "").await.is_err());
+}
+
+#[tokio::test]
+async fn provider_definition_follows_the_live_winner_and_its_published_content() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = bare_engine();
+    let config = "proxies: [{name: same, type: direct}]
+proxy-providers:
+  p:
+    type: file
+    path: p.yaml
+    override: {proxy-name: [{pattern: '^n-.+$', target: same}]}
+proxy-groups: [{name: g, type: select, use: [p]}]
+";
+    let body = "proxies:
+  - {name: n-a, type: easytier}
+  - {name: n-b, type: socks5, server: 192.0.2.1, port: 1080}
+";
+    let file = home.path().join("p.yaml");
+    std::fs::write(home.path().join("config.yaml"), config).unwrap();
+    std::fs::write(&file, body).unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    let out = engine.outbounds().unwrap();
+    let provider = out.provider("p").unwrap();
+    provider.initial().await.unwrap();
+    let winner = out.node("same").unwrap();
+    assert_eq!(winner.provider().map(AsRef::as_ref), Some("p"));
+    let definition = || engine.proxy_definition("same".into());
+    assert_eq!(definition().await.unwrap().unwrap()["server"], "192.0.2.1");
+    let changed = body.replace("192.0.2.1", "192.0.2.2");
+    std::fs::write(&file, &changed).unwrap();
+    assert!(definition().await.unwrap().is_none());
+    provider.side_load(changed.into_bytes()).await.unwrap();
+    assert_eq!(definition().await.unwrap().unwrap()["server"], "192.0.2.2");
+    std::fs::remove_file(file).unwrap();
+    assert!(definition().await.unwrap().is_none());
+    engine.shutdown().await;
+}
+
+#[test]
+fn memory_stats_take_metrics_from_the_owner() {
+    let owner = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let tasks = Tasks::new(
+        Default::default(),
+        Default::default(),
+        owner.handle().clone(),
+    );
+    let caller = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _enter = caller.enter();
+    assert_eq!(tasks.metrics().num_workers(), 2);
+}
+
+#[tokio::test]
+async fn memory_stats_require_a_live_initialized_engine() {
+    let engine = bare_engine();
+    assert!(engine.extended_memory_stats(true).await.is_none());
+    let home = tempfile::tempdir().unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    let guard = engine.tun.lock().await;
+    let stats = engine.extended_memory_stats(true).await.unwrap();
+    assert!(stats.detail.unwrap().tun.is_none());
+    let detail = stats.detail.unwrap();
+    assert!(detail.dns.is_none());
+    assert!(detail.geo.is_none());
+    assert!(detail.providers.is_none());
+    assert!(stats.program_estimated_bytes.is_none());
+    assert!(stats.main_table_bytes.is_none());
+    drop(guard);
+    engine.shutdown().await;
+    assert!(engine.extended_memory_stats(true).await.is_none());
+}
+
+#[tokio::test]
+async fn memory_stats_follow_the_live_tun_generation() {
+    use super::commit_tests::until;
+    use concord_tun::testing::{FakeDevice, fake_device, start_fake, start_fake_device};
+    use concord_tun::{Device, TunOptions};
+    use std::io;
+    use std::task::{Context, Poll};
+
+    struct TestDevice(FakeDevice);
+    impl Device for TestDevice {
+        fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            match self.0.poll_recv(cx, buf) {
+                Poll::Ready(Ok(1)) => Poll::Ready(Err(io::Error::other("device closed"))),
+                other => other,
+            }
+        }
+        fn poll_send(&self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<usize>> {
+            self.0.poll_send(cx, packet)
+        }
+    }
+    let engine = bare_engine();
+    let home = tempfile::tempdir().unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    let options = TunOptions::default();
+    let (device, net) = fake_device(8, 2048);
+    let starting = start_fake_device(&options, Default::default(), TestDevice(device)).unwrap();
+    let mut slot = engine.tun.lock().await;
+    slot.admit(starting).await.unwrap();
+    assert!(net.inject(&[0; 20]));
+    until("TUN did not read the packet", || {
+        slot.stats().is_some_and(|s| s.rx_packets == 1)
+    })
+    .await;
+    let first = slot.stats().unwrap();
+    drop(slot);
+    let stats = engine.extended_memory_stats(true).await.unwrap();
+    assert_eq!(stats.detail.unwrap().tun, Some(first));
+    let mut slot = engine.tun.lock().await;
+    assert_eq!(slot.stats(), Some(first));
+    assert!(net.inject(&[0]));
+    until("ended TUN is still reported", || slot.stats().is_none()).await;
+    slot.close().await;
+    assert!(slot.stats().is_none());
+    slot.admit(start_fake(&options, Default::default()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(slot.stats().unwrap().rx_packets, 0);
+    slot.close().await;
+    drop(slot);
+    engine.shutdown().await;
 }

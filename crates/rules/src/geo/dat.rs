@@ -272,7 +272,10 @@ impl<'a> SiteAccumulator<'a> {
         let plain_index = (self.plain.len() > 8)
             .then(|| AhoCorasick::new(self.plain.iter().map(|p| p.as_bytes())).ok())
             .flatten();
+        let plain_bytes = self.plain.capacity() * size_of::<Box<str>>()
+            + self.plain.iter().map(|s| s.len()).sum::<usize>();
         SiteMatcher {
+            plain_bytes,
             set: self.builder.build(),
             plain: self.plain,
             plain_index,
@@ -286,6 +289,7 @@ impl<'a> SiteAccumulator<'a> {
 /// One category of `GeoSite.dat`, ready to match host names.
 #[derive(Debug)]
 pub struct SiteMatcher {
+    plain_bytes: usize,
     set: Option<DomainSet>,
     plain: Vec<Box<str>>,
     plain_index: Option<AhoCorasick>,
@@ -295,6 +299,15 @@ pub struct SiteMatcher {
 }
 
 impl SiteMatcher {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.set.as_ref().map_or(0, DomainSet::heap_bytes)
+            + self.plain_bytes
+            + self
+                .plain_index
+                .as_ref()
+                .map_or(0, AhoCorasick::memory_usage)
+    }
+
     pub fn matches(&self, host: &str) -> bool {
         if host.is_empty() {
             return false;

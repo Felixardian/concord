@@ -19,8 +19,6 @@ struct Suite {
     /// Concord tests that a feature or `cfg` could drop from the build without failing it; the run
     /// fails if one is missing from the crate's test list.
     gated: &'static [&'static str],
-    gated_on_windows: &'static [&'static str],
-    gated_on_windows_arm64: &'static [&'static str],
 }
 
 const SUITES: &[Suite] = &[
@@ -34,8 +32,6 @@ const SUITES: &[Suite] = &[
             "runtime::scheduler::multi_thread::worker::concord_tests::single_self_notified_task_does_not_wake_parked_worker",
             "runtime::time::tests::concord_tests::a_deadline_inside_a_millisecond_fires_at_its_nanosecond",
         ],
-        gated_on_windows: &[],
-        gated_on_windows_arm64: &[],
     },
     Suite {
         name: "quinn-proto",
@@ -49,8 +45,6 @@ const SUITES: &[Suite] = &[
             "tests::datagram_recv_buffer_overflow",
         ],
         gated: &[],
-        gated_on_windows: &[],
-        gated_on_windows_arm64: &[],
     },
     Suite {
         name: "h3",
@@ -61,8 +55,6 @@ const SUITES: &[Suite] = &[
         // vendor/PATCHES.md, h3: the DATA drain hands out the truncated byte before the end.
         skips: &["frame::tests::poll_data_unexpected_end"],
         gated: &[],
-        gated_on_windows: &[],
-        gated_on_windows_arm64: &[],
     },
     Suite {
         name: "gotatun",
@@ -73,8 +65,6 @@ const SUITES: &[Suite] = &[
         siblings: &[],
         skips: &[],
         gated: &["udp::buffer::ready_groups_keep_family_order_and_packet_backpressure"],
-        gated_on_windows: &[],
-        gated_on_windows_arm64: &[],
     },
     Suite {
         name: "mio",
@@ -82,12 +72,12 @@ const SUITES: &[Suite] = &[
         patched: &["mio"],
         siblings: &[],
         skips: &[],
-        gated: &[],
-        gated_on_windows: &[
+        gated: &[
+            #[cfg(windows)]
             "sys::windows::connect_ex::concord_tests::a_connect_exs_key_is_not_taken_for_a_pipes",
+            #[cfg(windows)]
             "sys::windows::named_pipe::concord_tests::a_completion_after_deregister_starts_no_read",
         ],
-        gated_on_windows_arm64: &[],
     },
     Suite {
         name: "cpufeatures",
@@ -95,9 +85,10 @@ const SUITES: &[Suite] = &[
         patched: &["cpufeatures"],
         siblings: &[],
         skips: &[],
-        gated: &[],
-        gated_on_windows: &[],
-        gated_on_windows_arm64: &["aarch64::concord_tests::windows_detection_answers_as_std_does"],
+        gated: &[
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            "aarch64::concord_tests::windows_detection_answers_as_std_does",
+        ],
     },
 ];
 
@@ -142,21 +133,9 @@ fn run_suite(root: &Path, suite: &Suite) -> Result<(), String> {
         cargo_args.extend(["--config".into(), patch.into()]);
     }
     let listed = list_tests(root, &cargo_args, &label)?;
-    let on_this_platform: &[&str] = if cfg!(windows) {
-        suite.gated_on_windows
-    } else {
-        &[]
-    };
-    let on_this_arch: &[&str] = if cfg!(all(windows, target_arch = "aarch64")) {
-        suite.gated_on_windows_arm64
-    } else {
-        &[]
-    };
     if let Some(test) = suite
         .gated
         .iter()
-        .chain(on_this_platform)
-        .chain(on_this_arch)
         .find(|test| !listed.iter().any(|name| name == *test))
     {
         return Err(format!(

@@ -8,7 +8,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use concord_api::{Control, ControlService, Delivery, EventStream};
 use concord_common::{ConnRecord, Tasks};
-use concord_proto::types::{Empty, LogLevel, LogWatchParams, Traffic, TrafficWatchParams};
+use concord_proto::types::{
+    CoreStatsParams, LogLevel, LogWatchParams, Traffic, TrafficWatchParams,
+};
 use futures_util::stream::{self, BoxStream};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{self, HeaderValue};
@@ -191,7 +193,7 @@ pub fn memory(control: Arc<Control>) -> Frames {
                 0
             } else {
                 control
-                    .core_stats(Empty {})
+                    .core_stats(CoreStatsParams::default())
                     .await
                     .map_or(0, |stats| stats.rss)
             };
@@ -247,7 +249,7 @@ fn sort_connections(list: &mut [Arc<ConnRecord>]) {
 async fn snapshot_totals(control: &Arc<Control>) -> (i64, i64, u64) {
     let (upload, download) = control.traffic_totals();
     let memory = control
-        .core_stats(Empty {})
+        .core_stats(CoreStatsParams::default())
         .await
         .map_or(0, |stats| stats.rss);
     (upload, download, memory)

@@ -7,7 +7,7 @@ use hickory_proto::op::Message;
 use crate::client::{
     Client, by_deadline, decode, encode, exchange_framed, host_port, is_answer_to, with_random_id,
 };
-use crate::dialer::{Connector, Cx, UdpLink};
+use crate::dialer::{Connector, Cx, Opened, UdpLink};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Transport {
@@ -40,13 +40,21 @@ impl PlainClient {
     }
 
     async fn over_udp(&self, req: &Message, cx: Cx) -> io::Result<Message> {
-        let link = self.connector.udp(&self.host, self.port, cx).await?;
-        exchange_datagram(&link, req).await
+        match self.connector.udp(&self.host, self.port, cx, req).await? {
+            Opened::Link(link) => exchange_datagram(&link, req).await,
+            Opened::Reply(resp) => Ok(resp),
+        }
     }
 
     async fn over_tcp(&self, req: &Message, cx: Cx) -> io::Result<Message> {
-        let mut stream = self.connector.tcp(&self.host, self.port, cx).await?;
-        exchange_framed(&mut stream, req).await
+        match self
+            .connector
+            .plain_tcp(&self.host, self.port, cx, req)
+            .await?
+        {
+            Opened::Link(mut stream) => exchange_framed(&mut stream, req).await,
+            Opened::Reply(resp) => Ok(resp),
+        }
     }
 }
 

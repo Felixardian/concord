@@ -29,7 +29,7 @@ use tokio::sync::oneshot;
 
 use self::rsa_key::{RsaSigner, Sign};
 use crate::ctx::{BuildCtx, BuildError};
-use crate::node::{Link, info_for};
+use crate::node::Link;
 use crate::session_slot::SessionSlot;
 
 enum Key {
@@ -469,7 +469,9 @@ pub(crate) fn build(
     };
     let link = Link::plain(def, &opts.server, opts.port, &ctx.tasks);
     Ok(Arc::new(Ssh {
-        info: info_for(def, OutboundKind::Ssh, &opts.server, opts.port, false),
+        info: link
+            .egress
+            .info(OutboundKind::Ssh, &opts.server, opts.port, false),
         link,
         username: opts.username.clone(),
         password: opts.password.clone(),

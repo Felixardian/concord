@@ -46,7 +46,7 @@
       "kind": "unary",
       "exec": "concurrent",
       "params": {
-        "$ref": "#/$defs/Empty"
+        "$ref": "#/$defs/CoreStatsParams"
       },
       "result": {
         "$ref": "#/$defs/CoreStats"
@@ -807,17 +807,6 @@
       }
     },
     {
-      "name": "route.check",
-      "kind": "unary",
-      "exec": "concurrent",
-      "params": {
-        "$ref": "#/$defs/RouteCheckParams"
-      },
-      "result": {
-        "$ref": "#/$defs/RouteCheckResult"
-      }
-    },
-    {
       "name": "probe.outboundIp",
       "kind": "unary",
       "exec": "concurrent",
@@ -1323,6 +1312,28 @@
       "type": "object",
       "description": "The result of a method that has nothing to report."
     },
+    "CoreStatsParams": {
+      "type": "object",
+      "properties": {
+        "view": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StatsView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "StatsView": {
+      "type": "string",
+      "enum": [
+        "summary",
+        "detail"
+      ]
+    },
     "CoreStats": {
       "type": "object",
       "properties": {
@@ -1330,10 +1341,557 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "process": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProcessStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "geo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GeoStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mitm": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MitmStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scripts": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScriptStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "connections": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectionStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dns": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DnsStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rules": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuleStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sharedIdleBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tailscale": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TailscaleStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tun": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TunStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runtime": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuntimeStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
         "rss"
+      ]
+    },
+    "ProcessStats": {
+      "type": "object",
+      "properties": {
+        "rssAnonBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rssFileBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rssShmemBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "physicalFootprintBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "privateCommitBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "nativeHeapInUseBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "nativeHeapReservedBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "GeoStats": {
+      "type": "object",
+      "properties": {
+        "ipSourceBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "asnSourceBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "siteEstimatedBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "siteCount": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "MitmStats": {
+      "type": "object",
+      "properties": {
+        "captureBytes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Budget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bodyBytes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Budget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cachedLeafCount": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cachedLeafDerBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "Budget": {
+      "type": "object",
+      "properties": {
+        "used": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "used",
+        "limit"
+      ]
+    },
+    "ScriptStats": {
+      "type": "object",
+      "properties": {
+        "quickJsSlots": {
+          "$ref": "#/$defs/Budget"
+        },
+        "quickJsBytes": {
+          "$ref": "#/$defs/Budget"
+        },
+        "jqSlots": {
+          "$ref": "#/$defs/Budget"
+        },
+        "jqTreeBytes": {
+          "$ref": "#/$defs/Budget"
+        }
+      },
+      "required": [
+        "quickJsSlots",
+        "quickJsBytes",
+        "jqSlots",
+        "jqTreeBytes"
+      ]
+    },
+    "ConnectionStats": {
+      "type": "object",
+      "properties": {
+        "open": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "udpFlows": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "natSlots": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "recordEstimatedBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "udpStateEstimatedBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "open",
+        "udpFlows",
+        "natSlots"
+      ]
+    },
+    "DnsStats": {
+      "type": "object",
+      "properties": {
+        "mainCache": {
+          "$ref": "#/$defs/Budget"
+        },
+        "cacheEntries": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cacheStorageEstimatedBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "fakeIpV4": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Budget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fakeIpV6": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Budget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fakeIpStorageEstimatedBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "mainCache"
+      ]
+    },
+    "RuleStats": {
+      "type": "object",
+      "properties": {
+        "mainTableBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "mainCount": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "programEstimatedBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "providerEstimatedBytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "providerCount": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "mainTableBytes"
+      ]
+    },
+    "TailscaleStats": {
+      "type": "object",
+      "properties": {
+        "goBytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "goBytes"
+      ]
+    },
+    "TunStats": {
+      "type": "object",
+      "properties": {
+        "rxPackets": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rxDropped": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "txErrors": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tcpAccepted": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tcpRefused": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tcpActive": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "udpPackets": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "udpReplies": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "udpOversize": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "udpSessions": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "dnsHijacked": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "icmpEcho": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "rxPackets",
+        "rxDropped",
+        "txErrors",
+        "tcpAccepted",
+        "tcpRefused",
+        "tcpActive",
+        "udpPackets",
+        "udpReplies",
+        "udpOversize",
+        "udpSessions",
+        "dnsHijacked",
+        "icmpEcho"
+      ]
+    },
+    "RuntimeStats": {
+      "type": "object",
+      "properties": {
+        "workers": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "aliveTasks": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "globalQueueDepth": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "workers",
+        "aliveTasks",
+        "globalQueueDepth"
       ]
     },
     "Capabilities": {
@@ -1723,15 +2281,23 @@
           "maximum": 65535
         },
         "findProcessMode": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FindProcessMode"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "mode": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TunnelMode"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "logLevel": {
@@ -1857,6 +2423,22 @@
         "enable"
       ]
     },
+    "FindProcessMode": {
+      "type": "string",
+      "enum": [
+        "always",
+        "strict",
+        "off"
+      ]
+    },
+    "TunnelMode": {
+      "type": "string",
+      "enum": [
+        "rule",
+        "global",
+        "direct"
+      ]
+    },
     "LogLevel": {
       "type": "string",
       "enum": [
@@ -1951,7 +2533,7 @@
           }
         },
         "mode": {
-          "type": "string"
+          "$ref": "#/$defs/TunnelMode"
         },
         "logLevel": {
           "$ref": "#/$defs/LogLevel"
@@ -1966,7 +2548,7 @@
           "type": "boolean"
         },
         "findProcessMode": {
-          "type": "string"
+          "$ref": "#/$defs/FindProcessMode"
         },
         "interfaceName": {
           "type": "string"
@@ -4679,7 +5261,7 @@
           "description": "An empty `proxy` clears the pick."
         },
         {
-          "$ref": "#/$defs/GeneralChange",
+          "$ref": "#/$defs/GeneralState",
           "type": "object",
           "properties": {
             "type": {
@@ -4689,7 +5271,8 @@
           },
           "required": [
             "type"
-          ]
+          ],
+          "description": "The settings in force once the change took effect, numbered as the change is."
         },
         {
           "type": "object",
@@ -4705,119 +5288,6 @@
           "description": "A config apply replaced the picks with the ones it was given."
         }
       ]
-    },
-    "GeneralChange": {
-      "type": "object",
-      "properties": {
-        "mode": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "logLevel": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/LogLevel"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "allowLan": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "ipv6": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "mixedPort": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint16",
-          "minimum": 0,
-          "maximum": 65535
-        },
-        "tcpConcurrent": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "findProcessMode": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "unifiedDelay": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "authentication": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string"
-          },
-          "description": "User names only."
-        },
-        "geoAutoUpdate": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "geoUpdateInterval": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 0
-        },
-        "geoxUrl": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": {
-            "type": "string"
-          },
-          "description": "Keyed `mmdb`, `asn` and `geosite`."
-        },
-        "tunEnable": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "tunDevice": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "tunAutoRoute": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        }
-      },
-      "description": "The fields of a general patch that changed, with their new values."
     },
     "EngineStateParams": {
       "type": "object",
@@ -5277,68 +5747,6 @@
       ],
       "description": "How a ping reached its peer."
     },
-    "RouteCheckParams": {
-      "type": "object",
-      "properties": {
-        "routes": {
-          "type": "array",
-          "items": {
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/RouteHit"
-            }
-          }
-        }
-      },
-      "required": [
-        "routes"
-      ]
-    },
-    "RouteHit": {
-      "type": "object",
-      "properties": {
-        "host": {
-          "type": "string"
-        },
-        "proxy": {
-          "type": "string"
-        },
-        "exit": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "host",
-        "exit"
-      ]
-    },
-    "RouteCheckResult": {
-      "type": "object",
-      "properties": {
-        "epoch": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "version": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "held": {
-          "type": "array",
-          "items": {
-            "type": "boolean"
-          }
-        }
-      },
-      "required": [
-        "epoch",
-        "version",
-        "held"
-      ],
-      "description": "`held[i]` says route `i` still leaves where it did; `epoch` and `version`\nare the stamp the answers were checked against."
-    },
     "OutboundIpParams": {
       "type": "object",
       "properties": {
@@ -5400,18 +5808,6 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
-        },
-        "hits": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RouteHit"
-          }
-        },
-        "nodeHits": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RouteHit"
-          }
         }
       },
       "required": [
@@ -5420,8 +5816,7 @@
         "delay",
         "chains",
         "epoch",
-        "version",
-        "hits"
+        "version"
       ]
     },
     "ServicesParams": {
@@ -5504,12 +5899,6 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
-        },
-        "hits": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RouteHit"
-          }
         }
       },
       "required": [

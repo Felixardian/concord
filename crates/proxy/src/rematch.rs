@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
+    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession, UdpIp,
 };
 use concord_config::proxy::RematchOpts;
 
@@ -48,11 +48,7 @@ impl Outbound for Rematch {
         self.closed.associate(cx, hint).await
     }
 
-    async fn resolve_udp(
-        &self,
-        cx: &DialCx<'_>,
-        host: &str,
-    ) -> Option<io::Result<std::net::IpAddr>> {
+    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<UdpIp>> {
         self.closed.resolve_udp(cx, host).await
     }
 }

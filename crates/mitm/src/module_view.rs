@@ -8,16 +8,13 @@ use concord_config::mitm::module::{
     NetworkDef, ResourceDef, RuleSetDef, lines, read_module_lines,
 };
 use concord_config::mitm::modules::name_stored_files;
-use serde::Serialize;
 
 use crate::config::{Issue, LineEntry, ParseEnv, check_def};
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ModuleView {
     pub format: ModuleFormat,
     pub meta: ModuleMeta,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub off: Option<ModuleOff>,
     pub arguments: Vec<ArgumentDef>,
     pub resources: Vec<ResourceDef>,
@@ -33,19 +30,17 @@ pub struct ModuleView {
     pub ignored: Vec<IgnoredView>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RuleView {
     pub line: u32,
-    #[serde(flatten)]
     pub rule: ModuleRule,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct IgnoredView {
     pub line: u32,
     pub text: String,
     pub reason: IgnoreReason,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 

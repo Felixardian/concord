@@ -7,7 +7,7 @@ use concord_common::exchange_query::ExchangeQuery;
 use concord_config::MitmDef;
 use concord_config::mitm::module::{Environment, ModuleInput};
 use concord_config::mitm::modules::AppliedModule;
-use concord_group::Fetcher;
+use concord_download::Fetcher;
 use concord_mitm::{
     Body, CaError, CertificateInfo, EVENT_NETWORK_CHANGED, Exchange, ExchangeList, Limits,
     LocalClock, Mitm, MitmEnv, ModuleView, QueryAnswer, RawConfig as MitmConfig, ScriptOutput,
@@ -73,11 +73,7 @@ pub struct MitmService {
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 
-pub(crate) type ResolvedLimits = Limits;
-
 impl MitmService {
-    pub(crate) const ENABLED: bool = true;
-
     pub(crate) fn new(
         table: Arc<ConnTable>,
         fetcher: Arc<dyn Fetcher>,
@@ -182,6 +178,10 @@ impl MitmService {
             .ok_or_else(|| Failure::core(NOT_INITIALIZED))
     }
 
+    pub(super) fn memory_usage(&self, detail: bool) -> Option<concord_mitm::MemoryUsage> {
+        self.started().ok()?.memory_usage(detail)
+    }
+
     fn started(&self) -> Result<Arc<Mitm>, Failure> {
         Ok(self.active()?.mitm.clone())
     }
@@ -251,13 +251,9 @@ impl MitmService {
         Ok(self.started()?.body(id, response))
     }
 
-    pub(crate) fn resolve_limits(&self, section: &MitmDef) -> Result<ResolvedLimits, Failure> {
+    pub(crate) fn resolve_limits(&self, section: &MitmDef) -> Result<Limits, Failure> {
         concord_mitm::resolve_limits(section.limits)
             .map_err(|err| Failure::InvalidArguments(err.to_string()))
-    }
-
-    pub(crate) fn default_limits(&self) -> ResolvedLimits {
-        ResolvedLimits::defaults()
     }
 
     /// Waits for `gate` and compiles the section before any profile state is published.
@@ -267,7 +263,7 @@ impl MitmService {
         term: ActiveTerm,
         section: &MitmDef,
         modules: Vec<AppliedModule>,
-        limits: ResolvedLimits,
+        limits: Limits,
         trust: Arc<TrustStore>,
         tasks: Tasks,
     ) -> Result<PreparedApply, Failure> {

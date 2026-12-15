@@ -45,7 +45,8 @@ fn resolve(opts: &WsOptions) -> io::Result<Resolved> {
         None => (without_fragment, String::new()),
     };
     let mut resolved = Resolved {
-        path: percent_decode(raw_path)?,
+        path: percent_decode(raw_path)
+            .map_err(|err| io::Error::new(err.kind(), format!("ws-opts.path: {err}")))?,
         query: raw_query,
         max_early_data: opts.max_early_data,
         early_header: opts.early_data_header_name.clone(),

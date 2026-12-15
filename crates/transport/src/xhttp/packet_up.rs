@@ -136,7 +136,7 @@ async fn upload_loop(
             std::mem::take(&mut state.buf)
         };
         shared.space.wake();
-        let outcome = match factory.packet_request(&session, seq, &payload) {
+        let outcome = match factory.packet_request(&session, seq, payload) {
             Ok((request, body)) => match transport.fixed(&request, body, &scope).await {
                 Ok(200) => Ok(()),
                 Ok(status) => Err(io::Error::other(format!(

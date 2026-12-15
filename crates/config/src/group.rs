@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::Map;
 use crate::error::{ConfigError, Result};
-use crate::filter;
+use crate::filter::{self, CompiledFilter};
 use crate::lenient::{Fields, Ignored};
 use crate::net::parse_unsigned_ranges;
 use crate::proxy::ProxyDef;
@@ -183,8 +183,8 @@ fn read_smart(def: &mut GroupDef, f: &mut Fields<'_>) -> Result<()> {
     Ok(())
 }
 
-pub fn parse_group(map: &Map) -> Result<GroupDef> {
-    let mut f = Fields::new(map, "", false);
+pub fn parse_with_filter(map: &Map) -> Result<(GroupDef, Option<CompiledFilter>)> {
+    let mut f = Fields::tracked(map, false);
     let name = f.string("name").map_err(|_| format_error())?;
     let type_name = f.string("type").map_err(|_| format_error())?;
     if name.is_empty() || type_name.is_empty() {
@@ -277,14 +277,12 @@ pub fn parse_group(map: &Map) -> Result<GroupDef> {
         }
         GroupKind::Fallback => {}
     }
-    for (key, text) in [
-        ("filter", &def.filter),
-        ("exclude-filter", &def.exclude_filter),
-    ] {
-        if !text.is_empty() {
-            filter::validate(text)
-                .map_err(|err| ConfigError::new(format!("{name}: {key}: {err}")))?;
-        }
+    let include = def
+        .compile_filter()
+        .map_err(|err| ConfigError::new(format!("{name}: filter: {err}")))?;
+    if !def.exclude_filter.is_empty() {
+        filter::validate(&def.exclude_filter)
+            .map_err(|err| ConfigError::new(format!("{name}: exclude-filter: {err}")))?;
     }
     parse_unsigned_ranges::<u16>(&def.expected_status)
         .map_err(|err| ConfigError::new(format!("{name}: {err}")))?;
@@ -295,11 +293,18 @@ pub fn parse_group(map: &Map) -> Result<GroupDef> {
     for key in ["routing-mark", "interface-name", "dialer-proxy"] {
         f.ignore(key, "a group does not dial");
     }
+    f.note_unknown(|key| crate::keys::GROUP.of(key).is_some());
     def.ignored = f.take_ignored();
-    Ok(def)
+    Ok((def, include))
 }
 
 impl GroupDef {
+    pub(crate) fn compile_filter(&self) -> Result<Option<CompiledFilter>> {
+        (!self.filter.is_empty())
+            .then(|| CompiledFilter::compile(&self.filter))
+            .transpose()
+    }
+
     pub(crate) fn global(
         proxies: &[ProxyDef],
         groups: &[GroupDef],
@@ -322,14 +327,12 @@ impl GroupDef {
     }
 
     /// Adds the nodes `include-all` takes and returns the set-aside ones it matched, which mihomo would hold.
-    pub fn take_all_proxies(
+    pub(crate) fn expand_proxies(
         &mut self,
         sorted: &[&str],
         set_aside: &HashSet<String>,
-    ) -> Result<Vec<String>> {
-        let filter = (!self.filter.is_empty())
-            .then(|| filter::CompiledFilter::compile(&self.filter))
-            .transpose()?;
+        filter: Option<CompiledFilter>,
+    ) -> Vec<String> {
         let matches = |name: &str| filter.as_ref().is_none_or(|f| f.is_match(name));
         let taken = sorted.iter().filter(|name| matches(name));
         self.proxies.extend(taken.map(|name| (*name).to_string()));
@@ -339,7 +342,7 @@ impl GroupDef {
             .cloned()
             .collect();
         aside.sort_unstable();
-        Ok(aside)
+        aside
     }
 }
 
@@ -402,7 +405,7 @@ mod tests {
 
     fn group(value: serde_json::Value) -> Result<GroupDef> {
         match value {
-            serde_json::Value::Object(map) => parse_group(&map),
+            serde_json::Value::Object(map) => parse_with_filter(&map).map(|(group, _)| group),
             _ => Err(ConfigError::new("not a map")),
         }
     }

@@ -6,6 +6,7 @@ use ::http::Method;
 use bytes::Bytes;
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, DelayResult, DialCx, Initiator, Network};
+use concord_download::http::{self, Target, TlsSettings};
 use futures_util::stream::{self, StreamExt};
 use tokio::time::Instant;
 
@@ -13,7 +14,6 @@ use crate::TestUrl;
 use crate::check::{Check, PlanRow};
 use crate::group::Touch;
 use crate::health::{History, Outcome, ProbeResult, StatusRanges};
-use crate::http::{self, Target, TlsSettings};
 use crate::node::Node;
 use crate::outbounds::{Outbounds, Resolved, dummy_flow};
 use crate::smart::answered;
@@ -124,15 +124,16 @@ impl Outbounds {
         timeout: Duration,
         history: History,
     ) -> Outcome {
-        let (record, outcome) =
-            match tokio::time::timeout(timeout, self.probe(node, url, expected, timeout)).await {
-                Ok(Ok((delay, matched))) => (
-                    ProbeResult::Completed { delay, matched },
-                    Outcome::Millis(delay),
-                ),
-                Ok(Err(_)) => (ProbeResult::Failed, Outcome::Failed),
-                Err(_) => (ProbeResult::Failed, Outcome::TimedOut),
-            };
+        let deadline = Instant::now() + timeout;
+        let probe = self.probe(node, url, expected, deadline);
+        let (record, outcome) = match tokio::time::timeout_at(deadline, probe).await {
+            Ok(Ok((delay, matched))) => (
+                ProbeResult::Completed { delay, matched },
+                Outcome::Millis(delay),
+            ),
+            Ok(Err(_)) if Instant::now() < deadline => (ProbeResult::Failed, Outcome::Failed),
+            Ok(Err(_)) | Err(_) => (ProbeResult::Failed, Outcome::TimedOut),
+        };
         node.health().record(history, url, record);
         self.shared.emit(|| {
             CoreEvent::Delay(DelayResult {
@@ -149,7 +150,7 @@ impl Outbounds {
         node: &Node,
         url: &str,
         expected: &StatusRanges,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<(u16, bool), String> {
         let target = Target::parse(url).map_err(|err| err.to_string())?;
         let unified = self.shared.defaults.unified_delay();
@@ -167,7 +168,7 @@ impl Outbounds {
             Resolved::Unknown => return Err("proxy not found".into()),
         };
         let env = self.env();
-        let cx = DialCx::new(&env, Initiator::Other, Some(started + timeout));
+        let cx = DialCx::new(&env, Initiator::Other, Some(deadline));
         let kind = leaf.info().kind;
         let io = match leaf.connect(&cx, &dst).await {
             Ok(io) => self.watch_first_write(&chain, kind, io),

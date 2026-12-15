@@ -11,7 +11,7 @@ use concord_config::dns::{
 use concord_config::hosts::HostsConfig;
 
 use crate::client::{ClientRef, DisableTypes, EcsClient, Params, RcodeClient, host_port};
-use crate::dialer::{Connector, Shared, Via};
+use crate::dialer::{BoundListener, Connector, Shared, Via};
 use crate::doh::{DohClient, DohTarget};
 use crate::doh3::{Doh3Client, PreferH3Client};
 use crate::doq::DoqClient;
@@ -53,7 +53,30 @@ struct Builder<'a> {
     prefer_h3: bool,
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
+    fn new(config: &DnsConfig, deps: &'a ResolverDeps, system: Arc<SystemServers>) -> Self {
+        let shared = Arc::new(Shared::of(deps));
+        let default_ns = if config.enable {
+            Vec::new()
+        } else {
+            FALLBACK_SYSTEM_SERVERS
+                .iter()
+                .filter_map(|text| text.parse::<SocketAddr>().ok())
+                .collect()
+        };
+        let system_client: ClientRef =
+            Arc::new(SystemClient::new(system, Arc::clone(&shared), default_ns));
+        Self {
+            shared,
+            system_client: Arc::clone(&system_client),
+            rules: deps.rules.as_ref(),
+            raw: HashMap::new(),
+            all: vec![system_client],
+            bootstrap: None,
+            prefer_h3: config.prefer_h3,
+        }
+    }
+
     fn transport_key(up: &Upstream, via: &Via, bootstrap: bool) -> String {
         let mut params: Vec<(&String, &String)> = up
             .params
@@ -278,15 +301,11 @@ fn enhancer(
             enhancer.fake_ttl = config.fake_ip_ttl.max(1);
             let old4 = previous.and_then(|old| old.enhancer.pool4.as_ref());
             let old6 = previous.and_then(|old| old.enhancer.pool6.as_ref());
-            enhancer.pool4 = config.fake_ip_range.map(|r| pool(r, old4)).transpose()?;
-            if ipv6 {
-                enhancer.pool6 = config.fake_ip_range6.map(|r| pool(r, old6)).transpose()?;
-            }
-            if enhancer.pool4.is_none() && enhancer.pool6.is_none() {
-                return Err(DnsError::config(
-                    "disallow `fake-ip-range` and `fake-ip-range6` both empty with fake-ip mode",
-                ));
-            }
+            let (v4, v6) = config
+                .fake_ip_ranges(ipv6)
+                .map_err(|err| DnsError::config(err.to_string()))?;
+            enhancer.pool4 = v4.map(|r| pool(r, old4)).transpose()?;
+            enhancer.pool6 = v6.map(|r| pool(r, old6)).transpose()?;
         }
     }
     Ok(enhancer.with_mapping())
@@ -300,26 +319,31 @@ impl Resolver {
         hosts: &HostsConfig,
         deps: ResolverDeps,
     ) -> Result<Arc<Self>, DnsError> {
-        Self::replacing(config, hosts, deps, None)
+        Self::replacing(config, hosts, deps, None, None)
     }
 
     /// As `new`, for the resolver that will take over from `previous`.
+    /// `bound` reads the engine's live listener, which can change after the resolver is built.
     pub fn replacing(
         config: &DnsConfig,
         hosts: &HostsConfig,
         deps: ResolverDeps,
         previous: Option<&Resolver>,
+        bound: Option<BoundListener>,
     ) -> Result<Arc<Self>, DnsError> {
         let system = Arc::new(SystemServers::new(deps.platform.clone()));
         let own = match &deps.mesh {
             Some(_) => {
                 let own = deps.for_own_lookups();
+                let listener = bound.filter(|_| config.enhanced_mode == EnhancedMode::FakeIp);
                 let system = system.clone();
-                Some(Self::assemble(config, hosts, own, None, system, None)?)
+                Some(Self::assemble(
+                    config, hosts, own, None, system, None, listener,
+                )?)
             }
             None => None,
         };
-        Self::assemble(config, hosts, deps, own, system, previous)
+        Self::assemble(config, hosts, deps, own, system, previous, None)
     }
 
     fn assemble(
@@ -329,31 +353,10 @@ impl Resolver {
         own: Option<Arc<Self>>,
         system: Arc<SystemServers>,
         previous: Option<&Resolver>,
+        listener: Option<BoundListener>,
     ) -> Result<Arc<Self>, DnsError> {
-        let shared = Arc::new(Shared::of(&deps));
-        let tasks = shared.tasks.clone();
-        let default_ns = if config.enable {
-            Vec::new()
-        } else {
-            FALLBACK_SYSTEM_SERVERS
-                .iter()
-                .filter_map(|text| text.parse::<SocketAddr>().ok())
-                .collect()
-        };
-        let system_client: ClientRef = Arc::new(SystemClient::new(
-            Arc::clone(&system),
-            Arc::clone(&shared),
-            default_ns,
-        ));
-        let mut builder = Builder {
-            shared: Arc::clone(&shared),
-            system_client: Arc::clone(&system_client),
-            rules: deps.rules.as_ref(),
-            raw: HashMap::new(),
-            all: vec![system_client],
-            bootstrap: None,
-            prefer_h3: config.prefer_h3,
-        };
+        let mut builder = Builder::new(config, &deps, system.clone());
+        let tasks = builder.shared.tasks.clone();
         let timeout = Duration::from_millis(u64::from(config.ipv6_timeout));
         let parts =
             |main, fallback, filters: Filters, lazy, policy, config: &DnsConfig| GroupParts {
@@ -395,8 +398,8 @@ impl Resolver {
                 ipv6: AtomicBool::new(deps.ipv6),
                 clients: builder.all,
                 system,
+                dial: builder.shared,
                 scripts: crate::scripted::ScriptAnswers::new(deps.scripts),
-                dial: Arc::clone(&shared),
                 mesh: deps.mesh.clone(),
                 own,
             }));
@@ -451,7 +454,7 @@ impl Resolver {
             Some(Group::new(direct_parts, Arc::clone(&deps.events)))
         };
 
-        Ok(Arc::new(Resolver {
+        let resolver = Arc::new(Resolver {
             main,
             proxy,
             direct,
@@ -461,10 +464,17 @@ impl Resolver {
             ipv6: AtomicBool::new(deps.ipv6),
             clients: builder.all,
             system,
+            dial: builder.shared,
             scripts: crate::scripted::ScriptAnswers::new(deps.scripts),
-            dial: Arc::clone(&shared),
             mesh: deps.mesh.clone(),
             own,
-        }))
+        });
+        if let Some(bound) = listener {
+            resolver
+                .dial
+                .listener
+                .get_or_init(|| (bound, Arc::downgrade(&resolver)));
+        }
+        Ok(resolver)
     }
 }

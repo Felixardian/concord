@@ -512,7 +512,7 @@ proxy-groups:
   - {name: g, type: select, use: [p]}
 ",
     );
-    let map = rig.out.definition("n1").await.unwrap();
+    let map = rig.out.definition("n1").await.unwrap().unwrap();
     assert_eq!(map.get("name").and_then(|name| name.as_str()), Some("n1"));
     assert!(rig.out.definition("own").await.is_none());
     assert!(rig.out.definition("g").await.is_none());
@@ -704,10 +704,10 @@ async fn unconfigured_proxy_provider_enforces_default_64_mib_keeps_disk_emits_fa
 }
 
 #[derive(Clone, Default)]
-struct WarnCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+pub(super) struct WarnCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
 impl WarnCapture {
-    fn messages(&self) -> Vec<String> {
+    pub(super) fn messages(&self) -> Vec<String> {
         lock(&self.0).clone()
     }
 }
@@ -1185,6 +1185,30 @@ async fn a_scheduled_pull_is_left_out_while_a_manual_update_runs() {
     assert_eq!(lock(&rig.fetcher.requests).len(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_cache_dated_ahead_of_the_clock_is_refreshed_an_interval_later() {
+    let rig = Rig::new(HTTP_PROVIDER);
+    let body = list(&["n1"]);
+    rig.fetcher
+        .serve_with("http://sub.test/list", 200, &[], &body);
+    write_file(&rig, &body);
+    let ahead = std::time::SystemTime::now() + Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(rig.out.provider("p").unwrap().path())
+        .unwrap()
+        .set_modified(ahead)
+        .unwrap();
+    let (stop, answered) = (CancellationToken::new(), CancellationToken::new());
+    answered.cancel();
+    rig.out.start_background(stop.clone(), answered);
+    tokio::time::sleep(Duration::from_secs(3599)).await;
+    assert!(lock(&rig.fetcher.requests).is_empty());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(lock(&rig.fetcher.requests).len(), 1);
+    stop.cancel();
+}
+
 #[tokio::test]
 async fn proxy_provider_initial_skips_cache_and_network_when_already_published() {
     for yaml in [HTTP_PROVIDER, FILE_PROVIDER] {
@@ -1337,4 +1361,35 @@ proxy-groups:
             .unwrap();
         assert_eq!(provider.failure_count(), 0, "Unchanged must clear failures");
     });
+}
+
+#[tokio::test]
+async fn an_inline_definition_applies_the_same_selection_as_the_initial_nodes() {
+    let profile = profile(
+        "proxy-providers:
+  p:
+    type: inline
+    filter: '^keep'
+    override: {additional-prefix: 'edge-'}
+    payload:
+      - {name: skip, type: direct}
+      - {name: keep, type: direct}
+proxy-groups:
+  - {name: g, type: select, use: [p]}
+",
+    );
+    let def = &profile.proxy_providers[0];
+    let concord_config::provider::ProxySource::Inline { payload } = &def.source else {
+        panic!("expected inline source");
+    };
+    let expected = def.select_proxies(payload.clone()).unwrap();
+    let rig = Rig::with(&profile, Arc::new(SelectionStore::new()), None);
+    drop(profile);
+    let provider = rig.out.provider("p").unwrap();
+    assert_eq!(names(&rig, "g"), ["edge-keep"]);
+    assert_eq!(
+        provider.definition("edge-keep").await.unwrap().as_ref(),
+        expected.first()
+    );
+    assert_eq!(provider.definition("edge-skip").await.unwrap(), None);
 }

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use concord_common::RawSocket;
+use concord_common::{IpVersion, RawSocket};
 
 mod host;
 mod rx_ring;
@@ -33,7 +33,7 @@ pub use test_support::{
     StubFfiHooks, clear_stub_library_hooks, install_stub_library, take_wakes, test_waker, wait_wake,
 };
 
-const ABI_VERSION: i32 = 11;
+const ABI_VERSION: i32 = 12;
 /// The most packets one `Node::send_gso` or RX ring slot carries (`CTS_BATCH`).
 pub const BATCH: usize = 128;
 const EVENT_STATE: i32 = 1;
@@ -78,7 +78,8 @@ struct Callbacks {
     prepare_socket: unsafe extern "C" fn(*const c_void, i64, i32, i32, *const c_char, usize) -> i32,
     event: unsafe extern "C" fn(*const c_void, i32, *const c_char, usize),
     dns_answer: unsafe extern "C" fn(*const c_void, u64, *const u8, usize, *const c_char, usize),
-    lookup: unsafe extern "C" fn(*const c_void, *const c_char, usize, *mut c_char, usize) -> i64,
+    lookup:
+        unsafe extern "C" fn(*const c_void, *const c_char, usize, i32, *mut c_char, usize) -> i64,
     verbose: unsafe extern "C" fn(*const c_void) -> i32,
     conn_open: unsafe extern "C" fn(*const c_void, i32, *const c_char, usize, i64) -> i64,
     conn_status: unsafe extern "C" fn(*const c_void, i64) -> i64,
@@ -101,6 +102,7 @@ type ControlFn = unsafe extern "C" fn(i64, u64, *const c_char, usize) -> i32;
 type PeerApiFn = unsafe extern "C" fn(i64, i64, *const c_char, usize, *const c_char, usize) -> i32;
 type LinkFn = unsafe extern "C" fn(i64);
 type StopFn = unsafe extern "C" fn(i64);
+type RuntimeBytesFn = extern "C" fn() -> i64;
 type ReadyFn = unsafe extern "C" fn(i64, i32);
 
 /// The loaded library. A Go runtime cannot be unloaded, so it stays for the life of the process
@@ -117,6 +119,7 @@ pub struct Library {
     link_changed: LinkFn,
     stop: StopFn,
     conn_ready: ReadyFn,
+    runtime_bytes: Option<RuntimeBytesFn>,
     _lib: Option<libloading::Library>,
 }
 
@@ -142,6 +145,12 @@ fn candidates(elevated: bool) -> Vec<PathBuf> {
         out.push(PathBuf::from(LIBRARY_NAME));
     }
     out
+}
+
+/// Process-wide, even when several nodes share this runtime.
+pub fn runtime_bytes() -> Option<u64> {
+    let read = Library::loaded()?.ok()?.runtime_bytes?;
+    read().try_into().ok()
 }
 
 impl Library {
@@ -239,6 +248,9 @@ impl Library {
         // `go/cts.h` and `go/main.go` signature.
         Ok(unsafe {
             Bound {
+                runtime_bytes: get_ptr("cts_runtime_bytes")
+                    .ok()
+                    .map(|ptr| std::mem::transmute::<*const c_void, RuntimeBytesFn>(ptr)),
                 start: std::mem::transmute::<*const c_void, StartFn>(start_ptr),
                 rx_ring_acquire: std::mem::transmute::<*const c_void, RxRingAcquireFn>(acquire_ptr),
                 rx_ring_release: std::mem::transmute::<*const c_void, RxRingReleaseFn>(release_ptr),
@@ -267,6 +279,7 @@ struct Bound {
     link_changed: LinkFn,
     stop: StopFn,
     conn_ready: ReadyFn,
+    runtime_bytes: Option<RuntimeBytesFn>,
 }
 
 impl Bound {
@@ -276,6 +289,7 @@ impl Bound {
 
     fn with_optional_lib(self, lib: Option<libloading::Library>) -> Library {
         Library {
+            runtime_bytes: self.runtime_bytes,
             start: self.start,
             rx_ring_acquire: self.rx_ring_acquire,
             rx_ring_release: self.rx_ring_release,
@@ -633,14 +647,21 @@ unsafe extern "C" fn on_lookup(
     user: *const c_void,
     host: *const c_char,
     host_len: usize,
+    family: i32,
     out: *mut c_char,
     out_cap: usize,
 ) -> i64 {
     guarded(-1, || {
+        let version = match family {
+            0 => IpVersion::Dual,
+            4 => IpVersion::Ipv4,
+            6 => IpVersion::Ipv6,
+            _ => return -1,
+        };
         // SAFETY: Go passes `host_len` bytes valid for this call.
         let host = unsafe { text(host, host_len) };
         // SAFETY: `user` belongs to a live node.
-        let Some(found) = unsafe { shared(user) }.host.lookup(host) else {
+        let Some(found) = unsafe { shared(user) }.host.lookup(host, version) else {
             return -1;
         };
         // SAFETY: Go passes a buffer of `out_cap` writable bytes, valid for this call.
@@ -861,7 +882,7 @@ mod tests {
             }
             fn event(&self, _: Event<'_>) {}
             fn dns_answer(&self, _: u64, _: Result<&[u8], &str>) {}
-            fn lookup(&self, _: &str) -> Option<Vec<std::net::IpAddr>> {
+            fn lookup(&self, _: &str, _: IpVersion) -> Option<Vec<std::net::IpAddr>> {
                 None
             }
             fn verbose(&self) -> bool {
@@ -953,6 +974,78 @@ mod tests {
     unsafe extern "C" fn stub_ready(_: i64, _: i32) {}
 
     #[test]
+    fn lookup_abi_mismatch_is_rejected_before_loading_other_symbols() {
+        unsafe extern "C" fn previous() -> i32 {
+            11
+        }
+        unsafe extern "C" fn newer() -> i32 {
+            13
+        }
+        for (expected, version) in [
+            (11, previous as *const c_void),
+            (13, newer as *const c_void),
+        ] {
+            let result = Library::bind_with(|name| {
+                assert_eq!(name, "cts_abi_version");
+                Ok(version)
+            });
+            assert!(matches!(result, Err(LoadError::Version { found }) if found == expected));
+        }
+    }
+
+    #[test]
+    fn lookup_callback_rejects_unknown_families_before_resolving() {
+        use concord_common::sync::lock;
+        #[derive(Default)]
+        struct Lookups(std::sync::Mutex<Vec<IpVersion>>);
+        impl Host for Lookups {
+            fn readable(&self) {}
+            fn writable(&self) {}
+            fn prepare_socket(&self, _: RawSocket, _: bool, _: bool, _: Option<&str>) -> bool {
+                unreachable!()
+            }
+            fn event(&self, _: Event<'_>) {}
+            fn dns_answer(&self, _: u64, _: Result<&[u8], &str>) {}
+            fn control_reply(&self, _: u64, _: io::Result<&str>) {}
+            fn lookup(&self, _: &str, version: IpVersion) -> Option<Vec<std::net::IpAddr>> {
+                lock(&self.0).push(version);
+                Some(Vec::new())
+            }
+            fn verbose(&self) -> bool {
+                false
+            }
+            fn conns(&self) -> &dyn Conns {
+                unreachable!()
+            }
+        }
+        let host = Arc::new(Lookups::default());
+        let shared = Shared {
+            host: host.clone(),
+            ready: stub_ready,
+        };
+        let name = b"relay.test";
+        for (family, expected) in [(0, 0), (4, 0), (6, 0), (-1, -1), (5, -1), (260, -1)] {
+            let mut out = [0; 32];
+            // SAFETY: the shared host and both buffers are live throughout the callback.
+            let written = unsafe {
+                on_lookup(
+                    (&raw const shared).cast(),
+                    name.as_ptr().cast(),
+                    name.len(),
+                    family,
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            };
+            assert_eq!(written, expected);
+        }
+        assert_eq!(
+            *lock(&host.0),
+            [IpVersion::Dual, IpVersion::Ipv4, IpVersion::Ipv6]
+        );
+    }
+
+    #[test]
     fn library_missing_layout_symbol_is_rejected_before_ring_acquire() {
         let res = Library::bind_with(|name| match name {
             "cts_abi_version" => Ok(stub_abi_current as *const c_void),
@@ -1010,7 +1103,11 @@ mod tests {
                 cause: "unexpected symbol".to_string(),
             }),
         });
-        assert!(res.is_ok(), "matching ABI layout should bind cleanly");
+        assert!(
+            res.expect("current ABI library without runtime stats should bind")
+                .runtime_bytes
+                .is_none()
+        );
     }
 
     #[test]
@@ -1050,7 +1147,7 @@ mod tests {
             fn event(&self, _: Event<'_>) {}
             fn dns_answer(&self, _: u64, _: Result<&[u8], &str>) {}
             fn control_reply(&self, _: u64, _: io::Result<&str>) {}
-            fn lookup(&self, _: &str) -> Option<Vec<IpAddr>> {
+            fn lookup(&self, _: &str, _: IpVersion) -> Option<Vec<IpAddr>> {
                 None
             }
             fn verbose(&self) -> bool {

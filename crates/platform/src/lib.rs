@@ -64,7 +64,8 @@ pub use icmp::{IcmpSocket, icmp_echo_socket};
 pub use identity::{SocketIdentity, with_same_socket};
 pub use limits::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
 pub use mem::{
-    available_memory, disable_thp, process_memory_footprint, release_free_memory, resident_memory,
+    ProcessMemory, available_memory, disable_thp, process_memory, process_memory_footprint,
+    release_free_memory, resident_memory,
 };
 pub use native::NativePlatform;
 pub use netinfo::{default_interface, interface_addrs, interface_by_name, parse_resolv_conf};

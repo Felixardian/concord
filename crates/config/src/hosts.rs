@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::Map;
@@ -27,33 +27,21 @@ pub struct HostsConfig {
     pub entries: Vec<HostEntry>,
 }
 
-impl HostsConfig {
-    pub fn lookup(&self, name: &str) -> Option<&HostEntry> {
-        let name = name.to_ascii_lowercase();
-        if let Some(found) = self
-            .entries
-            .iter()
-            .rev()
-            .find(|e| e.domain.eq_ignore_ascii_case(&name))
-        {
-            return Some(found);
-        }
-        let mut rest = name.as_str();
-        let mut first = true;
-        while let Some((_, parent)) = rest.split_once('.') {
-            let wildcard = self.entries.iter().rev().find(|entry| {
-                let domain = entry.domain.to_ascii_lowercase();
-                domain.strip_prefix("+.") == Some(parent)
-                    || (first && domain.strip_prefix("*.") == Some(parent))
-            });
-            if wildcard.is_some() {
-                return wildcard;
-            }
-            first = false;
-            rest = parent;
-        }
-        None
+fn find_host(names: &HashMap<String, usize>, name: &str) -> Option<usize> {
+    if let Some(&index) = names.get(name) {
+        return Some(index);
     }
+    for (depth, (at, _)) in name.match_indices('.').enumerate() {
+        let (_, parent) = name.split_at(at + 1);
+        let mut hit = names.get(&format!("+.{parent}"));
+        if depth == 0 {
+            hit = hit.max(names.get(&format!("*.{parent}")));
+        }
+        if let Some(&index) = hit {
+            return Some(index);
+        }
+    }
+    None
 }
 
 pub const SCRIPT_PREFIX: &str = "script:";
@@ -87,6 +75,33 @@ fn valid_domain(domain: &str) -> bool {
         && !domain.contains(' ')
 }
 
+fn alias_cycle(
+    entries: &[HostEntry],
+    names: &HashMap<String, usize>,
+    domain: &str,
+    target: &str,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut current = target.to_ascii_lowercase();
+    while let Some(i) = find_host(names, &current) {
+        let Some(HostEntry {
+            value: HostValue::Domain(next),
+            ..
+        }) = entries.get(i)
+        else {
+            break;
+        };
+        if next.eq_ignore_ascii_case(domain) {
+            return true;
+        }
+        if !visited.insert(current) {
+            break;
+        }
+        current = next.to_ascii_lowercase();
+    }
+    false
+}
+
 pub fn parse_hosts(map: &Map, report: &mut LoadReport) -> Result<HostsConfig> {
     let mut config = HostsConfig {
         entries: vec![HostEntry {
@@ -94,6 +109,7 @@ pub fn parse_hosts(map: &Map, report: &mut LoadReport) -> Result<HostsConfig> {
             value: HostValue::Ips(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
         }],
     };
+    let mut index: Option<HashMap<String, usize>> = None;
     for (domain, value) in map {
         let items = value_to_strings(value);
         let script = items
@@ -140,25 +156,28 @@ pub fn parse_hosts(map: &Map, report: &mut LoadReport) -> Result<HostsConfig> {
                 );
                 continue;
             }
-            let cycle =
-                || ConfigError::new(format!("{domain}, there is a cycle in domain name mapping"));
-            let mut visited = std::collections::HashSet::new();
-            visited.insert(target.to_ascii_lowercase());
-            let mut current = config.lookup(target);
-            while let Some(entry) = current {
-                let HostValue::Domain(next) = &entry.value else {
-                    break;
-                };
-                if next.eq_ignore_ascii_case(domain) {
-                    return Err(cycle());
-                }
-                if !visited.insert(next.to_ascii_lowercase()) {
-                    break;
-                }
-                current = config.lookup(next);
+            let names = index.get_or_insert_with(|| {
+                config
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, entry)| (entry.domain.to_ascii_lowercase(), i))
+                    .collect()
+            });
+            if alias_cycle(&config.entries, names, domain, target) {
+                return Err(ConfigError::new(format!(
+                    "{domain}, there is a cycle in domain name mapping"
+                )));
             }
         }
-        config.entries.retain(|entry| entry.domain != *domain);
+        // Map keys are unique. Only the built-in localhost can be displaced.
+        if domain == "localhost" {
+            config.entries.remove(0);
+            index = None;
+        }
+        if let Some(names) = &mut index {
+            names.insert(domain.to_ascii_lowercase(), config.entries.len());
+        }
         config.entries.push(HostEntry {
             domain: domain.clone(),
             value: parsed,
@@ -190,8 +209,8 @@ mod tests {
         .unwrap();
         assert_eq!(hosts.entries.len(), 5);
         assert!(matches!(&hosts.entries[3].value, HostValue::Domain(d) if d == "a.example"));
-        assert!(hosts.lookup("x.y.wild.example").is_some());
-        assert!(hosts.lookup("localhost").is_some());
+        assert_eq!(hosts.entries[4].domain, "+.wild.example");
+        assert_eq!(hosts.entries[0].domain, "localhost");
     }
 
     #[test]
@@ -201,10 +220,9 @@ mod tests {
                 .unwrap();
         let mut report = LoadReport::default();
         let hosts = parse_hosts(&map, &mut report).unwrap();
-        assert!(hosts.lookup("a.example").is_none());
-        assert!(
-            matches!(&hosts.lookup("b.example").unwrap().value, HostValue::Domain(d) if d == "a.example")
-        );
+        assert_eq!(hosts.entries.len(), 2);
+        assert_eq!(hosts.entries[1].domain, "b.example");
+        assert!(matches!(&hosts.entries[1].value, HostValue::Domain(d) if d == "a.example"));
         assert_eq!(report.read(crate::Platform::TARGET).len(), 1);
         assert_eq!(
             report.read(crate::Platform::TARGET)[0].code(),
@@ -214,6 +232,44 @@ mod tests {
             report.read(crate::Platform::TARGET)[0].path(),
             "hosts.a.example"
         );
+    }
+
+    #[test]
+    fn aliases_follow_the_latest_matching_entry_in_the_parsed_prefix() {
+        for (patterns, fails) in [
+            (["+.b.test", "*.b.test"], true),
+            (["*.b.test", "+.b.test"], true),
+            (["X.b.test", "+.b.test"], false),
+            (["x.B.test", "X.b.test"], true),
+            (["+.b.test", "+.test"], false),
+        ] {
+            let mut map = Map::new();
+            map.insert(patterns[0].into(), json!("192.0.2.1"));
+            map.insert(patterns[1].into(), json!("END.test"));
+            map.insert("localhost".into(), json!("192.0.2.2"));
+            map.insert("mid.test".into(), json!("x.b.test"));
+            map.insert("end.test".into(), json!("MID.test"));
+            let result = parse_hosts(&map, &mut LoadReport::default());
+            if fails {
+                assert_eq!(
+                    result.unwrap_err().message(),
+                    "end.test, there is a cycle in domain name mapping"
+                );
+            } else {
+                let hosts = result.unwrap();
+                assert_eq!(hosts.entries.len(), 5);
+                assert_eq!(hosts.entries[2].domain, "localhost");
+                assert_eq!(hosts.entries[0].domain, patterns[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_skipped_localhost_mapping_keeps_the_default_and_case_variants() {
+        let hosts = parse(json!({"LOCALHOST":"192.0.2.1","localhost":"Localhost"})).unwrap();
+        assert_eq!(hosts.entries.len(), 2);
+        assert_eq!(hosts.entries[0].domain, "localhost");
+        assert_eq!(hosts.entries[1].domain, "LOCALHOST");
     }
 
     #[test]
@@ -235,16 +291,15 @@ mod tests {
             parse(json!({"a.example": "script:pick", "b.example": ["script:pick", "1.2.3.4"]}));
         assert!(hosts.is_err(), "a script stands alone");
         let hosts = parse(json!({"a.example": "script: pick"})).unwrap();
-        assert_eq!(
-            hosts.lookup("a.example").unwrap().value,
-            HostValue::Script("pick".into())
-        );
+        assert_eq!(hosts.entries[1].domain, "a.example");
+        assert_eq!(hosts.entries[1].value, HostValue::Script("pick".into()));
     }
 
     #[test]
     fn lan_stands_for_the_hosts_own_addresses() {
         let hosts = parse(json!({"router.lan": "lan"})).unwrap();
-        assert_eq!(hosts.lookup("router.lan").unwrap().value, HostValue::Lan);
+        assert_eq!(hosts.entries[1].domain, "router.lan");
+        assert_eq!(hosts.entries[1].value, HostValue::Lan);
     }
 
     #[test]

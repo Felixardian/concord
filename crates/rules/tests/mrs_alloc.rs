@@ -105,7 +105,7 @@ fn reading_a_rule_set_allocates_what_the_set_keeps() {
             Behavior::Domain,
             Format::Text,
             lines(|i| format!("+.h{i}.example.test\n")),
-            2,
+            0,
         ),
         (
             Behavior::Domain,
@@ -114,13 +114,13 @@ fn reading_a_rule_set_allocates_what_the_set_keeps() {
                 "payload:\n{}",
                 lines(|i| format!("  - '+.h{i}.example.test'\n"))
             ),
-            2,
+            0,
         ),
         (
             Behavior::Domain,
             Format::DomainSet,
             lines(|i| format!(".h{i}.example.test\n")),
-            3,
+            1,
         ),
         (Behavior::IpCidr, Format::Text, cidrs, 0),
         (

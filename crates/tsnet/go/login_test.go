@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/metacubex/tailscale/ipn"
@@ -28,7 +29,7 @@ type trackedLogin struct {
 	lastErr string
 }
 
-func trackLogin(t *testing.T, timeout time.Duration) *trackedLogin {
+func trackLogin(t *testing.T) *trackedLogin {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	tr := &trackedLogin{}
@@ -49,7 +50,6 @@ func trackLogin(t *testing.T, timeout time.Duration) *trackedLogin {
 			defer tr.mu.Unlock()
 			tr.published = append(tr.published, event)
 		})
-	tr.timeout = timeout
 	t.Cleanup(func() {
 		cancel()
 		tr.wait()
@@ -101,7 +101,7 @@ func ready(url string) loginEvent  { return loginEvent{Phase: loginReady, URL: u
 func failed(why string) loginEvent { return loginEvent{Phase: loginFailed, Error: why} }
 
 func TestANodeThatFirstNeedsALoginAsksForALink(t *testing.T) {
-	tr := trackLogin(t, time.Hour)
+	tr := trackLogin(t)
 	tr.onState(ipn.NoState)
 	tr.onState(ipn.NeedsLogin)
 	tr.wantPhase(t, fetching)
@@ -114,7 +114,7 @@ func TestANodeThatFirstNeedsALoginAsksForALink(t *testing.T) {
 }
 
 func TestANodeThatNeedsALoginWhileStartingAsksForALink(t *testing.T) {
-	tr := trackLogin(t, time.Hour)
+	tr := trackLogin(t)
 	tr.onState(ipn.Starting)
 	tr.onState(ipn.NeedsLogin)
 	tr.wantPhase(t, fetching)
@@ -122,7 +122,7 @@ func TestANodeThatNeedsALoginWhileStartingAsksForALink(t *testing.T) {
 }
 
 func TestALinkThatComesBeforeNeedsLoginIsNotAskedForAgain(t *testing.T) {
-	tr := trackLogin(t, time.Hour)
+	tr := trackLogin(t)
 	tr.onURL("https://login.test/a")
 	tr.onState(ipn.NeedsLogin)
 	tr.wantPhase(t, ready("https://login.test/a"))
@@ -130,31 +130,36 @@ func TestALinkThatComesBeforeNeedsLoginIsNotAskedForAgain(t *testing.T) {
 }
 
 func TestARequestThatBringsNoLinkInTimeFailsAndIsNotRepeated(t *testing.T) {
-	tr := trackLogin(t, 20*time.Millisecond)
-	tr.lastErr = "fetch control key: connection refused"
-	tr.onState(ipn.NeedsLogin)
-	eventually(t, "the failure", func() bool { return tr.last().Phase == loginFailed })
-	tr.wantPhase(t, failed("fetch control key: connection refused"))
-	tr.onState(ipn.NoState)
-	tr.onState(ipn.NeedsLogin)
-	time.Sleep(60 * time.Millisecond)
-	tr.wantRequests(t, 1)
+	synctest.Test(t, func(t *testing.T) {
+		tr := trackLogin(t)
+		tr.lastErr = "fetch control key: connection refused"
+		tr.onState(ipn.NeedsLogin)
+		time.Sleep(loginTimeout)
+		synctest.Wait()
+		tr.wantPhase(t, failed("fetch control key: connection refused"))
+		tr.onState(ipn.NoState)
+		tr.onState(ipn.NeedsLogin)
+		time.Sleep(loginTimeout)
+		synctest.Wait()
+		tr.wantRequests(t, 1)
 
-	tr.mu.Lock()
-	tr.lastErr = ""
-	tr.mu.Unlock()
-	if err := tr.login(); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, "the second failure", func() bool { return tr.last().Phase == loginFailed })
-	tr.wantPhase(t, failed("the control server sent no login link within 20ms"))
-	tr.wantRequests(t, 2)
-	tr.onURL("https://login.test/late")
-	tr.wantPhase(t, ready("https://login.test/late"))
+		tr.mu.Lock()
+		tr.lastErr = ""
+		tr.mu.Unlock()
+		if err := tr.login(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(loginTimeout)
+		synctest.Wait()
+		tr.wantPhase(t, failed("the control server sent no login link within 30s"))
+		tr.wantRequests(t, 2)
+		tr.onURL("https://login.test/late")
+		tr.wantPhase(t, ready("https://login.test/late"))
+	})
 }
 
 func TestARequestTheBackendRefusesFailsWithItsReason(t *testing.T) {
-	tr := trackLogin(t, time.Hour)
+	tr := trackLogin(t)
 	tr.fail = errors.New("cannot log in when state store is unhealthy")
 	tr.onState(ipn.NeedsLogin)
 	eventually(t, "the failure", func() bool { return tr.last().Phase == loginFailed })
@@ -162,7 +167,7 @@ func TestARequestTheBackendRefusesFailsWithItsReason(t *testing.T) {
 }
 
 func TestAnErrorFromTheControlServerFailsTheRequestAtOnce(t *testing.T) {
-	tr := trackLogin(t, time.Hour)
+	tr := trackLogin(t)
 	tr.onState(ipn.NeedsLogin)
 	tr.onError("invalid key")
 	tr.wantPhase(t, failed("invalid key"))
@@ -185,7 +190,7 @@ func TestARequestInFlightIsCancelledOnlyOnceItIsNoLongerWanted(t *testing.T) {
 		}, context.Canceled},
 	} {
 		t.Run(name, func(t *testing.T) {
-			tr := trackLogin(t, time.Hour)
+			tr := trackLogin(t)
 			sent := make(chan context.Context, 2)
 			tr.request = func(ctx context.Context, asked bool) error {
 				if asked {
@@ -208,7 +213,7 @@ func TestARequestInFlightIsCancelledOnlyOnceItIsNoLongerWanted(t *testing.T) {
 }
 
 func TestAskingToLogInReplacesTheLinkTheNodeHas(t *testing.T) {
-	tr := trackLogin(t, time.Hour)
+	tr := trackLogin(t)
 	tr.onState(ipn.NeedsLogin)
 	if err := tr.login(); err != nil {
 		t.Fatal(err)
@@ -223,7 +228,7 @@ func TestAskingToLogInReplacesTheLinkTheNodeHas(t *testing.T) {
 }
 
 func TestLoggingOutAsksForALinkAgain(t *testing.T) {
-	tr := trackLogin(t, time.Hour)
+	tr := trackLogin(t)
 	tr.onState(ipn.NeedsLogin)
 	tr.onURL("https://login.test/a")
 	tr.onState(ipn.Starting)
@@ -242,16 +247,20 @@ func TestLoggingOutAsksForALinkAgain(t *testing.T) {
 }
 
 func TestANodeThatRegisteredAndIsStillStartingDoesNotReportAFailedLogin(t *testing.T) {
-	tr := trackLogin(t, 20*time.Millisecond)
-	tr.onState(ipn.NeedsLogin)
-	tr.onState(ipn.Starting)
-	time.Sleep(60 * time.Millisecond)
-	tr.wantPhase(t, idle)
+	synctest.Test(t, func(t *testing.T) {
+		tr := trackLogin(t)
+		tr.onState(ipn.NeedsLogin)
+		tr.wantPhase(t, fetching)
+		tr.onState(ipn.Starting)
+		time.Sleep(loginTimeout)
+		synctest.Wait()
+		tr.wantPhase(t, idle)
+	})
 }
 
 func TestALoginThatWaitsForApprovalIsOver(t *testing.T) {
 	for _, state := range []ipn.State{ipn.NeedsMachineAuth, ipn.Stopped} {
-		tr := trackLogin(t, time.Hour)
+		tr := trackLogin(t)
 		tr.onState(ipn.NeedsLogin)
 		tr.onState(state)
 		tr.wantPhase(t, idle)

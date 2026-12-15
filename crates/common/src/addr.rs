@@ -2,7 +2,6 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 use compact_str::CompactString;
-use serde::{Deserialize, Serialize};
 
 /// Inline up to 24 bytes, so most domain names do not touch the heap.
 pub type Host = CompactString;
@@ -143,8 +142,7 @@ fn split_host_service(text: &str) -> Option<(&str, &str)> {
     (!host.contains(':')).then_some((host, port))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Network {
     Tcp,
     Udp,

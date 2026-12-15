@@ -95,11 +95,17 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
         ],
     ),
     (
+        "concord-download",
+        Opt::Speed,
+        &["concord-common", "concord-platform", "concord-tls"],
+    ),
+    (
         "concord-group",
         Opt::Speed,
         &[
             "concord-common",
             "concord-config",
+            "concord-download",
             "concord-platform",
             "concord-proxy",
             "concord-tls",
@@ -138,6 +144,7 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
         &[
             "concord-common",
             "concord-config",
+            "concord-download",
             "concord-rules",
             "concord-platform",
             "concord-net",
@@ -159,6 +166,7 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
             "concord-common",
             "concord-config",
             "concord-platform",
+            "concord-proto",
             "concord-tls",
         ],
     ),

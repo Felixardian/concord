@@ -4,6 +4,7 @@ pub(crate) use concord_common::addr_codec;
 mod anytls;
 mod build;
 pub mod builtin;
+#[cfg(test)]
 mod capabilities;
 mod ctx;
 mod dgram;
@@ -48,5 +49,4 @@ mod wireguard;
 mod testing;
 
 pub use build::build_outbound;
-pub use capabilities::capabilities;
 pub use ctx::{BuildCtx, BuildError, Clock};

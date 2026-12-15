@@ -24,7 +24,7 @@ use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::{StreamOutbox, StreamSession};
 use crate::lazy::Kick;
 use crate::link::{Flavor, LinkSpec, build_link};
-use crate::node::{Link, info_for};
+use crate::node::Link;
 use crate::util::{invalid_data, lock};
 use crate::v2ray::{
     PACKET_ADDR_MAGIC, PacketEncoding, XudpReceiver, XudpSender, parse_packet_encoding,
@@ -234,13 +234,9 @@ pub(crate) fn build(
         ctx.clock.clone(),
     );
     Ok(Arc::new(Vmess {
-        info: info_for(
-            def,
-            OutboundKind::Vmess,
-            &opts.server,
-            opts.port,
-            def.common.udp,
-        ),
+        info: link
+            .egress
+            .info(OutboundKind::Vmess, &opts.server, opts.port, def.common.udp),
         link,
         cfg: Arc::new(cfg),
         mode: udp_mode(opts),

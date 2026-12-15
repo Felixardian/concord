@@ -305,7 +305,9 @@ impl Routes {
     }
 
     fn rules(&self) -> Response<Body> {
-        json(&shapes::rules(&self.control.rule_views()))
+        json(&shapes::Rules {
+            rules: &self.control.rule_views(),
+        })
     }
 
     /// `hub/route/rules.go:75-99`: `{ "<index>": true/false }`, ignoring negative or
@@ -414,7 +416,7 @@ impl Routes {
                 map.insert(info.name.clone(), shapes::proxy_provider(info, &members));
             }
             map.insert("default".to_string(), catalog.default_provider());
-            return json(&json!({ "providers": map }));
+            return json(&shapes::wrapped("providers", Value::Object(map)));
         };
         let Some(info) = providers.iter().find(|info| info.name == *name) else {
             return not_found();
@@ -459,7 +461,7 @@ impl Routes {
                     .filter(|info| info.kind == ProviderKind::Rule)
                     .map(|info| (info.name.clone(), shapes::rule_provider(info)))
                     .collect();
-                json(&json!({ "providers": map }))
+                json(&shapes::wrapped("providers", Value::Object(map)))
             }
             (&Method::PUT, [name]) => match self.control.rule_provider_update(name).await {
                 Ok(()) => empty(StatusCode::NO_CONTENT),

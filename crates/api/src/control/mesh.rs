@@ -14,7 +14,6 @@ use crate::watch as streams;
 fn map_control_err(target: impl Into<String>, after: Option<u64>, err: io::Error) -> ApiError {
     match err.kind() {
         io::ErrorKind::TimedOut => ApiError::new(ErrorData::Timeout { after }, err.to_string()),
-        io::ErrorKind::Unsupported => ApiError::unsupported_capability(target, err.to_string()),
         _ => ApiError::unavailable(target, err.to_string()),
     }
 }
@@ -78,10 +77,12 @@ impl Control {
 
     pub(super) async fn mesh_login(&self, params: MeshParams) -> Result<Empty, ApiError> {
         let mesh = self.mesh(params.network);
-        mesh.control
-            .login()
-            .await
-            .map_err(|err| map_control_err(mesh.target, None, err))?;
+        mesh.control.login().await.map_err(|err| match err.kind() {
+            io::ErrorKind::Unsupported => {
+                ApiError::unsupported_capability(mesh.target, err.to_string())
+            }
+            _ => map_control_err(mesh.target, None, err),
+        })?;
         Ok(Empty {})
     }
 
@@ -317,16 +318,56 @@ mod tests {
         }
 
         async fn set_exit_node(&self, _: &str) -> io::Result<()> {
-            Ok(())
+            Err(io::ErrorKind::Unsupported.into())
         }
 
         async fn logout(&self) -> io::Result<()> {
-            Ok(())
+            Err(io::ErrorKind::Unsupported.into())
         }
 
         async fn ping(&self, _: IpAddr, _: tokio::time::Instant) -> io::Result<core::MeshPing> {
-            Err(io::Error::from(io::ErrorKind::TimedOut))
+            Err(io::ErrorKind::Unsupported.into())
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_ping_names_the_peer_as_an_unavailable_target() {
+        let err = control_with(Arc::new(Keyed))
+            .mesh_ping(MeshPingParams {
+                network: MeshNetwork::Tailscale,
+                addr: "100.64.0.3".into(),
+                timeout_ms: 2500,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.data, ErrorData::Unavailable { target } if target.as_deref() == Some("100.64.0.3"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_exit_change_reports_the_network_unavailable() {
+        let err = control_with(Arc::new(Keyed))
+            .mesh_set_exit_node(MeshExitNodeParams {
+                network: MeshNetwork::Tailscale,
+                exit_node: "auto:any".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.data, ErrorData::Unavailable { target } if target.as_deref() == Some("mesh.tailscale"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_logout_reports_the_network_unavailable() {
+        let err = control_with(Arc::new(Keyed))
+            .mesh_logout(TAILSCALE)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.data, ErrorData::Unavailable { target } if target.as_deref() == Some("mesh.tailscale"))
+        );
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@ mod smart;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
@@ -22,11 +23,11 @@ use smallvec::SmallVec;
 use tokio_util::sync::CancellationToken;
 
 use crate::check::{self, Check};
-use crate::error::GroupError;
+use crate::error::{GroupError, ProviderError};
 use crate::first_write::FirstWrite;
 use crate::group::{Group, Pick, Policy, Touch};
 use crate::node::{Ghost, Item, Leaf, Node};
-use crate::provider::{self, ProxyProvider};
+use crate::provider::{self, ProviderNodes, ProxyProvider};
 use crate::shared::Shared;
 
 pub use self::select::{SelectError, Staged};
@@ -65,6 +66,15 @@ enum Chains {
 
 type Hops = SmallVec<[Arc<str>; 4]>;
 type Chain = Box<[Arc<str>]>;
+
+fn non_route(leaf: &Leaf) -> Option<Resolved> {
+    match leaf.info().kind {
+        OutboundKind::Pass => Some(Resolved::Pass),
+        OutboundKind::PassRule => Some(Resolved::PassRule),
+        OutboundKind::Rematch => Some(Resolved::Rematch(leaf.outbound().clone())),
+        _ => None,
+    }
+}
 
 /// Both run from the node that dials out to the outermost group; only the node has a provider.
 fn route_chains(leaf: &Leaf, groups: Hops) -> (Chain, Chain) {
@@ -202,16 +212,24 @@ impl Outbounds {
         &self.checks
     }
 
+    fn provider_node(
+        &self,
+        name: &str,
+    ) -> Option<(&ProxyProvider, arc_swap::Guard<Arc<ProviderNodes>>, usize)> {
+        self.providers.iter().find_map(|provider| {
+            let snapshot = provider.current_nodes();
+            let index = snapshot.winner(name)?;
+            Some((provider.as_ref(), snapshot, index))
+        })
+    }
+
     /// Provider nodes shadow the profile's own on a name clash.
     pub(crate) fn lookup(&self, name: &str) -> Option<Found> {
-        for provider in &self.providers {
-            let snapshot = provider.current_nodes();
-            if let Some(leaf) = snapshot.get(name) {
-                return Some(Found::Node(Node::Leaf(leaf.clone())));
-            }
-            if let Some(ghost) = snapshot.ghost(name) {
-                return Some(Found::Ghost(ghost.clone()));
-            }
+        if let Some((_, snapshot, index)) = self.provider_node(name) {
+            return Some(match snapshot.items().get(index)? {
+                Item::Live(node) => Found::Node(node.clone()),
+                Item::Ghost(ghost) => Found::Ghost(ghost.clone()),
+            });
         }
         match self.table.get(name)? {
             Entry::Leaf(leaf) => Some(Found::Node(Node::Leaf(leaf.clone()))),
@@ -278,6 +296,38 @@ impl Outbounds {
         self.walk_with(start, flow, host, touch, Chains::Build)
     }
 
+    pub(crate) fn udp_of(&self, node: &Node) -> bool {
+        let flow = dummy_flow(Address::new("", 0), Network::Tcp);
+        self.walk_nodes(node.clone(), &flow, None, Touch::No, |node| match node {
+            Node::Leaf(leaf) => Break(leaf.info().udp),
+            Node::Group(group) => group.udp_decision().map_or(Continue(group), Break),
+        })
+        .unwrap_or(false)
+    }
+
+    /// Visit before picking: a group can answer a capability query without selecting a member.
+    fn walk_nodes<T>(
+        &self,
+        mut node: Node,
+        flow: &FlowMeta,
+        host: Option<&str>,
+        touch: Touch,
+        mut visit: impl FnMut(Node) -> ControlFlow<T, Arc<Group>>,
+    ) -> Result<T, Arc<str>> {
+        // Cycles are refused at load, as mihomo does, so a walk visits each entry at most once.
+        for _ in 0..=self.table.len() {
+            let group = match visit(node) {
+                Break(answer) => return Ok(answer),
+                Continue(group) => group,
+            };
+            node = match group.pick(flow, host, touch) {
+                Pick::Node(next) => next,
+                Pick::Rejected { reason, .. } => return Err(reason),
+            };
+        }
+        Err(Arc::from("proxy groups are nested too deep"))
+    }
+
     fn walk_with(
         &self,
         start: Node,
@@ -288,56 +338,37 @@ impl Outbounds {
     ) -> Resolved {
         let mut path = Hops::new();
         let mut exit_group = None;
-        let (mut udp, mut decided) = (true, false);
-        let mut node = start;
-        // Cycles are refused at load, as mihomo does, so a walk visits each entry at most once.
-        for _ in 0..=self.table.len() {
-            match node {
-                Node::Leaf(leaf) => {
-                    match leaf.info().kind {
-                        OutboundKind::Pass => return Resolved::Pass,
-                        OutboundKind::PassRule => return Resolved::PassRule,
-                        OutboundKind::Rematch => return Resolved::Rematch(leaf.outbound().clone()),
-                        _ => {}
-                    }
-                    if !decided {
-                        udp = leaf.info().udp;
-                    }
-                    let (chain, provider_chain) = match chains {
-                        Chains::Build => route_chains(&leaf, path),
-                        Chains::Skip => Default::default(),
-                    };
-                    return Resolved::Route {
-                        leaf: leaf.outbound().clone(),
-                        chain,
-                        provider_chain,
-                        exit_group,
-                        udp,
-                    };
+        let mut udp = None;
+        let leaf = match self.walk_nodes(start, flow, host, touch, |node| match node {
+            Node::Leaf(leaf) => Break(leaf),
+            Node::Group(group) => {
+                if chains == Chains::Build {
+                    path.push(group.name().clone());
                 }
-                Node::Group(group) => {
-                    if chains == Chains::Build {
-                        path.push(group.name().clone());
-                    }
-                    if !decided {
-                        if group.blocks_udp() {
-                            udp = false;
-                            decided = true;
-                        } else if group.is_load_balance() {
-                            decided = true;
-                        }
-                    }
-                    if group.is_load_balance() {
-                        exit_group.get_or_insert_with(|| group.name().clone());
-                    }
-                    match group.pick(flow, host, touch) {
-                        Pick::Node(next) => node = next,
-                        Pick::Rejected { reason, .. } => return Resolved::Rejected(reason),
-                    }
+                udp = udp.or_else(|| group.udp_decision());
+                if group.is_load_balance() {
+                    exit_group.get_or_insert_with(|| group.name().clone());
                 }
+                Continue(group)
             }
+        }) {
+            Ok(leaf) => leaf,
+            Err(reason) => return Resolved::Rejected(reason),
+        };
+        if let Some(result) = non_route(&leaf) {
+            return result;
         }
-        Resolved::Rejected(Arc::from("proxy groups are nested too deep"))
+        let (chain, provider_chain) = match chains {
+            Chains::Build => route_chains(&leaf, path),
+            Chains::Skip => Default::default(),
+        };
+        Resolved::Route {
+            leaf: leaf.outbound().clone(),
+            chain,
+            provider_chain,
+            exit_group,
+            udp: udp.unwrap_or(leaf.info().udp),
+        }
     }
 
     /// `"name" Type addr`, the identity a probe reports as the exit. A load
@@ -358,12 +389,21 @@ impl Outbounds {
         })
     }
 
+    /// After the leaf, each hop already denotes a configured group, even if a provider now shadows it.
+    fn chain_group(&self, name: &str) -> Option<&Arc<Group>> {
+        match self.table.get(name)? {
+            Entry::Group(group) => Some(group),
+            _ => None,
+        }
+    }
+
     /// `exitOfChains`: chains run from the hop that dialed out to the outermost
     /// group, so they are read from the end to meet the balancer a route stops at.
     pub fn exit_of_chains(&self, chains: &[String]) -> Option<String> {
         for name in chains.iter().skip(1).rev() {
-            if let Some(group) = self.group(name)
-                && matches!(group.policy(), Policy::LoadBalance(_))
+            if self
+                .chain_group(name)
+                .is_some_and(|group| group.is_load_balance())
             {
                 return Some(load_balancer_exit(name));
             }
@@ -471,19 +511,17 @@ impl Outbounds {
         }
     }
 
-    /// The mapping a provider node was built from. Nodes of the profile itself
-    /// are the engine's to read from `config.yaml`.
-    pub async fn definition(&self, name: &str) -> Option<Map<String, Value>> {
-        let provider = match self.lookup(name)? {
-            Found::Node(Node::Leaf(leaf)) => leaf.provider().cloned()?,
-            Found::Ghost(ghost) => ghost.provider.clone()?,
-            Found::Node(Node::Group(_)) => return None,
-        };
-        self.provider(&provider)?
-            .definition(name)
-            .await
-            .ok()
-            .flatten()
+    /// Only an unclaimed name may fall back to the profile, even if the provider is unreadable.
+    pub async fn definition(
+        &self,
+        name: &str,
+    ) -> Option<Result<Map<String, Value>, ProviderError>> {
+        let (provider, snapshot, index) = self.provider_node(name)?;
+        Some(
+            provider
+                .definition_at(arc_swap::Guard::into_inner(snapshot), index)
+                .await,
+        )
     }
 
     /// `answered` holds back the outcome of each provider's first load; see

@@ -53,7 +53,6 @@ type SendSpawnHook = Box<dyn FnOnce(tokio::task::AbortHandle) + Send>;
 /// What the Go side calls back into, on its own threads.
 pub(super) struct Bridge {
     gen_env: GenerationEnv,
-    version: IpVersion,
     tasks: Tasks,
     slot: TailnetSlot,
     attempt: Attempt,
@@ -96,7 +95,6 @@ impl Bridge {
         let bridge = Bridge {
             via: start.attempt.conns.clone(),
             gen_env: start.gen_env,
-            version: start.version,
             tasks: tasks.clone(),
             slot: start.slot,
             attempt: start.attempt,
@@ -378,8 +376,8 @@ impl Host for Bridge {
         }
     }
 
-    fn lookup(&self, host: &str) -> Option<Vec<IpAddr>> {
-        let (env, version, name) = (self.gen_env.env.load_full(), self.version, host.to_string());
+    fn lookup(&self, host: &str, version: IpVersion) -> Option<Vec<IpAddr>> {
+        let (env, name) = (self.gen_env.env.load_full(), host.to_string());
         let lookup = async move {
             let lookup = env.resolver.lookup(&name, version, Initiator::Proxy);
             tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await
@@ -443,7 +441,6 @@ pub(super) struct Start {
     pub(super) attempt: Attempt,
     pub(super) exit: AttemptExitSlot,
     pub(super) platform: Arc<dyn Platform>,
-    pub(super) version: IpVersion,
 }
 
 impl Tunnel {
@@ -759,7 +756,6 @@ pub(crate) mod tests {
             attempt,
             exit: Arc::new(Mutex::new(Some(exit))),
             platform: crate::testing::test_platform(),
-            version: IpVersion::default(),
         };
         let (bridge, desired) = Bridge::new(start, &node_tasks);
         let watch = slot.watch();
@@ -840,7 +836,6 @@ pub(crate) mod tests {
             attempt: attempt.clone(),
             exit: Arc::new(Mutex::new(Some(exit))),
             platform: crate::testing::test_platform(),
-            version: IpVersion::Dual,
         };
         (start, slot, attempt, node_tasks)
     }
@@ -978,6 +973,7 @@ pub(crate) mod tests {
             !stop_task.is_finished(),
             "stop_stack() returned while Bridge::readable still borrowed the old Stack"
         );
+        assert!(!tunnel.send_stop_is_cancelled());
         assert!(!closed.load(Ordering::SeqCst));
 
         release_tx.send(()).unwrap();

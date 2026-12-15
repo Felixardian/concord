@@ -1,6 +1,5 @@
 mod ctx;
 mod fetch;
-mod hits;
 mod outbound_ip;
 mod region;
 mod rules;
@@ -22,7 +21,6 @@ use concord_tls::TrustStore;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-pub use hits::RouteHit;
 pub use outbound_ip::OutboundIpResult;
 pub use services::ServiceItem;
 
@@ -44,18 +42,6 @@ pub trait ProbeEnv: Send + Sync {
     async fn dial(&self, target: &Address, proxy: Option<&str>) -> io::Result<Dialed>;
 
     fn knows(&self, proxy: &str) -> bool;
-
-    /// `"name" Type addr` of where `target` would leave now, without waking a lazy group.
-    /// `None` too when a rule needs a DNS answer that is not at hand.
-    fn exit_through(&self, target: &str, proxy: Option<&str>) -> Option<String>;
-
-    /// As `exit_through`, free to wait for the DNS a rule asks for.
-    async fn resolve_exit(&self, target: &str, proxy: Option<&str>) -> Option<String> {
-        self.exit_through(target, proxy)
-    }
-
-    /// The outermost load balancer among `chains[1..]`, else `chains[0]`; never empty.
-    fn exit_of_chains(&self, chains: &[String]) -> Option<String>;
 
     fn stamp(&self) -> RouteStamp;
 

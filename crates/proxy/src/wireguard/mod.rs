@@ -10,13 +10,13 @@ mod tests;
 
 use std::future::poll_fn;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::error::context;
 use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession, Tasks,
+    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession, Tasks, UdpIp,
 };
 use concord_config::proxy::{ProxyDef, WireGuardOpts};
 use concord_net::dial_found;
@@ -142,7 +142,7 @@ impl Outbound for WireGuard {
         let session = session::open(
             tunnel.clone(),
             shared.clone(),
-            cx.env.resolver.clone(),
+            cx.env.session_resolver().clone(),
             cx.initiator,
         )?;
         if let Address::Domain(host, _) = hint {
@@ -151,7 +151,7 @@ impl Outbound for WireGuard {
         Ok(Arc::new(session))
     }
 
-    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<IpAddr>> {
+    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<UdpIp>> {
         let shared = &self.shared;
         if shared.config.remote_dns.is_empty() {
             return None;
@@ -171,6 +171,7 @@ impl Outbound for WireGuard {
         Some(
             resolved
                 .await
+                .map(Into::into)
                 .map_err(|err| context(err, "can't resolve ip")),
         )
     }
@@ -194,8 +195,9 @@ fn construct(def: &ProxyDef, opts: &WireGuardOpts, tasks: Tasks) -> Result<WireG
         .peers
         .first()
         .ok_or_else(|| BuildError::invalid("wireguard: server or peers must be set"))?;
+    let egress = Egress::new(&def.name, &def.common);
     let info = info(
-        &def.name,
+        egress.name().clone(),
         OutboundKind::WireGuard,
         &first.server,
         first.port,
@@ -204,7 +206,7 @@ fn construct(def: &ProxyDef, opts: &WireGuardOpts, tasks: Tasks) -> Result<WireG
     Ok(WireGuard {
         shared: Arc::new(Shared {
             info,
-            egress: Egress::new(&def.name, &def.common),
+            egress,
             config,
             slot: SessionSlot::default(),
             tasks,

@@ -40,6 +40,25 @@ fn skipped(def: &ModuleDef) -> Option<Vec<&str>> {
 }
 
 #[test]
+fn a_rejected_dns_server_is_quoted_in_full() {
+    let url = "doh://alice:secret@dns.test:8443/token?key=value";
+    let def = read(&format!(
+        "[General]\ndns-server = {url}\n[Host]\na.test = server:{url}\nb.test = {url}\n"
+    ));
+    assert_eq!(
+        ignored(&def),
+        [2, 4, 5].map(|line| (line, IgnoreReason::Unreadable))
+    );
+    let details: Vec<_> = def
+        .ignored
+        .iter()
+        .map(|line| line.detail.as_deref())
+        .collect();
+    let quoted = format!("\"{url}\"");
+    assert_eq!(details, [Some(quoted.as_str()); 3]);
+}
+
+#[test]
 fn mitm_settings_turn_on_h2_and_leave_the_ca_to_the_host() {
     let def = read(
         "[MITM]\nhostname = a.example.com\nh2 = true\nca-p12 = MIIJ...\nca-passphrase = secret\ntcp-connection = true\n",

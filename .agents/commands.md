@@ -116,7 +116,7 @@ every platform whose code the change touches.
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-for crate in concord-common concord-engine concord-mitm; do  # every member with default features
+for crate in concord-common concord-mitm; do  # every member with default features
   cargo clippy -p "$crate" --no-default-features --all-targets -- -D warnings
   cargo test -p "$crate" --no-default-features
 done
@@ -223,10 +223,7 @@ and Intel macOS, vendored cpufeatures' tests on Windows on Arm, the tests on Lin
   `CONCORD_BLESS=1` rewrites them. An input a run once failed on is kept in `fuzz/findings/<target>/`, named for
   what it found, and its target's tests replay it. With nightly and `cargo-fuzz` they
   build as usual; point `CARGO_TARGET_DIR` at the main `target`. It depends on `libfuzzer-sys`, which is partly `NCSA`-licensed, so `cargo deny` does not check it.
-  On the Linux VM, `tls_record_read` has run 31 minutes, `netstack_frag` 15 from its seeds, `netstack_tcp` 20 from its
-  seeds and the units shorter runs before it had added, and each network-facing target 10 from its seeds; every
-  target has also run its two minutes as the weekly job does. They
-  were built on the pinned stable toolchain, with coverage instrumentation and no sanitizer (the fuzz workspace's
+  On the pinned stable toolchain they build with coverage instrumentation and no sanitizer (the fuzz workspace's
   dependencies are fetched first, `cargo fetch --locked --manifest-path fuzz/Cargo.toml`, as its lockfile is separate):
 
   ```sh

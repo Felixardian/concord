@@ -209,7 +209,7 @@ impl RequestFactory {
         &self,
         session: &str,
         seq: u64,
-        data: &[u8],
+        data: Vec<u8>,
     ) -> io::Result<(Built, Vec<u8>)> {
         let placement = self.settings.data_placement.as_str();
         let mut req = Built::new(
@@ -220,7 +220,7 @@ impl RequestFactory {
         );
         let mut body = Vec::new();
         if placement == PLACEMENT_BODY || placement == PLACEMENT_AUTO {
-            body = data.to_vec();
+            body = data;
         } else if placement == PLACEMENT_HEADER {
             let encoded = URL_SAFE_NO_PAD.encode(data);
             for (idx, chunk) in self.chunks(&encoded).into_iter().enumerate() {
@@ -310,9 +310,33 @@ mod tests {
     }
 
     #[test]
+    fn packet_up_keeps_the_upload_buffer_and_its_exact_bytes() {
+        for placement in [PLACEMENT_BODY, PLACEMENT_AUTO] {
+            let mut opts = base();
+            opts.uplink_data_placement = placement.into();
+            opts.x_padding_bytes = "5".into();
+            let factory = factory(opts);
+            for len in [0, 1, 65536] {
+                let mut data = Vec::with_capacity(len + 17);
+                data.extend((0..len).map(|i| i as u8));
+                let original = data.as_ptr();
+                let expected = data.clone();
+                let (req, body) = factory.packet_request("sess", 7, data).unwrap();
+                assert_eq!(req.path_and_query(), "/xh/sess/7");
+                assert_eq!(
+                    req.headers.get("Referer"),
+                    Some("https://cdn.example.com/xh/?x_padding=XXXXX")
+                );
+                assert_eq!(body, expected);
+                assert_eq!(body.as_ptr(), original);
+            }
+        }
+    }
+
+    #[test]
     fn packet_up_puts_session_and_seq_in_the_path() {
         let f = factory(base());
-        let (req, body) = f.packet_request("sess", 7, b"abc").unwrap();
+        let (req, body) = f.packet_request("sess", 7, b"abc".to_vec()).unwrap();
         assert_eq!(req.path_and_query(), "/xh/sess/7");
         assert_eq!(req.method, "POST");
         assert_eq!(body, b"abc");
@@ -329,7 +353,7 @@ mod tests {
         opts.seq_placement = "cookie".into();
         opts.path = "/xh".into();
         let f = factory(opts);
-        let (req, _) = f.packet_request("sess", 3, b"x").unwrap();
+        let (req, _) = f.packet_request("sess", 3, b"x".to_vec()).unwrap();
         assert_eq!(req.path_and_query(), "/xh?pad=XXXXX");
         assert_eq!(req.headers.get("X-Session"), Some("sess"));
         assert_eq!(req.headers.get("Cookie"), Some("x_seq=3"));
@@ -344,7 +368,7 @@ mod tests {
         opts.uplink_chunk_size = "64".into();
         let f = factory(opts);
         let data = vec![7u8; 80];
-        let (req, body) = f.packet_request("s", 0, &data).unwrap();
+        let (req, body) = f.packet_request("s", 0, data.clone()).unwrap();
         assert!(body.is_empty());
         let encoded = URL_SAFE_NO_PAD.encode(&data);
         let joined = format!(
@@ -359,7 +383,8 @@ mod tests {
         opts.uplink_data_placement = "cookie".into();
         opts.uplink_data_key = "d".into();
         opts.uplink_chunk_size = "64".into();
-        let (req, _) = factory(opts).packet_request("s", 0, &data).unwrap();
+        let (req, body) = factory(opts).packet_request("s", 0, data).unwrap();
+        assert!(body.is_empty());
         let cookie = req.headers.get("Cookie").unwrap();
         assert!(cookie.starts_with("d_0="));
         assert!(cookie.contains("; d_1="));

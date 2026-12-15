@@ -75,7 +75,7 @@ pub type EnvFactory = Arc<dyn Fn(Arc<dyn NodeDialer>) -> DialEnv + Send + Sync>;
 pub struct GroupDeps {
     pub selections: Arc<SelectionStore>,
     pub env: EnvFactory,
-    pub fetcher: Arc<dyn crate::fetch::Fetcher>,
+    pub fetcher: Arc<dyn concord_download::Fetcher>,
     pub events: Arc<dyn EventSink>,
     pub route: Arc<dyn RouteMoved>,
     pub options: Arc<dyn TestDefaults>,

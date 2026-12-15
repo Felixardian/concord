@@ -1,5 +1,7 @@
 //! Domain pattern sets: the succinct trie behind `.mrs` domain rule sets.
 
+use std::ops::Range;
+
 use smallvec::SmallVec;
 
 use concord_common::domain::lowercase;
@@ -11,9 +13,8 @@ const COMPLEX_WILDCARD: u8 = b'+';
 const WILDCARD: u8 = b'*';
 const STEP: u8 = b'.';
 
-/// One byte of room is left over, for the `+` that stores a leading dot.
 fn reverse_runes(text: &str) -> Vec<u8> {
-    let mut reversed = String::with_capacity(text.len() + 1);
+    let mut reversed = String::with_capacity(text.len());
     reversed.extend(text.chars().rev());
     reversed.into_bytes()
 }
@@ -79,9 +80,15 @@ fn get_bit(bitmap: &[u64], i: usize) -> bool {
 }
 
 impl DomainSet {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        (self.leaves.capacity() + self.label_bitmap.capacity()) * size_of::<u64>()
+            + self.labels.capacity()
+            + (self.ranks.capacity() + self.selects.capacity()) * size_of::<u32>()
+    }
+
     /// `None` when `keys` is empty or the trie would hold more than `u32::MAX` nodes, the bound
     /// `read_bin` enforces through `validate_layout`.
-    pub(crate) fn from_keys(mut keys: Vec<Vec<u8>>) -> Option<DomainSet> {
+    fn from_keys(mut keys: Vec<&[u8]>) -> Option<DomainSet> {
         if keys.is_empty() {
             return None;
         }
@@ -398,7 +405,8 @@ fn read_words(cur: &mut crate::mrs::Cursor<'_>) -> Result<Vec<u64>, FormatError>
 /// Collects patterns and builds a [`DomainSet`] from them.
 #[derive(Default)]
 pub struct DomainSetBuilder {
-    keys: Vec<Vec<u8>>,
+    reversed: String,
+    keys: Vec<Range<usize>>,
 }
 
 impl DomainSetBuilder {
@@ -412,23 +420,26 @@ impl DomainSetBuilder {
             reason,
         })?;
         let pattern = lowercase(domain);
-        if let Some(apex) = pattern.strip_prefix("+.") {
-            self.push(apex);
+        let start = self.reversed.len();
+        self.reversed.extend(pattern.chars().rev());
+        if pattern.starts_with("+.") {
+            // The reversed apex is already the prefix before the final `.+`.
+            self.keys.push(start..self.reversed.len() - 2);
+        } else if pattern.starts_with('.') {
+            self.reversed.push('+');
         }
-        self.push(&pattern);
+        self.keys.push(start..self.reversed.len());
         Ok(())
     }
 
-    fn push(&mut self, pattern: &str) {
-        let mut key = reverse_runes(pattern);
-        if pattern.starts_with('.') {
-            key.push(b'+');
-        }
-        self.keys.push(key);
-    }
-
     pub fn build(self) -> Option<DomainSet> {
-        DomainSet::from_keys(self.keys)
+        let bytes = self.reversed.as_bytes();
+        let keys = self
+            .keys
+            .into_iter()
+            .map(|range| bytes.get(range))
+            .collect::<Option<Vec<_>>>()?;
+        DomainSet::from_keys(keys)
     }
 }
 
@@ -442,6 +453,40 @@ mod tests {
             builder.insert(domain).unwrap();
         }
         builder.build().unwrap()
+    }
+
+    #[test]
+    fn packed_keys_match_individually_reversed_keys() {
+        let domains = [
+            "Example.com",
+            "+.example.COM",
+            ".test",
+            "+.İΣ.测试",
+            "*.bücher.de",
+            "+.*.example",
+            "EXAMPLE.COM",
+            ".测试",
+            "+.测试",
+            "a.b",
+        ];
+        let mut keys = Vec::new();
+        for domain in domains {
+            let pattern = lowercase(domain);
+            if let Some(apex) = pattern.strip_prefix("+.") {
+                keys.push(reverse_runes(apex));
+            }
+            let mut key = reverse_runes(&pattern);
+            if pattern.starts_with('.') {
+                key.push(b'+');
+            }
+            keys.push(key);
+        }
+        let reference = DomainSet::from_keys(keys.iter().map(Vec::as_slice).collect()).unwrap();
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        reference.write_bin(&mut expected);
+        build(&domains).write_bin(&mut actual);
+        assert_eq!(actual, expected);
     }
 
     fn dump(set: &DomainSet) -> Vec<String> {
@@ -654,7 +699,7 @@ mod tests {
     #[test]
     fn binary_domain_set_enumerates_a_deep_branch() {
         let key = vec![b'a'; 4096];
-        let set = DomainSet::from_keys(vec![key.clone()]).unwrap();
+        let set = DomainSet::from_keys(vec![&key]).unwrap();
         let mut bytes = Vec::new();
         set.write_bin(&mut bytes);
         let set = DomainSet::read_bin(&bytes).unwrap().0;

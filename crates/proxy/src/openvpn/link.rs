@@ -204,7 +204,7 @@ impl Reader {
                     })
                     .await?;
                     for (data, from) in batch.iter() {
-                        if from == *peer {
+                        if *from == Address::Socket(*peer) {
                             each(data);
                         }
                     }

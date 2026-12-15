@@ -5,7 +5,7 @@ use crate::error::Result;
 use crate::keys::{self, Tier};
 use crate::lenient::Fields;
 use crate::net::{IpCidr, parse_cidr};
-use crate::raw::asks_for_something;
+use crate::raw::{RawConfig, asks_for_something};
 use crate::report::{Cause, IGNORED, Kind, LoadReport, Notice};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,35 +57,58 @@ fn narrow<T: TryFrom<i128>>(values: Vec<i128>) -> Vec<T> {
         .collect()
 }
 
-pub(crate) fn load(map: &Map, report: &mut LoadReport) -> Result<TunConfig> {
-    let tun = TunConfig::from_map(map)?;
-    for (key, value) in map {
+pub(crate) fn load(raw: &RawConfig, report: &mut LoadReport) -> Result<TunConfig> {
+    let tun = TunConfig::from_map(&raw.tun)?;
+    for (key, value) in &raw.tun {
         if keys::TUN.of(key) == Some(Tier::T2) && asks_for_something(value) {
-            report.add(ignored(key, value, &tun));
+            report.add(ignored(key, value, &tun, raw));
         }
     }
     Ok(tun)
 }
 
-/// A warning where ignoring `key` changes what the TUN does.
-fn ignored(key: &str, value: &Value, tun: &TunConfig) -> Notice {
+/// mihomo decodes the lists before it decides whether to apply them.
+fn ignored(key: &str, value: &Value, tun: &TunConfig, raw: &RawConfig) -> Notice {
     let info = Kind::Info("unsupported_key");
+    let address = (Kind::Warn(Cause::TunAddress), IGNORED);
+    let capture = (Kind::Warn(Cause::TunCapture), IGNORED);
+    let invalid = (
+        Kind::Warn(Cause::TunInvalid),
+        "mihomo rejects this value and this core ignores it",
+    );
+    let redirect = tun.auto_route && raw.tun.get("auto-redirect") == Some(&Value::Bool(true));
+    let list = |valid: fn(&Value) -> bool| value.as_array().is_some_and(|v| v.iter().all(valid));
+    let prefix = |v: &Value| v.as_str().and_then(IpCidr::parse).is_some();
     let (kind, text) = match key {
         // These move what the TUN captures too, but there the host picks the apps.
         "include-package" | "exclude-package" | "include-android-user" => (
             info,
             "key is not supported by this core and is ignored, so the TUN captures other apps than the profile says; an app that embeds the core picks the apps itself",
         ),
-        "inet6-address" | "loopback-address" => (Kind::Warn(Cause::TunAddress), IGNORED),
-        "auto-redirect"
-        | "route-address-set"
+        "inet6-address"
+            if raw.general.get("ipv6") != Some(&Value::Bool(false)) || !list(prefix) =>
+        {
+            address
+        }
+        "loopback-address" => address,
+        "auto-redirect" if !value.is_boolean() => invalid,
+        "route-address-set"
         | "route-exclude-address-set"
+        | "include-mac-address"
+        | "exclude-mac-address"
         | "include-uid-range"
         | "exclude-uid-range"
         | "exclude-src-port-range"
-        | "exclude-dst-port-range"
-        | "include-mac-address"
-        | "exclude-mac-address" => (Kind::Warn(Cause::TunCapture), IGNORED),
+        | "exclude-dst-port-range" => {
+            if !list(Value::is_string) {
+                invalid
+            } else if matches!(key, "route-address-set" | "route-exclude-address-set") && !redirect
+            {
+                (info, IGNORED)
+            } else {
+                capture
+            }
+        }
         // mihomo then leaves the system's resolver alone (sing-tun `tun.go` `DNSModeOrDefault`);
         // this core takes it over whenever `auto-route` is on.
         "dns-mode" if tun.auto_route && value.as_str() == Some("disabled") => {

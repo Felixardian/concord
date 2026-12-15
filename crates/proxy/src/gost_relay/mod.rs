@@ -17,7 +17,7 @@ use tokio::io::AsyncWriteExt;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::StreamSession;
 use crate::link::simple_link;
-use crate::node::{Link, info_for};
+use crate::node::Link;
 
 struct GostRelay {
     info: OutboundInfo,
@@ -93,8 +93,7 @@ pub(crate) fn build(
         link.stack = TransportStack::new(vec![Layer::Smux], ctx.tasks.clone());
     }
     Ok(Arc::new(GostRelay {
-        info: info_for(
-            def,
+        info: link.egress.info(
             OutboundKind::GostRelay,
             &opts.server,
             opts.port,

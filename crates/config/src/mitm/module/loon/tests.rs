@@ -184,6 +184,60 @@ request if ${url} ~= /ad/ then reject_dict(200) | reject_video(204)
 }
 
 #[test]
+fn a_bare_mock_url_is_quoted_in_full() {
+    let def = read(
+        "[Rewrite]\n^x mock-response-body https://user:secret@cdn.test:8443/token",
+        &[],
+    );
+    assert_eq!(
+        def.lists.map_local[0].def.as_ref().unwrap_err().message,
+        r#"expected key=value, got "https://user:secret@cdn.test:8443/token""#
+    );
+}
+
+#[test]
+fn a_mock_status_url_is_quoted_in_full() {
+    let def = read(
+        "[Rewrite]\n^x mock-response-body status-code=https://user:secret@cdn.test/token?key=value",
+        &[],
+    );
+    assert_eq!(
+        def.lists.map_local[0].def.as_ref().unwrap_err().message,
+        r#"invalid status-code "https://user:secret@cdn.test/token?key=value""#
+    );
+}
+
+#[test]
+fn a_legacy_header_url_is_quoted_in_full() {
+    let def = read(
+        "[Rewrite]\n^x header-add Location https://user:secret@cdn.test/token\u{7}",
+        &[],
+    );
+    assert_eq!(
+        def.lists.header_rewrite[0]
+            .def
+            .as_ref()
+            .unwrap_err()
+            .message,
+        r#"invalid header value "https://user:secret@cdn.test/token\x07""#
+    );
+}
+
+#[test]
+fn a_rejected_header_url_is_quoted_in_full() {
+    let def = read(
+        r#"[Rewrite]
+request if ${url} ~= /x/ then request.header.set("Location", "https://user:secret@cdn.test/token\n")"#,
+        &[],
+    );
+    assert_eq!(ignored(&def), [(2, IgnoreReason::Unreadable)]);
+    assert_eq!(
+        def.ignored[0].detail.as_deref(),
+        Some(r#"invalid header value "https://user:secret@cdn.test/token\n""#)
+    );
+}
+
+#[test]
 fn legacy_lines_spread_over_concord_lists() {
     let def = read(
         r#"#!name=Legacy

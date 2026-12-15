@@ -57,15 +57,15 @@ pub(super) fn build(
     let cipher = SsrCipher::chacha(&opts.cipher, &opts.password)
         .ok_or_else(|| BuildError::invalid("unknown stream cipher"))?;
     let version = uot_version(opts)?;
+    let link = plugin_link(def, opts, ctx)?;
     Ok(Arc::new(StreamShadowsocks {
-        info: info_for(
-            def,
+        info: link.egress.info(
             OutboundKind::Shadowsocks,
             &opts.server,
             opts.port,
             def.common.udp,
         ),
-        link: plugin_link(def, opts, ctx)?,
+        link,
         cipher,
         uot: opts.udp_over_tcp.then_some(version),
     }))

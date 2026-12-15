@@ -147,6 +147,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quoted_expressions_keep_url_literals() {
+        assert_eq!(
+            quote(r#"test("https://a.test/path")"#),
+            r#""test(\"https://a.test/path\")""#
+        );
+    }
+
+    #[test]
+    fn quoted_fields_escape_controls_without_splitting_urls() {
+        assert_eq!(
+            quote("^x HTTPS://first,last:p@cdn.test/key?q=a#b\t\\\n\u{7}"),
+            r#""^x HTTPS://first,last:p@cdn.test/key?q=a#b\t\\\n\x07""#
+        );
+    }
+
+    #[test]
     fn quoted_runs_stay_in_one_field() {
         let fields = split_fields(r#"^https://a data="{\"k\": 1}" x"#).unwrap();
         let got: Vec<_> = fields.iter().map(|f| f.text.as_str()).collect();

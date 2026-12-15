@@ -8,9 +8,10 @@ use concord_common::scripts::ScriptSlot;
 use concord_common::{
     BoxStream, DialCx, DialEnv, IpVersion, OutboundInfo, OutboundKind, SockOpts, Tasks, TunnelMode,
 };
+use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
 use concord_group::{
-    BuildFailure, Built, Builtin, FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher,
-    GroupDeps, NoDefaults, NodeFactory, Outbounds, RouteMoved, SelectionStore,
+    BuildFailure, Built, Builtin, GroupDeps, NoDefaults, NodeFactory, Outbounds, RouteMoved,
+    SelectionStore,
 };
 use concord_platform::{HomeDir, NativePlatform, Platform};
 use concord_rules::geo::GeoStore;
@@ -28,6 +29,355 @@ use crate::runtime::{LiveOptions, Parts, TunnelStatus};
 use crate::sniff::testdata::QUIC_NGINX;
 use crate::sniff::{Dispatcher, DispatcherConfig, DomainMatch, SnifferEntry, SnifferKind};
 use crate::target::Via;
+
+#[derive(Default)]
+struct AdmissionWire {
+    withdrawn: AtomicBool,
+    pending: AtomicBool,
+    retried: Notify,
+    attempts: Mutex<Vec<(Vec<u8>, bool)>>,
+}
+
+impl PacketSession for AdmissionWire {
+    fn admit_udp(&self, mut target: UdpTarget) -> io::Result<UdpTarget> {
+        target.exit &= self.withdrawn.load(Ordering::Relaxed);
+        Ok(target)
+    }
+
+    fn poll_target(
+        &self,
+        _cx: &mut Context<'_>,
+        pkt: &mut PacketBuf,
+        target: UdpTarget,
+    ) -> Poll<io::Result<()>> {
+        if self.pending.swap(false, Ordering::Relaxed) {
+            self.withdrawn.store(true, Ordering::Relaxed);
+            return Poll::Pending;
+        }
+        let allowed = target.exit || !self.withdrawn.load(Ordering::Relaxed);
+        lock(&self.attempts).push((pkt.as_slice().into(), allowed));
+        self.retried.notify_one();
+        if allowed {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Ready(Err(io::ErrorKind::AddrNotAvailable.into()))
+        }
+    }
+
+    fn poll_send(
+        &self,
+        cx: &mut Context<'_>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.poll_target(cx, pkt, socket_of(dst).into())
+    }
+
+    fn poll_recv(&self, _: &mut Context<'_>, _: &mut PacketBuf) -> Poll<io::Result<Address>> {
+        Poll::Pending
+    }
+}
+
+struct AdmissionNode {
+    gate: Arc<GateOutbound>,
+    wire: Arc<AdmissionWire>,
+    restrict_socket: bool,
+}
+
+#[async_trait]
+impl Outbound for AdmissionNode {
+    fn info(&self) -> &OutboundInfo {
+        self.gate.info()
+    }
+    fn dials_here(&self, network: Network) -> bool {
+        self.gate.dials_here(network)
+    }
+    async fn connect(&self, _: &DialCx<'_>, _: &Address) -> io::Result<BoxStream> {
+        unreachable!()
+    }
+    async fn resolve_udp(
+        &self,
+        _: &DialCx<'_>,
+        host: &str,
+    ) -> Option<io::Result<concord_common::UdpIp>> {
+        Some(Ok(UdpTarget {
+            addr: held_ip(),
+            exit: host == "other.test",
+        }))
+    }
+    async fn associate(&self, _: &DialCx<'_>, _: &Address) -> io::Result<Arc<dyn PacketSession>> {
+        unreachable!()
+    }
+    async fn associate_target<'a>(
+        &self,
+        _: &DialCx<'_>,
+        mut target: UdpTarget<&'a Address>,
+    ) -> io::Result<(Arc<dyn PacketSession>, UdpTarget<&'a Address>)> {
+        self.gate.dials.fetch_add(1, Ordering::Relaxed);
+        target.exit &= !self.restrict_socket;
+        Ok((self.wire.clone(), target))
+    }
+}
+
+#[derive(PartialEq)]
+enum Withdrawal {
+    Queue,
+    Ready,
+    Pending,
+    Reuse,
+}
+
+async fn forwarded_udp_case(at: Withdrawal) {
+    let (tunnel, inner) = inner();
+    let wire = Arc::new(AdmissionWire::default());
+    let node = Arc::new(AdmissionNode {
+        gate: GateOutbound::arc(false, []),
+        wire: wire.clone(),
+        restrict_socket: at == Withdrawal::Ready,
+    });
+    let runtime = test_runtime(&tunnel, &inner, node.clone());
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let open = async |dst: Address, payload: &'static [u8]| {
+        let id = FlowId {
+            src: source(),
+            conn: 0,
+            dst: dst.clone(),
+        };
+        let state = udp_state(dst);
+        let mut decision = direct_decision(node.clone());
+        let (target, via) = datagram_target(&runtime, &state, &mut decision, far_off())
+            .await
+            .unwrap();
+        assert_eq!(target.addr, SocketAddr::new(held_ip(), 53));
+        let spec = SessionSpec {
+            state: &state,
+            conn: 0,
+            decision: &decision,
+            live: &LiveOptions::default(),
+            reply: &reply,
+            scope: None,
+            target,
+            via,
+            closes: inner.table.closes(),
+            deadline: far_off(),
+        };
+        let flow = pending_flow();
+        deliver(&inner, &flow, UdpPayload::Borrowed(payload), &reply);
+        super::nat::connect_and_flush(&inner, &runtime, &flow, &id, &spec)
+            .await
+            .unwrap();
+        flow
+    };
+    let socket = Address::Socket(SocketAddr::new(held_ip(), 53));
+    let named = Address::new("first.test", 53);
+    let other = Address::new("other.test", 53);
+    let send =
+        |flow: &Arc<Flow>, bytes: &[u8]| deliver(&inner, flow, UdpPayload::Borrowed(bytes), &reply);
+    match at {
+        Withdrawal::Queue => {
+            let on_publish = wire.clone();
+            *lock(&inner.nat.before_plain_publish) = Some(Arc::new(move || {
+                on_publish.withdrawn.store(true, Ordering::Relaxed)
+            }));
+            let _flow = open(named, b"queued").await;
+            assert_eq!(*lock(&wire.attempts), [(b"queued".to_vec(), false)]);
+        }
+        Withdrawal::Ready => {
+            let flow = open(socket, b"first").await;
+            wire.withdrawn.store(true, Ordering::Relaxed);
+            send(&flow, b"ready");
+            assert_eq!(
+                *lock(&wire.attempts),
+                [(b"first".to_vec(), true), (b"ready".to_vec(), false)]
+            );
+        }
+        Withdrawal::Pending => {
+            wire.pending.store(true, Ordering::Relaxed);
+            let _flow = open(named, b"retry").await;
+            timeout(Duration::from_secs(1), wire.retried.notified())
+                .await
+                .unwrap();
+            assert_eq!(*lock(&wire.attempts), [(b"retry".to_vec(), false)]);
+        }
+        Withdrawal::Reuse => {
+            let first = open(named, b"name").await;
+            let reused = open(socket, b"raw").await;
+            wire.withdrawn.store(true, Ordering::Relaxed);
+            let allowed = open(other, b"other").await;
+            send(&first, b"a");
+            send(&reused, b"b");
+            send(&allowed, b"c");
+            assert_eq!(
+                lock(&wire.attempts)
+                    .iter()
+                    .map(|(_, ok)| *ok)
+                    .collect::<Vec<_>>(),
+                [true, true, true, false, false, true]
+            );
+        }
+    }
+    assert_eq!(node.gate.dials.load(Ordering::Relaxed), 1);
+}
+
+async fn own_udp(dst: Address, restrict: bool, retry: bool) {
+    let (tunnel, inner) = inner();
+    let wire = Arc::new(AdmissionWire::default());
+    let node = Arc::new(AdmissionNode {
+        gate: GateOutbound::direct(true),
+        wire: wire.clone(),
+        restrict_socket: restrict,
+    });
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        &inner,
+        node,
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of("hosts: {sub.test: 100.64.0.9}"),
+    );
+    let own = crate::tcp::Own {
+        target: &dst,
+        proxy: Some("DIRECT"),
+        mesh_use: crate::flow::MeshUse::Allowed,
+        live: LiveOptions::default(),
+        lookup: None,
+    };
+    let session = crate::tcp::associate_inner(&inner, &runtime, own)
+        .await
+        .unwrap();
+    let mut pkt = PacketBuf::from_slice(b"dns");
+    let mut send = |to: &Address| poll_inline(|cx| session.poll_send(cx, &mut pkt, to));
+    assert!(matches!(send(&dst), Poll::Ready(Ok(()))));
+    if retry {
+        wire.pending.store(true, Ordering::Relaxed);
+        assert!(send(&dst).is_pending());
+    } else {
+        wire.withdrawn.store(true, Ordering::Relaxed);
+    }
+    let other = Address::Socket(SocketAddr::new(held_ip(), 54));
+    assert!(matches!(send(&other), Poll::Ready(Ok(()))));
+    if restrict {
+        assert!(
+            matches!(send(&dst), Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::AddrNotAvailable)
+        );
+    } else {
+        assert!(matches!(send(&dst), Poll::Ready(Ok(()))));
+    }
+}
+
+#[tokio::test]
+async fn own_udp_socket_keeps_its_admission_after_association() {
+    let dst = Address::Socket(SocketAddr::new(held_ip(), 53));
+    own_udp(dst.clone(), false, false).await;
+    own_udp(dst, true, false).await;
+}
+
+#[tokio::test]
+async fn own_udp_mapped_name_keeps_its_admission_on_retry() {
+    own_udp(Address::new("sub.test", 53), true, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarded_udp_held_address_stays_restricted_while_waiting_for_a_session() {
+    let (tunnel, inner) = inner();
+    let runtime = joined_runtime(&tunnel, &inner, false, "{}");
+    let mut state = udp_state(Address::Socket(SocketAddr::new(held_ip(), 53)));
+    let live = LiveOptions::default();
+    let mut decision = crate::route::route(&mut state, &runtime, &live, Touch::No)
+        .await
+        .unwrap();
+    assert_eq!(decision.claimed_ip(), Some(held_ip()));
+    let (target, via) = datagram_target(&runtime, &state, &mut decision, far_off())
+        .await
+        .unwrap();
+    assert_eq!(via, Via::Leaf);
+    let wire = Arc::new(AdmissionWire::default());
+    let gate = GateOutbound::arc(true, [wire.clone() as Arc<dyn PacketSession>]);
+    decision.leaf = gate.clone();
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let first = udp_state(Address::new("203.0.113.8", 53));
+    let spec = SessionSpec {
+        scope: None,
+        state: &first,
+        conn: 0,
+        decision: &decision,
+        live: &live,
+        reply: &reply,
+        target: socket_of(&first.meta.dst).into(),
+        via,
+        deadline: far_off(),
+        closes: inner.table.closes(),
+    };
+    let next = SessionSpec {
+        state: &state,
+        target,
+        ..spec
+    };
+    let mut init = Box::pin(session_for(&inner, &runtime, &spec));
+    let mut wait = Box::pin(session_for(&inner, &runtime, &next));
+    assert!(poll_inline(|cx| init.as_mut().poll(cx)).is_pending());
+    assert!(poll_inline(|cx| wait.as_mut().poll(cx)).is_pending());
+    wire.withdrawn.store(true, Ordering::Relaxed);
+    gate.paused.store(false, Ordering::Release);
+    gate.release.notify_waiters();
+    let (created, _) = init.await.unwrap();
+    let (session, target) = wait.await.unwrap();
+    assert!(Arc::ptr_eq(&session, &created));
+    let mut pkt = PacketBuf::from_slice(b"held");
+    let sent = poll_inline(|cx| session.inner.poll_target(cx, &mut pkt, target));
+    assert!(matches!(sent, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::AddrNotAvailable));
+}
+
+#[tokio::test]
+async fn explicit_tailscale_can_still_use_an_exit_for_an_unclaimed_address() {
+    let (tunnel, inner) = inner();
+    let runtime = joined_runtime(&tunnel, &inner, false, "{}");
+    let mut state = udp_state(Address::new("203.0.113.9", 53));
+    state.special_proxy = Some(TAILSCALE.into());
+    let mut decision =
+        crate::route::route(&mut state, &runtime, &LiveOptions::default(), Touch::No)
+            .await
+            .unwrap();
+    let (target, via) = datagram_target(&runtime, &state, &mut decision, far_off())
+        .await
+        .unwrap();
+    assert_eq!(via, Via::Leaf);
+    assert!(target.exit);
+}
+
+#[tokio::test]
+async fn forwarded_udp_carried_for_direct_stays_on_the_joined_network() {
+    let (tunnel, inner) = inner();
+    let runtime = joined_runtime(&tunnel, &inner, false, "{}");
+    let dst = Address::Socket(SocketAddr::new(held_ip(), 53));
+    let mut state = udp_state(dst);
+    state.special_proxy = Some("DIRECT".into());
+    let mut decision = direct_decision(GateOutbound::direct(true));
+    let (target, via) = datagram_target(&runtime, &state, &mut decision, far_off())
+        .await
+        .unwrap();
+    assert_eq!(via, Via::Tailscale);
+    assert!(!target.exit);
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarded_udp_name_keeps_its_admission_in_the_initial_queue() {
+    forwarded_udp_case(Withdrawal::Queue).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarded_udp_socket_keeps_its_admission_when_ready() {
+    forwarded_udp_case(Withdrawal::Ready).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarded_udp_pending_rechecks_the_same_target_in_overflow() {
+    forwarded_udp_case(Withdrawal::Pending).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarded_udp_reuse_admits_each_flow_even_at_the_same_ip() {
+    forwarded_udp_case(Withdrawal::Reuse).await;
+}
 
 fn quic_dispatcher() -> Dispatcher {
     Dispatcher::new(quic_config())
@@ -83,6 +433,7 @@ fn waiting_quic_flow(deadline: Instant) -> Arc<Flow> {
 pub(crate) struct GateOutbound {
     info: OutboundInfo,
     pub(super) dials: AtomicUsize,
+    pub(crate) targets: Mutex<Vec<Address>>,
     entered: Notify,
     pub(super) release: Notify,
     paused: AtomicBool,
@@ -107,6 +458,7 @@ impl GateOutbound {
                 ip_version: IpVersion::Dual,
             },
             dials: AtomicUsize::new(0),
+            targets: Mutex::default(),
             entered: Notify::new(),
             release: Notify::new(),
             paused: AtomicBool::new(paused),
@@ -125,7 +477,7 @@ impl GateOutbound {
     }
 
     /// A DIRECT outbound, which dials from the device unless its datagrams leave by a mux.
-    fn direct(local: bool) -> Arc<Self> {
+    pub(crate) fn direct(local: bool) -> Arc<Self> {
         let mut node = Arc::into_inner(Self::node("DIRECT", local)).unwrap();
         node.info.kind = OutboundKind::Direct;
         Arc::new(node)
@@ -148,10 +500,14 @@ impl Outbound for GateOutbound {
 
     /// The network's node takes no name here, so a target left as one shows; a name the route
     /// claimed for the node is refused, as the node refuses one it no longer holds.
-    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<IpAddr>> {
+    async fn resolve_udp(
+        &self,
+        cx: &DialCx<'_>,
+        host: &str,
+    ) -> Option<io::Result<concord_common::UdpIp>> {
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
-            return Some(Ok("192.0.2.1".parse().unwrap()));
+            return Some(Ok("192.0.2.1".parse::<IpAddr>().unwrap().into()));
         }
         let kind = match cx.mesh_name() == Some(host) {
             true => io::ErrorKind::AddrNotAvailable,
@@ -161,10 +517,14 @@ impl Outbound for GateOutbound {
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+        lock(&self.targets).push(dst.clone());
         if cx.mesh_name().is_some() && cx.mesh_name() == dst.domain() {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
-        Err(io::Error::new(io::ErrorKind::Unsupported, "udp-only gate"))
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("udp-only gate {}", self.info.name),
+        ))
     }
 
     async fn associate(
@@ -217,9 +577,9 @@ impl NodeFactory for StaticFactory {
 
     fn build_def(
         &self,
-        _def: &concord_config::proxy::ProxyDef,
+        def: &concord_config::proxy::ProxyDef,
     ) -> Result<Arc<dyn Outbound>, BuildFailure> {
-        Ok(self.0.clone())
+        Ok(GateOutbound::node(&def.name, false))
     }
 
     fn build_map(
@@ -259,7 +619,7 @@ fn test_runtime_with_sniffer(
     )
 }
 
-fn test_runtime_with_profile(
+pub(crate) fn test_runtime_with_profile(
     tunnel: &Tunnel,
     inner: &Arc<Inner>,
     outbound: Arc<dyn Outbound>,
@@ -534,7 +894,7 @@ fn bind_default(flow: &Arc<Flow>, id: &FlowId, session: &Arc<Session>) -> Option
         flow.clone(),
         id,
         session.clone(),
-        socket_of(&id.dst),
+        socket_of(&id.dst).into(),
         &reply,
     )
 }
@@ -640,15 +1000,15 @@ async fn a_datagram_arriving_while_another_is_tried_waits_behind_it() {
         let to = socket_of(&target());
         let later = {
             let (inner, session) = (inner.clone(), session.clone());
-            move || send(&inner, &session, UdpPayload::Borrowed(b"later"), to)
+            move || send(&inner, &session, UdpPayload::Borrowed(b"later"), to.into())
         };
         *lock(&wire.during) = Some(Box::new(later));
         let mut want = vec![b"first".to_vec()];
         match entry {
-            "single" => send(&inner, &session, UdpPayload::Borrowed(b"first"), to),
+            "single" => send(&inner, &session, UdpPayload::Borrowed(b"first"), to.into()),
             "flush" => {
                 let first = Queued::unsent(b"first");
-                assert!(dispatch(&inner, &session, first, &target()));
+                assert!(dispatch(&inner, &session, first, to.into()));
             }
             _ => {
                 let one = |payload| Datagram { payload, dst: to };
@@ -683,7 +1043,8 @@ async fn datagrams_waiting_on_a_wire_that_keeps_one_waker_all_leave() {
         let flow = pending_flow();
         assert!(flow.ready_or_queue(0, payload).is_none());
         let to = socket_of(&id.dst);
-        let bound = bind_flow_to_session(flow.clone(), &id, session.clone(), to, &reply).unwrap();
+        let bound =
+            bind_flow_to_session(flow.clone(), &id, session.clone(), to.into(), &reply).unwrap();
         let inner = inner.clone();
         flushes.push(tokio::spawn(
             async move { flush_bound(&inner, &bound).await },
@@ -727,12 +1088,12 @@ async fn closing_the_session_or_its_association_drops_a_waiting_first_datagram()
             decision: &decision,
             live: &LiveOptions::default(),
             reply: &reply,
-            target: socket_of(&target()),
+            target: socket_of(&target()).into(),
             via: Via::Leaf,
             deadline: far_off(),
             closes: inner.table.closes(),
         };
-        let session = session_for(&inner, &runtime, &spec).await.unwrap();
+        let (session, _) = session_for(&inner, &runtime, &spec).await.unwrap();
         let id = FlowId {
             src: source(),
             conn: 0,
@@ -741,7 +1102,7 @@ async fn closing_the_session_or_its_association_drops_a_waiting_first_datagram()
         let flow = pending_flow();
         assert!(flow.ready_or_queue(0, b"held").is_none());
         let to = socket_of(&target());
-        let bound = bind_flow_to_session(flow, &id, session.clone(), to, &reply).unwrap();
+        let bound = bind_flow_to_session(flow, &id, session.clone(), to.into(), &reply).unwrap();
         assert!(flush_bound(&inner, &bound).await);
         settle().await;
 
@@ -790,19 +1151,19 @@ async fn evicted_flow_with_a_waiting_datagram_detaches_and_lets_replacement_bind
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes: inner.table.closes(),
     };
-    let session_a = session_for(&inner, &runtime, &spec_a)
+    let (session_a, _) = session_for(&inner, &runtime, &spec_a)
         .await
         .expect("real session_for for A");
     let bound_a = bind_flow_to_session(
         flow_a.clone(),
         &id,
         session_a.clone(),
-        socket_of(&dst),
+        socket_of(&dst).into(),
         &reply,
     )
     .expect("A binds to S");
@@ -828,12 +1189,12 @@ async fn evicted_flow_with_a_waiting_datagram_detaches_and_lets_replacement_bind
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes: inner.table.closes(),
     };
-    let session_b = session_for(&inner, &runtime, &spec_b)
+    let (session_b, _) = session_for(&inner, &runtime, &spec_b)
         .await
         .expect("real session_for for B");
     assert!(Arc::ptr_eq(&session_a, &session_b));
@@ -841,7 +1202,7 @@ async fn evicted_flow_with_a_waiting_datagram_detaches_and_lets_replacement_bind
         flow_b.clone(),
         &id,
         session_b.clone(),
-        socket_of(&dst),
+        socket_of(&dst).into(),
         &reply,
     )
     .expect("B must bind to shared S");
@@ -918,19 +1279,19 @@ async fn retired_flow_cannot_clobber_reply_after_replacement_binds() {
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply_a,
-        target: socket_of(&target_a),
+        target: socket_of(&target_a).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes: inner.table.closes(),
     };
-    let shared = session_for(&inner, &runtime, &spec_a)
+    let (shared, _) = session_for(&inner, &runtime, &spec_a)
         .await
         .expect("real session_for for A");
     let bound_a = bind_flow_to_session(
         flow_a.clone(),
         &id,
         shared.clone(),
-        socket_of(&target_a),
+        socket_of(&target_a).into(),
         &reply_a,
     )
     .expect("A binds");
@@ -959,7 +1320,7 @@ async fn retired_flow_cannot_clobber_reply_after_replacement_binds() {
         flow_b.clone(),
         &id,
         shared.clone(),
-        socket_of(&target_b),
+        socket_of(&target_b).into(),
         &reply_b,
     )
     .expect("B must bind immediately after A's take_for_retire");
@@ -979,7 +1340,7 @@ async fn retired_flow_cannot_clobber_reply_after_replacement_binds() {
             flow_a.clone(),
             &id,
             shared.clone(),
-            socket_of(&target_a),
+            socket_of(&target_a).into(),
             &reply_a,
         )
         .is_none()
@@ -1089,7 +1450,7 @@ async fn concurrent_session_for_racers_share_one_session_and_removal_leaves_repl
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes: inner.table.closes(),
@@ -1101,7 +1462,7 @@ async fn concurrent_session_for_racers_share_one_session_and_removal_leaves_repl
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes: inner.table.closes(),
@@ -1126,8 +1487,8 @@ async fn concurrent_session_for_racers_share_one_session_and_removal_leaves_repl
     gate.paused.store(false, Ordering::Release);
     gate.release.notify_waiters();
 
-    let s1 = f1.await.expect("racer 1 succeeds");
-    let s2 = f2.await.expect("racer 2 succeeds");
+    let (s1, _) = f1.await.expect("racer 1 succeeds");
+    let (s2, _) = f2.await.expect("racer 2 succeeds");
     assert!(Arc::ptr_eq(&s1, &s2));
     assert_eq!(gate.dials.load(Ordering::SeqCst), 1);
 
@@ -1158,12 +1519,12 @@ async fn concurrent_session_for_racers_share_one_session_and_removal_leaves_repl
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes: inner.table.closes(),
     };
-    let replacement_session = session_for(&inner, &runtime, &spec3)
+    let (replacement_session, _) = session_for(&inner, &runtime, &spec3)
         .await
         .expect("replacement session");
     assert!(!Arc::ptr_eq(&s1, &replacement_session));
@@ -1516,7 +1877,7 @@ async fn a_waiter_takes_over_when_the_session_s_dialer_is_dropped() {
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes: inner.table.closes(),
@@ -1531,7 +1892,7 @@ async fn a_waiter_takes_over_when_the_session_s_dialer_is_dropped() {
     gate.paused.store(false, Ordering::Release);
     drop(dialer);
 
-    let session = timeout(Duration::from_secs(2), waiter)
+    let (session, _) = timeout(Duration::from_secs(2), waiter)
         .await
         .expect("the waiter wakes")
         .expect("the waiter dials and publishes");
@@ -1569,7 +1930,7 @@ async fn plain_session_waiter_cancel_keeps_active_dial_slot() {
         decision: &decision,
         live: &live,
         reply: &reply,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes,
@@ -1605,8 +1966,8 @@ async fn plain_session_waiter_cancel_keeps_active_dial_slot() {
     gate.paused.store(false, Ordering::Release);
     gate.release.notify_waiters();
 
-    let s1 = f1.await.expect("initializer succeeds");
-    let s3 = f3.await.expect("third caller shares initializer's session");
+    let (s1, _) = f1.await.expect("initializer succeeds");
+    let (s3, _) = f3.await.expect("third caller shares initializer's session");
     assert!(Arc::ptr_eq(&s1, &s3));
     assert_eq!(gate.dials.load(Ordering::SeqCst), 1);
     retire(&inner, &s1);
@@ -1704,7 +2065,7 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes,
@@ -1735,12 +2096,12 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes,
     };
-    let second = session_for(&inner, &runtime, &spec2)
+    let (second, _) = session_for(&inner, &runtime, &spec2)
         .await
         .expect("redial must succeed after dead Connecting slot is cleared");
     assert_eq!(gate.dials.load(Ordering::SeqCst), 2);
@@ -1859,9 +2220,14 @@ async fn session_restore_entries_reclaim_on_flow_retire_and_promote_collisions()
             FlowSlot::Created(f) => f,
             FlowSlot::Existing(_) => panic!("expected fresh flow {i}"),
         };
-        let bound =
-            bind_flow_to_session(flow.clone(), &id, shared.clone(), socket_of(&real), &reply)
-                .expect("bind");
+        let bound = bind_flow_to_session(
+            flow.clone(),
+            &id,
+            shared.clone(),
+            socket_of(&real).into(),
+            &reply,
+        )
+        .expect("bind");
         assert!(flush_bound(&inner, &bound).await);
         assert_eq!(shared.restored(&real), origin);
         inner.nat.retire_flow_instance(&id, &flow);
@@ -1893,7 +2259,7 @@ async fn session_restore_entries_reclaim_on_flow_retire_and_promote_collisions()
             flow.clone(),
             &id,
             shared.clone(),
-            SocketAddr::from((real_ip, port)),
+            SocketAddr::from((real_ip, port)).into(),
             &reply,
         )
         .expect("bind");
@@ -2285,18 +2651,18 @@ async fn open_session_isolates_overlapping_nat_sessions_for_same_pair() {
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply_handle,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes: inner.table.closes(),
     };
 
     // Session 1 opens dedicated writer #0.
-    let s1 = session_for(&inner, &runtime, &spec).await.unwrap();
+    let (s1, _) = session_for(&inner, &runtime, &spec).await.unwrap();
     // Simulate end_session removing s1 from nat.slots BEFORE s1 invokes session_ended().
     inner.nat.slots.remove(&s1.key);
     // Session 2 for the exact same (src, dst) opens dedicated writer #1 BEFORE s1 closes.
-    let s2 = session_for(&inner, &runtime, &spec).await.unwrap();
+    let (s2, _) = session_for(&inner, &runtime, &spec).await.unwrap();
     assert!(!Arc::ptr_eq(&s1, &s2));
 
     let opened = lock(&factory.opened).clone();
@@ -2336,12 +2702,12 @@ async fn plain_end_session_removes_ready_slot_before_ended_is_visible() {
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes: inner.table.closes(),
     };
-    let s = session_for(&inner, &runtime, &spec).await.unwrap();
+    let (s, _) = session_for(&inner, &runtime, &spec).await.unwrap();
     assert!(inner.nat.slots.contains_key(&s.key));
 
     // Hold `session.flows` so `end_session` pauses right after marking `ended` and removing the slot,
@@ -2431,12 +2797,12 @@ async fn a_session_keeps_its_outbounds_address_from_being_reused() {
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes,
     };
-    let _session = session_for(&inner, &runtime, &spec).await.unwrap();
+    let (_session, _) = session_for(&inner, &runtime, &spec).await.unwrap();
     assert_eq!(Arc::weak_count(&decision.leaf), 1);
 }
 
@@ -2477,7 +2843,12 @@ fn profile_of(yaml: &str) -> concord_config::Profile {
 }
 
 /// A runtime joined to a [Holding] network, whose DIRECT dials from the device.
-fn joined_runtime(tunnel: &Tunnel, inner: &Arc<Inner>, subnet: bool, yaml: &str) -> Arc<Runtime> {
+pub(crate) fn joined_runtime(
+    tunnel: &Tunnel,
+    inner: &Arc<Inner>,
+    subnet: bool,
+    yaml: &str,
+) -> Arc<Runtime> {
     test_runtime_joined(
         tunnel,
         inner,
@@ -2492,7 +2863,7 @@ fn held_ip() -> IpAddr {
     HELD.parse().unwrap()
 }
 
-fn named_state() -> FlowState {
+pub(crate) fn named_state() -> FlowState {
     udp_state(Address::new("sub.test", 53))
 }
 
@@ -2527,7 +2898,8 @@ async fn a_datagram_name_answered_in_a_subnet_is_prepared_as_that_address() {
     let (sent, via) = crate::target::datagram_target(&runtime, &state, &mut decision, far_off())
         .await
         .unwrap();
-    assert_eq!(sent, SocketAddr::new(held_ip(), 53));
+    assert_eq!(sent.addr, SocketAddr::new(held_ip(), 53));
+    assert!(!sent.exit);
     assert_eq!(via, Via::Leaf);
     assert_eq!(decision.claimed_ip(), Some(held_ip()));
 }
@@ -2692,7 +3064,7 @@ async fn sessions_through_two_live_outbounds_have_different_keys() {
             decision,
             live: &LiveOptions::default(),
             reply: &reply,
-            target: socket_of(&dst),
+            target: socket_of(&dst).into(),
             via: Via::Leaf,
             deadline: far_off(),
             closes,
@@ -2736,7 +3108,7 @@ async fn both_families(leaf: Arc<GateOutbound>) -> (bool, [bool; 2]) {
             decision: &decision,
             live: &LiveOptions::default(),
             reply: &reply,
-            target: to,
+            target: to.into(),
             via: prepared.via,
             closes: inner.table.closes(),
             deadline: far_off(),
@@ -2951,7 +3323,14 @@ fn bound_with_a_queued_datagram(inner: &Inner, session: &Arc<Session>) -> BoundF
     };
     assert!(flow.ready_or_queue(0, b"queued").is_none());
     let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
-    bind_flow_to_session(flow, &id, session.clone(), socket_of(&target()), &reply).expect("bind")
+    bind_flow_to_session(
+        flow,
+        &id,
+        session.clone(),
+        socket_of(&target()).into(),
+        &reply,
+    )
+    .expect("bind")
 }
 
 #[tokio::test]
@@ -3001,7 +3380,7 @@ async fn a_wire_made_for_an_attempt_close_all_rejected_is_closed() {
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes: inner.table.closes(),
@@ -3047,7 +3426,7 @@ async fn a_wire_is_closed_when_opening_the_reply_unwinds() {
         decision: &decision,
         live: &LiveOptions::default(),
         reply: &reply,
-        target: socket_of(&dst),
+        target: socket_of(&dst).into(),
         via: Via::Leaf,
         deadline: far_off(),
         closes: inner.table.closes(),

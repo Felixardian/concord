@@ -1,20 +1,35 @@
 use std::sync::{Arc, Weak};
 
-use concord_common::{FindProcessMode, LogLevel, TunnelMode};
+pub use concord_common::{GeneralView, TunView};
 pub use concord_config::Warning as WarningView;
 use concord_config::tun::TunConfig;
 use concord_config::{Level, Platform, Profile};
 use concord_group::Outbounds;
 use concord_tun::{Congestion, TunDevice};
-use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemoryStats {
     pub rss: u64,
-    pub heap_inuse: u64,
-    pub heap_idle: u64,
-    pub stack_inuse: u64,
-    pub runtime_other: u64,
+    pub shared_idle_bytes: Option<u64>,
+    pub tailscale_bytes: Option<u64>,
+    pub main_table_bytes: Option<usize>,
+    pub program_estimated_bytes: Option<usize>,
+    pub mitm: Option<concord_mitm::MemoryUsage>,
+    pub detail: Option<MemoryDetail>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryDetail {
+    pub main_rules: Option<usize>,
+    pub process: Option<concord_platform::ProcessMemory>,
+    pub providers: Option<(usize, u64)>,
+    pub geo: Option<concord_rules::geo::GeoMemory>,
+    pub dns: Option<concord_dns::DnsMemory>,
+    pub connections: concord_tunnel::ConnectionMemory,
+    pub tun: Option<concord_tun::StatsSnapshot>,
+    pub workers: usize,
+    pub alive_tasks: usize,
+    pub global_queue_depth: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -43,52 +58,6 @@ pub struct Selected {
     pub seq: u64,
 }
 
-#[derive(Clone, Debug)]
-pub struct TunView {
-    pub enable: bool,
-    pub device: String,
-    pub auto_route: bool,
-    pub auto_detect_interface: bool,
-    pub dns_hijack: Vec<String>,
-    pub mtu: u32,
-}
-
-/// The general settings in force; `seq` is the last change they reflect.
-#[derive(Clone, Debug)]
-pub struct GeneralView {
-    pub seq: u64,
-    pub port: u16,
-    pub socks_port: u16,
-    pub redir_port: u16,
-    pub tproxy_port: u16,
-    pub mixed_port: u16,
-    pub allow_lan: bool,
-    pub bind_address: String,
-    pub lan_allowed_ips: Vec<String>,
-    pub lan_disallowed_ips: Vec<String>,
-    pub users: Vec<String>,
-    pub skip_auth_prefixes: Vec<String>,
-    pub mode: TunnelMode,
-    pub log_level: LogLevel,
-    pub ipv6: bool,
-    pub tcp_concurrent: bool,
-    pub unified_delay: bool,
-    pub find_process_mode: FindProcessMode,
-    pub interface_name: String,
-    pub routing_mark: u32,
-    pub sniffing: bool,
-    pub global_ua: String,
-    pub keep_alive_idle: u32,
-    pub keep_alive_interval: u32,
-    pub disable_keep_alive: bool,
-    pub geo_auto_update: bool,
-    pub geo_update_interval: u32,
-    pub geox_url: Vec<(&'static str, String)>,
-    pub tun: TunView,
-    pub selections: Vec<(String, String)>,
-    pub fell_back: bool,
-}
-
 /// One rule of the route program in force, in match order.
 #[derive(Clone, Debug)]
 pub struct RuleView {
@@ -102,30 +71,26 @@ pub struct RuleView {
     pub miss_at: i64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ValidationIssue {
     pub index: usize,
     pub message: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct RuleSetInfo {
     pub behavior: &'static str,
     pub format: &'static str,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ProviderView {
     pub name: String,
-    #[serde(rename = "type")]
     pub kind: &'static str,
-    #[serde(rename = "vehicle-type")]
     pub vehicle_type: &'static str,
     pub count: usize,
     pub path: String,
-    #[serde(rename = "update-at")]
     pub update_at: String,
-    #[serde(rename = "subscription-info")]
     pub subscription_info: Option<SubscriptionInfo>,
     /// Proxy providers: the health check's URL and expected statuses.
     pub test_url: String,
@@ -135,16 +100,11 @@ pub struct ProviderView {
     pub format: &'static str,
 }
 
-/// The PascalCase keys come from a mihomo struct with no tags.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubscriptionInfo {
-    #[serde(rename = "Upload")]
     pub upload: i64,
-    #[serde(rename = "Download")]
     pub download: i64,
-    #[serde(rename = "Total")]
     pub total: i64,
-    #[serde(rename = "Expire")]
     pub expire: i64,
 }
 

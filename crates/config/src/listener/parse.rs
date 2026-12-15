@@ -475,11 +475,12 @@ fn server_tls(f: &mut Fields<'_>) -> R<Option<TcpTls>> {
             return skip("ech-key requires certificate");
         }
         if !certificate.is_empty() || !private_key.is_empty() {
-            f.warn_skipped(
-                Cause::ListenerWithoutTls,
-                "certificate",
-                "TLS needs both certificate and private-key; served without TLS",
-            );
+            let why = "TLS needs both certificate and private-key; served without TLS";
+            if f.raw("client-auth-type").is_none_or(|v| v == "") {
+                f.note_skipped("certificate", why);
+            } else {
+                f.warn_skipped(Cause::ListenerWithoutTls, "certificate", why);
+            }
         }
         return Ok(None);
     }
@@ -504,7 +505,7 @@ fn client_auth(f: &mut Fields<'_>) -> Result<(ClientAuth, String)> {
         "require-and-verify" => ClientAuth::RequireAndVerify,
         _ => ClientAuth::None,
     };
-    if kind.is_empty() && !client_auth_cert.is_empty() {
+    if client_auth == ClientAuth::None && !client_auth_cert.is_empty() {
         client_auth = ClientAuth::RequireAndVerify;
     }
     Ok((client_auth, client_auth_cert))

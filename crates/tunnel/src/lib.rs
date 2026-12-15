@@ -22,6 +22,7 @@ pub use runtime::{
 };
 pub use runtime::{NetworkSlot, Parts as RuntimeParts};
 pub use table::{ConnTable, Registration, Tracked};
+pub use udp::ConnectionMemory;
 pub use usage::{SLOT_SECONDS, UsageBytes, UsageKey};
 
 #[cfg(test)]

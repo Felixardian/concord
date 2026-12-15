@@ -27,6 +27,7 @@ mod tunnel;
 mod via;
 
 pub use claims::{Claims, LeftOut};
+pub use concord_tsnet::runtime_bytes as tailscale_runtime_bytes;
 pub use remembered::{SUFFIXES_FILE, StateFile};
 pub use service::{
     Committed, Mesh, MeshPlan, ReconcileGoal, ReconcileOutcome, Staged, StagedToken, Stale,

@@ -207,8 +207,11 @@ impl SlotPhase {
         }
     }
 
-    pub(crate) fn rejects_entry(&self) -> bool {
-        self.is_retired() || self.is_sealed_terminal() || self.is_closing()
+    pub(crate) fn allows_entry(&self) -> bool {
+        matches!(
+            self,
+            Self::Staged { .. } | Self::Stopped { .. } | Self::Failed { .. }
+        )
     }
 
     pub(crate) fn tunnel_mut(&mut self) -> Option<(&mut u64, &mut TunnelState)> {
@@ -469,27 +472,16 @@ pub(crate) struct ViewPermit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NameVerdict {
-    Answer(ViewPermit),
+    Answer,
     Wait { rev: u64, guarded: bool },
     Refuse,
     NotMine,
 }
 
 pub(crate) enum HeldName {
-    Answer(ViewPermit),
+    Answer(Arc<PublishedView>),
     Wait(u64),
     Refuse,
-}
-
-impl NameVerdict {
-    pub(crate) fn held(self) -> Option<HeldName> {
-        match self {
-            Self::Answer(permit) => Some(HeldName::Answer(permit)),
-            Self::Wait { rev, .. } => Some(HeldName::Wait(rev)),
-            Self::Refuse => Some(HeldName::Refuse),
-            Self::NotMine => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -532,8 +524,16 @@ impl PublishedView {
         }
     }
 
+    pub(crate) fn held_name(self: Arc<Self>, host: &str) -> Result<HeldName, Arc<Self>> {
+        match self.judge_name(host) {
+            NameVerdict::Answer => Ok(HeldName::Answer(self)),
+            NameVerdict::Wait { rev, .. } => Ok(HeldName::Wait(rev)),
+            NameVerdict::Refuse => Ok(HeldName::Refuse),
+            NameVerdict::NotMine => Err(self),
+        }
+    }
+
     pub(crate) fn judge_name(&self, host: &str) -> NameVerdict {
-        let permit = self.permit();
         let direct = self.snapshot.claims.name(host);
         let remembered = under_any(host, &self.remembered_suffixes);
         match &self.authority {
@@ -546,7 +546,7 @@ impl PublishedView {
             }
             Authority::Guarded { frozen, .. } => {
                 if direct {
-                    NameVerdict::Answer(permit)
+                    NameVerdict::Answer
                 } else if frozen.holds_name(host) {
                     if self.waiting_guarded {
                         NameVerdict::Wait {
@@ -567,7 +567,7 @@ impl PublishedView {
             }
             Authority::Own => {
                 if direct && self.claims != ClaimsState::PendingRestart {
-                    NameVerdict::Answer(permit)
+                    NameVerdict::Answer
                 } else if remembered && self.awaits_netmap() {
                     NameVerdict::Wait {
                         rev: self.rev,
@@ -613,7 +613,7 @@ impl PublishedView {
 
     pub(crate) fn name(&self, host: &str) -> NameClaim {
         match self.judge_name(host) {
-            NameVerdict::Answer(_) | NameVerdict::Refuse => NameClaim::Yes,
+            NameVerdict::Answer | NameVerdict::Refuse => NameClaim::Yes,
             NameVerdict::Wait { guarded: true, .. } => NameClaim::Guarded,
             NameVerdict::Wait { guarded: false, .. } => NameClaim::Unsettled,
             NameVerdict::NotMine => NameClaim::No,

@@ -11,28 +11,22 @@ repository.workspace = true
 [lib]
 doctest = false
 
-[features]
-default = ["mitm", "server"]
-# Without it a `mitm` section is ignored. `concord-api` turns it on for the MITM methods.
-mitm = ["dep:concord-mitm"]
-# Without it a profile's protocol listeners (shadowsocks, vmess, vless, trojan) stay closed.
-server = ["concord-proxy/server"]
-
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
 concord-config = { workspace = true }
 concord-dns = { workspace = true }
+concord-download = { workspace = true }
 concord-group = { workspace = true }
 concord-inbound = { workspace = true }
 concord-mesh = { workspace = true }
+concord-mitm = { workspace = true }
 concord-net = { workspace = true }
 concord-platform = { workspace = true }
-concord-proxy = { workspace = true }
+concord-proxy = { workspace = true, features = ["server"] }
 concord-rules = { workspace = true }
 concord-tls = { workspace = true }
 concord-tun = { workspace = true }
 concord-tunnel = { workspace = true }
-concord-mitm = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true }
 socket2 = { workspace = true }
 async-trait = { workspace = true }

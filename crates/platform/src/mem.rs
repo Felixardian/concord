@@ -1,17 +1,107 @@
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessMemory {
+    pub rss_anon_bytes: Option<u64>,
+    pub rss_file_bytes: Option<u64>,
+    pub rss_shmem_bytes: Option<u64>,
+    pub physical_footprint_bytes: Option<u64>,
+    pub private_commit_bytes: Option<u64>,
+    pub native_heap_in_use_bytes: Option<u64>,
+    pub native_heap_reserved_bytes: Option<u64>,
+}
+
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-fn parse_vm_rss(status: &str) -> Option<u64> {
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+fn status_memory(status: &str) -> (u64, ProcessMemory) {
+    (
+        status_bytes(status, "VmRSS:").unwrap_or(0),
+        ProcessMemory {
+            rss_anon_bytes: status_bytes(status, "RssAnon:"),
+            rss_file_bytes: status_bytes(status, "RssFile:"),
+            rss_shmem_bytes: status_bytes(status, "RssShmem:"),
+            ..Default::default()
+        },
+    )
+}
+
+pub fn process_memory() -> (u64, ProcessMemory) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let (rss, details) = std::fs::read_to_string("/proc/self/status")
+            .map(|status| status_memory(&status))
+            .unwrap_or_default();
+        #[cfg(target_os = "android")]
+        let details = ProcessMemory {
+            // SAFETY: Bionic returns the calling process's allocator statistics by value.
+            native_heap_in_use_bytes: Some(unsafe { libc::mallinfo() }.uordblks as u64),
+            ..details
+        };
+        (rss, details)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: A null zone requests all zones. The output contains only integer fields.
+        let heap = unsafe {
+            let mut heap: libc::malloc_statistics_t = std::mem::zeroed();
+            libc::malloc_zone_statistics(std::ptr::null_mut(), &mut heap);
+            heap
+        };
+        (
+            resident_memory(),
+            ProcessMemory {
+                physical_footprint_bytes: process_memory_footprint(),
+                native_heap_in_use_bytes: Some(heap.size_in_use as u64),
+                native_heap_reserved_bytes: Some(heap.size_allocated as u64),
+                ..Default::default()
+            },
+        )
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::GetCurrentProcess,
+        };
+        // SAFETY: The extended integer counters have the base layout as a prefix and cb is their full size.
+        unsafe {
+            let mut info: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+            info.cb = std::mem::size_of_val(&info) as u32;
+            if K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                std::ptr::from_mut(&mut info).cast(),
+                info.cb,
+            ) != 0
+            {
+                return (
+                    info.WorkingSetSize as u64,
+                    ProcessMemory {
+                        private_commit_bytes: Some(info.PrivateUsage as u64),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        (resident_memory(), ProcessMemory::default())
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        windows
+    )))]
+    (resident_memory(), ProcessMemory::default())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn status_bytes(status: &str, key: &str) -> Option<u64> {
+    let line = status.lines().find_map(|line| line.strip_prefix(key))?;
     let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
-    Some(kib * 1024)
+    kib.checked_mul(1024)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn resident_memory() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|status| parse_vm_rss(&status))
+        .and_then(|status| status_bytes(&status, "VmRSS:"))
         .unwrap_or(0)
 }
 
@@ -367,10 +457,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_fields_distinguish_zero_from_unavailable() {
+        let (rss, details) = status_memory(
+            "VmRSS: 7 kB\nRssAnon: 0 kB\nRssFile: 7 kB\nRssShmem: 18446744073709551615 kB\n",
+        );
+        assert_eq!(rss, 7168);
+        assert_eq!(details.rss_anon_bytes, Some(0));
+        assert_eq!(details.rss_file_bytes, Some(7168));
+        assert_eq!(details.rss_shmem_bytes, None);
+        assert_eq!(status_memory("RssAnon: ?"), (0, ProcessMemory::default()));
+    }
+
+    #[test]
     fn rss_is_read_from_the_status_file() {
         let status = "Name:\tcore\nVmPeak:\t 200 kB\nVmRSS:\t   1234 kB\nThreads:\t4\n";
-        assert_eq!(parse_vm_rss(status), Some(1234 * 1024));
-        assert_eq!(parse_vm_rss("Name:\tcore\n"), None);
+        assert_eq!(status_bytes(status, "VmRSS:"), Some(1234 * 1024));
+        assert_eq!(status_bytes("Name:\tcore\n", "VmRSS:"), None);
     }
 
     #[test]

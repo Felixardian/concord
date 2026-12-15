@@ -164,11 +164,11 @@ pub(crate) fn compile_header_rewrite(def: &HeaderRewriteDef) -> Result<HeaderRew
 impl HeaderEdit {
     fn action(&self) -> HeaderAction {
         match self {
-            HeaderEdit::Add(..) => HeaderAction::Add,
-            HeaderEdit::Del(_) => HeaderAction::Del,
-            HeaderEdit::Replace(..) => HeaderAction::Replace,
-            HeaderEdit::ReplaceRegex(..) => HeaderAction::ReplaceRegex,
-            HeaderEdit::Text(..) => HeaderAction::TextReplace,
+            HeaderEdit::Add(..) => HeaderAction::HeaderAdd,
+            HeaderEdit::Del(_) => HeaderAction::HeaderDel,
+            HeaderEdit::Replace(..) => HeaderAction::HeaderReplace,
+            HeaderEdit::ReplaceRegex(..) => HeaderAction::HeaderReplaceRegex,
+            HeaderEdit::Text(..) => HeaderAction::HeaderTextReplace,
         }
     }
 }

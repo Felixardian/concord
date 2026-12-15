@@ -1,6 +1,6 @@
 use std::sync::Weak;
 
-use concord_common::backoff::{Attempt, provider_backoff as backoff, retry_until_loaded};
+use concord_common::backoff::{Attempt, keep_fresh, retry_until_loaded};
 use concord_common::{Fetch, ResourcePhase};
 use tokio_util::sync::CancellationToken;
 
@@ -86,32 +86,16 @@ pub(crate) async fn run(
     if interval.is_zero() {
         return;
     }
-    let force = initial.unwrap_or_default();
-    let mut delay = {
-        let Some(strong) = provider.upgrade() else {
-            return;
-        };
-        let remaining = interval.saturating_sub(strong.since_update()).min(interval);
-        if force {
-            strong.scheduled_pull().await;
-        }
-        if strong.state().failures > 0 {
-            remaining.min(backoff(strong.state().failures, interval))
-        } else {
-            remaining
-        }
+    let Some(updated_at) = provider.upgrade().map(|strong| strong.updated_at()) else {
+        return;
     };
-    loop {
-        tokio::select! {
-            _ = stop.cancelled() => return,
-            _ = tokio::time::sleep(delay) => {}
-        }
-        let Some(strong) = provider.upgrade() else {
-            return;
-        };
+    let force = initial.unwrap_or_default();
+    keep_fresh(interval, updated_at, force, &stop, || async {
+        let strong = provider.upgrade()?;
         strong.scheduled_pull().await;
-        delay = strong.pull_delay(interval);
-    }
+        Some(strong.failure_count())
+    })
+    .await;
 }
 
 /// A file provider has no interval; mihomo reloads it when the file changes.

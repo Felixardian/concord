@@ -63,6 +63,36 @@ event above it is answered or counted as dropped, and a sized method (`usage.tak
 `limits.maxMessage`. These refusals do not wait for the host to read: when its answers are
 backed up, the refusal is dropped and the request times out on the host's side.
 
+## Memory Views
+
+`core.stats` without a view returns only `rss`, the resident bytes of the process hosting the core (the working set
+on Windows). It returns zero if the query fails. Extended views fall back to this shape outside an initialized
+engine lifetime. An absent field means unavailable, including a busy cache or an incomplete aggregate. Zero is a
+measurement. Samples across components can span an update.
+
+- `summary` and `detail` report the same component estimates. Use `rules.programEstimatedBytes` **or** its legacy
+  subset `mainTableBytes`. The program estimate includes sub-rules, compiled operations and indexes, estimated
+  name storage and currently allocated statistics arrays. The other estimates are `mitm.captureBytes.used`
+  (retained captures), `sharedIdleBytes` (idle shared buffers) and `tailscale.goBytes` (the loaded Go runtime).
+  These values can include nonresident memory. The difference from RSS includes unmeasured core allocations.
+- Only `detail` includes `process`. Linux and Android report anonymous, file and shared RSS from the same status
+  read. Android reports the allocator's approximate in-use bytes. macOS reports physical footprint and malloc
+  bytes in use and reserved across zones. Windows reports private committed bytes. Each is a process-wide
+  comparison, including the host in an embedded process. None increases the component total.
+- In `detail`, `rules.providerCount` counts distinct backing sets of this configuration, including inline sets.
+  `providerEstimatedBytes` covers domain arrays, IP ranges and compiled classical programs. `geo` reports the
+  lengths of loaded IP and ASN sources (possibly mapped) and distinct live site matchers in the shared store,
+  including those still held by other configurations. Site bytes cover domain arrays, plain strings and their
+  index. Estimates omit regex engine internals.
+- `connections` estimates one record per open connection and the bodies of UDP flows and NAT slots, excluding
+  referenced data, buffers and sockets. `dns.cacheEntries` includes the main cache and counts live answers across
+  distinct groups. Fake-IP budgets count mappings against usable slots per address family. Storage estimates
+  use allocated container capacities, including ghost slots and both fake-IP indexes, excluding referenced
+  strings, answer payloads and hash table metadata.
+- `mitm.cachedLeafDerBytes` counts one encoded certificate per cached leaf of the loaded authority. Private keys,
+  server configurations and evicted certificates are outside this value. Body and script budgets describe
+  permits, and all `limit` values are ceilings. They do not measure resident bytes.
+
 ## External Controller And State Sync
 
 `config.patch` with `externalController` (and `secret`) opens the Clash REST API at that address through
@@ -73,8 +103,8 @@ cross-origin request, which a profile cannot ask for. The profile's `external-co
 `external-controller-cors` are ignored while a host drives the core (`host_owned_key`, at `info`).
 
 A dashboard may change what the host keeps: a group's pick (`PUT /proxies/:name`, `DELETE` to clear a fixed pick)
-and the general settings `PATCH /configs` reaches (`mode`, `log-level`, `ipv6`, `allow-lan`, `mixed-port`,
-`tcp-concurrent`, `find-process-mode`). It may not replace the profile (`PUT /configs` answers 405) or touch `tun`.
+and the general settings `PATCH /configs` reaches (`mode`, `log-level`, `ipv6`, `allow-lan`, `bind-address`,
+`lan-allowed-ips`, `lan-disallowed-ips`, `mixed-port`, `tcp-concurrent`, `find-process-mode`). It may not replace the profile (`PUT /configs` answers 405) or touch `tun`.
 Every such change, from either side, is numbered by one counter in the engine in the order it took effect. A host
 that lets a dashboard in keeps its own copy in step:
 
@@ -83,9 +113,10 @@ that lets a dashboard in keeps its own copy in step:
    When `fellBack` is `true`, the built-in empty fallback is in force after a rejected apply: still advance the seen
    `seq` to drop stale events, but do not adopt the fallback's general settings or selections over the host's own.
 2. Apply every later `stateChanged` in order, whatever its `origin`: a `selected` sets or clears one pick, a
-   `general` sets the fields it carries, an `applied` means a `config.apply` replaced the picks with its `selection`.
-   Changes the host made itself come back too, with `origin: host`. A fallback group that drops a pick because
-   its node died sends `selected` with an empty `proxy` and `origin: core`, once, as mihomo forgets such a pick.
+   `general` carries every general setting as it stands after the change, in the shape `config.general` answers
+   and under step 1's `fellBack` rule, an `applied` means a `config.apply` replaced the picks with its `selection`.
+   Changes the host made itself come back too, with `origin: host`. A fallback group that drops a pick because its
+   node died sends `selected` with an empty `proxy` and `origin: core`, once, as mihomo forgets such a pick.
 3. On `Resync`, start again from step 1.
 4. Build the next `config.apply` (`selection`) and `config.patch` from that copy; otherwise they undo the dashboard.
 

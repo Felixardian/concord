@@ -15,7 +15,8 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use concord_common::sync::lock;
 use concord_common::{
-    Address, BoxStream, DialEnv, PacketBuf, PacketSession, Tasks, recv_packet, send_packet,
+    Address, BoxStream, CoreError, DialEnv, PacketBuf, PacketSession, Tasks, recv_packet,
+    send_packet,
 };
 use concord_tsnet::{Conns, Io, Through, Waker};
 
@@ -172,6 +173,13 @@ impl Conns for Via {
                     pump(&pipe, carrier, &dial).await;
                 }
                 Err(_) if pipe.gone.is_cancelled() => {}
+                Err(err)
+                    if datagram
+                        && through == Through::DialerProxy
+                        && matches!(CoreError::of(&err), Some(CoreError::UdpUnsupported(_))) =>
+                {
+                    pipe.serve_derp_only().await;
+                }
                 Err(err) => dial.failed(&err),
             }
         })
@@ -527,6 +535,94 @@ mod tests {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> tokio::task::JoinHandle<T> {
         tokio::task::spawn_blocking(work)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tcp_only_proxy_keeps_the_derp_stream_without_a_udp_carrier() {
+        use crate::testing::{Tracked, test_env};
+        use concord_common::{DialCx, NodeDialer};
+        use concord_tsnet::take_wakes;
+
+        struct TcpOnly(Mutex<Option<tokio::io::DuplexStream>>);
+
+        #[async_trait::async_trait]
+        impl NodeDialer for TcpOnly {
+            async fn dial_via(
+                &self,
+                name: &str,
+                cx: &DialCx<'_>,
+                dst: &Address,
+            ) -> io::Result<BoxStream> {
+                assert_eq!(cx.barred(), Some("TAILSCALE"));
+                assert_eq!(cx.initiator, concord_common::Initiator::Proxy);
+                assert_eq!(name, "hop");
+                assert_eq!(dst.to_string(), "192.0.2.1:443");
+                Ok(Box::new(lock(&self.0).take().unwrap()))
+            }
+
+            async fn associate_via(
+                &self,
+                name: &str,
+                cx: &DialCx<'_>,
+                _: &Address,
+            ) -> io::Result<Arc<dyn PacketSession>> {
+                assert_eq!(cx.barred(), Some("TAILSCALE"));
+                assert_eq!(cx.initiator, concord_common::Initiator::Proxy);
+                Err(concord_common::CoreError::UdpUnsupported(name.to_owned()).into())
+            }
+        }
+
+        let tracked = Tracked::new();
+        let env = Arc::new(ArcSwap::from_pointee(test_env()));
+        let via = Via::new("ts".into(), Some("hop".into()), env.clone(), tracked.tasks);
+        let open = |udp, addr: &str| via.open(Through::DialerProxy, udp, addr, None).unwrap();
+        let failed = open(true, "0.0.0.0:0");
+        assert!(matches!(settled::status(&via, failed), Io::Failed));
+        via.close(failed);
+
+        let (client, mut peer) = tokio::io::duplex(64);
+        env.store(Arc::new(DialEnv {
+            nodes: Arc::new(TcpOnly(Mutex::new(Some(client)))),
+            ..test_env()
+        }));
+        let sockets = ["0.0.0.0:0", "[::]:0"].map(|bind| open(true, bind));
+        for id in sockets {
+            assert!(matches!(settled::status(&via, id), Io::Done(0)));
+            let waker = test_waker(id);
+            assert!(matches!(
+                via.read(id, &mut [0; 8], &mut [], waker),
+                (Io::Pending, 0)
+            ));
+            for _ in 0..=PACKET_SLOTS {
+                assert!(matches!(
+                    via.write(id, b"ping", "192.0.2.1:1234", waker),
+                    Io::Done(4)
+                ));
+            }
+        }
+
+        let stream = open(false, "192.0.2.1:443");
+        assert!(matches!(settled::status(&via, stream), Io::Done(0)));
+        peer.write_all(b"DERP").await.unwrap();
+        let mut buf = [0; 4];
+        assert!(matches!(
+            settled::read(&via, stream, &mut buf, &mut []),
+            (Io::Done(4), 0)
+        ));
+        assert_eq!(&buf, b"DERP");
+        via.close_all();
+        for id in sockets {
+            let waker = test_waker(id);
+            assert!(take_wakes(id).0);
+            assert!(matches!(
+                via.read(id, &mut [0; 8], &mut [], waker),
+                (Io::Closed, 0)
+            ));
+        }
+        tracked.tracker.close();
+        tokio::time::timeout(Duration::from_secs(5), tracked.tracker.wait())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

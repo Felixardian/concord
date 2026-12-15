@@ -236,10 +236,18 @@ fn the_live_members_left_are_the_redial_order_before_the_ejected() {
     }
     let tried = [names[A].clone()];
     let order = state.retry_order(t0, &all.view(), &tried);
-    let mut live = state.live_untried(t0, all.names(), &tried);
+    let mut live = state.live_untried(t0, all.names(), &tried, |_| false);
+    for end in 0..names.len() {
+        let prefix = state.live_untried(t0, all.names(), &tried, |index| index == end);
+        let count = live
+            .iter()
+            .position(|&i| i == end)
+            .map_or(live.len(), |i| i + 1);
+        assert_eq!(prefix.as_slice(), &live[..count]);
+    }
     assert_eq!(order.last(), Some(&C), "the ejected c comes last");
     let mut before_ejected = order[..order.len() - 1].to_vec();
     before_ejected.sort_unstable();
     live.sort_unstable();
-    assert_eq!(live, before_ejected);
+    assert_eq!(live.as_slice(), before_ejected);
 }

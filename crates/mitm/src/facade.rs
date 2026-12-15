@@ -209,7 +209,42 @@ fn prepare_blocking(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryUsage {
+    pub capture_bytes: Option<(u64, u64)>,
+    pub budgets: Option<PoolBudgets>,
+    pub cached_leaves: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PoolBudgets {
+    pub body_bytes: (u64, u64),
+    pub quick_js_slots: (u64, u64),
+    pub quick_js_bytes: (u64, u64),
+    pub jq_slots: (u64, u64),
+    pub jq_tree_bytes: (u64, u64),
+}
+
 impl Mitm {
+    pub fn memory_usage(&self, detail: bool) -> Option<MemoryUsage> {
+        self.current.load_full()?;
+        let shared = &self.shared;
+        Some(MemoryUsage {
+            capture_bytes: shared.captures.byte_usage(),
+            cached_leaves: detail.then(|| shared.authority.leaf_memory()).flatten(),
+            budgets: detail.then(|| {
+                let (quick_js_slots, quick_js_bytes) = shared.script_pool.usage();
+                PoolBudgets {
+                    body_bytes: shared.bodies.usage(),
+                    quick_js_slots,
+                    quick_js_bytes,
+                    jq_slots: shared.jq.slots.usage(),
+                    jq_tree_bytes: shared.jq.memory.usage(),
+                }
+            }),
+        })
+    }
+
     pub fn new(env: MitmEnv) -> Mitm {
         let trust = Arc::new(ArcSwap::new(env.trust));
         let defaults = Limits::defaults();
@@ -352,12 +387,12 @@ impl Mitm {
         let current = lock(&self.state)
             .applied
             .as_ref()
-            .map(|applied| applied.errors(true))
+            .map(|applied| applied.section_errors())
             .unwrap_or_default();
         prepared
             .errors()
             .into_iter()
-            .filter(|error| !current.contains(&error.text))
+            .filter(|error| !current.contains(error))
             .collect()
     }
 

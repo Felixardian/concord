@@ -1013,3 +1013,39 @@ fn book_alignment_and_streaming_selection_match_reference_across_edge_cases() {
     assert_eq!(got, want);
     assert_eq!(got.0, 2);
 }
+
+#[test]
+fn a_preview_only_scores_when_it_needs_the_global_choice() {
+    let list = names(&["a", "b", "c"]);
+    let raw = ref_cands(&list, &[20, 40, 60]);
+    let all = prod_cands(&raw);
+    let view = all.view();
+    let state = SmartState::new(settings());
+    let mut reference = RefSmart::new(settings());
+    let now = base();
+    let site = Some("example.com");
+    assert_eq!(
+        state.pick(now, site, &view, None, true),
+        reference.pick(now, site, &raw, None, true)
+    );
+    timeout(&state, now, "c", true);
+    reference.book.node_failure(
+        now,
+        &list[2],
+        Duration::from_secs(5),
+        &settings(),
+        &mut Actions::default(),
+    );
+    for (seconds, pin, scores) in [
+        (1, Some("b"), 0),
+        (2, None, 0),
+        (3, Some("missing"), 0),
+        (SITE_TTL.as_secs(), None, 1),
+    ] {
+        let stamp = at(now, seconds);
+        let want = reference.pick(stamp, site, &raw, pin, false);
+        let _ = take_exp2_calls();
+        assert_eq!(state.pick(stamp, site, &view, pin, false), want);
+        assert_eq!(take_exp2_calls(), scores);
+    }
+}

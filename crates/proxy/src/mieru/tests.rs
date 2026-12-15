@@ -619,3 +619,62 @@ async fn an_underlay_made_across_a_reset_is_not_kept() {
     );
     assert!(outcome.is_err());
 }
+
+struct Candidate {
+    closed: bool,
+    usable: bool,
+}
+
+impl super::underlay::Link for Candidate {}
+
+impl Wire for Candidate {
+    fn open_session(&self, _: u32) -> std::io::Result<super::underlay::Queues> {
+        unreachable!()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn usable(&self) -> bool {
+        self.usable
+    }
+}
+
+#[test]
+fn the_pool_picks_only_usable_underlays_or_a_new_dial() {
+    let pool = super::Pool {
+        underlays: Default::default(),
+    };
+    assert!(pool.pick(1).is_none());
+    let add = |closed, usable| {
+        let wire: Arc<dyn Wire> = Arc::new(Candidate { closed, usable });
+        assert!(pool.add(wire.clone(), pool.ticket()));
+        wire
+    };
+    add(true, true);
+    let first = add(false, true);
+    let second = add(false, true);
+    assert!(pool.pick(0).is_none());
+    assert_eq!(lock(&pool.underlays).live.len(), 2);
+
+    for factor in 1..=3 {
+        let mut seen = [false; 3];
+        for _ in 0..1024 {
+            match pool.pick(factor) {
+                Some(wire) if Arc::ptr_eq(&wire, &first) => seen[0] = true,
+                Some(wire) if Arc::ptr_eq(&wire, &second) => seen[1] = true,
+                Some(_) => panic!("picked a closed underlay"),
+                None => seen[2] = true,
+            }
+        }
+        assert_eq!(seen, [true; 3]);
+    }
+
+    add(false, false);
+    for _ in 0..128 {
+        if let Some(wire) = pool.pick(1) {
+            assert!(wire.usable() && !wire.is_closed());
+        }
+    }
+}

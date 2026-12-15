@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_common::{
     Address, BoxRead, BoxStream, BoxWrite, DialCx, Outbound, OutboundInfo, OutboundKind, PacketBuf,
-    PacketSession, Stream,
+    PacketSession, Stream, UdpIp,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep, sleep_until};
@@ -51,8 +51,8 @@ impl Outbound for Reject {
         Ok(Arc::new(Blackhole))
     }
 
-    async fn resolve_udp(&self, _cx: &DialCx<'_>, _host: &str) -> Option<io::Result<IpAddr>> {
-        Some(Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
+    async fn resolve_udp(&self, _cx: &DialCx<'_>, _host: &str) -> Option<io::Result<UdpIp>> {
+        Some(Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED).into()))
     }
 }
 
@@ -182,7 +182,7 @@ mod tests {
         ] {
             let reject = Reject::new("R", kind);
             let ip = reject.resolve_udp(&cx, "a.test").await.unwrap().unwrap();
-            assert_eq!(ip, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            assert_eq!(ip.addr, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         }
     }
 

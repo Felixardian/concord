@@ -535,13 +535,24 @@ pub(crate) fn client_config(
     Arc::new(config)
 }
 
+pub(crate) async fn finish_offer(offer: Offer) -> Offer {
+    match offer {
+        Offer::Serve(session) => {
+            session.await;
+            Offer::Taken
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn offer_on(
     interceptor: Arc<dyn ConnInterceptor>,
     flow: InterceptFlow,
 ) -> (tokio::io::DuplexStream, JoinHandle<Offer>) {
     let (near, far) = tokio::io::duplex(1 << 20);
-    let offer =
-        tokio::spawn(async move { interceptor.offer(&flow, Box::new(far), Vec::new()).await });
+    let offer = tokio::spawn(async move {
+        finish_offer(interceptor.offer(&flow, Box::new(far), Vec::new()).await).await
+    });
     (near, offer)
 }
 

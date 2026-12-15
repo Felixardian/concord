@@ -64,10 +64,18 @@ impl Control {
         Ok(Empty {})
     }
 
-    pub(super) async fn core_stats(&self, _params: Empty) -> Result<CoreStats, ApiError> {
-        Ok(CoreStats {
-            rss: self.engine.memory_stats().rss,
-        })
+    pub(super) async fn core_stats(&self, params: CoreStatsParams) -> Result<CoreStats, ApiError> {
+        let stats = match params.view {
+            None => None,
+            Some(view) => {
+                self.engine
+                    .extended_memory_stats(view == StatsView::Detail)
+                    .await
+            }
+        };
+        Ok(convert::core_stats(
+            stats.unwrap_or_else(|| self.engine.memory_stats()),
+        ))
     }
 
     pub(super) async fn core_capabilities(&self, _params: Empty) -> Result<Capabilities, ApiError> {

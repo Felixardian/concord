@@ -306,6 +306,21 @@ async fn bounded<T>(work: impl std::future::Future<Output = Option<T>>) -> Optio
 }
 
 #[cfg(test)]
+fn spawn_udp(
+    serve: concord_common::serve::UdpServe,
+    tasks: &Tasks,
+) -> concord_common::serve::ServeFuture {
+    let (run, released) = serve.into_parts();
+    let task = tasks.spawn(run);
+    Box::pin(async move {
+        let _ = task.await;
+        if let Some(released) = released {
+            let _ = released.await;
+        }
+    })
+}
+
+#[cfg(test)]
 mod carried_tests {
     use super::*;
 

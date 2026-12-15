@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use concord_common::dns_relay::DnsHijack;
 use concord_common::mesh::MeshClaims;
 use concord_common::packet::PacketSession;
 use concord_common::scripts::ScriptHooks;
@@ -38,7 +39,8 @@ pub const DEFAULT_UDP_TIMEOUT: Duration = Duration::from_secs(60);
 /// installs: it outlives any one config, as selections do.
 pub type NetworkSlot = Arc<ArcSwapOption<NetworkIdentity>>;
 
-/// What one applied config brought. A flow keeps the one it started with.
+/// The routing program and services for one applied config. A flow keeps
+/// the one it started with.
 pub struct Runtime {
     pub program: RouteProgram,
     pub outbounds: Arc<Outbounds>,
@@ -308,7 +310,20 @@ pub struct Tunnel {
     inner: Arc<Inner>,
 }
 
+struct ActiveDns(Arc<Runtime>);
+
+impl AsRef<Resolver> for ActiveDns {
+    fn as_ref(&self) -> &Resolver {
+        &self.0.dns
+    }
+}
+
 impl Tunnel {
+    pub fn live_dns(&self) -> Arc<impl HostResolver + DnsHijack + use<>> {
+        let inner = Arc::downgrade(&self.inner);
+        Resolver::live(move || inner.upgrade()?.runtime.load_full().map(ActiveDns))
+    }
+
     /// Flows run on `tasks`; they end when the connection table closes them, not when the engine
     /// stops.
     pub fn new(table: Arc<ConnTable>, loopback: Arc<LoopbackGuard>, tasks: Tasks) -> Self {
@@ -392,6 +407,10 @@ impl Tunnel {
 
     pub fn tasks(&self) -> &Tasks {
         &self.inner.tasks
+    }
+
+    pub fn connection_memory(&self) -> crate::ConnectionMemory {
+        self.inner.nat.memory_usage(self.table().len())
     }
 
     pub fn table(&self) -> &Arc<ConnTable> {

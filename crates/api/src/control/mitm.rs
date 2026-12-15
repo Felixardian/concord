@@ -44,10 +44,8 @@ impl Control {
         &self,
         params: MitmValidateParams,
     ) -> Result<MitmValidateResult, ApiError> {
-        let validation = self
-            .blocking(move |engine| engine.mitm().validate(params.config))
-            .await?;
-        Ok(convert::validation(validation))
+        self.blocking(move |engine| engine.mitm().validate(params.config))
+            .await
     }
 
     pub(super) async fn mitm_read_module(
@@ -103,15 +101,13 @@ impl Control {
         &self,
         params: MitmScriptParams,
     ) -> Result<MitmScriptResult, ApiError> {
-        let output = self
+        let result = self
             .engine
             .mitm()
             .run_script(&params.name)
             .await
             .map_err(core_error)?;
-        Ok(MitmScriptResult {
-            result: convert::script_output(output),
-        })
+        Ok(MitmScriptResult { result })
     }
 
     pub(super) async fn mitm_exchanges(
@@ -332,6 +328,23 @@ mod tests {
             });
             assert!(message.contains("limit"), "{message}");
         }
+    }
+
+    #[test]
+    fn filter_lengths_are_per_item_in_bytes() {
+        let exact = "é".repeat(TEXT_LIMIT / 2);
+        let mut filter = MitmFilter {
+            methods: vec![exact.clone()],
+            hosts: vec![exact.clone(), exact.clone()],
+            apps: vec![exact.clone()],
+            text: Some(exact.clone()),
+            rewritten: Some(false),
+            ..MitmFilter::default()
+        };
+        let query = exchange_query(with_filter(filter.clone())).unwrap();
+        assert_eq!(query.filter.rewritten, Some(false));
+        filter.hosts.push(format!("{exact}a"));
+        refused(with_filter(filter));
     }
 
     #[test]

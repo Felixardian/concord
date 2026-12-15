@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::simple_link;
-use crate::node::{Link, info_for};
+use crate::node::Link;
 
 const MAX_HEAD: usize = 10 << 20;
 
@@ -123,7 +123,9 @@ pub(crate) fn build(
     let auth = (!opts.username.is_empty() && !opts.password.is_empty())
         .then(|| (opts.username.clone(), opts.password.clone()));
     Ok(Arc::new(HttpProxy {
-        info: info_for(def, OutboundKind::Http, &opts.server, opts.port, false),
+        info: link
+            .egress
+            .info(OutboundKind::Http, &opts.server, opts.port, false),
         link,
         auth,
         headers: opts

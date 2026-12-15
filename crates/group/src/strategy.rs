@@ -292,6 +292,38 @@ mod tests {
         assert!(moved < 500, "{moved} of 2000 keys moved");
     }
 
+    #[tokio::test]
+    async fn udp_state_leaves_a_full_sticky_cache_untouched() {
+        let rig = crate::tests::Rig::new(
+            "proxy-groups:
+  - {name: lb, type: load-balance, strategy: sticky-sessions, proxies: [DIRECT, COMPATIBLE]}
+  - {name: outer, type: select, proxies: [lb]}
+",
+        );
+        let lb = rig.out.group("lb").unwrap();
+        let crate::Policy::LoadBalance(Strategy::StickySessions { cache, .. }) = lb.policy() else {
+            panic!("expected sticky sessions");
+        };
+        for i in 0..STICKY_SIZE as u32 {
+            rig.leaf_at("lb", &std::net::Ipv4Addr::from(0xc000_0001 + i).to_string());
+        }
+        let dummy = crate::outbounds::dummy_flow(Address::new("", 0), Network::Tcp);
+        let key = map_hash(&route_key_with_source(&dummy, None, false));
+        let (entries, order) = {
+            let cache = lock(cache);
+            assert_eq!(cache.entries.len(), STICKY_SIZE);
+            assert!(!cache.entries.contains_key(&key));
+            (cache.entries.clone(), cache.order.clone())
+        };
+        let states = rig.out.node_states(Some(&["outer".into(), "lb".into()]));
+        assert_eq!(states.len(), 2);
+        assert!(states.iter().all(|s| s.udp));
+        let cache = lock(cache);
+        assert!(!cache.entries.contains_key(&key));
+        assert_eq!(cache.entries, entries);
+        assert_eq!(cache.order, order);
+    }
+
     #[test]
     fn sticky_sessions_evict_the_least_recently_used_entry() {
         let mut cache = Sticky::default();

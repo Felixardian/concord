@@ -534,7 +534,7 @@ mod tests {
                 .await;
             let _ = rest.await;
             let _ = server2.write_all(&[b'x'; 96]).await;
-            futures_util::future::pending::<()>().await;
+            std::future::pending::<()>().await;
         });
         let mut conn2 = handshake(
             Box::new(StuckShutdown {

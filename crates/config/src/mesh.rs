@@ -82,6 +82,14 @@ impl TailscaleMesh {
         };
         let url = mesh.control_url.as_str();
         if !url.is_empty() && !names_a_server(url) {
+            if url
+                .split_once("://")
+                .is_none_or(|(scheme, _)| scheme.is_empty())
+            {
+                return Err(ConfigError::new(
+                    "'mesh.tailscale.control-url' is missing the http:// or https:// prefix",
+                ));
+            }
             return Err(ConfigError::new(format!(
                 "'mesh.tailscale.control-url' must be an http or https URL, got {url:?}"
             )));
@@ -175,6 +183,31 @@ mod tests {
         ] {
             assert!(read(bad.clone()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_control_url_without_a_scheme_names_the_missing_prefix() {
+        for url in [
+            "://hs.test/token",
+            "hs.test",
+            "alice:secret@hs.test/token?key=value",
+        ] {
+            let err = read(json!({"tailscale": {"control-url": url}})).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "'mesh.tailscale.control-url' is missing the http:// or https:// prefix"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejected_control_url_is_quoted_in_full() {
+        let url = "https://alice:secret@[fd7a::1]:8443/private?key=value#fragment";
+        let err = read(json!({"tailscale": {"control-url": url}})).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("'mesh.tailscale.control-url' must be an http or https URL, got {url:?}")
+        );
     }
 
     #[test]

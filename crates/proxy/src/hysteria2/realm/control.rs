@@ -325,6 +325,23 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_control_url_is_quoted_in_full() {
+        let url = "https://alice:secret@realm.test:8443/private\npath?key=value#fragment";
+        let error = target(url).err().unwrap().to_string();
+        assert!(
+            error.starts_with(&format!("parse control server URL {url:?}: ")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_hostless_control_url_is_quoted_in_full() {
+        let url = "https://alice:secret@:443/private?key=value#fragment";
+        let error = target(url).err().unwrap().to_string();
+        assert_eq!(error, format!("no Host in control server URL {url:?}"));
+    }
+
+    #[test]
     fn realm_ids_are_escaped_like_go() {
         assert_eq!(path_escape("my-realm_1"), "my-realm_1");
         assert_eq!(path_escape("a/b c?"), "a%2Fb%20c%3F");

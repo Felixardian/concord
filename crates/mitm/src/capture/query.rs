@@ -4,20 +4,14 @@ use std::sync::atomic::Ordering;
 use concord_common::exchange_query::{ContentKind, ExchangeFilter, ExchangeQuery, StatusClass};
 use concord_common::intercept::ConnTag;
 use concord_common::sync::lock;
-use serde::Serialize;
 use time::OffsetDateTime;
 
-use super::wire::is_empty;
 use super::{Capture, CaptureStore, Exchange, ExchangeSummary, millis};
 
 /// One page of `mitm.query`, newest first, with what the page's view needs besides it.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct QueryAnswer {
     pub capturing: bool,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        with = "time::serde::rfc3339::option"
-    )]
     pub since: Option<OffsetDateTime>,
     /// The `since` that asks for what is added or changed after this answer.
     pub version: u64,
@@ -28,23 +22,18 @@ pub struct QueryAnswer {
     pub matched: usize,
     pub exchanges: Vec<ExchangeSummary>,
     /// The `before` of the next page; absent when this page holds the last match.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<i64>,
     /// Changed since `since` and no longer matching, so a client drops them.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unmatched: Vec<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub facets: Option<Facets>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub rate: Option<Vec<RateBucket>>,
     /// Of the finished matches, in milliseconds.
-    #[serde(rename = "median-duration", skip_serializing_if = "Option::is_none")]
     pub median_duration: Option<i64>,
 }
 
 /// Each dimension counts the exchanges every other part of the filter lets through, so a
 /// view can offer the other values of a dimension it already narrowed.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default)]
 pub struct Facets {
     pub status: BTreeMap<&'static str, usize>,
     /// Keyed in upper case.
@@ -55,16 +44,14 @@ pub struct Facets {
 }
 
 /// The process behind the connection an exchange went out on, kept after that connection is gone.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct App {
     pub process: String,
-    #[serde(rename = "process-path", skip_serializing_if = "is_empty")]
     pub process_path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct RateBucket {
     /// The second's start, in Unix milliseconds.
     pub t: i64,

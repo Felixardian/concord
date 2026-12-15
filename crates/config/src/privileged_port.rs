@@ -5,7 +5,7 @@
 //! that failure and goes on.
 
 use crate::listener::Binds;
-use crate::net::listen_address;
+use crate::net::{PortRange, listen_address};
 use crate::profile::Profile;
 use crate::report::{Kind, Notice, Platform};
 
@@ -15,8 +15,15 @@ const CLOSED: &str = "ports below 1024 are not opened: Android apps cannot liste
 const DNS_CLOSED: &str = "ports below 1024 are not opened: Android apps cannot listen on them; \
                           the TUN still answers DNS inside the VPN";
 
+fn allowed(start: u16, end: u16) -> impl Iterator<Item = PortRange> {
+    let zero = (start == 0).then_some(PortRange { start: 0, end: 0 });
+    let start = start.max(FIRST_UNPRIVILEGED_PORT);
+    zero.into_iter()
+        .chain((start <= end).then_some(PortRange { start, end }))
+}
+
 fn refused(platform: Platform, port: u16) -> bool {
-    platform == Platform::Android && (1..FIRST_UNPRIVILEGED_PORT).contains(&port)
+    platform == Platform::Android && allowed(port, port).next().is_none()
 }
 
 fn notice(path: impl Into<String>, text: &str) -> Notice {
@@ -34,16 +41,11 @@ pub(crate) fn close_binds(binds: &mut Binds, platform: Platform) -> bool {
             addrs.retain(|addr| !refused(platform, addr.port()));
             addrs.len() != before
         }
+        Binds::Ports { .. } if platform != Platform::Android => false,
         Binds::Ports { ports, .. } => {
-            let mut took = false;
-            ports.retain_mut(|range| {
-                if range.end == 0 || !refused(platform, range.start.max(1)) {
-                    return true;
-                }
-                took = true;
-                range.start = FIRST_UNPRIVILEGED_PORT;
-                range.start <= range.end
-            });
+            let kept: Vec<_> = ports.iter().flat_map(|r| allowed(r.start, r.end)).collect();
+            let took = kept != *ports;
+            *ports = kept;
             // No ranges would mean a port the system chooses.
             if took && ports.is_empty() {
                 *binds = Binds::Addrs(Vec::new());

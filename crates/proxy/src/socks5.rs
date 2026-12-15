@@ -13,9 +13,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::addr_codec::SOCKS;
 use crate::ctx::{BuildCtx, BuildError};
-use crate::dgram::{Encoder, Opener, UdpRelay, Watch};
+use crate::dgram::{Encoder, Opener, ReadHeader, UdpRelay, Watch};
 use crate::link::simple_link;
-use crate::node::{Link, info_for};
+use crate::node::Link;
 
 const VERSION: u8 = 5;
 const CMD_CONNECT: u8 = 1;
@@ -184,20 +184,28 @@ fn write_udp_header(dst: &Address, out: &mut [u8]) -> io::Result<usize> {
     Ok(3 + SOCKS.write_into(dst, address)?)
 }
 
+fn read_udp_header(data: &[u8]) -> io::Result<(usize, Address)> {
+    if data.len() < 5 {
+        return Err(fail("short socks5 udp packet"));
+    }
+    if data.get(2) != Some(&0) {
+        return Err(fail("discarding fragmented payload"));
+    }
+    let (addr, used) = SOCKS
+        .parse(data.get(3..).unwrap_or_default())?
+        .ok_or_else(|| fail("short socks5 udp packet"))?;
+    Ok((3 + used, addr))
+}
+
 impl Opener for Socks5Udp {
     fn open(&self, pkt: &mut PacketBuf) -> io::Result<Address> {
-        let data = pkt.as_slice();
-        if data.len() < 5 {
-            return Err(fail("short socks5 udp packet"));
-        }
-        if data.get(2) != Some(&0) {
-            return Err(fail("discarding fragmented payload"));
-        }
-        let (addr, used) = SOCKS
-            .parse(data.get(3..).unwrap_or_default())?
-            .ok_or_else(|| fail("short socks5 udp packet"))?;
-        pkt.consume(3 + used);
-        Ok(addr)
+        let (header, from) = read_udp_header(pkt.as_slice())?;
+        pkt.consume(header);
+        Ok(from)
+    }
+
+    fn header_reader(&self) -> Option<ReadHeader> {
+        Some(read_udp_header)
     }
 }
 
@@ -213,8 +221,7 @@ pub(crate) fn build(
     let link = simple_link(def, &opts.server, opts.port, &tls, ctx)?;
     let auth = (!opts.username.is_empty()).then(|| (opts.username.clone(), opts.password.clone()));
     Ok(Arc::new(Socks5 {
-        info: info_for(
-            def,
+        info: link.egress.info(
             OutboundKind::Socks5,
             &opts.server,
             opts.port,
@@ -233,7 +240,7 @@ mod tests {
 
     use super::*;
     use crate::testing::{outbound, send_round, test_env};
-    use concord_common::recv_packet;
+    use concord_common::{RecvBatch, recv_packet};
 
     async fn fake_server(mut io: tokio::io::DuplexStream, expect_auth: bool) -> Vec<u8> {
         let mut head = [0u8; 2];
@@ -419,33 +426,164 @@ mod tests {
         .expect("timed out");
     }
 
+    async fn next_batch(
+        session: &dyn PacketSession,
+        batch: &mut RecvBatch,
+    ) -> io::Result<Vec<(Vec<u8>, Address)>> {
+        std::future::poll_fn(|cx| session.poll_recv_batch(cx, batch)).await?;
+        Ok(batch
+            .iter()
+            .map(|(payload, from)| (payload.to_vec(), from.clone()))
+            .collect())
+    }
+
+    async fn replies(
+        session: &dyn PacketSession,
+        batched: bool,
+    ) -> io::Result<Vec<(Vec<u8>, Address)>> {
+        if batched {
+            return next_batch(session, &mut RecvBatch::default()).await;
+        }
+        let (packet, from) = recv_packet(session).await?;
+        Ok(vec![(packet.as_slice().to_vec(), from)])
+    }
+
+    fn ways(session: &dyn PacketSession) -> &'static [bool] {
+        if session.recv_batches() {
+            &[false, true]
+        } else {
+            &[false]
+        }
+    }
+
     #[tokio::test]
     #[allow(clippy::disallowed_methods, reason = "loopback sockets")]
     async fn a_relay_away_for_a_while_keeps_its_session() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for batched in [false, true] {
+                let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let at = relay.local_addr().unwrap();
+                let session = session_to(&relay).await;
+                if !ways(&*session).contains(&batched) {
+                    continue;
+                }
+                reach(&*session, &relay, b"before").await;
+                drop(relay);
+                let mut packet = PacketBuf::from_slice(b"lost");
+                let dst = Address::new("203.0.113.9", 53);
+                session.send(&mut packet, &dst).await.unwrap();
+                let mut reply = std::pin::pin!(replies(&*session, batched));
+                // Long enough for the port-unreachable to reach the waiting receive.
+                let early = tokio::time::timeout(Duration::from_millis(200), &mut reply).await;
+                assert!(early.is_err(), "the receive ended: {early:?}");
+
+                let relay = tokio::net::UdpSocket::bind(at).await.unwrap();
+                let client = reach(&*session, &relay, b"after").await;
+                let client = SocketAddr::from(([127, 0, 0, 1], client.port()));
+                relay.send_to(&framed(b"back"), client).await.unwrap();
+
+                assert_eq!(reply.await.unwrap()[0].0, b"back");
+            }
+        })
+        .await
+        .expect("timed out");
+    }
+
+    fn sent_on(source: &str, payload: &[u8]) -> Vec<u8> {
+        let source = Address::parse(source).unwrap();
+        let mut wire = vec![0; 3 + SOCKS.len(&source)];
+        write_udp_header(&source, &mut wire).unwrap();
+        wire.extend_from_slice(payload);
+        wire
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback relay")]
+    async fn replies_come_the_same_in_batches_as_one_at_a_time() {
         let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let at = relay.local_addr().unwrap();
+        let sources: [(&str, Vec<u8>); 6] = [
+            ("203.0.113.9:53", b"v4".to_vec()),
+            ("[2001:db8::1]:443", b"v6".to_vec()),
+            ("a.test:53", b"named".to_vec()),
+            ("203.0.113.9:53", Vec::new()),
+            ("203.0.113.9:54", vec![7; 9000]),
+            ("203.0.113.9:55", b"last".to_vec()),
+        ];
+        let mut wire: Vec<_> = sources
+            .iter()
+            .map(|(source, payload)| sent_on(source, payload))
+            .collect();
+        // A fragment, and a datagram too short for a header.
+        wire.insert(1, vec![0, 0, 1, 1, 203, 0, 113, 9, 0, 53]);
+        wire.insert(4, vec![0, 0, 0]);
+        let expected: Vec<_> = sources
+            .map(|(source, payload)| (payload, Address::parse(source).unwrap()))
+            .into();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for batched in [false, true] {
+                let session = session_to(&relay).await;
+                if !ways(&*session).contains(&batched) {
+                    continue;
+                }
+                let client = reach(&*session, &relay, b"ping").await;
+                let client = SocketAddr::from(([127, 0, 0, 1], client.port()));
+                for datagram in &wire {
+                    relay.send_to(datagram, client).await.unwrap();
+                }
+                let mut got = Vec::new();
+                while got.len() < expected.len() {
+                    got.extend(replies(&*session, batched).await.unwrap());
+                }
+                assert_eq!(got, expected, "batched: {batched}");
+            }
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback relay")]
+    async fn a_receive_of_only_dropped_datagrams_goes_on_waiting() {
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             let session = session_to(&relay).await;
-            reach(&*session, &relay, b"before").await;
-            drop(relay);
-            let mut packet = PacketBuf::from_slice(b"lost");
-            let dst = Address::new("203.0.113.9", 53);
-            session.send(&mut packet, &dst).await.unwrap();
-            let mut reply = std::pin::pin!(recv_packet(&*session));
-            // Long enough for the port-unreachable to reach the waiting receive.
-            let early = tokio::time::timeout(Duration::from_millis(200), &mut reply).await;
-            assert!(
-                early.is_err(),
-                "the receive ended: {:?}",
-                early.map(|r| r.err())
-            );
-
-            let relay = tokio::net::UdpSocket::bind(at).await.unwrap();
-            let client = reach(&*session, &relay, b"after").await;
+            if !session.recv_batches() {
+                return;
+            }
+            let client = reach(&*session, &relay, b"ping").await;
             let client = SocketAddr::from(([127, 0, 0, 1], client.port()));
-            relay.send_to(&framed(b"back"), client).await.unwrap();
+            let mut reply = std::pin::pin!(replies(&*session, true));
 
-            assert_eq!(reply.await.unwrap().0.as_slice(), b"back");
+            relay.send_to(&[0, 0, 0], client).await.unwrap();
+            let early = tokio::time::timeout(Duration::from_millis(200), &mut reply).await;
+            assert!(early.is_err(), "the receive ended: {early:?}");
+
+            relay.send_to(&framed(b"good"), client).await.unwrap();
+            assert_eq!(reply.await.unwrap()[0].0, b"good");
+        })
+        .await
+        .expect("timed out");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "a loopback relay")]
+    async fn a_closed_session_receives_no_further_batch() {
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let session = session_to(&relay).await;
+            if !session.recv_batches() {
+                return;
+            }
+            let client = reach(&*session, &relay, b"ping").await;
+            let client = SocketAddr::from(([127, 0, 0, 1], client.port()));
+            relay.send_to(&framed(b"late"), client).await.unwrap();
+
+            session.close();
+
+            let err = next_batch(&*session, &mut RecvBatch::default())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         })
         .await
         .expect("timed out");

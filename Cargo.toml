@@ -13,6 +13,7 @@ members = [
     "crates/mesh",
     "crates/proxy",
     "crates/dns",
+    "crates/download",
     "crates/group",
     "crates/tunnel",
     "crates/mitm",
@@ -55,6 +56,7 @@ concord-transport = { path = "crates/transport" }
 concord-quic = { path = "crates/quic" }
 concord-proxy = { path = "crates/proxy" }
 concord-dns = { path = "crates/dns" }
+concord-download = { path = "crates/download" }
 concord-group = { path = "crates/group" }
 concord-tunnel = { path = "crates/tunnel" }
 concord-mitm = { path = "crates/mitm" }
@@ -274,6 +276,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.concord-inbound]
+opt-level = 3
+
+[profile.release.package.concord-download]
 opt-level = 3
 
 [profile.release.package.concord-group]

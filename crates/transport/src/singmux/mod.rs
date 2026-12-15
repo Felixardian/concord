@@ -17,6 +17,7 @@ mod wire;
 mod yamux;
 
 use std::io;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,13 +36,11 @@ use crate::h2io::StreamGuard;
 use crate::http1::invalid;
 
 trait MuxSession: Send + Sync {
-    fn open(&self) -> BoxFuture<'_, io::Result<BoxStream>>;
-    fn open_reserved(&self, _guard: Option<StreamGuard>) -> BoxFuture<'_, io::Result<BoxStream>> {
-        self.open()
+    fn open(&self) -> BoxFuture<'_, io::Result<BoxStream>> {
+        self.open_reserved(self.reserve())
     }
-    fn reserve(&self) -> Option<StreamGuard> {
-        None
-    }
+    fn open_reserved(&self, guard: StreamGuard) -> BoxFuture<'_, io::Result<BoxStream>>;
+    fn reserve(&self) -> StreamGuard;
     fn streams(&self) -> usize;
     fn is_closed(&self) -> bool;
     fn close(&self);
@@ -226,7 +225,8 @@ impl SingMuxClient {
         scope: &crate::DialScope,
     ) -> io::Result<(BoxStream, Option<Arc<dyn Send + Sync>>)> {
         if scope.is_barred() {
-            let session = tokio::time::timeout(self.opts.tcp_timeout, self.new_session(scope))
+            let dial = self.new_session(scope, Arc::default());
+            let session = tokio::time::timeout(self.opts.tcp_timeout, dial)
                 .await
                 .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
             let keep: Arc<dyn Send + Sync> = Arc::new(CloseSession(session.clone()));
@@ -255,7 +255,11 @@ impl SingMuxClient {
         Err(last)
     }
 
-    async fn new_session(&self, scope: &crate::DialScope) -> io::Result<Arc<dyn MuxSession>> {
+    async fn new_session(
+        &self,
+        scope: &crate::DialScope,
+        reserved: Arc<AtomicUsize>,
+    ) -> io::Result<Arc<dyn MuxSession>> {
         let conn = scope.scoped((self.dial)(mux_destination())).await?;
         let version = u8::from(self.opts.padding);
         let request = encode_request(version, self.opts.protocol.id(), self.opts.padding);
@@ -264,11 +268,11 @@ impl SingMuxClient {
             conn = padding_conn(conn);
         }
         let session: Arc<dyn MuxSession> = match self.opts.protocol {
-            MuxProtocol::Smux => Arc::new(SmuxSession::new(conn, &self.tasks)),
-            MuxProtocol::Yamux => Arc::new(YamuxSession::new(conn, &self.tasks)),
-            MuxProtocol::H2Mux => {
-                Arc::new(H2MuxSession::new(conn, &self.tasks, self.opts.tcp_timeout).await?)
-            }
+            MuxProtocol::Smux => Arc::new(SmuxSession::client(conn, &self.tasks, reserved)),
+            MuxProtocol::Yamux => Arc::new(YamuxSession::client(conn, &self.tasks, reserved)),
+            MuxProtocol::H2Mux => Arc::new(
+                H2MuxSession::new(conn, &self.tasks, self.opts.tcp_timeout, reserved).await?,
+            ),
         };
         if let Some(brutal) = self.opts.brutal
             && let Err(err) = brutal_exchange(session.as_ref(), brutal.receive_bps).await

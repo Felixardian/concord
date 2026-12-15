@@ -677,8 +677,7 @@ mod tests {
         assert!(servers.previous.is_none());
     }
 
-    #[test]
-    fn vendor_2022_fixture_zero_fills_padding_and_detects_dirty_backing() {
+    fn check_vendor_padding(server: bool) {
         use shadowsocks::config::ServerType;
         use shadowsocks::context::Context as SsContext;
         use shadowsocks::relay::udprelay::options::UdpSocketControlData;
@@ -692,52 +691,49 @@ mod tests {
         control.server_session_id = 42;
         control.packet_id = 1;
 
-        let extract_padding = |mut wire: Vec<u8>, is_server: bool| -> Vec<u8> {
+        for fill in [0, 0xaa] {
+            let (mut wire, pad_at) = if server {
+                (
+                    vendor_test::encrypt_server_with_fill(
+                        fill, &ctx, AES, &key, &addr, &control, b"reply",
+                    ),
+                    17,
+                )
+            } else {
+                (
+                    vendor_test::encrypt_client_with_fill(
+                        fill,
+                        &ctx,
+                        AES,
+                        &key,
+                        &addr,
+                        &control,
+                        &[],
+                        b"query",
+                    ),
+                    9,
+                )
+            };
             let (head, body) = wire.split_at_mut(16);
             ecb.decrypt(head).unwrap();
             let ids = PacketIds::read(head).unwrap();
             let dec = Cipher2022::new(AES, &key, ids.session).unwrap();
             assert!(dec.decrypt_packet(&head[4..16], body));
             let plain = &body[..body.len() - AES.tag_len()];
-            let pad_at = if is_server { 17 } else { 9 };
             let pad_len = usize::from(u16::from_be_bytes([plain[pad_at], plain[pad_at + 1]]));
-            plain[pad_at + 2..pad_at + 2 + pad_len].to_vec()
-        };
+            let padding = &plain[pad_at + 2..pad_at + 2 + pad_len];
+            assert!(!padding.is_empty());
+            assert!(padding.iter().all(|&byte| byte == 0), "backing {fill:#x}");
+        }
+    }
 
-        let assert_zero_padding =
-            |pad: &[u8]| -> bool { !pad.is_empty() && pad.iter().all(|&b| b == 0) };
+    #[test]
+    fn vendor_2022_client_zeroes_udp_padding() {
+        check_vendor_padding(false);
+    }
 
-        let client_zero = extract_padding(
-            vendor_test::encrypt_client(&ctx, AES, &key, &addr, &control, &[], b"query"),
-            false,
-        );
-        assert!(assert_zero_padding(&client_zero));
-        let client_dirty = extract_padding(
-            vendor_test::encrypt_client_with_fill(
-                0xaa,
-                &ctx,
-                AES,
-                &key,
-                &addr,
-                &control,
-                &[],
-                b"query",
-            ),
-            false,
-        );
-        assert!(!client_dirty.is_empty());
-        assert!(!assert_zero_padding(&client_dirty));
-
-        let server_zero = extract_padding(
-            vendor_test::encrypt_server(&ctx, AES, &key, &addr, &control, b"reply"),
-            true,
-        );
-        assert!(assert_zero_padding(&server_zero));
-        let server_dirty = extract_padding(
-            vendor_test::encrypt_server_with_fill(0xaa, &ctx, AES, &key, &addr, &control, b"reply"),
-            true,
-        );
-        assert!(!server_dirty.is_empty());
-        assert!(!assert_zero_padding(&server_dirty));
+    #[test]
+    fn vendor_2022_server_zeroes_udp_padding() {
+        check_vendor_padding(true);
     }
 }

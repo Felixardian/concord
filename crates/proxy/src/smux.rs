@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use concord_common::dial::MUX_DIALS;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, Network, Outbound, OutboundInfo, PacketSession, Tasks,
 };
@@ -75,12 +76,6 @@ impl Outbound for Muxed {
     fn link_changed(&self) {
         self.inner.link_changed();
     }
-}
-
-tokio::task_local! {
-    /// The nodes whose mux sessions this dial is part of making. Such a dial starts a fresh
-    /// `DialCx`, so a `dialer-proxy` loop through two of them shows only here.
-    static MUX_DIALS: Vec<Arc<str>>;
 }
 
 fn dial_through(inner: Arc<dyn Outbound>) -> MuxDialFn {

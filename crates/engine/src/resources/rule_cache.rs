@@ -2,19 +2,19 @@
 //! next load of the same source skips the parse.
 
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
 use concord_config::provider::{RuleBehavior, RuleFormat, RuleProviderDef};
 use concord_platform::{HomeDir, HomeEntry};
 use concord_rules::{Format, ParsedRuleSet, RuleSet};
+use regex::Regex;
 
 pub(super) const DIR: &str = "rule-set-cache";
 const SUFFIX: &str = ".mrs";
-/// `HomeDir::replace_atomic` stages `name` as `.name.<unique>.tmp`, which a crash leaves behind.
-const STAGED_SUFFIX: &str = ".tmp";
 /// Raised when the stored form, or how a source is read, changes between two builds of one
 /// version.
-const REVISION: u32 = 1;
+const REVISION: u32 = 2;
 
 /// The file `source` compiles to under this declaration; `None` when nothing is kept for it.
 pub(super) fn file_name(def: &RuleProviderDef, source: &[u8; 32]) -> Option<String> {
@@ -29,9 +29,40 @@ pub(super) fn file_name(def: &RuleProviderDef, source: &[u8; 32]) -> Option<Stri
     };
     let source: String = source.iter().map(|byte| format!("{byte:02x}")).collect();
     let version = env!("CARGO_PKG_VERSION");
-    Some(format!(
-        "{source}-{behavior}-{format}-{version}-{REVISION}{SUFFIX}"
-    ))
+    let name = format!("{source}-{behavior}-{format}-{version}-{REVISION}{SUFFIX}");
+    cache_key(&name)?;
+    Some(name)
+}
+
+fn cache_key(name: &str) -> Option<&str> {
+    static KEY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"^[0-9a-f]{{64}}-(auto|domain)-(auto|text|yaml|domain-set)-{}-([1-9][0-9]*)\.mrs$",
+            regex::escape(env!("CARGO_PKG_VERSION"))
+        ))
+        .unwrap()
+    });
+    // HomeDir::replace_atomic stages .<key>.<pid>.<subsec nanos and counter in hex>.tmp.
+    static STAGED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^\.(.+)\.([1-9][0-9]*)\.",
+            r"(0|[1-9a-f][0-9a-f]{0,6}|[1-3][0-9a-f]{7})(0|[1-9a-f][0-9a-f]{0,15})\.tmp$"
+        ))
+        .unwrap()
+    });
+    let key = if name.starts_with('.') {
+        let parts = STAGED.captures(name)?;
+        parts[2].parse::<u32>().ok()?;
+        // The shorter alternative matches first when the counter allows either split.
+        if u32::from_str_radix(&parts[3], 16).ok()? >= 1_000_000_000 {
+            return None;
+        }
+        parts.get(1)?.as_str()
+    } else {
+        name
+    };
+    KEY.captures(key)?[3].parse::<u32>().ok()?;
+    Some(key)
 }
 
 /// A file that does not read back is removed, so that `store` writes it again.
@@ -44,12 +75,8 @@ pub(super) fn load(
 ) -> Option<ParsedRuleSet> {
     let path = home.join(DIR).join(name);
     let compiled = home.read_bounded(&path, DEFAULT_RESOURCE_LIMIT).ok()?;
-    let parsed = RuleSet::from_compiled(
-        &compiled,
-        format.map(Format::from),
-        source,
-        mrs_inflate_limit,
-    );
+    let format = format.map(Format::from);
+    let parsed = RuleSet::from_compiled(&compiled, format, source, mrs_inflate_limit);
     if parsed.is_none() {
         let _ = home.remove_file(path);
     }
@@ -86,18 +113,10 @@ pub(super) fn prune(home: &HomeDir, keep: &HashSet<String>) {
         }
     };
     for (name, is_dir) in entries {
-        let staged = name.ends_with(STAGED_SUFFIX);
-        if is_dir || !(staged || name.ends_with(SUFFIX)) {
-            continue;
-        }
-        // A set in use may be being written right now.
-        let used = if staged {
-            keep.iter()
-                .any(|kept| name.starts_with(&format!(".{kept}.")))
-        } else {
-            keep.contains(&name)
-        };
-        if !used {
+        if !is_dir
+            && !keep.contains(&name)
+            && cache_key(&name).is_some_and(|key| !keep.contains(key))
+        {
             remove(home, &name);
         }
     }
@@ -122,7 +141,7 @@ mod tests {
     use async_trait::async_trait;
     use concord_common::{EventSink, NullSink};
     use concord_config::provider::{HttpSource, RuleSource};
-    use concord_group::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
+    use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
     use concord_rules::RuleSetStore;
     use concord_rules::geo::GeoStore;
     use tokio_util::sync::CancellationToken;
@@ -162,10 +181,13 @@ mod tests {
     }
 
     fn providers(home: &Path) -> (Arc<RuleProviders>, Arc<GeoStore>) {
-        providers_of(home, &[def(None, None)])
+        providers_of(home, vec![def(None, None)])
     }
 
-    fn providers_of(home: &Path, defs: &[RuleProviderDef]) -> (Arc<RuleProviders>, Arc<GeoStore>) {
+    fn providers_of(
+        home: &Path,
+        defs: Vec<RuleProviderDef>,
+    ) -> (Arc<RuleProviders>, Arc<GeoStore>) {
         let sink: Arc<dyn EventSink> = Arc::new(NullSink);
         let route = Arc::new(RouteCounters::new(sink.clone()));
         let geo_store = Arc::new(GeoStore::new(home));
@@ -186,6 +208,75 @@ mod tests {
         )
         .unwrap();
         (Arc::new(providers), geo_store)
+    }
+
+    #[test]
+    fn providers_keep_the_original_definitions_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut inline = def(Some(RuleBehavior::Domain), None);
+        inline.source = RuleSource::Inline {
+            payload: vec!["a.test".into()],
+        };
+        inline
+            .raw
+            .insert("payload".into(), serde_json::json!(["a.test"]));
+        let mut file = def(None, Some(RuleFormat::Text));
+        file.name = "file".into();
+        file.fallback.push("b.test".into());
+        let defs = vec![inline, file];
+        let expected = defs.clone();
+        let payload = defs[0].raw["payload"].as_array().unwrap().as_ptr();
+        let fallback = defs[1].fallback.as_ptr();
+        let (providers, _) = providers_of(dir.path(), defs);
+        let got: Vec<_> = providers.list.iter().map(|p| &p.def).collect();
+        assert_eq!(got, expected.iter().collect::<Vec<_>>());
+        assert_eq!(got[0].raw["payload"].as_array().unwrap().as_ptr(), payload);
+        assert_eq!(got[1].fallback.as_ptr(), fallback);
+    }
+
+    #[test]
+    fn reloading_matches_the_first_old_definition_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = |name: &str| RuleProviderDef {
+            name: name.into(),
+            ..def(None, None)
+        };
+        let mut old = [
+            "first",
+            "second",
+            "source",
+            "format",
+            "behavior",
+            "duplicate",
+        ]
+        .map(named)
+        .to_vec();
+        let mut next = old.clone();
+        old.push(named("duplicate"));
+        old[5].source = RuleSource::File {
+            path: "other.list".into(),
+        };
+        next[2].source = RuleSource::File {
+            path: "new.list".into(),
+        };
+        next[3].format = Some(RuleFormat::Text);
+        next[4].behavior = Some(RuleBehavior::Domain);
+        next.push(named("new"));
+        next.reverse();
+        let (old, _) = providers_of(dir.path(), old);
+        let (next, _) = providers_of(dir.path(), next);
+        next.carry_from(&old);
+        for provider in &next.list {
+            let name = &provider.def.name;
+            let carried = old
+                .get(name)
+                .is_some_and(|prior| Arc::ptr_eq(&prior.handle.load(), &provider.handle.load()));
+            assert_eq!(
+                carried,
+                matches!(name.as_str(), "first" | "second"),
+                "{name}"
+            );
+        }
     }
 
     async fn loaded(home: &Path) -> (Arc<RuleProviders>, Arc<GeoStore>) {
@@ -261,7 +352,8 @@ mod tests {
         );
 
         std::fs::write(home.join("p.list"), "a.test\n").unwrap();
-        std::fs::write(home.join(DIR).join("unused.mrs"), b"x").unwrap();
+        let unused = file_name(&def(None, None), &[0; 32]).unwrap();
+        std::fs::write(home.join(DIR).join(unused), b"x").unwrap();
         let (fourth, _) = providers(home);
         let stop = CancellationToken::new();
         let answered = CancellationToken::new();
@@ -308,7 +400,8 @@ mod tests {
         let home = dir.path();
         std::fs::write(home.join("p.list"), "a.test\n").unwrap();
         std::fs::create_dir(home.join(DIR)).unwrap();
-        for left in ["unused.mrs", ".unused.mrs.1.2.tmp"] {
+        let unused = file_name(&def(None, None), &[1; 32]).unwrap();
+        for left in [format!(".{unused}.1.20.tmp"), unused] {
             std::fs::write(home.join(DIR).join(left), b"x").unwrap();
         }
         let mut broken = def(None, None);
@@ -321,7 +414,7 @@ mod tests {
             header: Default::default(),
             size_limit: 0,
         });
-        let (providers, _) = providers_of(home, &[def(None, None), broken]);
+        let (providers, _) = providers_of(home, vec![def(None, None), broken]);
         let stop = CancellationToken::new();
         let answered = CancellationToken::new();
         answered.cancel();
@@ -353,19 +446,107 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join(DIR);
         std::fs::create_dir(&cache).unwrap();
-        for name in ["a.mrs", ".a.mrs.1.2.tmp", "b.mrs", ".b.mrs.1.2.tmp", "note"] {
+        let a = file_name(&def(None, None), &[10; 32]).unwrap();
+        let b = file_name(&def(None, Some(RuleFormat::DomainSet)), &[11; 32]).unwrap();
+        let staged = format!(".{a}.1.2a.tmp");
+        let mut kept = vec![
+            a.clone(),
+            staged,
+            "note".into(),
+            "local.mrs".into(),
+            "foreign.tmp".into(),
+            format!(".{b}.1.2.tmp"),
+            format!(".{b}.x.ab.tmp"),
+            format!(".{b}.1.AB.tmp"),
+            format!(".{b}.1.3b9aca001111111111111111.tmp"),
+            format!(".{b}.1.3fffffff1111111111111111.tmp"),
+            b.replace("domain-set", "unknown"),
+            b.replace("auto", "other"),
+            b[1..].to_owned(),
+            b.replace(env!("CARGO_PKG_VERSION"), "invalid"),
+            b.replace(&format!("-{REVISION}.mrs"), "-bad.mrs"),
+        ];
+        let unused = [
+            format!(".{b}.1.20.tmp"),
+            format!(".{b}.1.3b9ac9ff1111111111111111.tmp"),
+            format!(".{b}.1.3b9aca0011111111.tmp"),
+            b.replace(&format!("-{REVISION}.mrs"), "-42.mrs"),
+            b,
+        ];
+        for name in kept.iter().chain(&unused) {
             std::fs::write(cache.join(name), b"x").unwrap();
         }
-        prune(
-            &HomeDir::new(dir.path()),
-            &HashSet::from(["a.mrs".to_string()]),
-        );
+        prune(&HomeDir::new(dir.path()), &HashSet::from([a]));
         let mut left: Vec<_> = std::fs::read_dir(&cache)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
-        assert_eq!(left, [".a.mrs.1.2.tmp", "a.mrs", "note"]);
+        kept.sort();
+        assert_eq!(left, kept);
+    }
+
+    fn local_mrs(name: &str) -> RuleProviderDef {
+        let mut source = def(Some(RuleBehavior::Domain), Some(RuleFormat::Mrs));
+        source.name = "local".into();
+        source.source = RuleSource::File {
+            path: format!("{DIR}/./{name}"),
+        };
+        source
+    }
+
+    #[tokio::test]
+    async fn cleanup_preserves_local_sources_even_when_named_by_a_compiled_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join("p.list"), "a.test\n").unwrap();
+        let (_first, _) = loaded(home).await;
+        until("a compiled file", || compiled(home).len() == 1).await;
+        let key = compiled(home).remove(0);
+        let cache = home.join(DIR);
+        std::fs::copy(cache.join(&key), cache.join("local.mrs")).unwrap();
+        let mut second = local_mrs("local.mrs");
+        second.name = "other".into();
+        let defs = vec![local_mrs(&key), second];
+        let (providers, _) = providers_of(home, defs.clone());
+        let unused = file_name(&def(None, None), &[0; 32]).unwrap();
+        std::fs::write(cache.join(&unused), b"x").unwrap();
+        for provider in &providers.list {
+            providers.initial(provider).await.unwrap();
+        }
+        providers.prune_compiled().await.unwrap();
+        assert!(!cache.join(&unused).exists());
+        let (fresh, geo) = providers_of(home, defs);
+        for provider in &fresh.list {
+            fresh.initial(provider).await.unwrap();
+            assert!(provider.handle.match_domain("a.test", &geo));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_at_the_compiled_path_is_never_repaired_or_replaced() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let text = b"a.test\n";
+        let input = def(None, None);
+        let key = file_name(&input, &Sha256::digest(text).into()).unwrap();
+        let source = home.join(DIR).join(&key);
+        std::fs::create_dir(home.join(DIR)).unwrap();
+        std::fs::write(&source, b"user data").unwrap();
+        std::fs::write(home.join("p.list"), text).unwrap();
+        let (providers, geo) = providers_of(home, vec![input, local_mrs(&key)]);
+        let p = providers.get("p").unwrap();
+        providers.initial(p).await.unwrap();
+        assert!(matches(&providers, &geo, "a.test"));
+        assert_eq!(std::fs::read(&source).unwrap(), b"user data");
+        std::fs::write(home.join("p.list"), "b.test\n").unwrap();
+        providers.pull(p).await.unwrap();
+        until("new key written", || {
+            compiled(home).iter().any(|name| name != &key)
+        })
+        .await;
+        assert_eq!(std::fs::read(&source).unwrap(), b"user data");
     }
 
     #[test]

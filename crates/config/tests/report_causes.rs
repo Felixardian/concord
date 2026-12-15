@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 
+use concord_config::listener::{ClientAuth, ListenerKind, TcpSecurity};
 use concord_config::{Cause, Level, LoadOptions, Platform, Profile, Warning, load_str};
 
 use Platform::{Android, Linux, Macos, Windows};
@@ -98,11 +99,7 @@ fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
             EVERYWHERE,
         ),
         Cause::ListenerSkipped => ("ss-config: \"not a url\"\n", "ss-config", EVERYWHERE),
-        Cause::ListenerWithoutTls => (
-            "listeners:\n  - {name: in, type: http, port: 7000, certificate: cert.pem}\n",
-            "listeners[0]",
-            EVERYWHERE,
-        ),
+        Cause::ListenerWithoutTls => (ANYTLS_CLIENT_AUTH, "listeners[0]", EVERYWHERE),
         Cause::PortOutOfRange => ("mixed-port: 70000\n", "mixed-port", EVERYWHERE),
         Cause::MitmSection => ("mitm: {enable: true, hostname: 5}\n", "mitm", EVERYWHERE),
         Cause::MitmLine => (
@@ -115,7 +112,12 @@ fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
             "tun.inet6-address",
             DESKTOP,
         ),
-        Cause::TunCapture => ("tun:\n  auto-redirect: true\n", "tun.auto-redirect", LINUX),
+        Cause::TunInvalid => ("tun: {auto-redirect: bad}", "tun.auto-redirect", EVERYWHERE),
+        Cause::TunCapture => (
+            "tun: {include-uid-range: ['1:2']}\n",
+            "tun.include-uid-range",
+            LINUX,
+        ),
         Cause::TunDnsMode => ("tun:\n  dns-mode: disabled\n", "tun.dns-mode", DESKTOP),
     }
 }
@@ -130,25 +132,12 @@ fn every_cause_warns_only_where_mihomo_does_what_was_asked() {
 
 #[test]
 fn each_tun_key_warns_where_mihomo_reads_it() {
-    let table: [(&[Platform], &[&str]); 3] = [
+    let table: [(&[Platform], &[&str]); 2] = [
         (DESKTOP, &["inet6-address", "loopback-address"]),
-        (
-            LINUX,
-            &[
-                "auto-redirect",
-                "route-address-set",
-                "route-exclude-address-set",
-                "include-uid-range",
-                "exclude-uid-range",
-                "exclude-src-port-range",
-                "exclude-dst-port-range",
-                "include-mac-address",
-                "exclude-mac-address",
-            ],
-        ),
         (
             NOWHERE,
             &[
+                "auto-redirect",
                 "include-package",
                 "exclude-package",
                 "include-android-user",
@@ -166,6 +155,216 @@ fn each_tun_key_warns_where_mihomo_reads_it() {
                 platforms,
             );
         }
+    }
+}
+
+#[test]
+fn a_partial_tls_pair_without_client_auth_is_info() {
+    for option in ["certificate: cert.pem", "private-key: key.pem"] {
+        let text = format!("listeners: [{{name: in, type: http, port: 7000, {option}}}]\n");
+        assert_warns_on(&text, "listener_option", "listeners[0]", NOWHERE);
+    }
+}
+
+const ANYTLS_CLIENT_AUTH: &str = "
+listeners:
+  - name: in
+    type: anytls
+    port: 7000
+    users: {alice: example}
+    allow-insecure: true
+    certificate: cert.pem
+    client-auth-type: none
+";
+
+#[test]
+fn a_partial_tls_pair_with_a_client_auth_type_still_warns() {
+    assert_warns_on(
+        ANYTLS_CLIENT_AUTH,
+        "listener_option",
+        "listeners[0]",
+        EVERYWHERE,
+    );
+    let empty = ANYTLS_CLIENT_AUTH.replace("none", "''\n    client-auth-cert: ''");
+    assert_warns_on(&empty, "listener_option", "listeners[0]", NOWHERE);
+}
+
+fn anytls_with_client_ca(kind: &str) -> String {
+    format!(
+        "{}    client-auth-cert: ca.pem\n",
+        ANYTLS_CLIENT_AUTH.replace("none", kind)
+    )
+}
+
+#[test]
+fn a_client_ca_requires_verified_clients_for_none_and_unknown_types() {
+    for (kind, expected) in [
+        ("none", ClientAuth::RequireAndVerify),
+        ("typo", ClientAuth::RequireAndVerify),
+        ("request", ClientAuth::Request),
+    ] {
+        let text = format!("{}    private-key: key.pem\n", anytls_with_client_ca(kind));
+        let profile = loaded(&text, Linux);
+        let ListenerKind::AnyTls(server) = &profile.inbounds.listeners[0].kind else {
+            panic!("expected AnyTLS");
+        };
+        let TcpSecurity::Tls(tls) = &server.security else {
+            panic!("expected TLS");
+        };
+        assert_eq!(tls.tls.client_auth, expected, "{kind}");
+        assert_eq!(tls.tls.client_auth_cert, "ca.pem");
+    }
+}
+
+#[test]
+fn a_client_ca_skips_a_partial_tls_pair_even_if_insecure_is_allowed() {
+    for kind in ["none", "typo"] {
+        let text = anytls_with_client_ca(kind);
+        for platform in Platform::ALL {
+            let profile = loaded(&text, platform);
+            assert!(
+                profile.inbounds.listeners.is_empty(),
+                "{kind} on {platform:?}"
+            );
+            assert!(profile.warnings().iter().any(|w| {
+                w.code() == "listener_skipped"
+                    && w.level() == Level::Warning
+                    && w.path() == "listeners[0]"
+                    && w.message().contains("client-auth requires certificate")
+            }));
+        }
+    }
+}
+
+#[test]
+fn an_inet6_address_with_ipv6_off_is_info() {
+    let text = "ipv6: false\ntun: {inet6-address: ['fdfe::1/126'], loopback-address: [10.0.0.1]}\n";
+    assert_warns_on(text, "unsupported_key", "tun.inet6-address", NOWHERE);
+    assert_warns_on(text, "unsupported_key", "tun.loopback-address", DESKTOP);
+}
+
+#[test]
+fn invalid_capture_filters_warn_even_when_inactive() {
+    for (key, values) in [
+        ("include-mac-address", "[false]"),
+        ("exclude-mac-address", "[1]"),
+        ("include-uid-range", "[true]"),
+        ("exclude-uid-range", "[null]"),
+        ("exclude-src-port-range", "[1]"),
+        ("exclude-dst-port-range", "true"),
+        ("auto-redirect", "'true'"),
+        ("route-address-set", "[false]"),
+        ("route-exclude-address-set", "routes"),
+    ] {
+        for flags in [
+            "auto-route: false",
+            "auto-redirect: true, route-address-set: [x]",
+        ] {
+            if flags.contains(key) {
+                continue;
+            }
+            let text = format!("tun: {{{flags}, {key}: {values}}}");
+            assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), EVERYWHERE);
+        }
+    }
+}
+
+#[test]
+fn linux_warns_for_capture_lists_even_when_the_filter_is_inactive() {
+    for (key, item) in [
+        ("include-mac-address", "02:00:00:00:00:01"),
+        ("exclude-mac-address", "malformed"),
+        ("include-uid-range", "1:2"),
+        ("exclude-uid-range", "malformed"),
+        ("exclude-src-port-range", "1:2"),
+        ("exclude-dst-port-range", "malformed"),
+    ] {
+        for flags in [
+            "auto-route: false",
+            "auto-redirect: true",
+            "auto-redirect: true, route-address-set: [x]",
+        ] {
+            let text = format!("tun: {{{flags}, {key}: ['{item}']}}");
+            assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), LINUX);
+        }
+    }
+}
+
+fn check_route_set(key: &str) {
+    for (redirect, platforms) in [
+        ("", NOWHERE),
+        ("auto-redirect: false,", NOWHERE),
+        ("auto-redirect: true,", LINUX),
+        ("auto-route: false, auto-redirect: true,", NOWHERE),
+    ] {
+        let text = format!("tun: {{{redirect} {key}: [routes]}}\n");
+        assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), platforms);
+    }
+}
+
+#[test]
+fn a_route_set_without_redirect_is_info() {
+    check_route_set("route-address-set");
+}
+
+#[test]
+fn an_excluded_route_set_without_redirect_is_info() {
+    check_route_set("route-exclude-address-set");
+}
+
+#[test]
+fn tun_non_boolean_ipv6_keeps_the_desktop_warning() {
+    for ipv6 in ["0", "'false'", "'0'"] {
+        let text = format!("ipv6: {ipv6}\ntun: {{inet6-address: ['fdfe::1/126']}}\n");
+        assert_warns_on(&text, "unsupported_key", "tun.inet6-address", DESKTOP);
+    }
+}
+
+#[test]
+fn tun_invalid_prefixes_warn_even_with_ipv6_off() {
+    for value in [
+        "['not-a-prefix']",
+        "['fdfe::1/126', 'fdfe::2/129']",
+        "'fdfe::1/126'",
+    ] {
+        let text = format!("ipv6: false\ntun: {{inet6-address: {value}}}\n");
+        assert_warns_on(&text, "unsupported_key", "tun.inet6-address", DESKTOP);
+    }
+}
+
+fn check_invalid_route_set(key: &str) {
+    for value in ["routes", "[routes, {name: other}]"] {
+        let text = format!("tun: {{auto-redirect: false, {key}: {value}}}\n");
+        assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), EVERYWHERE);
+    }
+}
+
+#[test]
+fn tun_invalid_route_set_warns_even_without_redirect() {
+    check_invalid_route_set("route-address-set");
+}
+
+#[test]
+fn tun_invalid_excluded_route_set_warns_even_without_redirect() {
+    check_invalid_route_set("route-exclude-address-set");
+}
+
+#[test]
+fn tun_redirect_off_is_info() {
+    assert_warns_on(
+        "tun: {auto-redirect: false}\n",
+        "unsupported_key",
+        "tun.auto-redirect",
+        NOWHERE,
+    );
+}
+
+#[test]
+fn tun_non_boolean_redirect_warns_on_every_platform() {
+    let text = "tun: {auto-redirect: bad, route-address-set: [a], route-exclude-address-set: [b]}";
+    assert_warns_on(text, "unsupported_key", "tun.auto-redirect", EVERYWHERE);
+    for key in ["route-address-set", "route-exclude-address-set"] {
+        assert_warns_on(text, "unsupported_key", &format!("tun.{key}"), NOWHERE);
     }
 }
 
@@ -286,89 +485,33 @@ fn a_node_set_aside_for_its_dialer_is_named() {
 
 #[test]
 fn a_notice_about_a_listener_option_names_the_listener() {
-    let (text, path, _) = trigger(Cause::ListenerWithoutTls);
-    let found = notice(text, "listener_option", path, Linux);
+    let text = "listeners: [{name: in, type: http, port: 7000, certificate: cert.pem}]\n";
+    let found = notice(text, "listener_option", "listeners[0]", Linux);
     assert_eq!(about(&found), ("listener", "in"));
     assert!(found.key().is_some());
     assert!(found.message().starts_with("in: "), "{}", found.message());
 }
 
 #[test]
-fn a_removed_ws_key_says_what_is_in_effect_in_its_place() {
-    const SAME_PATH: &str = ", and the path in effect is the same";
-    const NO_PATH: &str = " and ws-opts.path is not set, so the path is /";
-    const OTHER_PATH: &str = ", and ws-opts.path takes effect and differs";
-    const SAME_HEADERS: &str = ", and ws-opts.headers has all of it";
-    const NO_HEADERS: &str = " and ws-opts.headers is not set";
-    const OTHER_HEADERS: &str = ", and ws-opts.headers takes effect and differs";
-    const NOT_WS: &str = ", and the node does not use ws";
-    let cases = [
-        (
-            "ws",
-            "ws-path: /s3cr3t, ws-opts: {path: /s3cr3t}",
-            SAME_PATH,
-        ),
-        ("ws", "ws-path: s3cr3t, ws-opts: {path: /s3cr3t}", SAME_PATH),
-        ("ws", "ws-path: /", SAME_PATH),
-        (
-            "httpupgrade",
-            "ws-path: /s3cr3t, ws-opts: {path: /s3cr3t}",
-            SAME_PATH,
-        ),
-        ("ws", "ws-path: /s3cr3t", NO_PATH),
-        ("httpupgrade", "ws-path: /s3cr3t", NO_PATH),
-        (
-            "ws",
-            "ws-path: /s3cr3t, ws-opts: {path: /other}",
-            OTHER_PATH,
-        ),
-        (
-            "ws",
-            "ws-path: [/s3cr3t], ws-opts: {path: /s3cr3t}",
-            OTHER_PATH,
-        ),
-        ("tcp", "ws-path: /s3cr3t", NOT_WS),
-        (
-            "ws",
-            "ws-headers: {Host: s3cr3t}, ws-opts: {headers: {Host: s3cr3t}}",
-            SAME_HEADERS,
-        ),
-        (
-            "ws",
-            "ws-headers: {host: s3cr3t}, ws-opts: {headers: {Host: s3cr3t, A: b}}",
-            SAME_HEADERS,
-        ),
-        (
-            "ws",
-            "ws-headers: {Host: s3cr3t}, ws-opts: {path: /p}",
-            NO_HEADERS,
-        ),
-        (
-            "ws",
-            "ws-headers: {Host: s3cr3t}, ws-opts: {headers: {Host: other}}",
-            OTHER_HEADERS,
-        ),
-        (
-            "ws",
-            "ws-headers: {Host: s3cr3t, A: b}, ws-opts: {headers: {Host: s3cr3t}}",
-            OTHER_HEADERS,
-        ),
-        (
-            "ws",
-            "ws-headers: 'Host: s3cr3t', ws-opts: {headers: {Host: s3cr3t}}",
-            OTHER_HEADERS,
-        ),
-        ("tcp", "ws-headers: {Host: s3cr3t}", NOT_WS),
-    ];
-    for (network, keys, tail) in cases {
-        let text = ws_node(network, keys);
-        let key = keys.split(':').next().unwrap();
-        let found = notice(&text, "proxy_option", "proxies[0]", Linux);
-        assert_eq!(
-            found.message(),
-            format!("w: {key} is ignored: it was removed{tail}"),
-            "{network} {keys}"
-        );
+fn a_removed_ws_key_names_its_replacement_without_quoting_values() {
+    for network in ["ws", "httpupgrade", "tcp"] {
+        for (keys, option) in [
+            ("ws-path: /s3cr3t", "path"),
+            ("ws-path: /s3cr3t, ws-opts: {path: /other}", "path"),
+            ("ws-headers: {Host: s3cr3t}", "headers"),
+            (
+                "ws-headers: {Host: s3cr3t}, ws-opts: {headers: {Host: s3cr3t}}",
+                "headers",
+            ),
+        ] {
+            let found = notice(&ws_node(network, keys), "proxy_option", "proxies[0]", Linux);
+            assert_eq!(
+                found.message(),
+                format!(
+                    "w: ws-{option} is ignored: it was removed. WebSocket uses ws-opts.{option}"
+                )
+            );
+        }
     }
 }
 
@@ -419,6 +562,21 @@ fn privileged(profile: &Profile) -> Vec<Warning> {
     let mut found = profile.warnings();
     found.retain(|warning| warning.code() == "privileged_port");
     found
+}
+
+#[test]
+fn android_keeps_port_zero_in_a_range_and_on_its_own() {
+    for (ports, expected) in [
+        ("0-1", vec![0]),
+        ("0,1", vec![0]),
+        ("0-1025", vec![0, 1024, 1025]),
+        ("1-1023", vec![]),
+    ] {
+        let text = format!("listeners: [{{name: x, type: http, port: '{ports}'}}]");
+        let profile = loaded(&text, Android);
+        assert_eq!(opened(&profile).2, [listener("x", expected)], "{ports}");
+        assert_eq!(privileged(&profile).len(), 1, "{ports}");
+    }
 }
 
 #[test]

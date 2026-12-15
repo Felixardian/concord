@@ -8,7 +8,7 @@ use concord_common::sync::lock;
 use concord_common::{CoreEvent, EventSink, ResourceKind, ResourcePhase};
 use concord_config::mitm::module::{ResourceDef, ResourceKind as ModResKind};
 use concord_config::mitm::modules::{AppliedModule, ModuleSpec};
-use concord_group::{FetchError, FetchHead, FetchRequest};
+use concord_download::{FetchError, FetchHead, FetchRequest};
 use concord_net::LoopbackGuard;
 use tokio::io::AsyncWriteExt as _;
 use tokio_util::sync::CancellationToken;
@@ -107,7 +107,7 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
             term,
             &section,
             vec![module],
-            service.default_limits(),
+            Limits::defaults(),
             trust,
             tasks.clone(),
         )

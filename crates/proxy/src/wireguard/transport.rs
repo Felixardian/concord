@@ -335,6 +335,9 @@ impl UdpRecv for WireRecv {
             .await
             .inspect_err(|_| self.broken.trip())?;
             for (data, from) in batch.iter() {
+                let &Address::Socket(from) = from else {
+                    continue;
+                };
                 let mut packet = pool.get();
                 let len = data.len().min(packet.len());
                 if let Some((dst, src)) = packet.get_mut(..len).zip(data.get(..len)) {

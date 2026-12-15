@@ -8,40 +8,45 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
 use concord_common::error::context;
+use concord_common::packet::{UdpIp, UdpTarget};
 use concord_common::sync::lock;
 use concord_common::{Address, PacketBuf, PacketSession};
 
 use super::UdpPort;
 
-type Lookup = Pin<Box<dyn Future<Output = io::Result<IpAddr>> + Send>>;
+type Lookup<R> = Pin<Box<dyn Future<Output = io::Result<R>> + Send>>;
 
-struct Resolving {
+struct Resolving<R> {
     host: String,
-    lookup: Lookup,
+    lookup: Lookup<R>,
 }
 
 /// What a tunnel over the userspace stack lends each UDP session it carries.
-pub trait SessionTunnel: Send + Sync + 'static {
-    fn resolve(&self, host: String) -> impl Future<Output = io::Result<IpAddr>> + Send + 'static;
+pub trait SessionTunnel<R = IpAddr>: Send + Sync + 'static {
+    fn resolve(&self, host: String) -> impl Future<Output = io::Result<R>> + Send + 'static;
 
     fn usable(&self) -> bool;
 
-    fn admits_target(&self, _target: SocketAddr) -> io::Result<()> {
-        Ok(())
+    fn socket_target(&self, addr: SocketAddr) -> UdpTarget {
+        addr.into()
+    }
+
+    fn admit_udp(&self, target: UdpTarget) -> io::Result<UdpTarget> {
+        Ok(target)
     }
 }
 
 /// UDP through the tunnel. A destination given by name is resolved once per name,
 /// the way Go resolves it before it hands the packet to the tunnel.
-pub struct StackSession<T> {
+pub struct StackSession<T, R = IpAddr> {
     port: UdpPort,
     tunnel: T,
-    names: Mutex<HashMap<String, IpAddr>>,
-    pending: Mutex<Option<Resolving>>,
+    names: Mutex<HashMap<String, R>>,
+    pending: Mutex<Option<Resolving<R>>>,
     closed: AtomicBool,
 }
 
-impl<T: SessionTunnel> StackSession<T> {
+impl<T: SessionTunnel<R>, R: Copy> StackSession<T, R> {
     pub fn new(port: UdpPort, tunnel: T) -> Self {
         StackSession {
             port,
@@ -53,26 +58,22 @@ impl<T: SessionTunnel> StackSession<T> {
     }
 
     pub async fn seed(&self, host: &str) -> io::Result<()> {
-        let ip = self
+        let resolved = self
             .tunnel
             .resolve(host.to_string())
             .await
             .map_err(|err| context(err, "can't resolve ip"))?;
-        lock(&self.names).insert(host.to_string(), ip);
+        self.seed_resolved(host, resolved);
         Ok(())
     }
 
-    pub fn seed_resolved(&self, host: &str, ip: IpAddr) {
-        lock(&self.names).insert(host.to_string(), ip);
+    pub fn seed_resolved(&self, host: &str, resolved: R) {
+        lock(&self.names).insert(host.to_string(), resolved);
     }
 
-    fn poll_target(&self, cx: &mut Context<'_>, dst: &Address) -> Poll<io::Result<SocketAddr>> {
-        let (host, port) = match dst {
-            Address::Socket(addr) => return Poll::Ready(Ok(*addr)),
-            Address::Domain(host, port) => (host.as_str(), *port),
-        };
-        if let Some(ip) = lock(&self.names).get(host) {
-            return Poll::Ready(Ok(SocketAddr::new(*ip, port)));
+    fn poll_resolved(&self, cx: &mut Context<'_>, host: &str) -> Poll<io::Result<R>> {
+        if let Some(resolved) = lock(&self.names).get(host) {
+            return Poll::Ready(Ok(*resolved));
         }
         let mut pending = lock(&self.pending);
         if pending.as_ref().is_none_or(|current| current.host != host) {
@@ -86,9 +87,9 @@ impl<T: SessionTunnel> StackSession<T> {
         };
         let result = ready!(current.lookup.as_mut().poll(cx));
         *pending = None;
-        let ip = result?;
-        lock(&self.names).insert(host.to_string(), ip);
-        Poll::Ready(Ok(SocketAddr::new(ip, port)))
+        let resolved = result?;
+        self.seed_resolved(host, resolved);
+        Poll::Ready(Ok(resolved))
     }
 
     fn broken(&self) -> bool {
@@ -96,19 +97,42 @@ impl<T: SessionTunnel> StackSession<T> {
     }
 }
 
-impl<T: SessionTunnel> PacketSession for StackSession<T> {
+impl<T: SessionTunnel<R>, R: Copy + Send + Into<UdpIp>> PacketSession for StackSession<T, R> {
     fn poll_send(
         &self,
         cx: &mut Context<'_>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
+        let target = match dst {
+            Address::Socket(addr) => self.tunnel.socket_target(*addr),
+            Address::Domain(host, port) => {
+                if self.broken() {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+                let UdpTarget { addr, exit } = ready!(self.poll_resolved(cx, host))?.into();
+                let addr = SocketAddr::new(addr, *port);
+                UdpTarget { addr, exit }
+            }
+        };
+        self.poll_target(cx, pkt, target)
+    }
+
+    fn admit_udp(&self, target: UdpTarget) -> io::Result<UdpTarget> {
+        self.tunnel.admit_udp(target)
+    }
+
+    fn poll_target(
+        &self,
+        cx: &mut Context<'_>,
+        pkt: &mut PacketBuf,
+        target: UdpTarget,
+    ) -> Poll<io::Result<()>> {
         if self.broken() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let target = ready!(self.poll_target(cx, dst))?;
-        self.tunnel.admits_target(target)?;
-        self.port.poll_send_to(cx, pkt.as_slice(), target)
+        self.admit_udp(target)?;
+        self.port.poll_send_to(cx, pkt.as_slice(), target.addr)
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {

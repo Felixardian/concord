@@ -150,32 +150,6 @@ impl Control {
         let stamp = convert::route_stamp(self.engine.route_view());
         Ok(Subscription::new(Some(stamp), events))
     }
-
-    pub(super) async fn route_check(
-        &self,
-        params: RouteCheckParams,
-    ) -> Result<RouteCheckResult, ApiError> {
-        let routes = params
-            .routes
-            .into_iter()
-            .map(|route| {
-                route
-                    .into_iter()
-                    .map(|hit| concord_engine::RouteHit {
-                        host: hit.host,
-                        proxy: hit.proxy,
-                        exit: hit.exit,
-                    })
-                    .collect()
-            })
-            .collect();
-        let (stamp, held) = self.engine.check_routes(routes).await;
-        Ok(RouteCheckResult {
-            epoch: stamp.epoch,
-            version: stamp.version,
-            held,
-        })
-    }
 }
 
 /// A host's network report, checked before it can route anything: a kind or

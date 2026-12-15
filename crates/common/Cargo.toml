@@ -22,7 +22,6 @@ fuzzing = ["io", "tokio/test-util"]
 [dependencies]
 compact_str = { workspace = true }
 bytes = { workspace = true, optional = true }
-serde = { workspace = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["net", "io-util", "time", "sync", "rt", "macros"] }
 tokio-util = { workspace = true, optional = true }

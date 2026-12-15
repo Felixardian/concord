@@ -15,7 +15,7 @@ use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::{Decoded, Decoder, Encoder, StreamSession};
 use crate::lazy::{HeadFirst, Kick};
 use crate::link::{Flavor, LinkSpec, build_link};
-use crate::node::{Link, info_for};
+use crate::node::Link;
 use crate::ss::crypto::{CryptoIo, SsKey, new_context};
 use crate::ssr::{SsrCipher, stream_cipher};
 
@@ -286,8 +286,7 @@ pub(crate) fn build(
         ctx,
     )?;
     Ok(Arc::new(Trojan {
-        info: info_for(
-            def,
+        info: link.egress.info(
             OutboundKind::Trojan,
             &opts.server,
             opts.port,

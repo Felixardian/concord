@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use concord_common::sync::lock;
-use concord_common::{CoreOptions, FindProcessMode, Origin, TunnelMode};
+use concord_common::{CoreOptions, Origin};
 use concord_engine::{
     ControllerCors, Failure, IpCidr, LifeTicket, OnCommitted, Outcome, ProfileSource, SetupRequest,
     TunPatch as EngineTunPatch, UpdateRequest, ops,
@@ -223,12 +223,6 @@ impl Control {
             ..HostSettings::default()
         };
         self.require_configured()?;
-        let find_process_mode = named(
-            "find_process_mode",
-            params.find_process_mode,
-            FindProcessMode::parse,
-        )?;
-        let mode = named("mode", params.mode, TunnelMode::parse)?;
         let request = UpdateRequest {
             tun: params.tun.map(|tun| EngineTunPatch {
                 enable: tun.enable,
@@ -240,8 +234,8 @@ impl Control {
             lan_allowed_ips: prefixes(params.lan_allowed_ips)?,
             lan_disallowed_ips: prefixes(params.lan_disallowed_ips)?,
             mixed_port: params.mixed_port,
-            find_process_mode,
-            mode,
+            find_process_mode: params.find_process_mode.map(convert::engine_lookup),
+            mode: params.mode.map(convert::engine_mode),
             log_level: params.log_level.map(convert::engine_level),
             ipv6: params.ipv6,
             tcp_concurrent: params.tcp_concurrent,
@@ -374,18 +368,6 @@ impl Control {
             }
         }
     }
-}
-
-fn named<T>(
-    field: &str,
-    text: Option<String>,
-    parse: fn(&str) -> Option<T>,
-) -> Result<Option<T>, ApiError> {
-    text.map(|text| {
-        parse(&text)
-            .ok_or_else(|| ApiError::invalid_field(field, format!("unknown value {text:?}")))
-    })
-    .transpose()
 }
 
 fn prefixes(texts: Option<Vec<String>>) -> Result<Option<Vec<IpCidr>>, ApiError> {

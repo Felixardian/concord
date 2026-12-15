@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ mod stream;
 use self::stream::YamuxStream;
 use super::MuxSession;
 use super::inbox::Inbox;
+use crate::h2io::{StreamGuard, reserve_stream};
 use crate::http1::invalid;
 
 const TYPE_DATA: u8 = 0;
@@ -43,6 +44,7 @@ const ACCEPT_BACKLOG: usize = 256;
 /// metacubex/yamux `dd5f17c0` `mux.go:77` `MaxIncomingStreams`, which hashicorp/yamux lacks: a SYN
 /// past this many open streams is reset.
 pub const MAX_INCOMING_STREAMS: usize = 1000;
+const WRITER_SLOTS: (usize, usize) = (QUEUE, MAX_INCOMING_STREAMS);
 const GO_AWAY_NORMAL: u32 = 0;
 const GO_AWAY_PROTOCOL_ERROR: u32 = 1;
 /// sing-mux's `StreamOpenTimeout`, its `TCPTimeout` (`session.go:148`, `protocol.go:30`).
@@ -53,6 +55,11 @@ fn header(kind: u8, flags: u16, sid: u32, length: u32) -> Vec<u8> {
     let [s0, s1, s2, s3] = sid.to_be_bytes();
     let [l0, l1, l2, l3] = length.to_be_bytes();
     vec![0, kind, f0, f1, s0, s1, s2, s3, l0, l1, l2, l3]
+}
+
+fn opening_frame(flag: u16, sid: u32) -> Vec<u8> {
+    let delta = RECV_WINDOW - PEER_ASSUMED_WINDOW;
+    header(TYPE_WINDOW_UPDATE, flag, sid, delta)
 }
 
 /// What the session writer takes from its queue, in order.
@@ -68,17 +75,20 @@ impl From<Vec<u8>> for Outbound {
     }
 }
 
-async fn write_frames(mut io: BoxWrite, mut rx: mpsc::Receiver<Outbound>) -> io::Result<()> {
-    while let Some(next) = rx.recv().await {
-        match next {
-            Outbound::Frame(frame) => {
-                io.write_all(&frame).await?;
-                io.flush().await?;
-            }
+type Queued = (Outbound, OwnedSemaphorePermit);
+
+async fn write_frames(mut io: BoxWrite, mut rx: mpsc::Receiver<Queued>) -> io::Result<()> {
+    while let Some((next, place)) = rx.recv().await {
+        drop(place);
+        let frame = match next {
+            Outbound::Frame(frame) => frame,
             Outbound::Flushed(done) => {
                 let _ = done.send(());
+                continue;
             }
-        }
+        };
+        io.write_all(&frame).await?;
+        io.flush().await?;
     }
     Ok(())
 }
@@ -86,8 +96,6 @@ async fn write_frames(mut io: BoxWrite, mut rx: mpsc::Receiver<Outbound>) -> io:
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Half {
     Open,
-    /// The local FIN is waiting for a sender to queue it.
-    Closing,
     Closed,
 }
 
@@ -170,7 +178,9 @@ struct Core {
     next_id: AtomicU32,
     /// hashicorp/yamux's `synCh` (`session.go:107`, `:169-174`): an open waits for a place.
     syn_slots: Arc<Semaphore>,
-    tx: mpsc::Sender<Outbound>,
+    tx: mpsc::Sender<Queued>,
+    room: Arc<Semaphore>,
+    controls: Arc<Semaphore>,
     /// Ends the session's tasks, and with them the connection.
     stop: CancellationToken,
     /// The peer has said it takes no more streams; those open carry on.
@@ -194,6 +204,7 @@ impl Core {
             self.syn_slots.close();
             std::mem::take(&mut *streams)
         };
+        self.room.close();
         self.stop.cancel();
         lock(&self.accept).take();
         for entry in streams.values() {
@@ -220,7 +231,10 @@ impl Core {
         };
         let syn_slot = match opened {
             _ if self.is_closed() => return Admission::Refused,
-            Opened::Here(slot) => Some(slot),
+            Opened::Here(slot, guard) => {
+                drop(guard);
+                Some(slot)
+            }
             Opened::ByPeer if full => return Admission::Refused,
             Opened::ByPeer => None,
         };
@@ -266,32 +280,45 @@ impl Core {
     /// Takes the stream out and tells the peer so with a RST.
     fn reset_removed(&self, entry: &Arc<Entry>) {
         self.remove(entry);
-        self.send_detached(header(TYPE_WINDOW_UPDATE, FLAG_RST, entry.sid, 0));
+        self.require_control(header(TYPE_WINDOW_UPDATE, FLAG_RST, entry.sid, 0));
     }
 
-    fn send_detached(&self, frame: Vec<u8>) {
-        if let Err(mpsc::error::TrySendError::Full(frame)) = self.tx.try_send(frame.into()) {
-            let tx = self.tx.clone();
-            self.tasks.spawn_detached(async move {
-                let _ = tx.send(frame).await;
-            });
+    fn enqueue(&self, place: OwnedSemaphorePermit, item: impl Into<Outbound>) -> io::Result<()> {
+        self.tx
+            .try_send((item.into(), place))
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn control(&self, item: impl Into<Outbound>) -> io::Result<()> {
+        let place = self
+            .controls
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        self.enqueue(place, item)
+    }
+
+    fn require_control(&self, item: impl Into<Outbound>) {
+        if self.control(item).is_err() {
+            self.close();
         }
     }
 }
 
 enum Role {
-    Client,
+    Client(Arc<AtomicUsize>),
     Server(mpsc::Sender<BoxStream>),
 }
 
 pub(super) struct YamuxSession {
+    reserved: Arc<AtomicUsize>,
     core: Arc<Core>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl YamuxSession {
-    pub fn new(io: BoxStream, tasks: &Tasks) -> Self {
-        Self::start(io, Role::Client, tasks)
+    pub fn client(io: BoxStream, tasks: &Tasks, reserved: Arc<AtomicUsize>) -> Self {
+        Self::start(io, Role::Client(reserved), tasks)
     }
 
     /// A session that takes the streams its peer opens, as `yamux.Server`; its own would
@@ -309,12 +336,14 @@ impl YamuxSession {
     }
 
     fn start(io: BoxStream, role: Role, tasks: &Tasks) -> Self {
-        let (first_id, accept) = match role {
-            Role::Client => (1, None),
-            Role::Server(accept) => (2, Some(accept)),
+        let (first_id, accept, reserved) = match role {
+            Role::Client(reserved) => (1, None, reserved),
+            Role::Server(accept) => (2, Some(accept), Arc::default()),
         };
         let (read, write) = Box::new(io).into_split();
-        let (tx, rx) = mpsc::channel(QUEUE);
+        // ACKs, PING replies, window updates, FINs and RSTs share MAX_INCOMING_STREAMS control slots.
+        let (writes, replies) = WRITER_SLOTS;
+        let (tx, rx) = mpsc::channel(writes + replies);
         let stop = tasks.child_token();
         let tasks = tasks.with_stop(stop.clone());
         let core = Arc::new(Core {
@@ -322,6 +351,8 @@ impl YamuxSession {
             next_id: AtomicU32::new(first_id),
             syn_slots: Arc::new(Semaphore::new(ACCEPT_BACKLOG)),
             tx,
+            room: Arc::new(Semaphore::new(writes)),
+            controls: Arc::new(Semaphore::new(replies)),
             stop,
             remote_go_away: AtomicBool::new(false),
             ping: Mutex::new(None),
@@ -339,8 +370,8 @@ impl YamuxSession {
             // Made before the spawn: a writer dropped unpolled closes the session too.
             let guard = CloseOnDrop(core.clone());
             tasks.spawn(async move {
-                let _guard = guard;
                 let _ = write_frames(write, rx).await;
+                drop(guard);
             })
         };
         let keepalive = {
@@ -348,6 +379,7 @@ impl YamuxSession {
             tasks.spawn(async move { keepalive(&core).await })
         };
         YamuxSession {
+            reserved,
             core,
             tasks: vec![reader, writer, keepalive],
         }
@@ -421,8 +453,12 @@ async fn ping(core: &Core, id: u32) -> bool {
     let (answer, answered) = oneshot::channel();
     *lock(&core.ping) = Some((id, answer));
     let ping = header(TYPE_PING, FLAG_SYN, 0, id);
-    let queued = tokio::time::timeout(WRITE_TIMEOUT, core.tx.send(ping.into())).await;
-    if !matches!(queued, Ok(Ok(()))) {
+    let Ok(Ok(place)) =
+        tokio::time::timeout(WRITE_TIMEOUT, core.room.clone().acquire_owned()).await
+    else {
+        return false;
+    };
+    if core.enqueue(place, ping).is_err() {
         return false;
     }
     matches!(
@@ -444,11 +480,28 @@ async fn read_loop(core: &Arc<Core>, mut io: BoxRead) -> io::Result<()> {
         let length = u32::from_be_bytes([l0, l1, l2, l3]);
         match kind {
             TYPE_DATA | TYPE_WINDOW_UPDATE => {
-                handle_stream(core, &mut io, kind, flags, sid, length).await?;
+                let entry = if flags & FLAG_SYN != 0 {
+                    match accept(core, sid)? {
+                        Admission::Taken(entry) => Some(entry),
+                        Admission::Refused => None,
+                        Admission::Duplicate => {
+                            let away = header(TYPE_GO_AWAY, 0, 0, GO_AWAY_PROTOCOL_ERROR);
+                            core.control(away)?;
+                            let (done, flushed) = oneshot::channel();
+                            core.control(Outbound::Flushed(done))?;
+                            let _ = tokio::time::timeout(WRITE_TIMEOUT, flushed).await;
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    lock(&core.streams).get(&sid).cloned()
+                };
+                handle_stream(core, &mut io, kind, flags, entry, length).await?;
             }
             TYPE_PING if flags & FLAG_SYN != 0 => {
                 let ack = header(TYPE_PING, FLAG_ACK, 0, length);
-                let _ = core.tx.send(ack.into()).await;
+                // A ping reply, unlike stream state, may be lost when all control slots are taken.
+                let _ = core.control(ack);
             }
             TYPE_PING => {
                 let mut ping = lock(&core.ping);
@@ -483,14 +536,9 @@ async fn handle_stream(
     io: &mut BoxRead,
     kind: u8,
     flags: u16,
-    sid: u32,
+    entry: Option<Arc<Entry>>,
     length: u32,
 ) -> io::Result<()> {
-    let entry = if flags & FLAG_SYN != 0 {
-        accept(core, sid).await?
-    } else {
-        lock(&core.streams).get(&sid).cloned()
-    };
     let data_len = if kind == TYPE_DATA { length } else { 0 };
     let Some(entry) = entry else {
         return discard(io, data_len).await;
@@ -590,37 +638,27 @@ async fn receive(
 /// (hashicorp/yamux `session.go:671-716`): a client's stream is odd, a duplicate ends the
 /// session with a go away, and a SYN past [`MAX_INCOMING_STREAMS`] or the backlog is reset
 /// without an acknowledgement, which is sent as soon as the backlog takes the stream.
-async fn accept(core: &Arc<Core>, sid: u32) -> io::Result<Option<Arc<Entry>>> {
+fn accept(core: &Arc<Core>, sid: u32) -> io::Result<Admission> {
     let accept = lock(&core.accept).clone();
     if let Some(accept) = accept {
         if sid.is_multiple_of(2) {
             return Err(invalid("both yamux endpoints are clients"));
         }
         match core.register(sid, Opened::ByPeer) {
-            Admission::Duplicate => {
-                let away = header(TYPE_GO_AWAY, 0, 0, GO_AWAY_PROTOCOL_ERROR);
-                let _ = core.tx.send(away.into()).await;
-                return Err(invalid("yamux: duplicate stream declared"));
-            }
+            Admission::Duplicate => return Ok(Admission::Duplicate),
             Admission::Refused => {}
             Admission::Taken(entry) => {
                 if let Ok(taken) = accept.try_reserve() {
-                    let ack = header(
-                        TYPE_WINDOW_UPDATE,
-                        FLAG_ACK,
-                        sid,
-                        RECV_WINDOW - PEER_ASSUMED_WINDOW,
-                    );
-                    let _ = core.tx.send(ack.into()).await;
+                    core.control(opening_frame(FLAG_ACK, sid))?;
                     taken.send(Box::new(YamuxStream::new(core.clone(), entry.clone())));
-                    return Ok(Some(entry));
+                    return Ok(Admission::Taken(entry));
                 }
                 core.remove(&entry);
             }
         }
     }
-    reset(core, sid).await?;
-    Ok(None)
+    core.control(header(TYPE_WINDOW_UPDATE, FLAG_RST, sid, 0))?;
+    Ok(Admission::Refused)
 }
 
 /// A place in `synCh`. Dropping it ends the wait for the open deadline, as hashicorp/yamux's
@@ -628,7 +666,7 @@ async fn accept(core: &Arc<Core>, sid: u32) -> io::Result<Option<Arc<Entry>>> {
 type SynSlot = (OwnedSemaphorePermit, oneshot::Sender<()>);
 
 enum Opened {
-    Here(SynSlot),
+    Here(SynSlot, StreamGuard),
     ByPeer,
 }
 
@@ -636,13 +674,6 @@ enum Admission {
     Duplicate,
     Refused,
     Taken(Arc<Entry>),
-}
-
-async fn reset(core: &Core, sid: u32) -> io::Result<()> {
-    core.tx
-        .send(header(TYPE_WINDOW_UPDATE, FLAG_RST, sid, 0).into())
-        .await
-        .map_err(|_| io::ErrorKind::BrokenPipe.into())
 }
 
 /// Gives the peer back the window of `n` bytes the stream no longer holds, once enough is free.
@@ -663,7 +694,7 @@ fn return_credit(core: &Arc<Core>, entry: &Arc<Entry>, n: usize) {
         flow.credit += delta;
         delta
     };
-    core.send_detached(header(TYPE_WINDOW_UPDATE, 0, entry.sid, delta));
+    core.require_control(header(TYPE_WINDOW_UPDATE, 0, entry.sid, delta));
 }
 
 async fn discard(io: &mut BoxRead, mut left: u32) -> io::Result<()> {
@@ -686,7 +717,7 @@ impl Drop for YamuxSession {
 }
 
 impl YamuxSession {
-    async fn open_stream(&self) -> io::Result<YamuxStream> {
+    async fn open_stream(&self, guard: StreamGuard) -> io::Result<YamuxStream> {
         if self.core.remote_go_away.load(Ordering::Relaxed) {
             return Err(io::Error::other("yamux: remote sent go away"));
         }
@@ -698,45 +729,43 @@ impl YamuxSession {
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         let deadline = Instant::now() + STREAM_TIMEOUT;
-        let place = match tokio::time::timeout_at(deadline, self.core.tx.reserve()).await {
-            Ok(place) => place.map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?,
-            Err(_) => {
-                self.core.close();
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-        };
+        let place =
+            match tokio::time::timeout_at(deadline, self.core.room.clone().acquire_owned()).await {
+                Ok(place) => place.map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?,
+                Err(_) => {
+                    self.core.close();
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            };
         let id = self
             .core
             .next_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, after)
             .map_err(|_| io::Error::other("yamux: streams exhausted"))?;
         let (waiting, given_up) = oneshot::channel();
-        let Admission::Taken(entry) = self.core.register(id, Opened::Here((slot, waiting))) else {
+        let Admission::Taken(entry) = self.core.register(id, Opened::Here((slot, waiting), guard))
+        else {
             return Err(io::ErrorKind::BrokenPipe.into());
         };
         self.core
             .after_stream_timeout(&entry, deadline, given_up, open_expired);
         let stream = YamuxStream::new(self.core.clone(), entry);
-        place.send(
-            header(
-                TYPE_WINDOW_UPDATE,
-                FLAG_SYN,
-                id,
-                RECV_WINDOW - PEER_ASSUMED_WINDOW,
-            )
-            .into(),
-        );
+        self.core.enqueue(place, opening_frame(FLAG_SYN, id))?;
         Ok(stream)
     }
 }
 
 impl MuxSession for YamuxSession {
-    fn open(&self) -> BoxFuture<'_, io::Result<BoxStream>> {
-        Box::pin(async move { Ok(Box::new(self.open_stream().await?) as BoxStream) })
+    fn reserve(&self) -> StreamGuard {
+        reserve_stream(&self.reserved)
+    }
+
+    fn open_reserved(&self, guard: StreamGuard) -> BoxFuture<'_, io::Result<BoxStream>> {
+        Box::pin(async move { Ok(Box::new(self.open_stream(guard).await?) as BoxStream) })
     }
 
     fn streams(&self) -> usize {
-        lock(&self.core.streams).len()
+        lock(&self.core.streams).len() + self.reserved.load(Ordering::Relaxed)
     }
 
     fn is_closed(&self) -> bool {
@@ -763,10 +792,15 @@ fn after(id: u32) -> Option<u32> {
 mod tests {
     use std::time::Duration;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex};
 
     use super::*;
-    use tokio::io::{AsyncRead, AsyncWrite};
+
+    impl YamuxSession {
+        fn new(io: BoxStream, tasks: &Tasks) -> Self {
+            Self::client(io, tasks, Arc::default())
+        }
+    }
 
     async fn next_header(far: &mut (impl AsyncRead + Unpin)) -> (u8, u16, u32, u32) {
         let mut h = [0u8; 12];
@@ -959,9 +993,9 @@ mod tests {
         }
         let mut next = session.open();
         assert!(futures_util::poll!(&mut next).is_pending());
-        let capacity = session.core.tx.capacity();
+        let capacity = session.core.room.available_permits();
         drop(write);
-        assert_eq!(session.core.tx.capacity(), capacity - 1);
+        assert_eq!(session.core.room.available_permits(), capacity - 1);
         let opened = tokio::time::timeout(Duration::from_secs(1), next).await;
         others.push(opened.expect("a finished stream kept its place").unwrap());
         assert_eq!(session.streams(), ACCEPT_BACKLOG);
@@ -984,7 +1018,7 @@ mod tests {
             ended.expect("a task outlived its session").unwrap();
         }
         assert!(matches!(
-            accept(&session.core, 2).await,
+            accept(&session.core, 2),
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe
         ));
     }
@@ -1106,7 +1140,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dropped_write_half_keeps_its_stream_until_the_fin_is_queued() {
+    async fn a_dropped_write_half_retires_a_peer_finished_stream_even_with_a_full_queue() {
         let (near, far) = duplex(12);
         let (mut far_read, mut far_write) = tokio::io::split(far);
         let session = YamuxSession::new(
@@ -1120,16 +1154,23 @@ mod tests {
             others.push(session.open().await.unwrap());
             tokio::task::yield_now().await;
         }
-        assert_eq!(session.core.tx.capacity(), 0);
+        assert_eq!(session.core.room.available_permits(), 0);
         far_write
             .write_all(&header(TYPE_WINDOW_UPDATE, FLAG_FIN, 1, 0))
             .await
             .unwrap();
         assert_eq!(read.read(&mut [0; 1]).await.unwrap(), 0);
-        drop(write);
         assert_eq!(session.streams(), QUEUE + 2);
-        while next_header(&mut far_read).await.1 != FLAG_FIN {}
-        tokio::task::yield_now().await;
+        drop(write);
+        assert_eq!(session.streams(), QUEUE + 1);
+        assert_eq!(
+            next_header(&mut far_read).await,
+            (TYPE_WINDOW_UPDATE, FLAG_SYN, 1, 0)
+        );
+        assert_eq!(
+            frames_of(1, &mut far_read, &mut far_write).await,
+            [(FLAG_FIN, 0)]
+        );
         assert_eq!(session.streams(), QUEUE + 1);
     }
 
@@ -1139,7 +1180,7 @@ mod tests {
         peer: &mut (impl AsyncWrite + Unpin),
     ) -> Vec<BoxStream> {
         let mut held = Vec::new();
-        while session.core.tx.capacity() > 0 {
+        while session.core.room.available_permits() > 0 {
             let sid = session.core.next_id.load(Ordering::Relaxed);
             held.push(session.open().await.unwrap());
             peer.write_all(&header(TYPE_WINDOW_UPDATE, FLAG_ACK, sid, 0))
@@ -1152,7 +1193,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_deadline_frees_the_stream_before_its_reset_can_be_queued() {
-        // A FIN queued before the deadline, and one still waiting at it.
+        // Shutdown uses an ordinary place. Dropping behind a full queue uses a control place.
         for shut_down in [true, false] {
             let (near, far) = duplex(12);
             let (mut far_read, mut far_write) = tokio::io::split(far);
@@ -1182,12 +1223,7 @@ mod tests {
                     }
                 }
             }
-            let expected: &[_] = if shut_down {
-                &[FLAG_FIN, FLAG_RST]
-            } else {
-                &[FLAG_RST]
-            };
-            assert_eq!(closing, expected);
+            assert_eq!(closing, [FLAG_FIN, FLAG_RST], "shutdown={shut_down}");
             far_write
                 .write_all(&header(TYPE_PING, FLAG_SYN, 0, 1))
                 .await
@@ -1519,9 +1555,15 @@ mod tests {
         enum Then {
             Expires,
             PeerFins,
+            PeerResets,
             QueueDrains,
         }
-        for then in [Then::Expires, Then::PeerFins, Then::QueueDrains] {
+        for then in [
+            Then::Expires,
+            Then::PeerFins,
+            Then::PeerResets,
+            Then::QueueDrains,
+        ] {
             let (near, far) = duplex(64);
             let (mut far_read, mut far_write) = tokio::io::split(far);
             let session = YamuxSession::new(
@@ -1544,9 +1586,16 @@ mod tests {
             far_write.write_all(&data).await.unwrap();
             match then {
                 Then::Expires => tokio::time::sleep(2 * STREAM_TIMEOUT).await,
-                Then::PeerFins => {
-                    let fin = header(TYPE_WINDOW_UPDATE, FLAG_FIN, sid, 0);
-                    far_write.write_all(&fin).await.unwrap();
+                Then::PeerFins | Then::PeerResets => {
+                    let flag = if then == Then::PeerFins {
+                        FLAG_FIN
+                    } else {
+                        FLAG_RST
+                    };
+                    far_write
+                        .write_all(&header(TYPE_WINDOW_UPDATE, flag, sid, 0))
+                        .await
+                        .unwrap();
                     tokio::time::sleep(Duration::from_millis(1)).await;
                     assert_eq!(lock(&session.core.streams).len(), 0);
                 }
@@ -1554,11 +1603,14 @@ mod tests {
             }
 
             let sent = frames_of(sid, &mut far_read, &mut far_write).await;
-            let expected = match then {
-                Then::Expires => FLAG_RST,
-                Then::PeerFins | Then::QueueDrains => FLAG_FIN,
+            let expected: &[_] = match then {
+                Then::Expires => &[(FLAG_FIN, 0), (FLAG_RST, 0)],
+                Then::PeerFins | Then::PeerResets | Then::QueueDrains => &[(FLAG_FIN, 0)],
             };
-            assert_eq!(sent, [(expected, 0)], "{then:?}");
+            assert_eq!(sent, expected, "{then:?}");
+            assert_eq!(lock(&entry.flow).credit, 0, "{then:?}");
+            assert_eq!(session.streams(), usize::from(then == Then::QueueDrains));
+            assert!(!session.is_closed());
         }
     }
 
@@ -1587,12 +1639,198 @@ mod tests {
     async fn stall_queue(session: &YamuxSession) {
         let filler = header(TYPE_PING, FLAG_ACK, 0, 0);
         loop {
-            while session.core.tx.try_send(filler.clone().into()).is_ok() {}
+            while let Ok(place) = session.core.room.clone().try_acquire_owned() {
+                session.core.enqueue(place, filler.clone()).unwrap();
+            }
             tokio::time::sleep(Duration::from_millis(1)).await;
-            if session.core.tx.capacity() == 0 {
+            if session.core.room.available_permits() == 0 {
                 break;
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_write_queue_does_not_hide_a_ping_answer_behind_a_peer_request() {
+        for reply in [FLAG_ACK, FLAG_RST] {
+            let (near, mut far) = duplex(12);
+            let tasks = Tasks::current(Default::default(), Default::default());
+            let (session, mut accepted) = if reply == FLAG_ACK {
+                let (session, accepted) = YamuxSession::server(Box::new(near), &tasks);
+                (session, Some(accepted))
+            } else {
+                (YamuxSession::new(Box::new(near), &tasks), None)
+            };
+            let mut ping = std::pin::pin!(ping(&session.core, 7));
+            assert!(futures_util::poll!(&mut ping).is_pending());
+            assert_eq!(next_header(&mut far).await, (TYPE_PING, FLAG_SYN, 0, 7));
+            stall_queue(&session).await;
+            let wire = [
+                header(TYPE_PING, FLAG_SYN, 0, 1),
+                syn(1),
+                header(TYPE_PING, FLAG_SYN, 0, 2),
+                header(TYPE_PING, FLAG_ACK, 0, 7),
+            ]
+            .concat();
+            tokio::time::timeout(WRITE_TIMEOUT, async {
+                far.write_all(&wire).await.unwrap();
+                assert!(ping.await);
+            })
+            .await
+            .expect("the reader waited for the stalled writer");
+
+            let mut stream = accepted
+                .as_mut()
+                .map(|rx| rx.try_recv().expect("the stream was not handed on"));
+            for _ in 0..QUEUE + 2 {
+                assert_eq!(next_header(&mut far).await, (TYPE_PING, FLAG_ACK, 0, 0));
+            }
+            if let Some(stream) = &mut stream {
+                stream.write_all(b"x").await.unwrap();
+            }
+            assert_eq!(next_header(&mut far).await, (TYPE_PING, FLAG_ACK, 0, 1));
+            assert_eq!(
+                next_header(&mut far).await,
+                (TYPE_WINDOW_UPDATE, reply, 1, 0)
+            );
+            assert_eq!(next_header(&mut far).await, (TYPE_PING, FLAG_ACK, 0, 2));
+            if stream.is_some() {
+                assert_eq!(next_header(&mut far).await, (TYPE_DATA, 0, 1, 1));
+                assert_eq!(far.read_u8().await.unwrap(), b'x');
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_control_queue_still_reads_answers_and_bounds_ping_replies() {
+        let (near, mut far) = duplex(12);
+        let tracker = tokio_util::task::TaskTracker::new();
+        let session = YamuxSession::new(
+            Box::new(near),
+            &Tasks::current(tracker.clone(), Default::default()),
+        );
+        let mut ping = std::pin::pin!(ping(&session.core, 7));
+        assert!(futures_util::poll!(&mut ping).is_pending());
+        assert_eq!(next_header(&mut far).await, (TYPE_PING, FLAG_SYN, 0, 7));
+        stall_queue(&session).await;
+        let running = tracker.len();
+        let limit = u32::try_from(MAX_INCOMING_STREAMS).unwrap();
+        let mut wire = (1..=limit + 2)
+            .flat_map(|id| header(TYPE_PING, FLAG_SYN, 0, id))
+            .collect::<Vec<_>>();
+        wire.extend(header(TYPE_PING, FLAG_ACK, 0, 7));
+        tokio::time::timeout(WRITE_TIMEOUT, async {
+            far.write_all(&wire).await.unwrap();
+            assert!(ping.await);
+        })
+        .await
+        .expect("the ping answer behind the overflow was not read");
+        assert_eq!(tracker.len(), running);
+        for _ in 0..QUEUE + 2 {
+            assert_eq!(next_header(&mut far).await, (TYPE_PING, FLAG_ACK, 0, 0));
+        }
+        for id in 1..=limit {
+            assert_eq!(next_header(&mut far).await, (TYPE_PING, FLAG_ACK, 0, id));
+        }
+        far.write_all(&header(TYPE_PING, FLAG_SYN, 0, limit + 3))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_header(&mut far).await,
+            (TYPE_PING, FLAG_ACK, 0, limit + 3)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_write_half_closes_the_session_when_even_control_slots_are_full() {
+        let (near, mut far) = duplex(12);
+        let session = YamuxSession::new(
+            Box::new(near),
+            &Tasks::current(Default::default(), Default::default()),
+        );
+        let (mut read, write) = session.open().await.unwrap().into_split();
+        next_header(&mut far).await;
+        stall_queue(&session).await;
+        for _ in 0..MAX_INCOMING_STREAMS {
+            session
+                .core
+                .control(header(TYPE_PING, FLAG_ACK, 0, 0))
+                .unwrap();
+        }
+        assert_eq!(session.streams(), 1);
+        drop(write);
+        assert!(session.is_closed());
+        assert_eq!(session.streams(), 0);
+        assert_eq!(
+            read.read(&mut [0; 1]).await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_required_stream_reply_cannot_be_silently_lost_on_overflow() {
+        let (near, mut far) = duplex(12);
+        let (session, mut accepted) = YamuxSession::server(
+            Box::new(near),
+            &Tasks::current(Default::default(), Default::default()),
+        );
+        stall_queue(&session).await;
+        let mut wire = header(TYPE_PING, FLAG_SYN, 0, 1).repeat(MAX_INCOMING_STREAMS);
+        wire.extend(syn(1));
+        tokio::time::timeout(WRITE_TIMEOUT, async {
+            far.write_all(&wire).await.unwrap();
+            assert!(accepted.recv().await.is_none());
+        })
+        .await
+        .expect("the session waited for a place to queue a required ACK");
+        assert!(session.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_go_away_ends_at_the_write_deadline() {
+        let (near, mut far) = duplex(12);
+        let (session, mut accepted) = YamuxSession::server(
+            Box::new(near),
+            &Tasks::current(Default::default(), Default::default()),
+        );
+        far.write_all(&syn(1)).await.unwrap();
+        let _stream = accepted.recv().await.unwrap();
+        next_header(&mut far).await;
+        stall_queue(&session).await;
+        far.write_all(&syn(1)).await.unwrap();
+        let start = Instant::now();
+        tokio::time::timeout(
+            WRITE_TIMEOUT + Duration::from_millis(100),
+            session.core.stop.cancelled(),
+        )
+        .await
+        .expect("the writer held the session open");
+        assert!(start.elapsed() >= WRITE_TIMEOUT);
+        assert!(session.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_duplicate_syn_behind_a_full_queue_ends_with_go_away() {
+        let (near, mut far) = duplex(12);
+        let (session, mut accepted) = YamuxSession::server(
+            Box::new(near),
+            &Tasks::current(Default::default(), Default::default()),
+        );
+        far.write_all(&syn(1)).await.unwrap();
+        let _stream = accepted.recv().await.unwrap();
+        assert_eq!(
+            next_header(&mut far).await,
+            (TYPE_WINDOW_UPDATE, FLAG_ACK, 1, 0)
+        );
+        stall_queue(&session).await;
+        far.write_all(&syn(1)).await.unwrap();
+        for _ in 0..QUEUE + 2 {
+            assert_eq!(next_header(&mut far).await, (TYPE_PING, FLAG_ACK, 0, 0));
+        }
+        assert_eq!(
+            next_header(&mut far).await,
+            (TYPE_GO_AWAY, 0, 0, GO_AWAY_PROTOCOL_ERROR)
+        );
+        assert_eq!(far.read(&mut [0]).await.unwrap(), 0);
     }
 
     async fn stays_pending(waiting: impl Future) -> bool {
@@ -1815,11 +2053,11 @@ mod tests {
         other.write_all(b"y").await.unwrap();
         other.flush().await.unwrap();
         tokio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(session.core.tx.capacity(), QUEUE - 1);
+        assert_eq!(session.core.room.available_permits(), QUEUE - 1);
 
         drop(abandoned);
         tokio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(session.core.tx.capacity(), QUEUE);
+        assert_eq!(session.core.room.available_permits(), QUEUE);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1988,7 +2226,10 @@ mod tests {
         );
         let slot = session.core.syn_slots.clone().try_acquire_owned().unwrap();
         let slot = (slot, oneshot::channel().0);
-        let Admission::Taken(held) = session.core.register(1, Opened::Here(slot)) else {
+        let Admission::Taken(held) = session
+            .core
+            .register(1, Opened::Here(slot, session.reserve()))
+        else {
             panic!("stream registration failed");
         };
         stop.cancel();

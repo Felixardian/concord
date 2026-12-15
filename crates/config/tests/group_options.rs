@@ -1,4 +1,4 @@
-use concord_config::group::{GroupDef, parse_group};
+use concord_config::group::{GroupDef, parse_with_filter};
 use concord_config::{LoadOptions, load_str};
 use serde_json::{Value, json};
 
@@ -8,7 +8,7 @@ fn group(options: Value) -> GroupDef {
         .unwrap()
         .clone();
     map.extend(options.as_object().unwrap().clone());
-    parse_group(&map).unwrap()
+    parse_with_filter(&map).unwrap().0
 }
 
 #[test]

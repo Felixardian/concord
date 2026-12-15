@@ -37,7 +37,7 @@ pub(crate) use self::v6_frame::{Mode as V6Mode, Opener as V6Opener, Sealer as V6
 pub(crate) use self::v6_profile::Profile as V6Profile;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::shadow_tls_layer;
-use crate::node::{Link, info_for};
+use crate::node::Link;
 
 pub(crate) const PROTOCOL: u8 = 1;
 #[cfg(feature = "server")]
@@ -229,13 +229,9 @@ pub(crate) fn build(
         transport_host,
         ..Link::plain(def, &opts.server, opts.port, &ctx.tasks)
     };
-    let info = info_for(
-        def,
-        OutboundKind::Snell,
-        &opts.server,
-        opts.port,
-        def.common.udp,
-    );
+    let info = link
+        .egress
+        .info(OutboundKind::Snell, &opts.server, opts.port, def.common.udp);
     let psk = opts.psk.as_bytes().to_vec();
     Ok(match version {
         Version::V6(mode) => Arc::new(v6::SnellV6 {

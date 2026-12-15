@@ -43,8 +43,17 @@ pub(crate) trait Decoder: Send + 'static {
     fn decode(&mut self, input: &mut [u8]) -> io::Result<Decoded>;
 }
 
+/// Reads the header in front of a payload that arrives unchanged: its length, and where the
+/// packet came from.
+pub(crate) type ReadHeader = fn(&[u8]) -> io::Result<(usize, Address)>;
+
 /// Unframes one whole datagram from a datagram carrier.
 pub(crate) trait Opener: Send + Sync + 'static {
     /// Strips the framing and returns where the packet came from.
     fn open(&self, pkt: &mut PacketBuf) -> io::Result<Address>;
+
+    /// `None` when opening rewrites the payload.
+    fn header_reader(&self) -> Option<ReadHeader> {
+        None
+    }
 }

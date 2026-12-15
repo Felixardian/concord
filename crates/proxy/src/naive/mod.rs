@@ -22,7 +22,7 @@ use self::padding::PaddingType;
 use self::request::{Negotiated, Template, reply};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::simple_link;
-use crate::node::{Egress, info_for};
+use crate::node::Egress;
 use crate::session_slot::SessionSlot;
 use crate::session_slot::{Resets, Ticket};
 use crate::uot;
@@ -252,8 +252,12 @@ fn naive(def: &ProxyDef, opts: &NaiveOpts, ctx: &BuildCtx) -> Result<Naive, Buil
     };
     let template = Template::new(&opts.username, &opts.password, &opts.headers)?;
     let concurrency = usize::try_from(opts.insecure_concurrency.max(1)).unwrap_or(usize::MAX);
+    let egress = match &dialer {
+        Dialer::H2 { link, .. } => &link.egress,
+        Dialer::H3(link) => &link.egress,
+    };
     Ok(Naive {
-        info: info_for(def, OutboundKind::Naive, &opts.server, opts.port, udp),
+        info: egress.info(OutboundKind::Naive, &opts.server, opts.port, udp),
         dialer,
         template,
         negotiated: Arc::new(Negotiated::default()),

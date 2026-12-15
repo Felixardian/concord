@@ -93,16 +93,16 @@ impl Outbound for Direct {
 }
 
 /// A `direct` node of the profile, which dials the addresses its `ip-version` names.
-pub(crate) fn info_of(def: &concord_config::proxy::ProxyDef) -> OutboundInfo {
+pub(crate) fn info_of(egress: &Egress) -> OutboundInfo {
     OutboundInfo {
-        ip_version: crate::node::ip_version(def.common.ip_version),
-        ..info(&def.name, OutboundKind::Direct)
+        ip_version: egress.version(),
+        ..info(egress.name().clone(), OutboundKind::Direct)
     }
 }
 
-pub(crate) fn info(name: &str, kind: OutboundKind) -> OutboundInfo {
+pub(crate) fn info(name: impl Into<Arc<str>>, kind: OutboundKind) -> OutboundInfo {
     OutboundInfo {
-        name: Arc::from(name),
+        name: name.into(),
         kind,
         addr: Arc::from(""),
         udp: true,

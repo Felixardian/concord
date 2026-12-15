@@ -115,7 +115,6 @@ impl PressureArbiter {
         self.publish_locked(&levels);
     }
 
-    #[cfg(feature = "mitm")]
     pub(crate) fn install_mitm<T>(&self, swap: impl FnOnce(u8) -> T) -> T {
         let levels = lock(&self.levels);
         self.publisher.set(levels.effective_pool());

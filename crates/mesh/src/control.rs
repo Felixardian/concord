@@ -124,14 +124,7 @@ fn peer(peer: &Peer) -> MeshPeer {
 impl Digest {
     /// `login` is the login the tunnel waits for, which outranks the netmap's state.
     pub(crate) fn status(&self, login: Option<&MeshLogin>) -> MeshStatus {
-        let state = match self.state.as_str() {
-            _ if login.is_some() => MeshState::NeedsLogin,
-            "Running" if self.running() => MeshState::Running,
-            "NeedsLogin" => MeshState::NeedsLogin,
-            "NeedsMachineAuth" => MeshState::NeedsApproval,
-            "Stopped" => MeshState::Stopped,
-            _ => MeshState::Starting,
-        };
+        let state = login.map_or_else(|| self.effective_state(), |_| MeshState::NeedsLogin);
         MeshStatus {
             state,
             login: login.cloned().unwrap_or_default(),

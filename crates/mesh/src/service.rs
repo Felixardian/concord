@@ -1034,7 +1034,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(resolved, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)));
+        assert_eq!(resolved.addr, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)));
 
         mesh.stop().await;
     }
@@ -1558,7 +1558,8 @@ mod tests {
             mesh.error()
         );
         let err = mesh.logout().await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        assert!(err.to_string().contains("stack driver exited"));
 
         let spec2 = sample_spec(&mesh, true).await;
         assert_eq!(
@@ -2933,7 +2934,6 @@ mod tests {
             attempt: attempt.clone(),
             exit: Arc::new(Mutex::new(Some(exit))),
             platform: test_platform(),
-            version: concord_common::IpVersion::Dual,
         };
         let node = TestNode {
             drop_entered: Some(drop_entered.clone()),
@@ -5246,6 +5246,45 @@ mod tests {
         tracked.token.cancel();
         tracked.tracker.close();
         tracked.tracker.wait().await;
+    }
+
+    #[tokio::test]
+    async fn mesh_control_reports_closing_failed_and_sealed_nodes_as_disconnected() {
+        let tracked = crate::testing::Tracked::new();
+        let mesh = Mesh::new(test_platform(), tracked.tasks.clone());
+        for handover in [false, true] {
+            let slot = Arc::new(TailnetSlot::new_for_unit(Tailnet::ephemeral()));
+            if handover {
+                let _ = slot.apply(SlotEvent::Adopt(Arc::new(FrozenClaims::default())));
+            }
+            slot.start_for_unit();
+            mesh.inner.active.store(slot.clone());
+            let attempt = slot
+                .declare_teardown(TeardownEvent::Admin {
+                    target: ClosingTarget::Failed,
+                    reason: Some(ExitReason::GoFailed("node failed".into())),
+                })
+                .unwrap();
+            for closing in [true, false] {
+                if !closing {
+                    attempt.revoke();
+                    slot.finish_close(attempt.id);
+                    assert_eq!(slot.is_sealed_terminal(), handover);
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                for err in [
+                    mesh.ping(Ipv4Addr::LOCALHOST.into(), deadline)
+                        .await
+                        .unwrap_err(),
+                    mesh.set_exit_node("").await.unwrap_err(),
+                    mesh.logout().await.unwrap_err(),
+                    mesh.login().await.unwrap_err(),
+                ] {
+                    assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+                    assert_eq!(err.to_string(), "node failed");
+                }
+            }
+        }
     }
 
     #[tokio::test]

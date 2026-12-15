@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use concord_common::intercept::{InterceptFlow, UpstreamRequest};
 use concord_common::sync::lock;
 use concord_common::{Address, BoxStream, ConnTiming, FlowMeta, InboundInfo, InboundKind, Network};
-use serde::Serialize;
+pub use concord_proto::types::MitmScriptOutput as ScriptOutput;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Core, MitmEngine};
@@ -31,16 +31,6 @@ pub(crate) struct Tasks {
 struct TaskInner {
     stop: Option<CancellationToken>,
     running: HashSet<usize>,
-}
-
-/// What a script the user ran wrote, and its `$done` value as JSON.
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct ScriptOutput {
-    pub logs: Vec<String>,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub result: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub error: String,
 }
 
 pub(crate) fn task_flow(host: &str, port: u16) -> InterceptFlow {
@@ -184,7 +174,8 @@ impl MitmEngine {
         .await;
         let mut output = ScriptOutput {
             logs: lock(&lines).clone(),
-            ..ScriptOutput::default()
+            result: String::new(),
+            error: String::new(),
         };
         match outcome {
             Err(err) => output.error = err.to_string(),
@@ -257,7 +248,13 @@ async fn run_task(
     let Some(script) = core.config.rules.scripts.get(index) else {
         return Err(ScriptError("the script is gone".to_string()));
     };
-    if !lock(&tasks.inner).running.insert(index) {
+    let registered = {
+        let mut inner = lock(&tasks.inner);
+        core.check_script_pressure(script.kind)
+            .map_err(|reason| ScriptError(reason.into()))?;
+        inner.running.insert(index)
+    };
+    if !registered {
         tracing::info!(
             "[MITM] script {} is still running and skips this run",
             script.name

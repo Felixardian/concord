@@ -15,7 +15,7 @@ use concord_common::Tasks;
 use concord_common::sync::lock;
 use concord_config::MitmDef;
 use concord_config::mitm::modules::{AppliedModule, compose};
-use concord_group::Fetcher;
+use concord_download::Fetcher;
 use concord_mitm::{Limits, Mitm, PrepareError, PrepareTarget, PreparedMitm};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;

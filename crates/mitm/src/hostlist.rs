@@ -492,14 +492,17 @@ impl HostList {
         self.remove_entries(&disabled.entries);
     }
 
-    pub(crate) fn remove_entries(&mut self, disabled: &[HostEntryDef]) {
-        if disabled.is_empty() {
-            return;
-        }
+    pub(crate) fn remove_entries<'a>(
+        &mut self,
+        disabled: impl IntoIterator<Item = &'a HostEntryDef>,
+    ) {
         let drop: HashSet<(&str, bool, bool, u16)> = disabled
-            .iter()
+            .into_iter()
             .map(|e| (e.pattern.as_str(), e.exclude, e.bare, e.port))
             .collect();
+        if drop.is_empty() {
+            return;
+        }
         self.entries
             .retain(|e| !drop.contains(&(e.pattern.as_str(), e.exclude, e.bare, e.port)));
         self.index = OnceLock::new();

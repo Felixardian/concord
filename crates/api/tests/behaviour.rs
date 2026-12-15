@@ -1289,7 +1289,7 @@ async fn a_patch_that_moves_the_mode_moves_the_route_stamp() {
 
     rig.control
         .config_patch(ConfigPatchParams {
-            mode: Some("global".into()),
+            mode: Some(TunnelMode::Global),
             ..ConfigPatchParams::default()
         })
         .await
@@ -2924,6 +2924,92 @@ async fn mitm_validate_answers_each_line_with_its_view_or_its_issue() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mitm_validation_serializes_partial_lines_and_effective_script_limits() {
+    let rig = Rig::new().await;
+    let dir = rig.home.join("mitm/resources");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.js"), "$done({})").unwrap();
+    let config = json!({
+        "hostname": ["# note", "", "a.test, bad host"],
+        "script": [
+            "a = type=http-request,pattern=^a,script-path=a.js,max-size=-1,timeout=90",
+            "b = type=generic,script-path=a.js,timeout=7200",
+        ],
+        "limits": {"script-memory": 1, "script-concurrency": 2}
+    });
+    let read = rig
+        .control
+        .mitm_validate(MitmValidateParams { config })
+        .await
+        .unwrap();
+    let value = json!(read);
+    assert_eq!(value["issues"]["limits"][0]["index"], 0);
+    assert_eq!(value["issues"]["limits"][0]["kind"], "syntax");
+    assert_eq!(value["issues"]["hostname"][0]["index"], 2);
+    assert_eq!(
+        value["views"]["hostname"],
+        json!([{"index":2, "view":{
+            "type":"hosts", "entries":[{"host":"a.test","exclude":false},
+                {"host":"bad host","exclude":false,"reason":"unsupported character U+0020"}]
+        }}])
+    );
+    assert_eq!(
+        value["views"]["script"],
+        json!([
+            {"index":0, "view":{"type":"script","name":"a","kind":"httpRequest","path":"a.js",
+                "pattern":"^a","requiresBody":false,"binaryBody":false,"timeoutMs":60000}},
+            {"index":1, "view":{"type":"script","name":"b","kind":"generic","path":"a.js",
+                "requiresBody":false,"binaryBody":false,"timeoutMs":3600000}}
+        ])
+    );
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_that_started_returns_its_logs_even_on_failure() {
+    let rig = Rig::new().await;
+    let dir = rig.home.join("mitm/resources");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("a.js"),
+        "console.log('one');console.log('two');$done({ok:true})",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("b.js"),
+        "console.log('oops');throw new Error('broken')",
+    )
+    .unwrap();
+    rig.write_config(
+        "mitm:
+  enable: true
+  script:
+    - A = type=generic,script-path=a.js
+    - B = type=generic,script-path=b.js
+rules:
+  - MATCH,DIRECT
+",
+    );
+    rig.apply().await.unwrap();
+    let run = |name: &str| {
+        rig.control
+            .mitm_run_script(MitmScriptParams { name: name.into() })
+    };
+    let ok = run("A").await.unwrap();
+    assert_eq!(
+        json!(ok),
+        json!({"result":{"logs":["one","two"],"result":r#"{"ok":true}"#}})
+    );
+    let failed = run("B").await.unwrap();
+    assert_eq!(
+        json!(failed),
+        json!({"result":{"logs":["oops"],"error":"Error: broken"}})
+    );
+    assert_eq!(run("missing").await.unwrap_err().data, ErrorData::Internal);
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_module_read_shows_each_module_line_by_its_line() {
     let rig = Rig::new().await;
     let text = r#"#!name=Sample
@@ -3197,4 +3283,124 @@ async fn a_warning_says_which_key_and_which_node_it_is_about() {
     );
     assert!(found.message.starts_with("w: "), "{}", found.message);
     rig.finish().await;
+}
+
+#[tokio::test]
+async fn memory_stats_only_read_details_on_request() {
+    let rig = Rig::new().await;
+    rig.write_config("dns:\n  enable: true\n  cache-max-size: 17\n  cache-algorithm: arc\n  nameserver: [127.0.0.1]\nmitm:\n  enable: true\nrules:\n  - MATCH,DIRECT\n");
+    rig.apply().await.unwrap();
+    let read = |view| rig.control.core_stats(CoreStatsParams { view });
+    let plain = read(None).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&plain).unwrap(),
+        json!({"rss":plain.rss})
+    );
+    let summary = serde_json::to_value(read(Some(StatsView::Summary)).await.unwrap()).unwrap();
+    assert!(summary["sharedIdleBytes"].is_u64());
+    assert!(summary["rules"]["mainTableBytes"].as_u64().unwrap() > 0);
+    assert!(summary["rules"].get("mainCount").is_none());
+    assert_eq!(summary["mitm"]["captureBytes"]["used"], 0);
+    assert!(summary["mitm"].get("bodyBytes").is_none());
+    let rules = &summary["rules"];
+    assert!(
+        rules["programEstimatedBytes"].as_u64().unwrap()
+            > rules["mainTableBytes"].as_u64().unwrap()
+    );
+    assert!(rules.get("providerCount").is_none());
+    assert!(rules.get("providerEstimatedBytes").is_none());
+    for key in [
+        "connections",
+        "dns",
+        "runtime",
+        "scripts",
+        "tun",
+        "process",
+        "geo",
+    ] {
+        assert!(summary.get(key).is_none(), "{key}");
+    }
+    let detail = serde_json::to_value(read(Some(StatsView::Detail)).await.unwrap()).unwrap();
+    assert_eq!(detail["rules"]["mainCount"], 1);
+    assert_eq!(
+        detail["rules"]["programEstimatedBytes"],
+        rules["programEstimatedBytes"]
+    );
+    assert_eq!(detail["rules"]["providerCount"], 0);
+    assert_eq!(detail["rules"]["providerEstimatedBytes"], 0);
+    assert_eq!(
+        detail["geo"],
+        json!({"siteCount":0, "siteEstimatedBytes":0})
+    );
+    assert_eq!(detail["dns"]["cacheEntries"], 0);
+    assert_eq!(detail["dns"]["cacheStorageEstimatedBytes"], 0);
+    assert!(detail["dns"].get("fakeIpStorageEstimatedBytes").is_none());
+    assert!(detail["mitm"].get("cachedLeafCount").is_none());
+    #[cfg(target_os = "macos")]
+    {
+        let process = &detail["process"];
+        for key in [
+            "physicalFootprintBytes",
+            "nativeHeapInUseBytes",
+            "nativeHeapReservedBytes",
+        ] {
+            assert!(process[key].as_u64().unwrap() > 0);
+        }
+        assert!(process.get("privateCommitBytes").is_none());
+    }
+    assert_eq!(detail["dns"]["mainCache"], json!({"used":0,"limit":17}));
+    assert_eq!(
+        detail["connections"],
+        json!({"open":0,"udpFlows":0,"natSlots":0,"recordEstimatedBytes":0,"udpStateEstimatedBytes":0})
+    );
+    assert_eq!(detail["runtime"]["workers"], 1);
+    assert!(detail["runtime"]["globalQueueDepth"].is_u64());
+    assert!(detail.get("tun").is_none());
+    for pool in ["quickJsBytes", "quickJsSlots", "jqSlots", "jqTreeBytes"] {
+        assert!(detail["scripts"][pool]["limit"].as_u64().unwrap() > 0);
+        assert_eq!(detail["scripts"][pool]["used"], 0);
+    }
+    assert!(detail["mitm"]["bodyBytes"]["limit"].as_u64().unwrap() > 0);
+    assert_eq!(
+        detail["mitm"]["captureBytes"],
+        summary["mitm"]["captureBytes"]
+    );
+    rig.finish().await;
+}
+
+#[test]
+fn memory_stats_accept_legacy_rss_and_optional_views() {
+    let old_detail = json!({"rss":7, "mitm":{"captureBytes":{"used":0,"limit":10}},
+        "rules":{"mainTableBytes":3,"mainCount":1}, "dns":{"mainCache":{"used":0,"limit":4}},
+        "connections":{"open":0,"udpFlows":0,"natSlots":0}});
+    let old: CoreStats = serde_json::from_value(old_detail.clone()).unwrap();
+    assert_eq!(serde_json::to_value(old).unwrap(), old_detail);
+    let legacy = json!({"rss":123});
+    let stats: CoreStats = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(stats).unwrap(), legacy);
+    for params in [json!({}), json!({"view":null})] {
+        assert_eq!(
+            serde_json::from_value::<CoreStatsParams>(params)
+                .unwrap()
+                .view,
+            None
+        );
+    }
+    for (name, view) in [
+        ("summary", StatsView::Summary),
+        ("detail", StatsView::Detail),
+    ] {
+        let value = json!({"view": name});
+        let params = serde_json::from_value::<CoreStatsParams>(value.clone()).unwrap();
+        assert_eq!(params.view, Some(view));
+        assert_eq!(serde_json::to_value(params).unwrap(), value);
+        assert!(serde_json::from_value::<Empty>(value).is_ok());
+    }
+    assert!(serde_json::from_value::<CoreStatsParams>(json!({"view":"other"})).is_err());
+    let objects = [
+        r#"{"view":{"summary":null}}"#,
+        r#"{"view":{"detail":null}}"#,
+    ];
+    let accepted = objects.map(|raw| serde_json::from_str::<CoreStatsParams>(raw).ok());
+    assert_eq!(accepted, [None, None]);
 }

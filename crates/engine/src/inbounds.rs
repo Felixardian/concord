@@ -5,19 +5,16 @@ use std::io;
 use std::sync::Arc;
 
 use concord_common::{Address, Special};
-#[cfg(feature = "server")]
-use concord_config::listener::SkippedListener;
 use concord_config::listener::{
-    InboundDefs, ListenerDef, ListenerKind as Def, ProxyServer, ProxyUsers, TunnelDef,
+    InboundDefs, ListenerDef, ListenerKind as Def, ProxyServer, ProxyUsers, SkippedListener,
+    TunnelDef,
 };
 use concord_inbound::{ListenerId, NamedListener, ProxyAuth, Service};
 
 use crate::faults::ServiceFault;
 
-#[cfg(feature = "server")]
 pub(crate) type Carried = concord_proxy::server::Carried;
 
-#[cfg(feature = "server")]
 pub(crate) struct BuildEnv<'a> {
     pub home: &'a Arc<concord_platform::HomeDir>,
     pub installed: &'a Carried,
@@ -34,12 +31,8 @@ pub(crate) struct Inbounds {
     pub unbuilt: Vec<ServiceFault>,
 }
 
-pub(crate) fn build(
-    defs: &InboundDefs,
-    #[cfg(feature = "server")] env: &mut BuildEnv<'_>,
-) -> Inbounds {
+pub(crate) fn build(defs: &InboundDefs, env: &mut BuildEnv<'_>) -> Inbounds {
     let mut built = Inbounds::default();
-    #[cfg(feature = "server")]
     for skipped in &defs.skipped {
         let id = match skipped {
             SkippedListener::Named(name) => ListenerId::Named(Arc::from(name.as_str())),
@@ -52,13 +45,8 @@ pub(crate) fn build(
             Some(key) => ListenerId::Default(key),
             None => ListenerId::Named(Arc::from(def.name.as_str())),
         };
-        #[cfg(feature = "server")]
         declare(&id, env);
-        #[cfg(feature = "server")]
-        let service = service(def, &id, env);
-        #[cfg(not(feature = "server"))]
-        let service = service(def);
-        match service {
+        match service(def, &id, env) {
             Ok(service) => built.listeners.push(NamedListener {
                 id,
                 name: Arc::from(def.name.as_str()),
@@ -101,7 +89,6 @@ pub(crate) fn build(
 }
 
 /// Keeps what the listener of `id` has seen, whether or not a server is built for it.
-#[cfg(feature = "server")]
 fn declare(id: &ListenerId, env: &mut BuildEnv<'_>) {
     if let Some(keep) = keep_of(id) {
         env.carried.declare(env.installed, &keep);
@@ -137,15 +124,14 @@ enum ListenerBuildError {
     Target(String),
     #[error("{0} is not served yet")]
     NotServed(&'static str),
-    #[cfg(feature = "server")]
     #[error(transparent)]
     Server(#[from] concord_proxy::server::ServerError),
 }
 
 fn service(
     def: &ListenerDef,
-    #[cfg(feature = "server")] id: &ListenerId,
-    #[cfg(feature = "server")] env: &mut BuildEnv<'_>,
+    id: &ListenerId,
+    env: &mut BuildEnv<'_>,
 ) -> Result<Service, ListenerBuildError> {
     Ok(match &def.kind {
         Def::Http(server) => Service::Http(plain(server)),
@@ -165,19 +151,15 @@ fn service(
             target: Address::parse(target)
                 .ok_or_else(|| ListenerBuildError::Target(target.clone()))?,
         },
-        #[cfg(feature = "server")]
         other => match protocol(other, id, env)? {
             Some(protocol) => Service::Protocol(protocol),
             None => return Err(ListenerBuildError::NotServed(other.type_name())),
         },
-        #[cfg(not(feature = "server"))]
-        other => return Err(ListenerBuildError::NotServed(other.type_name())),
     })
 }
 
 /// What a listener's server state is carried under across reloads; `None` for the ports
 /// that keep none.
-#[cfg(feature = "server")]
 pub(crate) fn keep_of(id: &ListenerId) -> Option<concord_proxy::server::Keep> {
     use concord_proxy::server::Keep;
     match id {
@@ -187,7 +169,6 @@ pub(crate) fn keep_of(id: &ListenerId) -> Option<concord_proxy::server::Keep> {
     }
 }
 
-#[cfg(feature = "server")]
 fn protocol(
     def: &Def,
     id: &ListenerId,

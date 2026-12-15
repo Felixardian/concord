@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use concord_common::CoreOptions;
+use concord_common::intercept::{InterceptFlow, Offer};
 use concord_test_support::{port_to_bind_later, tcp_echo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,7 +23,6 @@ use tokio::time::{sleep, timeout};
 
 use super::mesh_tests::nameserver;
 use super::tests::{bare_engine, running, socks};
-#[cfg(feature = "mitm")]
 use super::tests::{block_index, unblock_index};
 use super::*;
 
@@ -321,6 +321,173 @@ async fn engine_stop_leaves_an_established_connection_relaying() {
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
+async fn assert_relay_releases_runtime(config: &str, expected_chain: &[Arc<str>]) {
+    async fn round_trip(client: &mut TcpStream, byte: u8) {
+        client.write_u8(byte).await.unwrap();
+        let echoed = timeout(PATIENCE, client.read_u8())
+            .await
+            .expect("the connection stopped relaying")
+            .unwrap();
+        assert_eq!(echoed, byte);
+    }
+
+    let (engine, port, home) = running(config).await;
+    let old = Arc::downgrade(&engine.runtime().unwrap());
+    let (mut client, _) = socks(port, 1, tcp_echo().await).await;
+    round_trip(&mut client, 1).await;
+    let source = client.local_addr().unwrap();
+    assert_eq!(
+        engine
+            .connections()
+            .iter()
+            .find(|conn| conn.meta.src == source)
+            .unwrap()
+            .chains
+            .as_ref(),
+        expected_chain
+    );
+
+    std::fs::write(
+        home.path().join("config.yaml"),
+        format!("mixed-port: {port}\nrules:\n  - MATCH,REJECT\n"),
+    )
+    .unwrap();
+    apply(&engine).await;
+    super::commit_tests::until("the TCP relay kept the replaced runtime alive", || {
+        old.upgrade().is_none()
+    })
+    .await;
+    round_trip(&mut client, 2).await;
+    timeout(PATIENCE, engine.shutdown()).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_established_tcp_relay_releases_the_replaced_runtime() {
+    assert_relay_releases_runtime("rules:\n  - MATCH,DIRECT\n", &["DIRECT".into()]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_smart_tcp_relay_releases_the_replaced_runtime() {
+    let (check_url, _) = counting_origin("ok").await;
+    let config = format!(
+        "proxy-groups:\n  - {{name: g, type: smart, proxies: [DIRECT], url: 'http://{check_url}/', interval: 0}}\n\
+         rules:\n  - MATCH,g\n"
+    );
+    assert_relay_releases_runtime(&config, &["DIRECT".into(), "g".into()]).await;
+}
+
+#[tokio::test]
+async fn a_declined_flow_replays_the_prefix_and_dials_with_its_original_runtime() {
+    use concord_common::BoxStream;
+    use concord_common::intercept::ConnInterceptor;
+    use tokio::sync::Notify;
+
+    struct Peek(Notify);
+
+    #[async_trait::async_trait]
+    impl ConnInterceptor for Peek {
+        async fn offer(
+            &self,
+            _: &InterceptFlow,
+            mut stream: BoxStream,
+            mut head: Vec<u8>,
+        ) -> Offer {
+            self.0.notify_one();
+            head.push(stream.read_u8().await.unwrap());
+            Offer::Declined {
+                stream,
+                head: head.into(),
+            }
+        }
+
+        fn drop_quic(&self, _: &InterceptFlow) -> bool {
+            false
+        }
+    }
+
+    let (engine, port, home) = running("rules:\n  - MATCH,DIRECT\n").await;
+    let peek = Arc::new(Peek(Notify::new()));
+    engine.shared.tunnel.set_interceptor(peek.clone());
+    let (mut client, _) = socks(port, 1, tcp_echo().await).await;
+    timeout(PATIENCE, peek.0.notified()).await.unwrap();
+    std::fs::write(
+        home.path().join("config.yaml"),
+        format!("mixed-port: {port}\nrules:\n  - MATCH,REJECT\n"),
+    )
+    .unwrap();
+    apply(&engine).await;
+    client.write_all(b"ping").await.unwrap();
+    let mut echoed = [0; 4];
+    timeout(PATIENCE, client.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&echoed, b"ping");
+    engine.shutdown().await;
+}
+
+fn serve_mitm(
+    engine: &Engine,
+    flow: InterceptFlow,
+    stream: tokio::io::DuplexStream,
+    request: &'static [u8],
+) -> tokio::task::JoinHandle<Offer> {
+    let interceptor = engine.mitm().interceptor().unwrap();
+    tokio::spawn(async move {
+        match interceptor
+            .offer(&flow, Box::new(stream), request.to_vec())
+            .await
+        {
+            Offer::Serve(session) => {
+                session.await;
+                Offer::Taken
+            }
+            other => other,
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_alive_mitm_session_releases_the_replaced_runtime() {
+    async fn ping(client: &mut TcpStream) {
+        client
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        while !reply.ends_with(b"\r\n\r\npong") {
+            assert_ne!(client.read_buf(&mut reply).await.unwrap(), 0, "{reply:?}");
+        }
+        assert!(reply.starts_with(b"HTTP/1.1 200 "));
+    }
+
+    let section = r#"mitm:
+  enable: true
+  hostname: [192.0.2.1]
+  map-local:
+    - '^http://example\.test/ping$ data-type=text data="pong"'
+"#;
+    let (engine, port, home) = running(&format!("{section}rules:\n  - MATCH,REJECT\n")).await;
+    let old = Arc::downgrade(&engine.runtime().unwrap());
+    let (mut client, _) = socks(port, 1, "192.0.2.1:80".parse().unwrap()).await;
+    timeout(PATIENCE, ping(&mut client)).await.unwrap();
+    std::fs::write(
+        home.path().join("config.yaml"),
+        format!("mixed-port: {port}\n{section}rules:\n  - MATCH,REJECT-DROP\n"),
+    )
+    .unwrap();
+    apply(&engine).await;
+    super::commit_tests::until("the MITM session kept the replaced runtime alive", || {
+        old.upgrade().is_none()
+    })
+    .await;
+    timeout(PATIENCE, ping(&mut client)).await.unwrap();
+    engine.close_all_connections();
+    let eof = timeout(PATIENCE, client.read(&mut [0])).await.unwrap();
+    assert_eq!(eof.unwrap(), 0);
+    engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn shutdown_releases_dns_udp_and_tcp_ports_before_returning() {
     let port = port_to_bind_later();
@@ -405,7 +572,6 @@ async fn the_first_health_check_reaches_a_node_named_through_a_udp_url_to_dns_li
     .await;
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test]
 async fn invalid_mitm_limits_reject_apply_without_mutating_active_mitm_or_modules() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -488,11 +654,9 @@ rules:
 
     // Record a real captured exchange under active MITM before attempting an invalid apply.
     {
-        use concord_common::intercept::{InterceptFlow, Offer};
         use concord_common::{Address, ConnTiming, FlowMeta, InboundInfo, InboundKind, Network};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let interceptor = engine.mitm().interceptor().expect("MITM interceptor");
         let (mut client, server) = tokio::io::duplex(4096);
         let req = b"GET /ping HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n";
         let flow = InterceptFlow {
@@ -510,11 +674,7 @@ rules:
             timing: ConnTiming::default(),
             dns_queries: Vec::new(),
         };
-        let offer = tokio::spawn(async move {
-            interceptor
-                .offer(&flow, Box::new(server), req.to_vec())
-                .await
-        });
+        let offer = serve_mitm(&engine, flow, server, req);
         let mut resp = Vec::new();
         client.read_to_end(&mut resp).await.unwrap();
         let _ = client.shutdown().await;
@@ -609,7 +769,6 @@ rules:
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test]
 async fn setup_as_succeeds_while_script_slot_busy_and_isolates_interleaved_module_download() {
     let empty_setup = || SetupRequest {
@@ -832,10 +991,8 @@ rules:
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
-#[cfg(feature = "mitm")]
 struct RecordEvents(std::sync::Mutex<Vec<(String, concord_common::ResourcePhase)>>);
 
-#[cfg(feature = "mitm")]
 impl concord_common::EventSink for RecordEvents {
     fn enabled(&self) -> bool {
         true
@@ -849,7 +1006,6 @@ impl concord_common::EventSink for RecordEvents {
     }
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test]
 async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects() {
     use concord_common::ResourcePhase;
@@ -1060,7 +1216,6 @@ async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects()
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_profile() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1215,7 +1370,6 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_compile() {
     use concord_config::mitm::modules::{MANAGED_DIR, MITM_DIR};
@@ -1395,7 +1549,6 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
 }
 
 /// The body of a whole chunked response: a file's is sent with no stated length.
-#[cfg(feature = "mitm")]
 fn chunked_body(wire: &[u8]) -> Option<Vec<u8>> {
     let split = wire.windows(4).position(|w| w == b"\r\n\r\n")?;
     let mut rest = &wire[split + 4..];
@@ -1413,10 +1566,8 @@ fn chunked_body(wire: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mitm_large_map_local_file_stays_on_disk_while_the_old_engine_serves_across_reload() {
-    use concord_common::intercept::{InterceptFlow, Offer};
     use concord_common::{Address, ConnTiming, FlowMeta, InboundInfo, InboundKind, Network};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1500,11 +1651,7 @@ async fn mitm_large_map_local_file_stays_on_disk_while_the_old_engine_serves_acr
             let (mut c, m) = tokio::io::duplex(64 * 1024);
             let req = b"GET /big HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n";
             let flow = make_flow(12345);
-            let interceptor = engine.mitm().interceptor().unwrap();
-            let offer_task =
-                tokio::spawn(
-                    async move { interceptor.offer(&flow, Box::new(m), req.to_vec()).await },
-                );
+            let offer_task = serve_mitm(&engine, flow, m, req);
             let mut wire = Vec::new();
             let _ = c.read_to_end(&mut wire).await;
             if matches!(offer_task.await.unwrap(), Offer::Taken)
@@ -1524,12 +1671,7 @@ async fn mitm_large_map_local_file_stays_on_disk_while_the_old_engine_serves_acr
     let (mut client, mitm_side) = tokio::io::duplex(1024);
     let req = b"GET /big HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n";
     let flow = make_flow(12346);
-    let interceptor = engine.mitm().interceptor().unwrap();
-    let offer_task = tokio::spawn(async move {
-        interceptor
-            .offer(&flow, Box::new(mitm_side), req.to_vec())
-            .await
-    });
+    let offer_task = serve_mitm(&engine, flow, mitm_side, req);
     let mut first_chunk = vec![0u8; 256];
     timeout(PATIENCE, client.read_exact(&mut first_chunk))
         .await
@@ -1585,7 +1727,6 @@ async fn mitm_large_map_local_file_stays_on_disk_while_the_old_engine_serves_acr
     timeout(PATIENCE, engine2.shutdown()).await.unwrap();
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordered_events_preserves_fifo_across_mitm_callback_apply_and_select_and_drops_stale_gen() {
     use concord_common::{Change, CoreEvent, ResourceKind, ResourcePhase};
@@ -1747,7 +1888,7 @@ rules:
 }
 
 #[tokio::test]
-async fn ordered_events_delivers_sequenced_state_changes_without_mitm_feature() {
+async fn ordered_events_delivers_applied_then_selected_in_sequence() {
     use concord_common::{Change, CoreEvent};
 
     struct StateSink(std::sync::Mutex<Vec<(u64, Change)>>);
@@ -1806,7 +1947,6 @@ rules:
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_setup_changes_nothing_and_a_failed_download_keeps_its_source_chain() {
     use std::error::Error as _;
@@ -1877,7 +2017,7 @@ async fn a_cancelled_setup_changes_nothing_and_a_failed_download_keeps_its_sourc
     let src_fetch = src_res
         .source()
         .expect("ResourceError::Fetch must expose FetchError as source");
-    assert!(src_fetch.is::<concord_group::FetchError>());
+    assert!(src_fetch.is::<concord_download::FetchError>());
     let src_budget = src_fetch
         .source()
         .expect("FetchError must preserve BudgetExceeded as source");
@@ -1992,7 +2132,6 @@ rules:
 }
 
 /// What a home holds after `url` was fetched; written before the home is opened.
-#[cfg(feature = "mitm")]
 fn seed_fetched(home: &std::path::Path, url: &str, content: &str) {
     use concord_config::mitm::modules::{MANAGED_DIR, MITM_DIR, stored_name};
 
@@ -2010,7 +2149,6 @@ fn seed_fetched(home: &std::path::Path, url: &str, content: &str) {
     .unwrap();
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn setup_cancelled_before_handover_preserves_old_services_options_and_events() {
     use concord_common::{Change, CoreEvent, EventSink};
@@ -2025,7 +2163,11 @@ async fn setup_cancelled_before_handover_preserves_old_services_options_and_even
         async fn wait_fifo(&self, engine: &Engine) {
             {
                 let mut seq = engine.intent.lock().await;
-                engine.publish_change(&mut seq, Origin::Host, Change::General(Default::default()));
+                let fence = Change::Selected {
+                    group: String::new(),
+                    proxy: String::new(),
+                };
+                engine.publish_change(&mut seq, Origin::Host, fence);
             }
             timeout(PATIENCE, self.drained.notified())
                 .await
@@ -2044,7 +2186,7 @@ async fn setup_cancelled_before_handover_preserves_old_services_options_and_even
                     Change::Applied => {
                         self.applied.fetch_add(1, Ordering::SeqCst);
                     }
-                    Change::General(change) if change.is_empty() => self.drained.notify_one(),
+                    Change::Selected { group, .. } if group.is_empty() => self.drained.notify_one(),
                     _ => {}
                 }
             }
@@ -2173,7 +2315,6 @@ rules:
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn home_switch_waits_for_the_gate_closes_a_before_b_and_waits_for_a_setup_in_flight() {
     use concord_config::mitm::modules::{MANAGED_DIR, stored_name};
@@ -2340,7 +2481,6 @@ async fn home_switch_waits_for_the_gate_closes_a_before_b_and_waits_for_a_setup_
     );
 }
 
-#[cfg(feature = "mitm")]
 #[test]
 fn init_async_home_switch_waits_for_the_config_without_blocking_single_worker() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2428,7 +2568,6 @@ fn init_async_home_switch_waits_for_the_config_without_blocking_single_worker() 
     }
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn init_async_dropped_while_closing_the_old_store_still_completes_the_switch() {
     async fn serve_dynamic(
@@ -2528,7 +2667,6 @@ async fn init_async_dropped_while_closing_the_old_store_still_completes_the_swit
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_home_switch_waits_for_a_setup_that_read_the_old_home() {
     let events = Arc::new(RecordEvents(Default::default()));
@@ -2639,7 +2777,6 @@ async fn a_home_switch_waits_for_a_setup_that_read_the_old_home() {
     );
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_home_switch_waits_for_a_setup_that_has_read_its_profile() {
     let engine = bare_engine();
@@ -2790,7 +2927,6 @@ async fn dropping_tunnel_assoc_handle_without_close_tears_down_session_and_count
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_hands_the_hosts_trust_to_the_section_it_publishes() {
     use concord_common::intercept::InterceptFlow;
@@ -2859,7 +2995,6 @@ async fn an_apply_hands_the_hosts_trust_to_the_section_it_publishes() {
     }
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
     let engine = bare_engine();
@@ -2954,7 +3089,7 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
-#[cfg(all(unix, feature = "mitm"))]
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_init_naming_the_home_through_a_link_keeps_its_store_and_files() {
     use concord_config::mitm::modules::{MANAGED_DIR, stored_name};
@@ -3062,7 +3197,6 @@ async fn same_path_reinit_rejects_mismatched_access_backend_and_reuses_single_ho
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_profile_that_cannot_be_saved_leaves_the_module_index_alone() {
     let home = tempfile::tempdir().unwrap();
@@ -3105,7 +3239,6 @@ async fn a_profile_that_cannot_be_saved_leaves_the_module_index_alone() {
     engine.shutdown().await;
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn of_two_overlapping_setups_the_one_admitted_later_stays() {
     let home = tempfile::tempdir().unwrap();

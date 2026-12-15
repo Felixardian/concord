@@ -740,9 +740,9 @@ impl Group {
         }
     }
 
-    /// Whether this group, on a walk to a leaf, stops UDP.
-    pub(crate) fn blocks_udp(&self) -> bool {
-        self.parts.disable_udp
+    /// A load balancer answers for its members. Other groups defer unless disabled.
+    pub(crate) fn udp_decision(&self) -> Option<bool> {
+        (self.disable_udp() || self.is_load_balance()).then_some(!self.disable_udp())
     }
 
     /// Counts a failed dial through this group. True when enough failed within

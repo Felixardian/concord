@@ -1,14 +1,13 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 mod bridge;
+mod cache;
 mod check;
 mod deps;
 mod error;
-mod fetch;
 mod first_write;
 mod group;
 pub mod health;
-pub mod http;
 mod members;
 mod node;
 mod outbounds;
@@ -26,17 +25,16 @@ mod views;
 mod tests;
 
 pub use bridge::ProxyFactory;
+pub use cache::{
+    CacheGate, CacheGuard, Payload, commit_cache, is_stale, warn_unusable_cache, with_cache_gate,
+};
 pub use check::Check;
 pub use concord_common::{DEFAULT_TEST_URL, TestUrl};
 pub use deps::{
     BuildFailure, Built, Builtin, DEFAULT_TEST_TIMEOUT, EnvFactory, GroupDeps, NoDefaults,
     NodeFactory, RouteMoved, TestDefaults,
 };
-pub use error::{FetchError, FetchErrorKind, GroupError, ProviderError};
-pub use fetch::{
-    CacheGate, CacheGuard, FetchHead, FetchRequest, Fetcher, Payload, Spilled, SpilledReader,
-    commit_cache, download_spilled, is_stale, warn_unusable_cache, with_cache_gate,
-};
+pub use error::{GroupError, ProviderError};
 pub use group::{Emptiness, Group, Members, Pick, Policy, Touch};
 pub use health::{DelayRecord, HealthSnapshot, NodeHealth, Outcome, StatusRanges, UrlHealth};
 pub use node::{Ghost, Item, Leaf, Node};

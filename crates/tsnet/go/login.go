@@ -39,8 +39,7 @@ type loginEvent struct {
 // loginTracker holds a node that needs a login to one rule: it has a link, a request for one is
 // running, or it says why there is none. A failed request is not repeated until the host asks.
 type loginTracker struct {
-	ctx     context.Context
-	timeout time.Duration
+	ctx context.Context
 	// request asks the control server for a new link, which arrives on the IPN bus. asked
 	// says the host asked for it.
 	request func(ctx context.Context, asked bool) error
@@ -51,7 +50,6 @@ type loginTracker struct {
 	// mu is held across publish, so the host sees the phases in the order they were taken.
 	mu      sync.Mutex
 	current loginEvent
-	state   ipn.State
 	// settle cancels the latest request. A refusal or a link must not: either can arrive while the
 	// backend is still restarting for it.
 	settle context.CancelFunc
@@ -61,7 +59,6 @@ type loginTracker struct {
 func newLoginTracker(ctx context.Context, request func(context.Context, bool) error, lastError func() string, publish func(loginEvent)) *loginTracker {
 	return &loginTracker{
 		ctx:       ctx,
-		timeout:   loginTimeout,
 		request:   request,
 		lastError: lastError,
 		publish:   publish,
@@ -72,7 +69,6 @@ func newLoginTracker(ctx context.Context, request func(context.Context, bool) er
 func (t *loginTracker) onState(state ipn.State) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.state = state
 	switch state {
 	case ipn.NeedsLogin:
 		if t.current.Phase == loginIdle {
@@ -107,7 +103,7 @@ var errNoLoginNeeded = errors.New("tailscale node does not need a login")
 func (t *loginTracker) login() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.state != ipn.NeedsLogin && t.current.Phase == loginIdle {
+	if t.current.Phase == loginIdle {
 		return errNoLoginNeeded
 	}
 	if t.current.Phase != loginFetching {
@@ -136,7 +132,7 @@ func (t *loginTracker) settleLocked() {
 
 func (t *loginTracker) fetchLocked(asked bool) {
 	t.settleLocked()
-	ctx, cancel := context.WithTimeout(t.ctx, t.timeout)
+	ctx, cancel := context.WithTimeout(t.ctx, loginTimeout)
 	t.setLocked(loginEvent{Phase: loginFetching})
 	t.settle = cancel
 	t.wg.Add(1)
@@ -150,7 +146,7 @@ func (t *loginTracker) fetchLocked(asked bool) {
 		var why string
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			if why = t.lastError(); why == "" {
-				why = "the control server sent no login link within " + t.timeout.String()
+				why = "the control server sent no login link within " + loginTimeout.String()
 			}
 		} else if err != nil {
 			why = err.Error()
@@ -165,9 +161,7 @@ func (t *loginTracker) fetchLocked(asked bool) {
 
 // wait returns once no request is running. Only for after the last call into the tracker.
 func (t *loginTracker) wait() {
-	if t != nil {
-		t.wg.Wait()
-	}
+	t.wg.Wait()
 }
 
 func (n *node) newLogins() *loginTracker {

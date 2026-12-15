@@ -1,6 +1,32 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_state_reads_the_capability_of_route_control_nodes() {
+    let rig = Rig::new();
+    rig.apply(
+        "proxies:
+  - {name: again, type: rematch, target-rematch-name: next}
+proxy-groups:
+  - {name: pick, type: select, proxies: [again]}
+",
+    )
+    .await
+    .unwrap();
+    let names = ["PASS", "PASS-RULE", "again", "pick"].map(String::from);
+    for query in [None, Some(names.as_slice())] {
+        let states = rig.engine.node_states(query);
+        let udp = names.each_ref().map(|name| {
+            states
+                .iter()
+                .find(|s| s.name.as_ref() == name.as_str())
+                .map(|s| s.udp)
+        });
+        assert_eq!(udp, [Some(true); 4]);
+    }
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rematch_through_a_group_restarts_rules_and_preserves_tcp_bytes() {
     let echo = tcp_echo().await;
     let (port, seen) = upstream_socks().await;

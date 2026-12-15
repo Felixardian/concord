@@ -26,6 +26,11 @@ pub(crate) struct TunSlot {
 }
 
 impl TunSlot {
+    pub(super) fn stats(&self) -> Option<concord_tun::StatsSnapshot> {
+        let stats = self.runner.as_ref()?.stats().snapshot();
+        self.running().then_some(stats)
+    }
+
     fn running(&self) -> bool {
         self.runner
             .as_ref()

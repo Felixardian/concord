@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::addr::unmap;
-use concord_common::packet::{Datagram, PacketSession, RecvBatch, recv_packet};
+use concord_common::packet::{Datagram, PacketSession, RecvBatch, UdpTarget, is_gone, recv_packet};
 use concord_common::sync::{lock, read, write};
 use concord_common::task::until_cancelled;
 use concord_common::{
@@ -34,7 +34,7 @@ use self::batch::{flush_batch, forget_round_flow, is_staged, stage, take_round_f
 pub(crate) use self::nat::{UdpNat, handle};
 #[cfg(test)]
 use self::recv::{adopt, receive_loop};
-use self::session::{Overflow, hand_over, is_gone, poll_inline, send_failed, session_for};
+use self::session::{Overflow, hand_over, poll_inline, send_failed, session_for};
 use self::sweep::start_scanner;
 use crate::flow::{FlowState, pre_handle};
 use crate::route::{Decision, route};
@@ -47,6 +47,7 @@ use crate::tcp::{failed_record, new_record, server_host};
 mod assoc;
 mod batch;
 mod nat;
+pub use nat::ConnectionMemory;
 mod recv;
 mod session;
 mod sweep;
@@ -186,7 +187,7 @@ struct FlowBinding {
 
 enum ActiveState {
     Bound,
-    Ready(SocketAddr),
+    Ready(UdpTarget),
 }
 
 enum FlowPhase {
@@ -221,7 +222,7 @@ impl Flow {
         })
     }
 
-    fn check_ready(&self) -> ControlFlow<Option<(Arc<Session>, SocketAddr)>> {
+    fn check_ready(&self) -> ControlFlow<Option<(Arc<Session>, UdpTarget)>> {
         match &*read(&self.phase) {
             FlowPhase::Active(b, ActiveState::Ready(t)) => {
                 ControlFlow::Break(Some((b.session.clone(), *t)))
@@ -233,7 +234,7 @@ impl Flow {
         }
     }
 
-    fn ready_or_queue(&self, now: u32, payload: &[u8]) -> Option<(Arc<Session>, SocketAddr)> {
+    fn ready_or_queue(&self, now: u32, payload: &[u8]) -> Option<(Arc<Session>, UdpTarget)> {
         self.last_active.store(now, Ordering::Relaxed);
         if let ControlFlow::Break(res) = self.check_ready() {
             return res;
@@ -774,7 +775,7 @@ pub(crate) mod tests {
         dst.ip().map(|ip| SocketAddr::new(ip, dst.port())).unwrap()
     }
 
-    fn inner() -> (Tunnel, Arc<Inner>) {
+    pub(crate) fn inner() -> (Tunnel, Arc<Inner>) {
         let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
         let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
         let inner = tunnel.inner().clone();
@@ -897,7 +898,7 @@ pub(crate) mod tests {
                     id,
                     restore: None,
                 },
-                ActiveState::Ready(socket_of(&target())),
+                ActiveState::Ready(socket_of(&target()).into()),
             )),
             pending: Mutex::new(Pending {
                 queue: VecDeque::new(),
@@ -916,7 +917,7 @@ pub(crate) mod tests {
     }
 
     fn send(inner: &Arc<Inner>, session: &Arc<Session>, payload: UdpPayload<'_>, target: &Address) {
-        session::send(inner, session, payload, socket_of(target));
+        session::send(inner, session, payload, socket_of(target).into());
     }
 
     #[tokio::test]

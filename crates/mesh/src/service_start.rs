@@ -7,7 +7,7 @@ use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use concord_common::mesh::{MeshClaims, TAILSCALE};
 use concord_common::sync::lock;
-use concord_common::{DialEnv, IpVersion, Outbound, SockOpts, Tasks};
+use concord_common::{DialEnv, Outbound, SockOpts, Tasks};
 use concord_config::mesh::TailscaleMesh;
 use concord_platform::Platform;
 use concord_tsnet::Library;
@@ -198,7 +198,6 @@ pub(crate) async fn run_start(task: StartTask) {
         attempt: task.attempt.clone(),
         exit: exit_slot.clone(),
         platform: task.platform,
-        version: IpVersion::Dual,
     };
     let launched = (task.starter)(start, task.node_tasks.clone(), cancel.clone()).await;
     match launched {

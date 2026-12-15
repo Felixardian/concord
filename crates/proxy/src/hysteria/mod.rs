@@ -27,7 +27,7 @@ use self::stream::fast_open;
 use self::udp::{Hub, Hy1Packets};
 use self::wire::{client_hello, client_request, read_server_hello, read_server_response};
 use crate::ctx::{BuildCtx, BuildError};
-use crate::node::{Egress, info_for};
+use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, node_crypto};
 use crate::session_slot::SessionSlot;
 use crate::util::{parse_bps, parse_ports};
@@ -324,7 +324,9 @@ pub(crate) fn build(
         tasks: ctx.tasks.clone(),
     };
     Ok(Arc::new(Hysteria {
-        info: info_for(def, OutboundKind::Hysteria, &opts.server, opts.port, true),
+        info: link
+            .egress
+            .info(OutboundKind::Hysteria, &opts.server, opts.port, true),
         link,
         auth,
         up,

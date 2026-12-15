@@ -169,6 +169,10 @@ pub struct RuleProviderDef {
     pub raw: Map,
 }
 
+fn http_key(key: &str) -> bool {
+    matches!(key, "url" | "path" | "proxy" | "header" | "size-limit")
+}
+
 fn http_source(f: &mut Fields<'_>) -> Result<HttpSource> {
     Ok(HttpSource {
         url: f.string("url")?,
@@ -234,8 +238,12 @@ fn parse_override(f: &mut Fields<'_>) -> Result<OverrideDef> {
     Ok(def)
 }
 
-pub fn parse_proxy_provider(name: &str, map: &Map) -> Result<ProxyProviderDef> {
-    let mut f = Fields::new(map, "", false);
+pub(crate) fn read_proxy_provider(
+    name: &str,
+    map: Map,
+    report: &mut LoadReport,
+) -> Result<ProxyProviderDef> {
+    let mut f = Fields::tracked(&map, false);
     f.require("type");
     let type_name = f.string("type")?;
     let health_check = match f.sub("health-check")? {
@@ -295,6 +303,8 @@ pub fn parse_proxy_provider(name: &str, map: &Map) -> Result<ProxyProviderDef> {
             return Err(ConfigError::new(format!("unsupport vehicle type: {other}")));
         }
     };
+    f.note_unknown(http_key);
+    report.report_ignored(&format!("proxy-providers.{name}."), &f.take_ignored());
     f.finish()?;
     let filters = ProviderFilters::compile(include, exclude)?;
     if !age_secret_key.is_empty() {
@@ -312,7 +322,7 @@ pub fn parse_proxy_provider(name: &str, map: &Map) -> Result<ProxyProviderDef> {
         health_check,
         override_,
         fallback,
-        raw: map.clone(),
+        raw: map,
     })
 }
 
@@ -446,8 +456,8 @@ impl ProxyProviderDef {
     }
 }
 
-pub fn parse_rule_provider(name: &str, map: &Map) -> Result<RuleProviderDef> {
-    let mut f = Fields::new(map, "", false);
+fn read_rule_provider(name: &str, map: Map, report: &mut LoadReport) -> Result<RuleProviderDef> {
+    let mut f = Fields::tracked(&map, false);
     f.require("type");
     let type_name = f.string("type")?;
     let behavior_text = f.string("behavior")?;
@@ -504,6 +514,8 @@ pub fn parse_rule_provider(name: &str, map: &Map) -> Result<RuleProviderDef> {
         fallback = f.strings("payload")?;
         fallback.retain(|entry| !entry.is_empty());
     }
+    f.note_unknown(http_key);
+    report.report_ignored(&format!("rule-providers.{name}."), &f.take_ignored());
     f.finish()?;
     Ok(RuleProviderDef {
         name: name.to_string(),
@@ -513,7 +525,7 @@ pub fn parse_rule_provider(name: &str, map: &Map) -> Result<RuleProviderDef> {
         interval,
         fallback,
         path_in_bundle,
-        raw: map.clone(),
+        raw: map,
     })
 }
 
@@ -524,13 +536,13 @@ fn put(mapping: &mut Map, key: &str, value: Value) {
     mapping.insert(key.into(), value);
 }
 
-pub fn parse_rule_providers(
-    maps: &IndexMap<String, Map>,
+pub(crate) fn take_rule_providers(
+    maps: &mut IndexMap<String, Map>,
     report: &mut LoadReport,
 ) -> Result<Vec<RuleProviderDef>> {
     let mut providers = Vec::with_capacity(maps.len());
     for (name, map) in maps {
-        let provider = parse_rule_provider(name, map)
+        let provider = read_rule_provider(name, std::mem::take(map), report)
             .map_err(|err| err.prefixed(&format!("parse rule provider {name} error: ")))?;
         if !provider.path_in_bundle.is_empty()
             && !matches!(provider.source, RuleSource::Inline { .. })
@@ -588,6 +600,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn read_proxy_provider(name: &str, map: Map) -> Result<ProxyProviderDef> {
+        super::read_proxy_provider(name, map, &mut LoadReport::default())
+    }
+
+    fn read_rule_provider(name: &str, map: Map) -> Result<RuleProviderDef> {
+        super::read_rule_provider(name, map, &mut LoadReport::default())
+    }
+
     fn map(value: Value) -> Map {
         match value {
             Value::Object(map) => map,
@@ -606,9 +626,9 @@ mod tests {
 
     #[test]
     fn proxy_providers_cover_the_three_vehicles() {
-        let http = parse_proxy_provider(
+        let http = read_proxy_provider(
             "p",
-            &map(json!({"type": "http", "url": "https://x/sub", "path": "./p.yaml", "interval": 3600,
+            map(json!({"type": "http", "url": "https://x/sub", "path": "./p.yaml", "interval": 3600,
                 "header": {"User-Agent": ["clash"]}, "health-check": {"enable": true, "url": "https://t"},
                 "override": {"additional-prefix": "A-", "udp": true}})),
         )
@@ -618,27 +638,27 @@ mod tests {
         assert!(http.health_check.lazy);
         assert_eq!(http.override_.additional_prefix.as_deref(), Some("A-"));
         let file =
-            parse_proxy_provider("f", &map(json!({"type": "file", "path": "a.yaml"}))).unwrap();
+            read_proxy_provider("f", map(json!({"type": "file", "path": "a.yaml"}))).unwrap();
         assert!(matches!(file.source, ProxySource::File { .. }));
-        let inline = parse_proxy_provider(
+        let inline = read_proxy_provider(
             "i",
-            &map(json!({"type": "inline", "payload": [{"name": "a", "type": "direct"}]})),
+            map(json!({"type": "inline", "payload": [{"name": "a", "type": "direct"}]})),
         )
         .unwrap();
         assert!(matches!(&inline.source, ProxySource::Inline { payload } if payload.len() == 1));
         assert!(inline.fallback.is_empty());
-        let spare = parse_proxy_provider(
+        let spare = read_proxy_provider(
             "s",
-            &map(json!({"type": "file", "path": "a.yaml", "payload": [{"name": "a", "type": "direct"}]})),
+            map(json!({"type": "file", "path": "a.yaml", "payload": [{"name": "a", "type": "direct"}]})),
         )
         .unwrap();
         assert_eq!(spare.fallback.len(), 1);
-        assert!(parse_proxy_provider("x", &map(json!({"type": "ftp"}))).is_err());
-        assert!(parse_proxy_provider("x", &map(json!({}))).is_err());
+        assert!(read_proxy_provider("x", map(json!({"type": "ftp"}))).is_err());
+        assert!(read_proxy_provider("x", map(json!({}))).is_err());
         assert!(
-            parse_proxy_provider(
+            read_proxy_provider(
                 "x",
-                &map(json!({"type": "file", "path": "a", "filter": "(x"}))
+                map(json!({"type": "file", "path": "a", "filter": "(x"}))
             )
             .is_err()
         );
@@ -660,9 +680,9 @@ mod tests {
 
     #[test]
     fn a_payload_that_is_not_a_list_is_refused() {
-        let err = parse_proxy_provider(
+        let err = read_proxy_provider(
             "p",
-            &map(json!({"type": "inline", "payload": {"name": "a", "type": "direct"}})),
+            map(json!({"type": "inline", "payload": {"name": "a", "type": "direct"}})),
         )
         .unwrap_err();
         assert_eq!(err.message(), "'payload' is not a slice");
@@ -671,9 +691,9 @@ mod tests {
     #[test]
     fn a_proxy_name_rewrite_that_is_not_a_list_is_refused() {
         let parsed = |rewrite: Value| {
-            parse_proxy_provider(
+            read_proxy_provider(
                 "p",
-                &map(json!({"type": "file", "path": "a", "override": {"proxy-name": rewrite}})),
+                map(json!({"type": "file", "path": "a", "override": {"proxy-name": rewrite}})),
             )
         };
         let err = parsed(json!({"pattern": "a", "target": "b"})).unwrap_err();
@@ -685,9 +705,9 @@ mod tests {
 
     #[test]
     fn an_override_replaces_every_spelling_of_its_key() {
-        let def = parse_proxy_provider(
+        let def = read_proxy_provider(
             "p",
-            &map(json!({"type": "file", "path": "a", "dialer-proxy": "relay",
+            map(json!({"type": "file", "path": "a", "dialer-proxy": "relay",
                 "override": {"skip-cert-verify": false}})),
         )
         .unwrap();
@@ -711,9 +731,9 @@ mod tests {
     #[test]
     fn provider_name_expansion_is_bounded_by_the_resource_limit() {
         let provider = |limit| {
-            parse_proxy_provider(
+            read_proxy_provider(
                 "p",
-                &map(json!({"type": "http", "url": "https://example.com/nodes",
+                map(json!({"type": "http", "url": "https://example.com/nodes",
                     "size-limit": limit, "override": {"additional-suffix": "!",
                     "proxy-name": [{"pattern": "(blue)", "target": "$1-$1"}]}})),
             )
@@ -730,9 +750,9 @@ mod tests {
     #[test]
     fn provider_rewrites_bound_intermediate_names_and_the_published_sum() {
         let provider = |limit, rewrites: Value| {
-            parse_proxy_provider(
+            read_proxy_provider(
                 "p",
-                &map(json!({"type": "http", "url": "https://example.com/nodes",
+                map(json!({"type": "http", "url": "https://example.com/nodes",
                     "size-limit": limit, "override": {"proxy-name": rewrites}})),
             )
             .unwrap()
@@ -763,9 +783,9 @@ mod tests {
 
     #[test]
     fn provider_excludes_types_with_ascii_case_folding() {
-        let def = parse_proxy_provider(
+        let def = read_proxy_provider(
             "p",
-            &map(json!({"type":"file", "path":"a", "exclude-type":"SS|ſſ"})),
+            map(json!({"type":"file", "path":"a", "exclude-type":"SS|ſſ"})),
         )
         .unwrap();
         let nodes = ["ss", "trojan", "ſſ"].map(|kind| map(json!({"name":kind,"type":kind})));
@@ -778,9 +798,9 @@ mod tests {
             ["trojan"]
         );
 
-        let def = parse_proxy_provider(
+        let def = read_proxy_provider(
             "p",
-            &map(json!({"type":"file", "path":"a", "exclude-type":"ſſ"})),
+            map(json!({"type":"file", "path":"a", "exclude-type":"ſſ"})),
         )
         .unwrap();
         assert_eq!(
@@ -794,9 +814,9 @@ mod tests {
     #[test]
     fn provider_filters_preserve_existing_anchor_syntax() {
         for pattern in [r"(?-u:^hk$)", r"^hk$(?#$)"] {
-            let def = parse_proxy_provider(
+            let def = read_proxy_provider(
                 "p",
-                &map(json!({"type":"file", "path":"a", "filter":pattern})),
+                map(json!({"type":"file", "path":"a", "filter":pattern})),
             )
             .unwrap();
             let nodes = ["hk", "hk\n"].map(|name| map(json!({"name":name,"type":"ss"})));
@@ -809,9 +829,9 @@ mod tests {
     #[test]
     fn provider_checks_exclude_regex_before_include() {
         let invalid = |exclude: &str| {
-            parse_proxy_provider(
+            read_proxy_provider(
                 "p",
-                &map(json!({
+                map(json!({
                     "type": "file", "path": "a", "filter": "(", "exclude-filter": exclude,
                 })),
             )
@@ -831,9 +851,9 @@ mod tests {
 
     #[test]
     fn selecting_proxies_applies_filters_and_overrides() {
-        let def = parse_proxy_provider(
+        let def = read_proxy_provider(
             "p",
-            &map(json!({"type": "file", "path": "a", "filter": "hk", "exclude-filter": "drop", "exclude-type": "vmess|ss",
+            map(json!({"type": "file", "path": "a", "filter": "hk", "exclude-filter": "drop", "exclude-type": "vmess|ss",
                 "dialer-proxy": "chain", "override": {"additional-prefix": "P-", "additional-suffix": "-S", "udp": false}})),
         )
         .unwrap();
@@ -858,9 +878,9 @@ mod tests {
 
     #[test]
     fn a_bad_rename_template_fails_only_a_selection_that_reaches_it() {
-        let def = parse_proxy_provider(
+        let def = read_proxy_provider(
             "p",
-            &map(json!({
+            map(json!({
                 "type": "file",
                 "path": "a",
                 "filter": "keep",
@@ -881,9 +901,9 @@ mod tests {
 
     #[test]
     fn selecting_proxies_orders_by_backtick_filter_segments_and_dedups_before_rename() {
-        let def = parse_proxy_provider(
+        let def = read_proxy_provider(
             "p",
-            &map(json!({
+            map(json!({
                 "type": "file",
                 "path": "a",
                 "filter": "jp`hk`01",
@@ -910,9 +930,9 @@ mod tests {
 
         // A renamed proxy is matched again by a later segment and rewritten again, as mihomo's
         // in-place override does.
-        let prefixed = parse_proxy_provider(
+        let prefixed = read_proxy_provider(
             "p2",
-            &map(json!({
+            map(json!({
                 "type": "file",
                 "path": "a",
                 "filter": "a`b",
@@ -928,66 +948,66 @@ mod tests {
 
     #[test]
     fn rule_providers() {
-        let def = parse_rule_provider(
+        let def = read_rule_provider(
             "r",
-            &map(json!({"type": "http", "url": "https://x", "behavior": "domain", "format": "mrs", "interval": 86400})),
+            map(json!({"type": "http", "url": "https://x", "behavior": "domain", "format": "mrs", "interval": 86400})),
         )
         .unwrap();
         assert_eq!(
             (def.behavior, def.format),
             (Some(RuleBehavior::Domain), Some(RuleFormat::Mrs))
         );
-        let set = parse_rule_provider(
+        let set = read_rule_provider(
             "s",
-            &map(json!({"type": "http", "url": "https://x", "behavior": "domain", "format": "domain-set"})),
+            map(json!({"type": "http", "url": "https://x", "behavior": "domain", "format": "domain-set"})),
         )
         .unwrap();
         assert_eq!(set.format, Some(RuleFormat::DomainSet));
         assert!(
-            parse_rule_provider(
+            read_rule_provider(
                 "s",
-                &map(json!({"type": "http", "url": "https://x", "behavior": "classical", "format": "domain-set"})),
+                map(json!({"type": "http", "url": "https://x", "behavior": "classical", "format": "domain-set"})),
             )
             .is_err()
         );
-        let inline = parse_rule_provider(
+        let inline = read_rule_provider(
             "i",
-            &map(json!({"type": "inline", "behavior": "classical", "payload": ["DOMAIN,a.com"]})),
+            map(json!({"type": "inline", "behavior": "classical", "payload": ["DOMAIN,a.com"]})),
         )
         .unwrap();
         assert!(matches!(&inline.source, RuleSource::Inline { payload } if payload.len() == 1));
         assert!(inline.fallback.is_empty());
-        let file = parse_rule_provider(
+        let file = read_rule_provider(
             "f",
-            &map(json!({"type": "file", "behavior": "classical", "path": "a", "payload": ["DOMAIN,a.com"]})),
+            map(json!({"type": "file", "behavior": "classical", "path": "a", "payload": ["DOMAIN,a.com"]})),
         )
         .unwrap();
         assert_eq!(file.fallback, ["DOMAIN,a.com"]);
         assert!(
-            parse_rule_provider(
+            read_rule_provider(
                 "x",
-                &map(json!({"type": "file", "behavior": "weird", "path": "a"}))
+                map(json!({"type": "file", "behavior": "weird", "path": "a"}))
             )
             .is_err()
         );
         assert!(
-            parse_rule_provider(
+            read_rule_provider(
                 "x",
-                &map(json!({"type": "file", "behavior": "domain", "format": "bin", "path": "a"}))
+                map(json!({"type": "file", "behavior": "domain", "format": "bin", "path": "a"}))
             )
             .is_err()
         );
-        let bundled = parse_rule_provider(
+        let bundled = read_rule_provider(
             "b",
-            &map(json!({"type": "file", "behavior": "domain", "path": "a", "path-in-bundle": "geo/cn.mrs"})),
+            map(json!({"type": "file", "behavior": "domain", "path": "a", "path-in-bundle": "geo/cn.mrs"})),
         )
         .unwrap();
         assert_eq!(bundled.path_in_bundle, "geo/cn.mrs");
-        let bare = parse_rule_provider("u", &map(json!({"type": "file", "path": "a"}))).unwrap();
+        let bare = read_rule_provider("u", map(json!({"type": "file", "path": "a"}))).unwrap();
         assert_eq!((bare.behavior, bare.format), (None, None));
-        let surge = parse_rule_provider(
+        let surge = read_rule_provider(
             "d",
-            &map(json!({"type": "file", "path": "a", "format": "domain-set"})),
+            map(json!({"type": "file", "path": "a", "format": "domain-set"})),
         )
         .unwrap();
         assert_eq!(surge.format, Some(RuleFormat::DomainSet));

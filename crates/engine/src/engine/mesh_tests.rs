@@ -727,9 +727,16 @@ impl MeshClaims for StubTailnetDns {
     }
 }
 
-#[expect(clippy::disallowed_methods, reason = "a server outside the core")]
 pub(super) async fn udp_dns_stub(
     ip: Ipv4Addr,
+) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    recording_dns_stub(ip, |_| {}).await
+}
+
+#[expect(clippy::disallowed_methods, reason = "a server outside the core")]
+async fn recording_dns_stub(
+    ip: Ipv4Addr,
+    record: impl Fn(&[u8]) + Send + 'static,
 ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = sock.local_addr().unwrap().port();
@@ -738,12 +745,106 @@ pub(super) async fn udp_dns_stub(
     let task = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+            record(&buf[..n]);
             count.fetch_add(1, Ordering::SeqCst);
             let reply = dns_a_reply(&buf[..n], Some(ip));
             let _ = sock.send_to(&reply, from).await;
         }
     });
     (port, asked, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Go/cgo toolchain; run by `cargo xtask check-go`"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "loopback DNS server outside the core"
+)]
+async fn direct_system_dials_query_only_the_requested_family() {
+    let lib = build_and_load_ctstest_tsnet();
+    let v6 = TcpListener::bind(("::1", 0)).await.unwrap();
+    let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port6 = v6.local_addr().unwrap().port();
+    let port4 = v4.local_addr().unwrap().port();
+    let dns = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+    let local = dns.local_addr().unwrap();
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let queries = asked.clone();
+    let srv = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = dns.recv_from(&mut buf).await {
+            let (host, end) = parse_qname(&buf[..n]);
+            let qtype = u16::from_be_bytes(buf[end - 4..end - 2].try_into().unwrap());
+            lock(&queries).push((host, qtype));
+            let mut reply = dns_a_reply(&buf[..n], Some(Ipv4Addr::LOCALHOST));
+            let socket = dns.clone();
+            tokio::spawn(async move {
+                if qtype == 28 {
+                    reply.truncate(end);
+                    reply.extend_from_slice(&[0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+                    reply.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+                    // A dual lookup returns the immediate A before this AAAA arrives.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                let _ = socket.send_to(&reply, from).await;
+            });
+        }
+    });
+    let starter: concord_mesh::test_support::TestNodeStarter = Arc::new(move |start, tasks, _| {
+        Box::pin(async move { concord_mesh::test_support::spawn_library(start, lib, &tasks) })
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let control_url = format!(
+        "https://ctstest.invalid/exit-filter?dropped=127.0.0.1:1&kept=127.0.0.1:2&exit=127.0.0.1:3&tcp6={port6}&tcp4={port4}"
+    );
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        format!(
+            r#"ipv6: true
+dns:
+  enable: true
+  ipv6: true
+  ipv6-timeout: 100
+  nameserver: [rcode://refused]
+  proxy-server-nameserver: [{local}]
+mesh:
+  tailscale:
+    enable: true
+    state-dir: ts-ffi
+    ephemeral: true
+    control-url: "{control_url}"
+rules:
+  - MATCH,DIRECT
+"#
+        ),
+    )
+    .unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+    let accepted = tokio::time::timeout(Duration::from_secs(5), async {
+        v6.accept().await.unwrap();
+        v4.accept().await.unwrap();
+    })
+    .await;
+    engine.shutdown().await;
+    srv.abort();
+    let asked = lock(&asked);
+    assert!(
+        accepted.is_ok(),
+        "expected tcp6 and tcp4 connections, DNS queries: {asked:?}"
+    );
+    assert_eq!(
+        *asked,
+        [
+            ("relay6.test".to_string(), 28),
+            ("relay4.test".to_string(), 1)
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -976,6 +1077,285 @@ async fn start_mesh_dns_listener<T>(
     panic!("dns.listen hit AddrInUse on all candidate ports");
 }
 
+fn stub_mesh_dns_engine() -> (Arc<Engine>, ()) {
+    use concord_mesh::test_support::spawn_stub;
+
+    let starter: concord_mesh::test_support::TestNodeStarter = Arc::new(|start, tasks, _| {
+        Box::pin(async move { Ok(spawn_stub(start, &tasks, None, None, Box::new(())).0) })
+    });
+    (engine_with_mesh_starter(quiet_config(), starter), ())
+}
+
+fn mesh_dns_profile(port: u16, hosts: &str, dns: &str) -> String {
+    format!(
+        "hosts: {{{hosts}}}
+dns:
+  enable: true
+  listen: 127.0.0.1:{port}
+  enhanced-mode: fake-ip
+  use-hosts: true
+  {dns}
+mesh:
+  tailscale:
+    enable: true
+    ephemeral: true
+    control-url: https://headscale.example
+rules: ['MATCH,DIRECT']
+"
+    )
+}
+
+async fn mesh_control_ips(engine: &Engine) -> Vec<IpAddr> {
+    use concord_common::{Initiator, IpVersion};
+    let runtime = engine.runtime().unwrap();
+    runtime
+        .dns
+        .outside_mesh()
+        .lookup("control.example", IpVersion::Ipv4, Initiator::Proxy)
+        .await
+        .unwrap()
+        .v4
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_self_dns_skips_the_dns_script_that_answers_on_the_listener() {
+    let main = Ipv4Addr::new(192, 0, 2, 10);
+    let (upstream, hits, server) = udp_dns_stub(main).await;
+    let dir = tempfile::tempdir().unwrap();
+    let resources = dir.path().join("mitm/resources");
+    std::fs::create_dir_all(&resources).unwrap();
+    std::fs::write(
+        resources.join("pick.js"),
+        "$done({addresses: ['192.0.2.11'], ttl: 60});",
+    )
+    .unwrap();
+    let (engine, port, ()) = start_mesh_dns_listener(
+        dir.path(),
+        stub_mesh_dns_engine,
+        |port| {
+            let mut profile = mesh_dns_profile(
+                port,
+                "control.example: script:pick",
+                &format!(
+                    "nameserver: [127.0.0.1:{upstream}]
+  proxy-server-nameserver: [udp://127.0.0.1:{port}]"
+                ),
+            );
+            profile.push_str(
+                "mitm:\n  enable: true\n  script:\n    - pick = type=dns,script-path=pick.js\n",
+            );
+            profile
+        },
+        std::iter::repeat_with(port_to_bind_later),
+    )
+    .await;
+    assert_eq!(mesh_control_ips(&engine).await, [IpAddr::V4(main)]);
+    assert_eq!(
+        udp_query_a((Ipv4Addr::LOCALHOST, port).into(), "control.example").await,
+        Ipv4Addr::new(192, 0, 2, 11)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    engine.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_self_dns_follows_a_hosts_alias_after_proxy_policy() {
+    check_mesh_alias(|port, default, target| {
+        format!(
+            "nameserver-policy:
+    real-control.example: [{target}]
+  proxy-server-nameserver: [127.0.0.1:{default}]
+  proxy-server-nameserver-policy:
+    control.example: [udp://127.0.0.1:{port}]"
+        )
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_self_dns_main_policy_can_ask_the_listener_without_a_proxy_group() {
+    check_mesh_alias(|port, _, target| {
+        format!(
+            "nameserver-policy:
+    control.example: [udp://127.0.0.1:{port}]
+    real-control.example: [{target}]"
+        )
+    })
+    .await;
+}
+
+#[expect(clippy::disallowed_methods, reason = "a server outside the core")]
+async fn check_mesh_alias(policy: impl Fn(u16, u16, SocketAddr) -> String) {
+    let (default, hits, server) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 10)).await;
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = socket.local_addr().unwrap();
+    let expected = Ipv4Addr::new(192, 0, 2, 11);
+    let question = tokio::spawn(async move {
+        let mut buf = [0; 4096];
+        let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+        let reply = dns_a_reply(&buf[..n], Some(expected));
+        socket.send_to(&reply, peer).await.unwrap();
+        parse_qname(&buf[..n]).0
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, ()) = start_mesh_dns_listener(
+        dir.path(),
+        stub_mesh_dns_engine,
+        |port| {
+            mesh_dns_profile(
+                port,
+                "control.example: real-control.example",
+                &format!(
+                    "fake-ip-filter: [real-control.example]
+  nameserver: [127.0.0.1:{default}]
+  {}",
+                    policy(port, default, target)
+                ),
+            )
+        },
+        std::iter::repeat_with(port_to_bind_later),
+    )
+    .await;
+    assert_eq!(mesh_control_ips(&engine).await, [IpAddr::V4(expected)]);
+    assert_eq!(question.await.unwrap(), "real-control.example");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    engine.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_self_dns_bootstrap_can_still_ask_the_listener_for_a_static_host() {
+    let expected = Ipv4Addr::new(192, 0, 2, 10);
+    let (upstream, hits, server) = udp_dns_stub(expected).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, port, ()) = start_mesh_dns_listener(
+        dir.path(),
+        stub_mesh_dns_engine,
+        |port| {
+            mesh_dns_profile(
+                port,
+                "bootstrap.example: 127.0.0.1",
+                &format!(
+                    "default-nameserver: [udp://127.0.0.1:{port}]
+  nameserver: [rcode://refused]
+  proxy-server-nameserver: [udp://bootstrap.example:{upstream}]"
+                ),
+            )
+        },
+        std::iter::repeat_with(port_to_bind_later),
+    )
+    .await;
+    assert_eq!(
+        udp_query_a((Ipv4Addr::LOCALHOST, port).into(), "bootstrap.example").await,
+        Ipv4Addr::LOCALHOST
+    );
+    assert_eq!(mesh_control_ips(&engine).await, [IpAddr::V4(expected)]);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    engine.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_self_dns_still_dials_another_server_after_bind_failure() {
+    let expected = Ipv4Addr::new(192, 0, 2, 20);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let question = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0; usize::from(stream.read_u16().await.unwrap())];
+        stream.read_exact(&mut buf).await.unwrap();
+        let reply = dns_a_reply(&buf, Some(expected));
+        stream
+            .write_u16(u16::try_from(reply.len()).unwrap())
+            .await
+            .unwrap();
+        stream.write_all(&reply).await.unwrap();
+        parse_qname(&buf).0
+    });
+    let (default, hits, server) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 10)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = mesh_dns_profile(
+        port,
+        "",
+        &format!(
+            "nameserver: [127.0.0.1:{default}]
+  proxy-server-nameserver: [tcp://127.0.0.1:{port}]"
+        ),
+    );
+    std::fs::write(dir.path().join("config.yaml"), config).unwrap();
+    let (engine, ()) = stub_mesh_dns_engine();
+    engine
+        .init_async(dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+    assert!(engine.faults.list().iter().any(
+        |f| f.service == crate::faults::Service::Dns && f.kind == std::io::ErrorKind::AddrInUse
+    ));
+    assert_eq!(mesh_control_ips(&engine).await, [IpAddr::V4(expected)]);
+    assert_eq!(question.await.unwrap(), "control.example");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    engine.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_self_dns_keeps_fake_answers_on_the_listener() {
+    use concord_common::{Initiator, IpVersion};
+
+    let real = Ipv4Addr::new(192, 0, 2, 10);
+    let (upstream, asked, server) = udp_dns_stub(real).await;
+    let (policy, matched, policy_server) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 11)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, port, ()) = start_mesh_dns_listener(
+        dir.path(),
+        stub_mesh_dns_engine,
+        |port| {
+            mesh_dns_profile(
+                port,
+                "pinned.example: 192.0.2.12",
+                &format!(
+                    "nameserver: [127.0.0.1:{upstream}]
+  nameserver-policy:
+    headscale.example: [127.0.0.1:{policy}]
+  proxy-server-nameserver: [udp://127.0.0.1:{port}]"
+                ),
+            )
+        },
+        std::iter::repeat_with(port_to_bind_later),
+    )
+    .await;
+    let runtime = engine.runtime().unwrap();
+    let listener = (Ipv4Addr::LOCALHOST, port).into();
+    let own = runtime.dns.outside_mesh();
+    for (host, expected) in [
+        ("control.example", real),
+        ("headscale.example", Ipv4Addr::new(192, 0, 2, 11)),
+        ("derp.example", real),
+        ("pinned.example", Ipv4Addr::new(192, 0, 2, 12)),
+    ] {
+        if host != "pinned.example" {
+            let fake = udp_query_a(listener, host).await;
+            assert!(runtime.dns.is_fake_ip(fake.into()), "{host}: {fake}");
+        }
+        let found = own
+            .lookup(host, IpVersion::Ipv4, Initiator::Proxy)
+            .await
+            .unwrap();
+        assert_eq!(found.v4, [IpAddr::V4(expected)], "{host}");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert_eq!(matched.load(Ordering::SeqCst), 1);
+    engine.setup(setup_request()).await.unwrap();
+    assert_eq!(mesh_control_ips(&engine).await, [IpAddr::V4(real)]);
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+    engine.shutdown().await;
+    server.abort();
+    policy_server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_generation() {
     use concord_common::mesh::TAILSCALE;
@@ -1171,7 +1551,7 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(resolved_b, IpAddr::V4(Ipv4Addr::new(100, 64, 20, 2)));
+    assert_eq!(resolved_b.addr, IpAddr::V4(Ipv4Addr::new(100, 64, 20, 2)));
     let peer_b = Address::Socket("100.64.20.2:53".parse().unwrap());
     let sess_b = ob_b.associate(&dial_b, &peer_b).await.unwrap();
     let mut pkt_b = PacketBuf::from_slice(b"hi-b");
@@ -4123,7 +4503,9 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply_
         }
     }
 
-    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 88)).await;
+    let (up_port, up_asked, up_srv) = udp_dns_stub(Ipv4Addr::LOCALHOST).await;
+    let (fb_port, fb_asked, fb_srv) = udp_dns_stub(Ipv4Addr::LOCALHOST).await;
+    let (match_port, match_hits) = closing().await;
     let starts = Arc::new(AtomicUsize::new(0));
     let (drop_a_ent_tx, drop_a_ent_rx) = std::sync::mpsc::channel();
     let (drop_a_rel_tx, drop_a_rel_rx) = std::sync::mpsc::channel();
@@ -4180,7 +4562,7 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply_
     let cfg_for = |hostname: &str, state_dir: &str| {
         format!(
             "port: 0\nmode: rule\n\
-             dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{up_port}\n\
+             dns:\n  enable: true\n  ipv6: false\n  nameserver:\n    - 127.0.0.1:{up_port}\n  fallback:\n    - 127.0.0.1:{fb_port}\n  fallback-filter:\n    domain: [fallback.test]\n\
              mesh:\n  tailscale:\n    enable: true\n    hostname: {hostname}\n    state-dir: {state_dir}\n    ephemeral: true\n\
              rules:\n  - MATCH,DIRECT\n"
         )
@@ -4231,6 +4613,30 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply_
         "B must not start Go on timeout"
     );
 
+    let runtime = engine.runtime().unwrap();
+    let (core, _) = dialers(&engine);
+    let old_name = "only-a.corp";
+    let lookup = runtime
+        .dns
+        .lookup(old_name, IpVersion::Ipv4, Initiator::Direct)
+        .await;
+    let route = core
+        .connect(
+            RESPECT_RULES,
+            &Address::Domain(old_name.into(), match_port),
+            &Unresolved,
+        )
+        .await;
+    assert_eq!(up_asked.load(Ordering::SeqCst), 0);
+    assert_eq!(fb_asked.load(Ordering::SeqCst), 0);
+    assert_eq!(match_hits.load(Ordering::SeqCst), 0);
+    assert!(route.is_err());
+    assert_eq!(lookup.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(
+        runtime.mesh.as_ref().unwrap().name(old_name),
+        NameClaim::Yes
+    );
+
     // (b)(c) Release A's Go stop; `stop_listeners` + `drained()` returns; B stays unstarted.
     drop_a_rel_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), engine.stop_listeners())
@@ -4271,6 +4677,26 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply_
     assert_eq!(host_err.kind(), std::io::ErrorKind::Unsupported);
     assert_eq!(up_asked.load(Ordering::SeqCst), 0);
 
+    let (core, _) = dialers(&engine);
+    let ordinary = Address::Domain("ordinary.test".into(), match_port);
+    drop(
+        core.connect(RESPECT_RULES, &ordinary, &Unresolved)
+            .await
+            .unwrap(),
+    );
+    until("ordinary flow reached MATCH", || {
+        match_hits.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    assert!(up_asked.load(Ordering::SeqCst) > 0);
+
+    rt_sealed
+        .dns
+        .lookup("fallback.test", IpVersion::Ipv4, Initiator::Direct)
+        .await
+        .unwrap();
+    assert!(fb_asked.load(Ordering::SeqCst) > 0);
+
     // (e) Re-apply the SAME config B -> new slot adopts frozen claims, passes admission, starts
     //     B, and confirms cleanly.
     engine.setup(setup_request()).await.unwrap();
@@ -4301,6 +4727,7 @@ async fn same_dir_timeout_handover_seals_and_blocks_start_current_until_reapply_
 
     engine.shutdown().await;
     up_srv.abort();
+    fb_srv.abort();
 }
 
 /// §13.7 ⑤.2 (r16 #2): a request that waited on an inherited `Guarded` handover claim (`solo.a.test`)
@@ -4938,6 +5365,56 @@ impl ClaimRig {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_udp_via_the_group_keeps_the_original_peer_on_withdrawal() {
+    node_udp(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_udp_automatic_carrier_keeps_the_original_peer_on_withdrawal() {
+    node_udp(Some("")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_udp_explicit_carrier_keeps_the_original_peer_on_withdrawal() {
+    node_udp(Some(", dialer-proxy: TAILSCALE")).await;
+}
+
+async fn node_udp(relay: Option<&str>) {
+    use concord_common::mesh::TAILSCALE;
+    use concord_common::{DialCx, Initiator, PacketBuf, send_packet};
+
+    let extra = relay.map(|via| format!(
+        "proxies: [{{name: relay, type: ss, server: 100.64.0.9, port: 4000, cipher: aes-128-gcm, password: secret, udp: true{via}}}]\n"
+    ));
+    let rig = ClaimRig::new(extra.as_deref().unwrap_or_default(), true).await;
+    let env = rig.engine.runtime().unwrap().outbounds.env();
+    let cx = DialCx::new(&env, Initiator::Other, None);
+    let (via, peer) = if relay.is_some() {
+        ("relay", Address::new("192.0.2.1", 53))
+    } else {
+        (TAILSCALE, Address::new("100.64.0.9", 123))
+    };
+    let session = env.nodes.associate_via(via, &cx, &peer).await.unwrap();
+    let send = async |dst: &Address| {
+        send_packet(&*session, &mut PacketBuf::from_slice(b"query"), dst).await
+    };
+    send(&peer).await.unwrap();
+    lock(&rig.bridges)[0].emit_netmap(
+        r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"exit_node":"exit"}"#,
+    );
+    rig.until_claim(NameClaim::No).await;
+    if relay.is_none() {
+        send(&peer.with_port(124)).await.unwrap();
+    }
+    assert_eq!(
+        send(&peer).await.unwrap_err().kind(),
+        std::io::ErrorKind::AddrNotAvailable
+    );
+    session.close();
+    assert_eq!(rig.finish().await, (0, 0));
+}
+
 /// Routes a request for `dst`, with `sniffed` as the name the rules saw, to the network for the
 /// name it claims, withdraws the name, then dials the saved plan. Returns the dial's error and how
 /// many queries the profile's server and the network's resolver were asked.
@@ -5027,4 +5504,326 @@ async fn a_hosts_entry_does_not_carry_a_withdrawn_claimed_name_to_its_peer() {
     let (error, up, mesh) = withdrawn_saved_plan(hosts, "private.mesh.test", None).await;
     assert!(Refused::is(&error), "{error}");
     assert_eq!((up, mesh), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_self_dns_ordinary_proxies_dial_the_same_fake_ips_as_apps() {
+    use concord_common::{DialCx, Initiator, SockOpts, SocketFactory};
+    #[derive(Default)]
+    struct Capture(std::sync::Mutex<Vec<SocketAddr>>);
+    #[async_trait]
+    impl SocketFactory for Capture {
+        async fn connect_tcp(
+            &self,
+            target: SocketAddr,
+            _: &SockOpts,
+        ) -> std::io::Result<tokio::net::TcpStream> {
+            concord_common::sync::lock(&self.0).push(target);
+            Err(std::io::ErrorKind::ConnectionRefused.into())
+        }
+        fn ip4p(&self, addr: SocketAddr) -> SocketAddr {
+            concord_common::sync::lock(&self.0).push(addr);
+            addr
+        }
+        fn bind_udp(&self, _: IpAddr, _: &SockOpts) -> std::io::Result<UdpSocket> {
+            Err(std::io::ErrorKind::ConnectionRefused.into())
+        }
+    }
+    for mesh in [false, true] {
+        let real = Ipv4Addr::new(192, 0, 2, 10);
+        let (upstream, asked, server) = udp_dns_stub(real).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, port, ()) = start_mesh_dns_listener(
+            dir.path(),
+            stub_mesh_dns_engine,
+            |port| {
+                let dns = format!(
+                    "nameserver: [127.0.0.1:{upstream}]\n  proxy-server-nameserver: [udp://127.0.0.1:{port}]"
+                );
+                let profile = mesh_dns_profile(port, "", &dns);
+                let profile = if mesh {
+                    profile
+                } else {
+                    profile.replace("tailscale:\n    enable: true", "tailscale:\n    enable: false")
+                };
+                format!("{profile}\nproxies:\n  - {{name: hop, type: http, server: control.example, port: 8080, ip-version: ipv4}}\n  - {{name: relay, type: ss, server: packet.example, port: 4000, cipher: aes-128-gcm, password: secret, udp: true, ip-version: ipv4}}\n")
+            },
+            std::iter::repeat_with(port_to_bind_later),
+        ).await;
+        let rt = engine.runtime().unwrap();
+        let concord_group::Node::Leaf(hop) = rt.outbounds.node("hop").unwrap() else {
+            panic!()
+        };
+        let concord_group::Node::Leaf(relay) = rt.outbounds.node("relay").unwrap() else {
+            panic!()
+        };
+        for inner in [mesh, !mesh] {
+            let mut env = (*rt.outbounds.env()).clone();
+            if inner {
+                env.resolver = rt.dns.unscripted();
+            }
+            let seen = Arc::new(Capture::default());
+            env.sockets = seen.clone();
+            let cx = DialCx::new(&env, Initiator::Other, None);
+            assert!(
+                hop.outbound()
+                    .connect(&cx, &Address::new("destination.example", 443))
+                    .await
+                    .is_err()
+            );
+            let attempts = std::mem::take(&mut *concord_common::sync::lock(&seen.0));
+            assert!(
+                relay
+                    .outbound()
+                    .associate(&cx, &Address::new("destination.example", 443))
+                    .await
+                    .is_err()
+            );
+            let listener = (Ipv4Addr::LOCALHOST, port).into();
+            let fake = udp_query_a(listener, "control.example").await;
+            let packet = udp_query_a(listener, "packet.example").await;
+            assert!(rt.dns.is_fake_ip(fake.into()) && rt.dns.is_fake_ip(packet.into()));
+            assert_eq!(attempts, [SocketAddr::new(fake.into(), 8080)]);
+            assert_eq!(
+                *concord_common::sync::lock(&seen.0),
+                [SocketAddr::new(packet.into(), 4000)]
+            );
+            assert_eq!(asked.load(Ordering::SeqCst), 0);
+        }
+        engine.shutdown().await;
+        server.abort();
+    }
+}
+
+type LookupNodes =
+    tokio::sync::mpsc::UnboundedReceiver<(bool, concord_mesh::test_support::StubBridge)>;
+
+fn lookup_engine() -> (Arc<Engine>, LookupNodes) {
+    use concord_mesh::test_support::{TestNodeStarter, spawn_stub};
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let starter: TestNodeStarter = Arc::new(move |start, tasks, _| {
+        let tx = tx.clone();
+        Box::pin(async move {
+            let config: serde_json::Value = serde_json::from_str(start.config()).unwrap();
+            let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+            let _ = tx.send((config["via"].as_bool().unwrap(), bridge));
+            Ok(node)
+        })
+    });
+    (engine_with_mesh_starter(quiet_config(), starter), rx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_self_dns_control_headscale_and_derp_use_the_proxy_resolver() {
+    for host in ["control.example", "headscale.example", "derp.example"] {
+        for via in [false, true] {
+            for bound in [false, true] {
+                for proxy in [false, true] {
+                    for alias in [false, true] {
+                        check_node_question(host, via, bound, proxy, alias).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn check_node_question(host: &'static str, via: bool, bound: bool, proxy: bool, alias: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut queries) = tokio::sync::mpsc::unbounded_channel();
+    let mut servers = Vec::new();
+    let mut ports = Vec::new();
+    for last in [10, 11, 20, 30] {
+        let tx = tx.clone();
+        let (port, _, server) = recording_dns_stub(Ipv4Addr::new(192, 0, 2, last), move |q| {
+            tx.send((last, parse_qname(q).0)).unwrap();
+        })
+        .await;
+        servers.push(server);
+        ports.push(port);
+    }
+    let [main, policy, external, direct] = ports[..] else {
+        unreachable!()
+    };
+    let profile = |port| {
+        let hosts = if alias {
+            format!("{host}: target.example")
+        } else {
+            String::new()
+        };
+        let upstream = if proxy {
+            format!("proxy-server-nameserver: [udp://127.0.0.1:{port}]")
+        } else {
+            format!("  {host}: [udp://127.0.0.1:{port}]")
+        };
+        let config = mesh_dns_profile(
+            port,
+            &hosts,
+            &format!(
+                "nameserver: [127.0.0.1:{main}]
+  direct-nameserver: [127.0.0.1:{direct}]
+  nameserver-policy:
+    target.example: [127.0.0.1:{policy}]
+  {upstream}"
+            ),
+        );
+        let config = format!("ipv6: false\n{config}");
+        if via {
+            config.replace(
+                "ephemeral: true",
+                "ephemeral: true\n    dialer-proxy: DIRECT",
+            )
+        } else {
+            config
+        }
+    };
+    let (engine, port, mut rx) = if bound {
+        start_mesh_dns_listener(
+            dir.path(),
+            lookup_engine,
+            profile,
+            std::iter::repeat_with(port_to_bind_later),
+        )
+        .await
+    } else {
+        let (engine, rx) = lookup_engine();
+        std::fs::write(dir.path().join("config.yaml"), profile(external)).unwrap();
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
+        engine.setup(setup_request()).await.unwrap();
+        engine.start_listeners().await;
+        assert!(
+            engine
+                .faults
+                .list()
+                .iter()
+                .any(|f| f.service == crate::faults::Service::Dns
+                    && f.kind == std::io::ErrorKind::AddrInUse)
+        );
+        (engine, external, rx)
+    };
+    let (configured, bridge) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(configured, via);
+    let result = tokio::task::spawn_blocking(move || bridge.lookup(host))
+        .await
+        .unwrap();
+    let expected = match (bound, alias, proxy) {
+        (false, _, _) => Some((20, host)),
+        (true, true, _) => Some((11, "target.example")),
+        (true, false, true) => Some((10, host)),
+        (true, false, false) => None,
+    };
+    assert_eq!(
+        result,
+        expected.map(|(last, _)| vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))]),
+        "{host} via={via} bound={bound} proxy={proxy} alias={alias}"
+    );
+    assert_eq!(
+        queries.try_recv().ok(),
+        expected.map(|(last, name)| (last, name.to_owned()))
+    );
+    let rt = engine.runtime().unwrap();
+    if expected.is_none() {
+        let error = rt
+            .dns
+            .outside_mesh()
+            .lookup(
+                host,
+                concord_common::IpVersion::Ipv4,
+                concord_common::Initiator::Proxy,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("dns.listen"), "{error}");
+    }
+    if bound {
+        let fake = udp_query_a((Ipv4Addr::LOCALHOST, port).into(), host).await;
+        assert!(rt.dns.is_fake_ip(fake.into()));
+    }
+    assert_eq!(
+        queries.try_recv().ok(),
+        None,
+        "{host} via={via} bound={bound} proxy={proxy} alias={alias}"
+    );
+    drop(rt);
+    engine.shutdown().await;
+    for server in servers {
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mesh_self_dns_reload_keeps_ordinary_and_node_answers_separate() {
+    use concord_common::{Initiator, IpVersion};
+    let (main, hits, server) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 10)).await;
+    let (proxy, proxy_hits, other) = udp_dns_stub(Ipv4Addr::new(192, 0, 2, 30)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = |port, upstream: &str| {
+        "ipv6: false\n".to_string()
+            + &mesh_dns_profile(
+                port,
+                "",
+                &format!(
+                    "nameserver: [127.0.0.1:{main}]
+  direct-nameserver: [rcode://refused]
+  proxy-server-nameserver: [{upstream}]"
+                ),
+            )
+    };
+    let (engine, port, mut rx) = start_mesh_dns_listener(
+        dir.path(),
+        lookup_engine,
+        |p| profile(p, &format!("127.0.0.1:{p}")),
+        std::iter::repeat_with(port_to_bind_later),
+    )
+    .await;
+    let (_, bridge) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let node_lookup = |host: &'static str| {
+        let bridge = bridge.clone();
+        tokio::task::spawn_blocking(move || bridge.lookup(host))
+    };
+    for (i, host) in ["first.example", "second.example", "concurrent.example"]
+        .into_iter()
+        .enumerate()
+    {
+        let runtime = engine.runtime().unwrap();
+        let normal = runtime.dns.unscripted();
+        let ordinary = || normal.lookup(host, IpVersion::Ipv4, Initiator::Proxy);
+        let (ordinary_result, own) = match i {
+            0 => (ordinary().await, node_lookup(host).await),
+            1 => {
+                let own = node_lookup(host).await;
+                (ordinary().await, own)
+            }
+            _ => tokio::join!(ordinary(), node_lookup(host)),
+        };
+        let fake = udp_query_a((Ipv4Addr::LOCALHOST, port).into(), host).await;
+        assert!(runtime.dns.is_fake_ip(fake.into()));
+        assert_eq!(ordinary_result.unwrap().v4, [IpAddr::V4(fake)]);
+        assert_eq!(ordinary().await.unwrap().v4, [IpAddr::V4(fake)]);
+        let own = own.unwrap().unwrap();
+        assert_eq!(own, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))]);
+        assert_eq!(node_lookup(host).await.unwrap().unwrap(), own);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    for (upstream, last) in [(format!("127.0.0.1:{proxy}"), 30), (String::new(), 10)] {
+        std::fs::write(dir.path().join("config.yaml"), profile(port, &upstream)).unwrap();
+        engine.setup(setup_request()).await.unwrap();
+        let got = node_lookup("first.example").await.unwrap().unwrap();
+        assert_eq!(got, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))]);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+    drop(bridge);
+    engine.shutdown().await;
+    server.abort();
+    other.abort();
 }

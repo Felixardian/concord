@@ -146,8 +146,7 @@ struct State {
     outbound: Lane,
     /// The stream ended after what `inbound` holds.
     eof: bool,
-    /// Datagram carrier is rebuilding its underlying association; writes drop.
-    reconnecting: bool,
+    drop_datagrams: bool,
     /// Go's caller waiting to read, and the one waiting to write or for the dial.
     reader: Option<Waker>,
     writer: Option<Waker>,
@@ -185,7 +184,7 @@ impl Pipe {
                 inbound: Lane::new(),
                 outbound: Lane::new(),
                 eof: false,
-                reconnecting: false,
+                drop_datagrams: false,
                 reader: None,
                 writer: None,
             }),
@@ -220,6 +219,18 @@ impl Pipe {
             }
             BOTH
         });
+    }
+
+    // Like magicsock's blockForeverConn, keep reads parked until close and discard writes.
+    pub(super) async fn serve_derp_only(&self) {
+        self.change(|state| {
+            if state.phase == Phase::Dialing {
+                state.phase = Phase::Open;
+                state.drop_datagrams = true;
+            }
+            BOTH
+        });
+        self.gone.cancelled().await;
     }
 
     pub(super) fn status(&self, waker: Waker) -> Io {
@@ -266,7 +277,7 @@ impl Pipe {
             let Ok(peer) = to.parse() else {
                 return Io::Failed;
             };
-            if state.reconnecting {
+            if state.drop_datagrams {
                 return Io::Done(data.len());
             }
             Some(peer)
@@ -294,7 +305,7 @@ impl Pipe {
     /// rebuilds.
     pub(super) fn set_reconnecting(&self, reconnecting: bool) {
         self.change(|state| {
-            state.reconnecting = reconnecting;
+            state.drop_datagrams = reconnecting;
             if reconnecting {
                 while state.outbound.filled.front().is_some() {
                     state.outbound.recycle_front();
@@ -402,7 +413,7 @@ fn write_peer(out: &mut [u8], peer: Option<SocketAddr>) -> usize {
 #[cfg(test)]
 impl Pipe {
     pub(super) fn reconnecting(&self) -> bool {
-        lock(&self.state).reconnecting
+        lock(&self.state).drop_datagrams
     }
 }
 

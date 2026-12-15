@@ -55,8 +55,18 @@ static void t_readable(void *u) {
     cts_test_go_readable();
 }
 static void t_writable(void *u) { cts_test_note(); }
+static atomic_int cts_test_peers;
+static int cts_test_prepared(void) { return atomic_load(&cts_test_peers); }
+extern int32_t cts_test_go_prepare(const char *a, size_t l);
 static int32_t t_prepare(void *u, int64_t fd, int32_t f, int32_t d, const char *a, size_t l) {
     cts_test_note();
+    if (cts_test_go_prepare(a, l)) return 0;
+    if (l >= 10 && !memcmp(a, "127.0.0.2:", 10)) {
+        atomic_fetch_or(&cts_test_peers, 1);
+        return -1;
+    }
+    if (l >= 10 && !memcmp(a, "127.0.0.1:", 10)) atomic_fetch_or(&cts_test_peers, 2);
+    if (l >= 6 && !memcmp(a, "[::1]:", 6)) atomic_fetch_or(&cts_test_peers, 4);
     return 0;
 }
 extern void cts_test_go_netmap(const char *t, size_t l);
@@ -77,9 +87,27 @@ static void t_event(void *u, int32_t kind, const char *t, size_t l) {
 static void t_dns(void *u, uint64_t id, const uint8_t *m, size_t l, const char *e, size_t el) {
     cts_test_note();
 }
-static int64_t t_lookup(void *u, const char *h, size_t hl, char *o, size_t oc) {
+static atomic_long cts_test_lookups;
+static long cts_test_lookup_count(void) { return atomic_load(&cts_test_lookups); }
+static int64_t t_lookup(void *u, const char *h, size_t hl, int32_t family, char *o, size_t oc) {
     cts_test_note();
-    return -1;
+    atomic_fetch_add(&cts_test_lookups, 1);
+    const char *reply;
+    if ((hl == 9 && !memcmp(h, "localhost", hl)) || (hl == 10 && !memcmp(h, "relay.test", hl))) {
+        reply = "127.0.0.2\n::ffff:127.0.0.1\n::1";
+    } else if (hl == 10 && !memcmp(h, "order.test", hl)) {
+        reply = family == 6 ? "::1\nfe80::1%lo0" : "127.0.0.2\n127.0.0.1";
+    } else if (hl == 9 && !memcmp(h, "dual.test", hl) && family == 0) {
+        reply = "127.0.0.1";
+    } else if (hl == 7 && !memcmp(h, "v4.test", hl)) {
+        reply = "::ffff:127.0.0.1";
+    } else {
+        return -1;
+    }
+    size_t len = strlen(reply);
+    if (len > oc) return -1;
+    memcpy(o, reply, len);
+    return len;
 }
 static int32_t t_verbose(void *u) {
     cts_test_note();
@@ -143,6 +171,8 @@ static cts_callbacks cts_test_cb = {
 
 static cts_callbacks *cts_test_callbacks(void) { return &cts_test_cb; }
 static void cts_test_reset(void) {
+    atomic_store(&cts_test_peers, 0);
+    atomic_store(&cts_test_lookups, 0);
     atomic_store(&cts_test_calls, 0);
     atomic_store(&cts_test_late, 0);
     atomic_store(&cts_test_failed, 0);
@@ -168,6 +198,8 @@ func testReset() {
 	C.cts_test_reset()
 }
 func testMarkStopped()         { C.cts_test_mark_stopped() }
+func testPrepared() int        { return int(C.cts_test_prepared()) }
+func testLookupCount() int64   { return int64(C.cts_test_lookup_count()) }
 func testLateCalls() int64     { return int64(C.cts_test_late_calls()) }
 func testFailedEvents() int64  { return int64(C.cts_test_failed_events()) }
 func testLastFailure() string  { return C.GoString(C.cts_test_last_failure()) }

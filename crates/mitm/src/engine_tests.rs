@@ -906,7 +906,7 @@ async fn declined(
             }
             head
         }
-        Offer::Taken => panic!("the connection was taken"),
+        Offer::Taken | Offer::Serve(_) => panic!("the connection was taken"),
     }
 }
 
@@ -2555,8 +2555,10 @@ fn offer_watched(
         waiting,
     };
     let interceptor = rig.mitm.interceptor();
-    let offer =
-        tokio::spawn(async move { interceptor.offer(&flow, Box::new(far), Vec::new()).await });
+    let offer = tokio::spawn(async move {
+        crate::testing::finish_offer(interceptor.offer(&flow, Box::new(far), Vec::new()).await)
+            .await
+    });
     (near, waits, offer)
 }
 

@@ -491,6 +491,23 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_script_line_reports_the_quoted_input() {
+        let line = "x = type=network-changed,script-path=https://alice:secret@cdn.test:8443/private?key=value#fragment";
+        let warnings = mitm_warnings(&format!(
+            "mitm:\n  enable: true\n  script:\n    - '{line}'\n"
+        ));
+        assert_eq!(warnings.len(), 1);
+        let (_, key, message) = &warnings[0];
+        assert_eq!(key, "mitm.script[0]");
+        assert!(message.contains("line 4:"), "{message}");
+        assert!(message.contains(&format!("\"{line}\"")), "{message}");
+        assert!(
+            message.contains("network-changed scripts are not supported"),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn a_profile_reports_each_line_it_cannot_read_with_its_line() {
         let warnings = mitm_warnings(
             "\

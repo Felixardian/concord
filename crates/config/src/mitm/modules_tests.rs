@@ -108,8 +108,8 @@ fn a_module_edits_dns_and_hosts_and_leaves_routes_to_the_host() {
         .collect();
     assert_eq!(servers.len(), 2, "{servers:?}");
     assert!(servers[0].contains("8.8.8.8"), "{servers:?}");
-    assert!(profile.hosts.lookup("a.test").is_some());
-    assert!(profile.hosts.lookup("own.test").is_some());
+    assert!(profile.hosts.entries.iter().any(|e| e.domain == "a.test"));
+    assert!(profile.hosts.entries.iter().any(|e| e.domain == "own.test"));
     let host = host_network(&profile.modules);
     assert_eq!(host.bypass_domain.unwrap().after, ["bypass.test"]);
     assert!(host.nameserver.is_none());
@@ -213,7 +213,7 @@ fn a_module_turned_off_is_read_and_adds_nothing() {
     assert!(!module.spec.enabled && !module.in_force());
     assert_eq!(module.def.resources[0].url, "https://cdn.test/s.js");
     assert!(!profile.rules.iter().any(|rule| rule.contains("ad.test")));
-    assert!(profile.hosts.lookup("a.test").is_none());
+    assert!(!profile.hosts.entries.iter().any(|e| e.domain == "a.test"));
     assert_eq!(profile.dns.nameserver.len(), 1);
     let section = compose(&profile.mitm, &profile.modules, |_| None);
     assert!(section.script.is_empty());
@@ -474,15 +474,17 @@ pick = type=dns,script-path=https://cdn.test/pick.js
         inline("pick", module)
     );
     let profile = load_str(&text, &LoadOptions::default()).unwrap();
-    let script = |domain: &str| match profile.hosts.lookup(domain).map(|entry| &entry.value) {
-        Some(HostValue::Script(name)) => Some(name.clone()),
-        _ => None,
-    };
-    assert_eq!(script("a.pick.test").as_deref(), Some("pick"));
-    assert_eq!(script("own.test").as_deref(), Some("own"));
-    assert_eq!(script("mine.test").as_deref(), Some("own"));
-    assert!(profile.hosts.lookup("gone.test").is_none());
-    assert!(profile.hosts.lookup("lost.test").is_none());
+    let entries = &profile.hosts.entries;
+    for (domain, script) in [
+        ("*.pick.test", "pick"),
+        ("own.test", "own"),
+        ("mine.test", "own"),
+    ] {
+        let entry = entries.iter().find(|entry| entry.domain == domain).unwrap();
+        assert_eq!(entry.value, HostValue::Script(script.into()));
+    }
+    assert!(!entries.iter().any(|e| e.domain == "gone.test"));
+    assert!(!entries.iter().any(|e| e.domain == "lost.test"));
     let refused = &profile.modules[0].refused_rules;
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0].line, 5);

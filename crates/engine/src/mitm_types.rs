@@ -1,6 +1,3 @@
-//! What the MITM methods answer, as the engine and the crates under it write it; the API
-//! converts each into its wire type.
-
 pub use concord_config::mitm::module::{
     ArgumentDef, ArgumentKind, DomainEntry, IgnoreReason, InlineRule, ListEdit, ModuleFormat,
     ModuleMeta, ModuleOff, ModuleRule, NetworkDef, Policy, ProviderKind, ResourceDef, ResourceKind,

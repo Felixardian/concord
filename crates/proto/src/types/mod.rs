@@ -21,6 +21,7 @@ mod module_status;
 mod probe;
 mod proxy;
 mod state;
+mod stats;
 
 pub use common::*;
 pub use config::*;
@@ -32,3 +33,4 @@ pub use module_status::*;
 pub use probe::*;
 pub use proxy::*;
 pub use state::*;
+pub use stats::*;

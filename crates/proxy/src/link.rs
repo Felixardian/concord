@@ -2,6 +2,7 @@ use std::io;
 use std::sync::Arc;
 
 use concord_common::Address;
+use concord_common::dial::POOL_DIALS;
 use concord_config::proxy::{
     GrpcOpts, H2Opts, HttpOpts, ProxyDef, ShadowTlsLayer, ShadowTlsOpts, TlsOpts, Transport,
     WsOpts, XhttpDownload as XhttpDownloadOpts, XhttpOpts, XhttpReuse,
@@ -35,19 +36,11 @@ pub(crate) struct LinkSpec<'a> {
     pub(crate) flavor: Flavor,
 }
 
-tokio::task_local! {
-    /// The nodes whose pools this task is dialing for. A pool dial starts a fresh
-    /// `DialCx`, so a `dialer-proxy` loop back through the node shows here instead. A pool
-    /// that spawns its dial must carry the chain into the task. A dial that its waiters drive,
-    /// as a sing-mux session's is, reads the chain of whichever of them is polling it.
-    static POOL_DIALS: Vec<Arc<str>>;
-}
-
 /// Whether this task is inside a pool dial for `node`: a pool that holds a lock across
 /// its dial is entered again only by a loop.
-pub(crate) fn pool_dialing(node: &str) -> bool {
+pub(crate) fn pool_dialing(node: &Arc<str>) -> bool {
     POOL_DIALS
-        .try_with(|dialing| dialing.iter().any(|name| &**name == node))
+        .try_with(|dialing| dialing.iter().any(|seen| Arc::ptr_eq(seen, node)))
         .unwrap_or(false)
 }
 
@@ -480,10 +473,10 @@ fn dial_server(egress: Egress, server: Address) -> DialFn {
 }
 
 fn pool_chain(node: &Arc<str>) -> io::Result<Vec<Arc<str>>> {
-    let mut chain = POOL_DIALS.try_with(Clone::clone).unwrap_or_default();
-    if chain.contains(node) {
+    if pool_dialing(node) {
         return Err(concord_common::CoreError::DialerLoop(node.to_string()).into());
     }
+    let mut chain = POOL_DIALS.try_with(Clone::clone).unwrap_or_default();
     chain.push(node.clone());
     Ok(chain)
 }
@@ -957,6 +950,66 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("hop down"), "{err}");
         }
+    }
+
+    struct NextHop {
+        node: Arc<dyn Outbound>,
+        peer: OnceLock<tokio::io::DuplexStream>,
+    }
+
+    #[async_trait]
+    impl NodeDialer for NextHop {
+        async fn dial_via(
+            &self,
+            name: &str,
+            cx: &DialCx<'_>,
+            dst: &Address,
+        ) -> io::Result<BoxStream> {
+            if name == "hop" {
+                return self.node.connect(cx, dst).await;
+            }
+            assert_eq!(name, "end");
+            let err = cx.enter(&self.node.info().name).err().expect("a loop");
+            assert!(matches!(
+                CoreError::of(&err),
+                Some(CoreError::DialerLoop(_))
+            ));
+            let (stream, peer) = tokio::io::duplex(4096);
+            self.peer.set(peer).unwrap();
+            Ok(Box::new(stream))
+        }
+
+        async fn associate_via(
+            &self,
+            _: &str,
+            _: &DialCx<'_>,
+            _: &Address,
+        ) -> io::Result<Arc<dyn PacketSession>> {
+            unreachable!()
+        }
+    }
+
+    async fn dial_same_name(network: &str) {
+        let first = pooled(json!({"network": network}));
+        let next = Arc::new(NextHop {
+            node: pooled(json!({"network": network, "dialer-proxy": "end"})),
+            peer: OnceLock::new(),
+        });
+        let env = test_env_with(next.clone());
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let target = Address::new("127.0.0.1", 9);
+        let _stream = first.connect(&cx, &target).await.unwrap();
+        assert!(next.peer.get().is_some());
+    }
+
+    #[tokio::test]
+    async fn same_name_dialer_proxy_nodes_connect_over_tcp() {
+        dial_same_name("tcp").await;
+    }
+
+    #[tokio::test]
+    async fn same_name_dialer_proxy_nodes_connect_through_two_pools() {
+        dial_same_name("grpc").await;
     }
 
     /// Gun holds its connection's lock across the dial, so the loop must fail before

@@ -320,7 +320,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let configured = v2_configured.notified();
-        let stopped = serve.spawn(&cx.tasks);
+        let stopped = crate::server::spawn_udp(serve, &cx.tasks);
         tokio::time::timeout(Duration::from_secs(3), configured)
             .await
             .expect("serving task should install v2 ServerConfig on reload");
@@ -403,7 +403,7 @@ mod tests {
         let cx = test_cx();
         let (running, serve) = v1_svc.start(socket, cx.clone()).unwrap();
         let stop_serving = CancellationToken::new();
-        let stopped = serve.spawn(&cx.tasks.with_stop(stop_serving.clone()));
+        let stopped = crate::server::spawn_udp(serve, &cx.tasks.with_stop(stop_serving.clone()));
         tokio::task::yield_now().await;
 
         stop_serving.cancel();

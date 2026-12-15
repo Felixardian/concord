@@ -114,7 +114,6 @@ async fn first_sample_waits_minimum_interval_and_external_pressure_wakes_the_sam
     fx.engine.shutdown().await;
 }
 
-#[cfg(feature = "mitm")]
 #[tokio::test]
 async fn mitm_rebuild_inherits_arbiter_pressure_without_resurrecting_or_downgrading() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;

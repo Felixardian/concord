@@ -72,7 +72,7 @@ jobs:
       # The workspace build turns these features on, so only a crate built alone goes without them.
       - name: Clippy crates without their optional features
         run: |
-          for crate in concord-common concord-engine concord-mitm; do
+          for crate in concord-common concord-mitm; do
             cargo clippy -p "$crate" --no-default-features --all-targets --locked -- -D warnings
           done
 
@@ -124,7 +124,7 @@ jobs:
 
       - name: Test crates without their optional features
         run: |
-          for crate in concord-common concord-engine concord-mitm; do
+          for crate in concord-common concord-mitm; do
             cargo test -p "$crate" --no-default-features --locked
           done
 

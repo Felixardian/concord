@@ -511,11 +511,8 @@ pub fn encrypt_client_payload_aead_2022(
     dst.put_u8(CLIENT_SOCKET_TYPE);
     dst.put_u64(get_now_timestamp());
     dst.put_u16(padding_size as u16);
-    if padding_size > 0 {
-        unsafe {
-            dst.advance_mut(padding_size);
-        }
-    }
+    // Concord: reused storage can contain bytes from a previous packet.
+    dst.put_bytes(0, padding_size);
     addr.write_to_buf(dst);
     dst.put_slice(payload);
 
@@ -628,11 +625,8 @@ pub fn encrypt_server_payload_aead_2022(
     dst.put_u64(get_now_timestamp());
     dst.put_u64(control.client_session_id);
     dst.put_u16(padding_size as u16);
-    if padding_size > 0 {
-        unsafe {
-            dst.advance_mut(padding_size);
-        }
-    }
+    // Concord: reused storage can contain bytes from a previous packet.
+    dst.put_bytes(0, padding_size);
     addr.write_to_buf(dst);
     dst.put_slice(payload);
 

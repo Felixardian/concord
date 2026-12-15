@@ -26,7 +26,6 @@ pub struct Activity {
     closing: AtomicBool,
     signal: tokio::sync::Notify,
     reset_unanswered: AtomicBool,
-    reset: tokio::sync::Notify,
 }
 
 impl Activity {
@@ -38,7 +37,6 @@ impl Activity {
             closing: AtomicBool::new(false),
             signal: tokio::sync::Notify::new(),
             reset_unanswered: AtomicBool::new(false),
-            reset: tokio::sync::Notify::new(),
         })
     }
 
@@ -47,7 +45,7 @@ impl Activity {
     /// with a ping interval.
     pub(crate) fn ping_for_reset(&self) {
         self.reset_unanswered.store(true, Ordering::Relaxed);
-        self.reset.notify_one();
+        self.signal.notify_one();
     }
 
     pub(crate) fn reset_unanswered(&self) -> bool {
@@ -126,10 +124,7 @@ pub async fn spawn_handshake(
     let owned = activity.clone();
     tasks.spawn(async move {
         let _end = EndOnDrop(owned.clone());
-        tokio::select! {
-            () = drive(conn, ping_interval, &owned) => {}
-            () = owned.closed() => {}
-        }
+        drive(conn, ping_interval, &owned).await;
     });
     Ok((sender, activity))
 }
@@ -239,12 +234,13 @@ async fn drive(
     activity: &Activity,
 ) {
     let mut conn = Box::pin(conn);
-    let Some(interval) = ping_interval else {
-        let _ = conn.await;
-        return;
-    };
-    let Some(mut pings) = conn.ping_pong() else {
-        let _ = conn.await;
+    let Some((interval, mut pings)) =
+        ping_interval.and_then(|interval| conn.ping_pong().map(|pings| (interval, pings)))
+    else {
+        tokio::select! {
+            _ = conn => {}
+            () = activity.closed() => {}
+        }
         return;
     };
     // h2 allows one PING in flight, so the idle check and a reset stream share it.
@@ -262,7 +258,10 @@ async fn drive(
                 activity.reset_unanswered.store(false, Ordering::Relaxed);
                 continue;
             }
-            () = activity.reset.notified() => {
+            () = activity.signal.notified() => {
+                if activity.closing.load(Ordering::Relaxed) {
+                    return;
+                }
                 if in_flight || !activity.reset_unanswered() {
                     continue;
                 }

@@ -1,25 +1,31 @@
 //! The payload text a connection record shows for a rule.
 
+use std::borrow::Cow;
+
 use concord_config::rule::{Cond, NetworkKind, RuleDef, UidRange};
 
 use crate::kind::RuleKind;
 
 /// The payload field of a rule line, split the way mihomo splits it. Only a
 /// `SUB-RULE` line reaches it with a payload that holds commas.
-pub(crate) fn raw_payload(text: &str) -> String {
-    let items: Vec<&str> = text.split(',').map(|part| part.trim_matches(' ')).collect();
-    let Some(first) = items.first() else {
-        return String::new();
+fn raw_payload(text: &str) -> Cow<'_, str> {
+    let mut items = text.split(',').map(|part| part.trim_matches(' '));
+    let first = items.next().unwrap_or_default();
+    let upper;
+    let kind = if first.is_ascii() {
+        first
+    } else {
+        upper = first.to_uppercase();
+        &upper
     };
-    let kind = first.to_uppercase();
-    if items.len() < 2 || kind == "MATCH" {
-        return String::new();
+    if kind.eq_ignore_ascii_case("MATCH") {
+        return Cow::Borrowed("");
     }
-    if kind == "SUB-RULE" {
-        let end = items.len() - 1;
-        return items.get(1..end).unwrap_or_default().join(",");
+    if kind.eq_ignore_ascii_case("SUB-RULE") {
+        items.next_back();
+        return Cow::Owned(items.collect::<Vec<_>>().join(","));
     }
-    items.get(1).copied().unwrap_or_default().to_string()
+    Cow::Borrowed(items.next().unwrap_or_default())
 }
 
 fn uids(list: &[UidRange]) -> String {
@@ -95,11 +101,11 @@ fn logic(children: &[Cond], separator: &str) -> String {
 }
 
 /// What `Payload()` returns for a top-level rule.
-pub(crate) fn rule_payload(def: &RuleDef) -> String {
+pub(crate) fn rule_payload(def: &RuleDef) -> Cow<'_, str> {
     match &def.cond {
-        Cond::GeoIp(_) | Cond::SrcGeoIp(_) => raw_payload(&def.text).to_lowercase(),
-        Cond::InType(_) => raw_payload(&def.text).to_uppercase(),
-        Cond::IpCidr(c) | Cond::IpCidr6(c) | Cond::SrcIpCidr(c) => c.to_string(),
+        Cond::GeoIp(_) | Cond::SrcGeoIp(_) => raw_payload(&def.text).to_lowercase().into(),
+        Cond::InType(_) => raw_payload(&def.text).to_uppercase().into(),
+        Cond::IpCidr(c) | Cond::IpCidr6(c) | Cond::SrcIpCidr(c) => c.to_string().into(),
         Cond::Network(_)
         | Cond::Subnet(_)
         | Cond::CellularRadio(_)
@@ -115,10 +121,10 @@ pub(crate) fn rule_payload(def: &RuleDef) -> String {
         | Cond::DomainRegex(_)
         | Cond::ProcessNameRegex(_)
         | Cond::ProcessPathRegex(_)
-        | Cond::Match => cond_payload(&def.cond),
+        | Cond::Match => cond_payload(&def.cond).into(),
         _ => Some(raw_payload(&def.text))
             .filter(|raw| !raw.is_empty())
-            .unwrap_or_else(|| cond_payload(&def.cond)),
+            .unwrap_or_else(|| cond_payload(&def.cond).into()),
     }
 }
 
@@ -129,7 +135,34 @@ mod tests {
     use super::*;
 
     fn payload(line: &str) -> String {
-        rule_payload(&parse_rule(line).unwrap())
+        rule_payload(&parse_rule(line).unwrap()).into_owned()
+    }
+
+    #[test]
+    fn borrowed_payloads_match_split_and_join() {
+        for kind in [
+            "",
+            "mAtCh",
+            " SUB-Rule ",
+            "ſUB-RULE",
+            "PROCESS-NAME",
+            "RULE-SET",
+        ] {
+            for rest in ["", ",", ", ,", ", A ", ", a , b , c ", ",\t例\t,x,,"] {
+                let line = format!("{kind}{rest}");
+                let items: Vec<_> = line.split(',').map(|s| s.trim_matches(' ')).collect();
+                let expected = match kind.trim_matches(' ').to_uppercase().as_str() {
+                    "MATCH" => String::new(),
+                    "SUB-RULE" => items.get(1..items.len() - 1).unwrap_or_default().join(","),
+                    _ => items.get(1).copied().unwrap_or_default().to_string(),
+                };
+                assert_eq!(raw_payload(&line), expected, "{line}");
+            }
+        }
+        let mut def = parse_rule("PROCESS-NAME,Curl,DIRECT").unwrap();
+        assert!(matches!(rule_payload(&def), Cow::Borrowed("Curl")));
+        def.text = "UNKNOWN,,target".into();
+        assert_eq!(rule_payload(&def), "Curl");
     }
 
     #[test]

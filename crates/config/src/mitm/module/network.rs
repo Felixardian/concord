@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use super::source::{ListMark, list_mark};
 use crate::hosts::SCRIPT_PREFIX;
+use crate::mitm::text::quote;
 
 /// How a module changes one of the profile's lists: `before` goes ahead of it, `after` behind
 /// it, and with `replace` the profile's own entries are dropped.
@@ -142,7 +143,7 @@ impl NetworkEdits {
         let read = |parse: fn(&str) -> Option<String>| -> Result<Vec<String>, Refused> {
             items
                 .iter()
-                .map(|item| parse(item).ok_or_else(|| Refused::Unreadable(format!("{item:?}"))))
+                .map(|item| parse(item).ok_or_else(|| Refused::Unreadable(quote(item))))
                 .collect()
         };
         let plain = |items: &[&str]| items.iter().map(|item| item.to_string()).collect();
@@ -188,8 +189,7 @@ impl NetworkEdits {
             .filter(|head| head.eq_ignore_ascii_case("server:"))
             .and_then(|_| value.get(7..))
         {
-            let server =
-                dns_server(server).ok_or_else(|| Refused::Unreadable(format!("{server:?}")))?;
+            let server = dns_server(server).ok_or_else(|| Refused::Unreadable(quote(server)))?;
             put(&mut self.def.nameserver_policy, host, vec![server], line);
         } else if value.starts_with(SCRIPT_PREFIX) {
             put(&mut self.def.hosts, host, vec![value.to_string()], line);
@@ -204,7 +204,7 @@ impl NetworkEdits {
                 .iter()
                 .find(|target| target.parse::<IpAddr>().is_err() && !is_host(target))
             {
-                return Err(Refused::Unreadable(format!("{bad:?}")));
+                return Err(Refused::Unreadable(quote(bad)));
             }
             put(&mut self.def.hosts, host, targets, line);
         }

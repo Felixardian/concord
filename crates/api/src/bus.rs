@@ -28,7 +28,6 @@ type Hook = Box<dyn Fn(bool) + Send + Sync>;
 pub struct Topic<S> {
     subs: Mutex<Vec<Weak<S>>>,
     count: AtomicUsize,
-    joins: AtomicUsize,
     any: Arc<AtomicUsize>,
     hook: Option<Hook>,
 }
@@ -38,7 +37,6 @@ impl<S> Topic<S> {
         Arc::new(Topic {
             subs: Mutex::new(Vec::new()),
             count: AtomicUsize::new(0),
-            joins: AtomicUsize::new(0),
             any,
             hook,
         })
@@ -52,15 +50,10 @@ impl<S> Topic<S> {
         self.count.load(Ordering::Relaxed)
     }
 
-    pub fn joins(&self) -> usize {
-        self.joins.load(Ordering::Relaxed)
-    }
-
     pub fn join(self: &Arc<Self>, sub: &Arc<S>) -> Membership<S> {
         {
             let mut subs = lock(&self.subs);
             subs.push(Arc::downgrade(sub));
-            self.joins.fetch_add(1, Ordering::Relaxed);
             self.any.fetch_add(1, Ordering::SeqCst);
             if self.count.fetch_add(1, Ordering::SeqCst) == 0
                 && let Some(hook) = &self.hook
@@ -463,16 +456,6 @@ impl EventBus {
             self.route.subscribers(),
             self.events.subscribers(),
             self.conn.subscribers(),
-        ]
-    }
-
-    pub fn topic_joins(&self) -> [usize; 5] {
-        [
-            self.log.joins(),
-            self.dns.joins(),
-            self.route.joins(),
-            self.events.joins(),
-            self.conn.joins(),
         ]
     }
 }

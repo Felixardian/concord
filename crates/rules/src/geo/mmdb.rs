@@ -31,6 +31,7 @@ impl AsRef<[u8]> for Source {
 }
 
 pub(crate) struct IpDb {
+    pub(super) source_bytes: usize,
     reader: Reader<Source>,
     kind: IpKind,
 }
@@ -84,13 +85,18 @@ impl IpDb {
     }
 
     pub(super) fn from_source(source: Source) -> Result<IpDb, String> {
+        let source_bytes = source.as_ref().len();
         let reader = Reader::from_source(source).map_err(|err| err.to_string())?;
         let kind = match reader.metadata().database_type.as_str() {
             "sing-geoip" => IpKind::Sing,
             "Meta-geoip0" => IpKind::MetaV0,
             _ => IpKind::Maxmind,
         };
-        Ok(IpDb { reader, kind })
+        Ok(IpDb {
+            reader,
+            kind,
+            source_bytes,
+        })
     }
 
     /// Calls `f` with each country code the database holds for `ip`, in
@@ -133,6 +139,7 @@ enum AsnKind {
 }
 
 pub(crate) struct AsnDb {
+    pub(super) source_bytes: usize,
     reader: Reader<Source>,
     kind: AsnKind,
 }
@@ -161,13 +168,18 @@ pub struct AsnRecord {
 
 impl AsnDb {
     pub(super) fn from_source(source: Source) -> Result<AsnDb, String> {
+        let source_bytes = source.as_ref().len();
         let reader = Reader::from_source(source).map_err(|err| err.to_string())?;
         let kind = match reader.metadata().database_type.as_str() {
             "GeoLite2-ASN" | "DBIP-ASN-Lite (compat=GeoLite2-ASN)" => AsnKind::GeoLite2,
             "ipinfo generic_asn_free.mmdb" => AsnKind::IpInfo,
             _ => AsnKind::Unsupported,
         };
-        Ok(AsnDb { reader, kind })
+        Ok(AsnDb {
+            reader,
+            kind,
+            source_bytes,
+        })
     }
 
     /// Compares the record's ASN, rendered the way mihomo renders it, with `asn`.

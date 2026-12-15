@@ -13,7 +13,6 @@ mod lan;
     allow(dead_code, reason = "the engine hands it to the network it starts")
 )]
 mod mesh_state;
-#[cfg(feature = "mitm")]
 pub mod mitm_types;
 mod network;
 mod ntp;
@@ -44,7 +43,7 @@ pub use engine::{
 pub use error::Failure;
 pub use faults::{Service, ServiceFault};
 pub use oom::WatchdogConfig;
-pub use probe::{OutboundIpResult, RouteHit, ServiceItem};
+pub use probe::{OutboundIpResult, ServiceItem};
 pub use route::RouteCounters;
 pub use tun::TunStartError;
 #[cfg(unix)]

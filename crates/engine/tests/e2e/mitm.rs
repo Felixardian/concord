@@ -498,7 +498,7 @@ async fn mitm_makes_its_certificate_on_request_and_its_leaves_verify() {
     assert_eq!(issues.len(), 1, "{issues:?}");
     let listed = &issues["url-rewrite"];
     assert_eq!((listed.len(), listed[0].index), (1, 1));
-    let read: Vec<usize> = validation.views["url-rewrite"]
+    let read: Vec<u32> = validation.views["url-rewrite"]
         .iter()
         .map(|entry| entry.index)
         .collect();

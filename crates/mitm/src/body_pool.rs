@@ -152,6 +152,11 @@ impl Drop for CancelWaiter<'_> {
 }
 
 impl BodyPool {
+    pub(crate) fn usage(&self) -> (u64, u64) {
+        let state = lock(&self.state);
+        (state.used as u64, state.limit as u64)
+    }
+
     pub(crate) fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
@@ -249,6 +254,17 @@ mod tests {
         pub(crate) fn limit(&self) -> usize {
             lock(&self.state).limit
         }
+    }
+
+    #[test]
+    fn memory_stats_preserve_overcommit_until_release() {
+        let pool = BodyPool::new(32);
+        let held = pool.try_acquire(24).unwrap();
+        pool.set_limit(8);
+        assert_eq!(pool.usage(), (24, 8));
+        assert_eq!(pool.usage(), (24, 8));
+        drop(held);
+        assert_eq!(pool.usage(), (0, 8));
     }
 
     fn poll_once<F: Future>(fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {

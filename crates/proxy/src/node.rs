@@ -62,6 +62,19 @@ impl Egress {
         &self.name
     }
 
+    pub(crate) fn info(
+        &self,
+        kind: OutboundKind,
+        server: &str,
+        port: u16,
+        udp: bool,
+    ) -> OutboundInfo {
+        OutboundInfo {
+            ip_version: self.version,
+            ..info(self.name.clone(), kind, server, port, udp)
+        }
+    }
+
     pub(crate) fn version(&self) -> IpVersion {
         self.version
     }
@@ -153,32 +166,19 @@ pub(crate) async fn resolve_server(
 }
 
 pub(crate) fn info(
-    name: &str,
+    name: impl Into<Arc<str>>,
     kind: OutboundKind,
     server: &str,
     port: u16,
     udp: bool,
 ) -> OutboundInfo {
     OutboundInfo {
-        name: Arc::from(name),
+        name: name.into(),
         kind,
         addr: Arc::from(join_host_port(server, port)),
         udp,
         provider: None,
         ip_version: IpVersion::Dual,
-    }
-}
-
-pub(crate) fn info_for(
-    def: &ProxyDef,
-    kind: OutboundKind,
-    server: &str,
-    port: u16,
-    udp: bool,
-) -> OutboundInfo {
-    OutboundInfo {
-        ip_version: ip_version(def.common.ip_version),
-        ..info(&def.name, kind, server, port, udp)
     }
 }
 

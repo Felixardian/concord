@@ -300,12 +300,18 @@ async fn retries_a_timeout_once() {
     let counted = calls.clone();
     let prober = prober(vec![Checker::new("flaky", move |_| {
         let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
-        Box::pin(async move { item(if first { TIMEOUT } else { AVAILABLE }) })
+        Box::pin(async move {
+            ServiceItem {
+                chains: vec![if first { "first" } else { "second" }.to_string()],
+                ..item(if first { TIMEOUT } else { AVAILABLE })
+            }
+        })
     })]);
 
     let items = prober.services("", &[], 1000).await;
 
     assert_eq!(items[0].status, AVAILABLE);
+    assert_eq!(items[0].chains, ["second"]);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 

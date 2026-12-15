@@ -235,6 +235,29 @@ async fn an_unchanged_apply_keeps_the_engine_and_reports_one_reload() {
 }
 
 #[tokio::test]
+async fn module_resource_errors_on_different_lines_are_distinct() {
+    let rig = crate::testing::rig_dialing("127.0.0.1:1".parse().unwrap(), None);
+    let tasks = Tasks::current(Default::default(), Default::default());
+    let line = "^x data-type=file data=https://cdn.test/private";
+    let section = |lines: &[&str]| {
+        let mut def = MitmDef::read(&RawConfig {
+            enable: true,
+            map_local: lines.iter().map(|line| line.to_string()).collect(),
+            ..RawConfig::default()
+        });
+        def.mark_origin(&"Sample".into());
+        def
+    };
+    assert_eq!(apply(&rig, section(&[line])).await.errors.len(), 1);
+    for next in [line, "^x data-type=file data=https://cdn.test/other"] {
+        let candidate = prepare(&rig, section(&[line, next]), &tasks).await;
+        let new = rig.mitm.new_errors(&candidate);
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert_eq!(new[0].line, 1);
+    }
+}
+
+#[tokio::test]
 async fn an_unchanged_apply_reports_its_own_lines_and_modules() {
     let (_server, rig) = rig_knowing(Vec::new()).await;
     let section = |local: &str| {
@@ -272,7 +295,7 @@ async fn an_unchanged_apply_reports_its_own_lines_and_modules() {
     assert_eq!(apply(&rig, def("One")).await.errors, first);
     let renamed = apply(&rig, def("Two")).await.errors;
     assert_eq!(renamed.len(), 1, "{renamed:?}");
-    assert!(renamed[0].starts_with("module Two:"), "{renamed:?}");
+    assert!(renamed[0].starts_with("module Two line "), "{renamed:?}");
     assert_eq!(apply(&rig, MitmDef::read(&raw)).await.all_errors.len(), 2);
 }
 
@@ -419,7 +442,7 @@ async fn the_first_shortcut_hits_again_after_the_second_keeps_the_engine() {
     let first = apply(&rig, def_for(compact, Some("One"))).await.errors;
     assert_eq!(compiles.load(Ordering::SeqCst), 1);
     assert_eq!(first.len(), 1, "{first:?}");
-    assert!(first[0].starts_with("module One:"), "{first:?}");
+    assert!(first[0].starts_with("module One line "), "{first:?}");
     let engine = rig.mitm.engine().unwrap();
 
     assert_eq!(
@@ -432,7 +455,7 @@ async fn the_first_shortcut_hits_again_after_the_second_keeps_the_engine() {
     assert_eq!(compiles.load(Ordering::SeqCst), 2);
     assert!(Arc::ptr_eq(&engine, &rig.mitm.engine().unwrap()));
     assert_eq!(renamed.len(), 1, "{renamed:?}");
-    assert!(renamed[0].starts_with("module Two:"), "{renamed:?}");
+    assert!(renamed[0].starts_with("module Two line "), "{renamed:?}");
 
     assert_eq!(
         apply(&rig, def_for(compact, Some("Two"))).await.errors,
@@ -715,7 +738,7 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
     }), tasks.clone()).await;
     assert!(errors.is_empty(), "{errors:?}");
     let engine1 = rig.mitm.engine().unwrap();
-    assert_eq!(engine1.core.shared.jq.slots.active_count(), 0);
+    assert_eq!(engine1.core.shared.jq.slots.used(), 0);
 
     // Launch a slow timed-out jq job on gen 1's shared jq_slots (stays active until it exits).
     let slow_rules = engine1.core.config.rules.body_rewrites.clone();
@@ -731,7 +754,7 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
     )
     .await;
     assert!(timed.is_none());
-    assert_eq!(engine1.core.shared.jq.slots.active_count(), 1);
+    assert_eq!(engine1.core.shared.jq.slots.used(), 1);
 
     // 2. Production reload gen 2 tightening script-concurrency = 1 while gen 1's jq thread is active.
     let errors = rig
@@ -755,7 +778,7 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
     assert!(!Arc::ptr_eq(&engine1, &engine2));
     assert!(Arc::ptr_eq(&engine1.core.shared, &engine2.core.shared));
     assert_eq!(
-        engine2.core.shared.jq.slots.active_count(),
+        engine2.core.shared.jq.slots.used(),
         1,
         "gen 1 timed-out jq thread must stay counted after gen 2 reload"
     );
@@ -779,7 +802,7 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
 
     // Once gen 1's jq thread exits, gen 2's real HTTP request runs jq normally.
     tokio::time::timeout(Duration::from_secs(10), async {
-        while engine2.core.shared.jq.slots.active_count() > 0 {
+        while engine2.core.shared.jq.slots.used() > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -978,7 +1001,7 @@ async fn a_load_compiles_each_script_once_together_and_every_line_says_why_one_f
         .iter()
         .filter(|error| error.contains("SyntaxError: bad"));
     assert_eq!(syntax.count(), 2, "{errors:?}");
-    for refused in ["cron expression", "unmatched.js"] {
+    for refused in ["cron expression", "https://cdn.test/unmatched.js"] {
         assert!(
             errors.iter().any(|error| error.contains(refused)),
             "{refused}: {errors:?}"

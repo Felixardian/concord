@@ -9,8 +9,8 @@ use concord_common::budget::{BudgetExceeded, read_chunks_bounded};
 use concord_common::redirect::{MAX_REDIRECTS, is_redirect_status, strip_cross_origin};
 use concord_common::stream_buffer::COPY_BUFFER_SIZE;
 use concord_common::{CoreError, CoreOptions};
-use concord_group::http::{HttpError, Streaming, Target, TlsSettings, connect};
-use concord_group::{
+use concord_download::http::{HttpError, Streaming, Target, TlsSettings, connect};
+use concord_download::{
     FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher, Spilled, download_spilled,
 };
 use concord_platform::HomeDir;

@@ -4,7 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_common::{
     Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, DnsRecord, EndReason,
-    FailureKind, GeneralChange as EngineChange, LogLevel as EngineLevel, Origin, StateChange,
+    FailureKind, FindProcessMode as EngineLookup, LogLevel as EngineLevel, Origin, StateChange,
+    TunnelMode as EngineMode,
 };
 use concord_engine::{
     DelayRecord as EngineDelay, Failure, GeneralView, GroupView, NodeStateView, NodeView,
@@ -15,27 +16,53 @@ use concord_proto::types::{
     Capabilities, ChangeOrigin, ConnectionEnd, ConnectionEndReason, ConnectionFailure,
     ConnectionFailureKind, ConnectionInfo, ConnectionTiming, CoreEvent, DelayRecord, DnsEntry,
     DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
-    GeneralChange, GeneralState, GroupInfo, LogLevel, Network, NodeInfo, ProviderInfo,
-    ProviderKind, ProxyState, ServiceFault, StateChangeKind, SubscriptionInfo, TunState, UrlHealth,
-    UsageBatch, UsageEntry, Warning, WarningSubject,
+    FindProcessMode, GeneralState, GroupInfo, LogLevel, Network, NodeInfo, ProviderInfo,
+    ProviderKind, ProxyState, ServiceFault, StateChangeKind, SubscriptionInfo, TunState,
+    TunnelMode, UrlHealth, UsageBatch, UsageEntry, Warning, WarningSubject,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+
+macro_rules! project_struct {
+    ($vis:vis fn $name:ident($from:ident) -> $to:ident { $($field:ident $(: $value:expr)?),+ $(,)? }) => {
+        $vis fn $name(input: $from) -> $to {
+            let $from { $($field),+ } = input;
+            $to { $($field $(: $value)?),+ }
+        }
+    };
+}
+
+macro_rules! project_enum {
+    ($vis:vis fn $name:ident($from:ident) -> $to:ident { $($variant:ident),+ $(,)? }) => {
+        $vis fn $name(input: $from) -> $to {
+            match input {
+                $($from::$variant => $to::$variant),+
+            }
+        }
+    };
+    (pub fn $name:ident($from:ident) -> $to:ident, fn $inverse:ident { $($variant:ident),+ $(,)? }) => {
+        project_enum!(pub fn $name($from) -> $to { $($variant),+ });
+        project_enum!(fn $inverse($to) -> $from { $($variant),+ });
+    };
+}
 
 mod capture;
 mod mesh;
 mod module;
 mod probe;
 mod profile;
+mod stats;
+
+pub use self::stats::core_stats;
 
 pub use self::capture::{
     body, certificate as mitm_certificate, content_kind, exchange, exchange_list, query_answer,
-    script_output, status_class,
+    status_class,
 };
 pub use self::mesh::{mesh_ping, mesh_status};
 
-pub use self::module::{module_status, module_view, validation};
+pub use self::module::{module_status, module_view};
 pub use self::probe::{outbound_ip, service_item};
 pub use self::profile::{profile_inspect, profile_outbounds};
 
@@ -155,6 +182,38 @@ pub fn engine_level(level: LogLevel) -> EngineLevel {
         LogLevel::Warning => EngineLevel::Warning,
         LogLevel::Error => EngineLevel::Error,
         LogLevel::Silent => EngineLevel::Silent,
+    }
+}
+
+pub fn engine_mode(mode: TunnelMode) -> EngineMode {
+    match mode {
+        TunnelMode::Rule => EngineMode::Rule,
+        TunnelMode::Global => EngineMode::Global,
+        TunnelMode::Direct => EngineMode::Direct,
+    }
+}
+
+fn tunnel_mode(mode: EngineMode) -> TunnelMode {
+    match mode {
+        EngineMode::Rule => TunnelMode::Rule,
+        EngineMode::Global => TunnelMode::Global,
+        EngineMode::Direct => TunnelMode::Direct,
+    }
+}
+
+pub fn engine_lookup(mode: FindProcessMode) -> EngineLookup {
+    match mode {
+        FindProcessMode::Always => EngineLookup::Always,
+        FindProcessMode::Strict => EngineLookup::Strict,
+        FindProcessMode::Off => EngineLookup::Off,
+    }
+}
+
+fn find_process_mode(mode: EngineLookup) -> FindProcessMode {
+    match mode {
+        EngineLookup::Always => FindProcessMode::Always,
+        EngineLookup::Strict => FindProcessMode::Strict,
+        EngineLookup::Off => FindProcessMode::Off,
     }
 }
 
@@ -369,31 +428,9 @@ pub fn state_event(change: StateChange) -> CoreEvent {
         },
         change: match change.change {
             Change::Selected { group, proxy } => StateChangeKind::Selected { group, proxy },
-            Change::General(general) => StateChangeKind::General(general_change(general)),
+            Change::General(general) => StateChangeKind::General(Box::new(general_state(*general))),
             Change::Applied => StateChangeKind::Applied,
         },
-    }
-}
-
-fn general_change(change: EngineChange) -> GeneralChange {
-    GeneralChange {
-        mode: change.mode.map(|mode| mode.as_str().to_string()),
-        log_level: change.log_level.map(log_level),
-        allow_lan: change.allow_lan,
-        ipv6: change.ipv6,
-        mixed_port: change.mixed_port,
-        tcp_concurrent: change.tcp_concurrent,
-        find_process_mode: change
-            .find_process_mode
-            .map(|mode| mode.as_str().to_string()),
-        unified_delay: change.unified_delay,
-        authentication: change.authentication,
-        geo_auto_update: change.geo_auto_update,
-        geo_update_interval: change.geo_update_interval,
-        geox_url: change.geox_url,
-        tun_enable: change.tun_enable,
-        tun_device: change.tun_device,
-        tun_auto_route: change.tun_auto_route,
     }
 }
 
@@ -411,12 +448,12 @@ pub fn general_state(view: GeneralView) -> GeneralState {
         lan_disallowed_ips: view.lan_disallowed_ips,
         authentication: view.users,
         skip_auth_prefixes: view.skip_auth_prefixes,
-        mode: view.mode.as_str().to_string(),
+        mode: tunnel_mode(view.mode),
         log_level: log_level(view.log_level),
         ipv6: view.ipv6,
         tcp_concurrent: view.tcp_concurrent,
         unified_delay: view.unified_delay,
-        find_process_mode: view.find_process_mode.as_str().to_string(),
+        find_process_mode: find_process_mode(view.find_process_mode),
         interface_name: view.interface_name,
         routing_mark: view.routing_mark,
         sniffing: view.sniffing,

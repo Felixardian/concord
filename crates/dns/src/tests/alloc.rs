@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use concord_common::{EventSink, HostResolver, Initiator, IpVersion};
 use concord_config::dns::EnhancedMode;
-use concord_config::hosts::HostsConfig;
+use concord_config::hosts::{HostEntry, HostValue, HostsConfig};
 use concord_config::net::IpCidr;
 use hickory_proto::op::{Message, Query};
 use hickory_proto::rr::{Name, RecordType};
@@ -289,9 +289,9 @@ fn fit_udp_truncates_large_answer_in_one_pass() {
 #[test]
 fn a_system_hosts_miss_does_not_allocate() {
     let hosts = Hosts::from_config(&HostsConfig::default(), true).unwrap();
-    hosts.lookup_ips("warm.invalid");
+    hosts.lookup("warm.invalid").ips();
     start();
-    let found = hosts.lookup_ips("nothing.invalid");
+    let found = hosts.lookup("nothing.invalid").ips();
     let (allocs, bytes) = stop();
     assert!(found.is_none());
     assert_eq!(allocs, 0, "{bytes} bytes counted");
@@ -503,4 +503,19 @@ async fn a_dual_lookup_of_two_cached_families_starts_no_task() {
     let (allocs, bytes) = stop();
     assert_eq!((answer.v4.len(), answer.v6.len()), (1, 1));
     assert!(allocs <= 10, "{allocs} allocations, {bytes} bytes");
+}
+
+#[test]
+fn a_configured_address_only_allocates_the_returned_ips() {
+    let ips = vec!["192.0.2.1".parse().unwrap()];
+    let entries = vec![HostEntry {
+        domain: "+.example.test".into(),
+        value: HostValue::Ips(ips.clone()),
+    }];
+    let hosts = Hosts::from_config(&HostsConfig { entries }, false).unwrap();
+    start();
+    let found = hosts.lookup("A.example.test").ips();
+    let (allocs, _) = stop();
+    assert_eq!(found, Some(ips));
+    assert_eq!(allocs, 1);
 }

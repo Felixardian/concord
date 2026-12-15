@@ -209,6 +209,13 @@ struct DefaultGeoOpener;
 
 impl GeoOpener for DefaultGeoOpener {}
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GeoMemory {
+    pub ip_source_bytes: Option<usize>,
+    pub asn_source_bytes: Option<usize>,
+    pub sites: Option<(usize, u64)>,
+}
+
 pub struct GeoStore {
     opener: ArcSwap<Arc<dyn GeoOpener>>,
     dir: ArcSwap<PathBuf>,
@@ -219,6 +226,30 @@ pub struct GeoStore {
 }
 
 impl GeoStore {
+    pub fn memory_usage(&self) -> GeoMemory {
+        GeoMemory {
+            ip_source_bytes: self.mmdb.load().as_ref().map(|db| db.source_bytes),
+            asn_source_bytes: self.asn.load().as_ref().map(|db| db.source_bytes),
+            sites: self.site_memory(),
+        }
+    }
+
+    fn site_memory(&self) -> Option<(usize, u64)> {
+        // Publication holds this same lock across all slots. Pin the matchers before releasing it.
+        let matchers: Vec<_> = self
+            .sites
+            .try_lock()
+            .ok()?
+            .values()
+            .filter_map(Weak::upgrade)
+            .map(|slot| slot.matcher.load_full())
+            .collect();
+        let bytes = matchers.iter().try_fold(0u64, |sum, matcher| {
+            sum.checked_add(matcher.heap_bytes() as u64)
+        })?;
+        Some((matchers.len(), bytes))
+    }
+
     pub fn new(dir: impl Into<PathBuf>) -> GeoStore {
         let default: Arc<dyn GeoOpener> = Arc::new(DefaultGeoOpener);
         GeoStore {

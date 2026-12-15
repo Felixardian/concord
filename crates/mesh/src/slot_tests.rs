@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
 
-use concord_common::{IpVersion, SockOpts, Tasks};
+use concord_common::{SockOpts, Tasks};
 use concord_proxy::stack::DirectRx;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -420,7 +420,6 @@ fn stub_launch(tasks: &Tasks) -> (Attempt, Arc<Launch>, std::sync::mpsc::Sender<
         attempt: attempt.clone(),
         exit: Arc::new(Mutex::new(Some(exit))),
         platform: test_platform(),
-        version: IpVersion::Dual,
     };
     let (launch, _bridge) = Launch::spawn_with(start, &node_tasks, |_| {
         Ok(ManagedNode::Stub {
@@ -431,6 +430,63 @@ fn stub_launch(tasks: &Tasks) -> (Attempt, Arc<Launch>, std::sync::mpsc::Sender<
     })
     .unwrap();
     (attempt, launch, tx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn running_without_self_keeps_remembered_names_off_profile_dns() {
+    use crate::remembered::{SuffixStore, testing::MemoryFile};
+    use concord_common::mesh::{NameClaimOutcome, resolve_name_claim};
+
+    let file = Arc::new(MemoryFile::default());
+    *lock(&file.content) = Some(br#"["corp.example"]"#.to_vec());
+    let store = SuffixStore::open_for_test(file.clone());
+    let slot = TailnetSlot::new_for_unit(Tailnet::from_store(store.clone()));
+    let (attempt, launch, _release) = stub_launch(&slot.0.tasks);
+    let _ = slot.apply(SlotEvent::Start(StartRequest {
+        attempt,
+        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        lease: StartLease::Current,
+    }));
+    let _ = slot.apply(SlotEvent::RegisterLaunch {
+        id: 1,
+        generation: 1,
+        launch,
+    });
+    let update = |json| {
+        slot.apply(SlotEvent::Netmap {
+            generation: 1,
+            json,
+            links: &[],
+        })
+    };
+    assert!(matches!(
+        update(r#"{"state":"Running"}"#),
+        ApplyResult::Applied
+    ));
+    let view = slot.view();
+    assert!(matches!(view.status, ViewStatus::Digest));
+    assert_eq!(view.mesh_status().state, MeshState::Starting);
+    assert!(!view.is_controllable());
+    assert_eq!(store.snapshot(), ["corp.example"]);
+    assert!(store.idle_receiver().is_none());
+    assert_eq!(
+        SuffixStore::open_for_test(file).snapshot(),
+        ["corp.example"]
+    );
+    let host = "db.corp.example";
+    assert_eq!(slot.name(host), NameClaim::Unsettled);
+    assert!(matches!(
+        resolve_name_claim(
+            &*slot.scoped_claims(),
+            host,
+            std::time::Duration::from_secs(1)
+        )
+        .await,
+        NameClaimOutcome::TimedOut
+    ));
+    assert!(matches!(update(RUNNING_WITH_ROUTE), ApplyResult::Applied));
+    assert_eq!(slot.name(host), NameClaim::Yes);
+    assert!(slot.view().is_controllable());
 }
 
 fn stub_tunnel(tasks: &Tasks, stop: &CancellationToken) -> Arc<Tunnel> {
@@ -451,7 +507,6 @@ fn stub_tunnel(tasks: &Tasks, stop: &CancellationToken) -> Arc<Tunnel> {
         attempt,
         exit: Arc::new(Mutex::new(Some(exit))),
         platform: test_platform(),
-        version: IpVersion::Dual,
     };
     let (bridge, _desired) = Bridge::new(start, &node_tasks);
     let node = NodeSlot::new_for_test(ManagedNode::Stub {
@@ -652,7 +707,6 @@ fn expected_cell(phase: PhaseKind, event: EventKind) -> Expected {
     };
     let base_sealed = matches!(phase, K::FailedLeased | K::FailedUnleased | K::Retired);
     let has_lease = phase.has_lease();
-    let teardown_receipts = usize::from(phase.is_active());
     let noop = |res| Expected {
         res,
         phase: base_phase,
@@ -708,22 +762,20 @@ fn expected_cell(phase: PhaseKind, event: EventKind) -> Expected {
             },
             _ => noop(R::Applied),
         },
-        Start => match phase {
-            K::Retired => Expected {
-                lease_delta: -isize::from(has_lease),
-                ..noop(R::Rejected)
-            },
-            _ => Expected {
-                res: R::Started,
-                phase: P::Starting,
-                claims: Unsettled,
-                sealed: false,
-                publish_watch: true,
-                notify_tunnel: true,
-                lease_delta: -isize::from(has_lease),
-                receipts_recorded: teardown_receipts,
-                gen_delta: 1,
-            },
+        Start | StopConfigure if phase.is_active() || phase == K::Retired => Expected {
+            lease_delta: -isize::from(has_lease),
+            ..noop(R::Rejected)
+        },
+        Start => Expected {
+            res: R::Started,
+            phase: P::Starting,
+            claims: Unsettled,
+            sealed: false,
+            publish_watch: true,
+            notify_tunnel: true,
+            lease_delta: -isize::from(has_lease),
+            receipts_recorded: 0,
+            gen_delta: 1,
         },
         RegisterMatch => {
             if phase.is_starting() {
@@ -818,7 +870,6 @@ fn expected_cell(phase: PhaseKind, event: EventKind) -> Expected {
         }
         FailStaleGen => noop(R::Rejected),
         StopConfigure => match phase {
-            K::Retired => noop(R::Rejected),
             K::FailedLeased => Expected {
                 res: R::Applied,
                 phase: P::Stopped,
@@ -838,7 +889,7 @@ fn expected_cell(phase: PhaseKind, event: EventKind) -> Expected {
                 publish_watch: true,
                 notify_tunnel: true,
                 lease_delta: -isize::from(has_lease),
-                receipts_recorded: teardown_receipts,
+                receipts_recorded: 0,
                 gen_delta: 0,
             },
         },
@@ -852,7 +903,7 @@ fn expected_cell(phase: PhaseKind, event: EventKind) -> Expected {
                 publish_watch: true,
                 notify_tunnel: true,
                 lease_delta: 0,
-                receipts_recorded: teardown_receipts,
+                receipts_recorded: usize::from(phase.is_active()),
                 gen_delta: 0,
             },
         },
@@ -1081,9 +1132,14 @@ async fn slot_phase_by_event_transition_matrix() {
                 assert!(slot.snapshot().claims.left_out().is_empty());
                 assert!(slot.snapshot().claims.has_subnets());
             }
-            let (before_leases, before_gen) = {
+            let before_view = slot.view();
+            let (before_leases, before_gen, before_tunnel) = {
                 let state = lock(&slot.0.state);
-                (state.staged_leases as isize, state.generation)
+                (
+                    state.staged_leases as isize,
+                    state.generation,
+                    TunnelSnapshot::of(&state.phase),
+                )
             };
             let before_receipts = fixture.receipts.snapshot(&canon_dir).len();
             let lease_flag = AtomicBool::new(before_leases > 0);
@@ -1279,6 +1335,14 @@ async fn slot_phase_by_event_transition_matrix() {
                 event.label()
             );
 
+            if phase.is_active() && matches!(event, EventKind::Start | EventKind::StopConfigure) {
+                assert!(Arc::ptr_eq(&before_view, &view));
+                assert_eq!(before_tunnel, tunnel_state);
+                assert!(TaskTracker::ptr_eq(
+                    stored_receipt.as_ref().unwrap(),
+                    fixture.prev_rx.as_ref().unwrap(),
+                ));
+            }
             assert_cell_effects(&CellCheck {
                 phase,
                 event,
@@ -1648,10 +1712,9 @@ async fn closing_phase_rejects_mutations_and_preserves_first_declarer_reason() {
         ),
         SameSlotDecision::AssistTeardown(_)
     ));
-    assert!(matches!(
-        slot.prepare_start_current(&env, &opts),
-        SameSlotDecision::AssistTeardown(_)
-    ));
+    let SameSlotDecision::AssistTeardown(closing) = slot.prepare_start_current(&env, &opts) else {
+        panic!("expected Closing");
+    };
     let (_a, launch, _tx) = stub_launch(&tracked.tasks);
     assert_eq!(
         ResKind::of(&slot.apply(SlotEvent::RegisterLaunch {
@@ -1690,7 +1753,8 @@ async fn closing_phase_rejects_mutations_and_preserves_first_declarer_reason() {
         ResKind::Rejected,
         "ConfigureStopped must reject Closing until finish_close completes"
     );
-    slot.finish_close(1);
+    closing.revoke();
+    slot.finish_close(closing.id);
     assert!(!slot.is_running());
     assert_eq!(slot.failed_reason().as_deref(), Some("go-first-reason"));
 
@@ -1756,15 +1820,25 @@ async fn both_retirement_orders_publish_the_claims_captured_at_declaration() {
             })
             .unwrap();
         assert_eq!(competing.id, closing.id);
+        let receipts = lock(&slot.0.state).receipts.clone();
+        let assert_recorded_once = || {
+            let pending = receipts.all_pending();
+            assert_eq!(pending.len(), 1);
+            assert!(TaskTracker::ptr_eq(&pending[0], &closing.receipt));
+        };
         closing.revoke();
         if exit_first {
             slot.finish_close(closing.id);
+            assert_recorded_once();
         }
         let frozen = slot.retire();
+        assert_recorded_once();
         assert!(Arc::ptr_eq(&frozen, &expected));
         assert_eq!(slot.view().judge_name("old.mesh.test"), NameVerdict::Refuse);
         slot.finish_close(closing.id);
+        assert_recorded_once();
         assert!(Arc::ptr_eq(&slot.retire(), &frozen));
+        assert_recorded_once();
     }
 }
 
@@ -2016,7 +2090,6 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
             attempt: attempt.clone(),
             exit: Arc::new(Mutex::new(Some(exit))),
             platform: test_platform(),
-            version: IpVersion::Dual,
         };
         let (bridge, _) = Bridge::new(start, node_tasks);
         let handler: crate::launch::StubDnsHandler = Arc::new(move |id, query, bridge| {
@@ -2147,8 +2220,9 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier_v5_8() {
         target_ver: 0,
         update: TunnelUpdate::Ready(tunnel_e.clone()),
     });
-    let live_permit = match slot_e.view().judge_name("only-a.corp") {
-        NameVerdict::Answer(p) => p,
+    let live_view = slot_e.view();
+    let live_permit = match live_view.judge_name("only-a.corp") {
+        NameVerdict::Answer => live_view.permit(),
         other => panic!("expected Answer, got {other:?}"),
     };
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -2486,7 +2560,6 @@ async fn stop_drained_and_next_admit_wait_for_via_pump_and_driver_after_go_stopp
         attempt: attempt_b.clone(),
         exit: Arc::new(Mutex::new(Some(exit_b))),
         platform: test_platform(),
-        version: IpVersion::Dual,
     };
     let mock_state = Arc::new(crate::launch::tests::MockState::default());
     let (launch_b, bridge_b) = Launch::spawn_with_grace(
@@ -2626,7 +2699,6 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed_v
             attempt: b_attempt.clone(),
             exit: Arc::new(Mutex::new(Some(exit_b))),
             platform: test_platform(),
-            version: IpVersion::Dual,
         },
         &node_tasks_b,
     );
@@ -2712,10 +2784,10 @@ async fn concurrent_three_stage_apply_never_publishes_undrained_newer_rev_f254()
         ApplyResult::Applied
     ));
     let r0_view = slot.view();
-    let NameVerdict::Answer(r0_permit) = r0_view.judge_name("app.r0.example") else {
+    let NameVerdict::Answer = r0_view.judge_name("app.r0.example") else {
         panic!("expected production Answer permit for r0.example");
     };
-    let r0 = r0_permit.rev;
+    let r0 = r0_view.rev;
 
     // Pause Thread A strictly AFTER Stage 2 drain() for rev (r0 + 1) and BEFORE Stage 3 publish.
     let (a_drained_tx, a_drained_rx) = std_mpsc::sync_channel::<()>(1);
@@ -2778,11 +2850,11 @@ async fn concurrent_three_stage_apply_never_publishes_undrained_newer_rev_f254()
     a_release_tx.send(()).unwrap();
     assert!(matches!(thread_a.join().unwrap(), ApplyResult::Applied));
     let mid_view = slot.view();
-    let NameVerdict::Answer(mid_permit) = mid_view.judge_name("app.r1.example") else {
+    let NameVerdict::Answer = mid_view.judge_name("app.r1.example") else {
         panic!("Thread A must publish its drained r1.example snapshot");
     };
     assert_eq!(
-        mid_permit.rev,
+        mid_view.rev,
         r0 + 1,
         "Thread A must publish only its own drained target_rev, not undrained newer state.rev"
     );
@@ -2796,10 +2868,10 @@ async fn concurrent_three_stage_apply_never_publishes_undrained_newer_rev_f254()
     assert!(gate_thread.join().unwrap().is_ok());
     assert!(matches!(thread_b.join().unwrap(), ApplyResult::Applied));
     let final_view = slot.view();
-    let NameVerdict::Answer(final_permit) = final_view.judge_name("app.r2.example") else {
+    let NameVerdict::Answer = final_view.judge_name("app.r2.example") else {
         panic!("Thread B must publish r2.example after drain");
     };
-    assert_eq!(final_permit.rev, r0 + 2);
+    assert_eq!(final_view.rev, r0 + 2);
     assert_eq!(
         final_view.snapshot.digest.dns.forward,
         vec!["r2.example".to_string()]

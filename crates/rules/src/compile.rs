@@ -282,7 +282,9 @@ fn compile_from<D: Borrow<RuleDef>>(
         .iter()
         .position(|name| &**name == "PASS")
         .map(|i| i as u32);
-    Ok(RouteProgram {
+    let mut program = RouteProgram {
+        compiled_bytes: 0,
+        providers: Arc::downgrade(&env.rule_sets),
         progs: progs.into_boxed_slice(),
         sub_rule_names: sub_rules.keys().map(|name| name.as_str().into()).collect(),
         targets: targets.into_boxed_slice(),
@@ -301,7 +303,9 @@ fn compile_from<D: Borrow<RuleDef>>(
         stats_active: std::sync::atomic::AtomicBool::new(false),
         stats: arc_swap::ArcSwapOption::empty(),
         stats_toggle: std::sync::Mutex::new(()),
-    })
+    };
+    program.compiled_bytes = program.compiled_bytes();
+    Ok(program)
 }
 
 fn rule_target<'a>(

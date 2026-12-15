@@ -309,5 +309,20 @@ func launchNode(n *node) {
 		go n.digestLoop(n.startExit())
 		n.finishStart(true)
 		n.emit(C.CTS_EVENT_ADDRS, `{"ipv4":"100.64.0.1"}`)
+		for _, family := range []string{"6", "4"} {
+			network := "tcp" + family
+			port := q.Get(network)
+			if port == "" {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(n.ctx, 1500*time.Millisecond)
+			conn, err := n.server.SystemDialer(ctx, network, "relay"+family+".test:"+port)
+			cancel()
+			if err != nil {
+				n.emit(C.CTS_EVENT_FAILED, network+": "+err.Error())
+				return
+			}
+			conn.Close()
+		}
 	}()
 }

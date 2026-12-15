@@ -34,24 +34,28 @@ fn parse_v6(hex: &str) -> Option<IpAddr> {
 /// The kernel prints addresses as native-endian words, so the column positions
 /// of `local_address`, `uid` and `inode` are fixed for the tcp and udp tables.
 pub fn parse_table(text: &str, ipv6: bool) -> Vec<ProcNetEntry> {
-    text.lines()
-        .skip(1)
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let (local, uid, inode) = (fields.get(1)?, fields.get(7)?, fields.get(9)?);
-            let (addr, port) = local.split_once(':')?;
-            let ip = if ipv6 {
-                parse_v6(addr)?
-            } else {
-                parse_v4(addr)?
-            };
-            Some(ProcNetEntry {
-                local: SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?),
-                uid: uid.parse().ok()?,
-                inode: inode.parse().ok()?,
-            })
+    rows(text, ipv6, None).collect()
+}
+
+fn rows(text: &str, ipv6: bool, wanted: Option<u16>) -> impl Iterator<Item = ProcNetEntry> {
+    text.lines().skip(1).filter_map(move |line| {
+        let mut fields = line.split_whitespace();
+        let (addr, port) = fields.nth(1)?.split_once(':')?;
+        let port = u16::from_str_radix(port, 16).ok()?;
+        if wanted.is_some_and(|wanted| port != wanted) {
+            return None;
+        }
+        let ip = if ipv6 {
+            parse_v6(addr)?
+        } else {
+            parse_v4(addr)?
+        };
+        Some(ProcNetEntry {
+            local: SocketAddr::new(ip, port),
+            uid: fields.nth(5)?.parse().ok()?,
+            inode: fields.nth(1)?.parse().ok()?,
         })
-        .collect()
+    })
 }
 
 fn mapped_or_equal(found: IpAddr, wanted: IpAddr) -> bool {
@@ -114,10 +118,20 @@ fn lookup_in(
     } else {
         &[("6", true)]
     };
-    let entries = tables.iter().flat_map(|&(suffix, ipv6)| {
-        read(&format!("{proto}{suffix}")).map_or_else(Vec::new, |text| parse_table(&text, ipv6))
-    });
-    select(entries.filter(keep), src)
+    let mut wildcard = None;
+    for &(suffix, ipv6) in tables {
+        let Some(text) = read(&format!("{proto}{suffix}")) else {
+            continue;
+        };
+        let entries = rows(&text, ipv6, Some(src.port())).filter(keep);
+        if let Some(entry) = select(entries, src) {
+            if mapped_or_equal(entry.local.ip(), src.ip()) {
+                return Some(entry);
+            }
+            wildcard.get_or_insert(entry);
+        }
+    }
+    wildcard
 }
 
 #[cfg(test)]
@@ -193,6 +207,36 @@ mod tests {
         };
         assert_eq!(uid_by(held), Some(1001));
         assert_eq!(uid_by(|_| true), Some(1000));
+    }
+
+    #[test]
+    fn filtered_lookup_matches_selection_from_complete_tables() {
+        let v4 =
+            format!("{TCP}2: 00000000:2710 - - - - - 7 0 17\n3: 0100007F:2710 - - - - - 9 0 0\n");
+        for addr in [
+            "127.0.0.1:10000",
+            "127.0.0.1:8080",
+            "10.0.0.1:10000",
+            "10.0.0.1:1",
+            "[::1]:8080",
+        ] {
+            let src: SocketAddr = addr.parse().unwrap();
+            for keep in [held as fn(&ProcNetEntry) -> bool, |_| true] {
+                let first = if src.is_ipv4() {
+                    parse_table(&v4, false)
+                } else {
+                    Vec::new()
+                };
+                let all = first.into_iter().chain(parse_table(TCP6, true));
+                let expected = select(all.filter(keep), src);
+                let got = lookup_in(Network::Tcp, src, keep, |name| match name {
+                    "tcp" => Some(v4.clone()),
+                    "tcp6" => Some(TCP6.to_owned()),
+                    _ => None,
+                });
+                assert_eq!(got, expected);
+            }
+        }
     }
 
     #[test]

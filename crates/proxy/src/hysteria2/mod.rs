@@ -24,7 +24,7 @@ use self::stream::hy2_stream;
 use self::udp::{Hub, Hy2Packets};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
-use crate::node::{Egress, info_for};
+use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, node_crypto};
 use crate::session_slot::{Dial, SessionSlot};
 use crate::util::{parse_bps, parse_ports};
@@ -416,7 +416,9 @@ fn build_hy2(
     };
     Ok(Arc::new_cyclic(|me| Hysteria2 {
         me: me.clone(),
-        info: info_for(def, OutboundKind::Hysteria2, &opts.server, opts.port, true),
+        info: link
+            .egress
+            .info(OutboundKind::Hysteria2, &opts.server, opts.port, true),
         link,
         realm,
         password: opts.password.clone(),

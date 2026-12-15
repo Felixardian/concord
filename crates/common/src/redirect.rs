@@ -1,4 +1,4 @@
-//! What the download, probe and script redirect loops share.
+//! URL origins and redirect handling.
 
 /// Strict RFC 6454 origin tuple (`scheme`, `host`, effective `port`).
 #[derive(Clone, Debug, PartialEq, Eq)]

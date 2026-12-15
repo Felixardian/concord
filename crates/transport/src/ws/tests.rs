@@ -18,6 +18,19 @@ fn opts(path: &str) -> WsOptions {
     }
 }
 
+#[test]
+fn an_invalid_ws_path_names_only_the_option() {
+    for path in [
+        "/private/%zz?key=value#fragment",
+        "/go/https://private/%zz",
+        "wss://alice:secret@ws.test:8443/private/%zz?key=value#fragment",
+    ] {
+        let err = build_request(&opts(path), "node.test", None).err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "ws-opts.path: invalid URL escape");
+    }
+}
+
 #[tokio::test]
 async fn request_bytes_follow_net_http_ordering() {
     let (client, mut server) = duplex(8192);

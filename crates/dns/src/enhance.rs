@@ -2,6 +2,7 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::Mutex;
 
+use concord_common::dial::DnsHop;
 use concord_common::query_trail::traced;
 use concord_common::scripts::DnsScriptAnswer;
 use concord_common::sync::lock;
@@ -9,13 +10,14 @@ use concord_common::{DnsMode, Host, Initiator};
 use hickory_proto::op::{Message, Query, ResponseCode};
 use hickory_proto::rr::RecordType;
 
+use crate::dialer::{Cx, passing, through};
 use crate::engine::Resolver;
 use crate::fakeip::FakeIpPool;
-use crate::hosts::HostValue;
+use crate::hosts::{HostLookup, HostValue};
 use crate::lru::LruCache;
 use crate::matchers::Skipper;
 use crate::msg;
-use crate::resolver::{Asked, Group};
+use crate::resolver::Asked;
 use std::sync::Arc;
 
 const MAPPING_SIZE: usize = 4096;
@@ -105,10 +107,54 @@ impl Enhancer {
     }
 }
 
+enum HostAnswer {
+    Alias(Alias),
+    Value(HostValue),
+    Miss,
+}
+
+impl HostLookup<'_> {
+    fn answer(&self, query: &Query) -> HostAnswer {
+        let want_domain = !matches!(query.query_type, RecordType::A | RecordType::AAAA);
+        match self.search(want_domain) {
+            (Some(record), false) if record.is_domain => HostAnswer::Alias(Alias(record.domain)),
+            (Some(record), true) => HostAnswer::Value(record),
+            _ => HostAnswer::Miss,
+        }
+    }
+}
+
+struct Alias(String);
+
+impl Alias {
+    fn rewrite(&self, asked: &Asked<'_>) -> Asked<'static> {
+        match msg::fqdn_name(&self.0) {
+            Some(name) => asked.renamed(name),
+            None => asked.to_owned(),
+        }
+    }
+
+    fn restore(&self, asked: &Asked<'_>, mut resp: Message) -> Message {
+        let req = asked.message();
+        resp.metadata.id = req.metadata.id;
+        resp.queries.clone_from(&req.queries);
+        if let Some(cname) = msg::cname_record(&asked.query().name, HOSTS_TTL, &self.0) {
+            resp.answers.insert(0, cname);
+        }
+        resp
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Origin {
+    Listener(Initiator),
+    Upstream(Cx),
+}
+
 impl Resolver {
     /// The server-side handler chain of mihomo: hosts, mesh, fake-ip, mapping, then
     /// the resolver.
-    pub(crate) async fn serve(&self, req: &Message, initiator: Initiator) -> io::Result<Message> {
+    pub(crate) async fn serve(&self, req: &Message, origin: Origin) -> io::Result<Message> {
         let asked = Asked::of(req)?;
         let query = asked.query();
         let hosted = self.enhancer.use_hosts && msg::is_ip_request(query);
@@ -118,29 +164,34 @@ impl Resolver {
             String::new()
         };
         if !hosted {
-            return self.serve_past_hosts(&asked, &host, initiator).await;
+            return self.serve_past_hosts(&asked, &host, origin).await;
         }
-        if let Some(script) = self.hosts.script_for(&host) {
+        let lookup = self.hosts.lookup(&host);
+        if let Origin::Listener(initiator) = origin
+            && let Some(script) = lookup.script()
+        {
             // Boxed, as is the mesh below: neither should size the future of every query.
-            let answer = Box::pin(self.script_reply(&script, &host, &asked, initiator)).await?;
-            return match answer {
-                Some(resp) => Ok(resp),
-                None => self.serve_past_hosts(&asked, &host, initiator).await,
-            };
-        }
-        let want_domain = !matches!(query.query_type, RecordType::A | RecordType::AAAA);
-        match self.hosts.search(&host, want_domain) {
-            (Some(record), false) if record.is_domain => {
-                return self.serve_alias(&asked, &record.domain, initiator).await;
+            let answer = Box::pin(self.script_reply(script, &host, &asked, initiator)).await?;
+            if let Some(resp) = answer {
+                return Ok(resp);
             }
-            (Some(record), true) => {
-                if let Some(resp) = self.hosts_reply(&asked, &host, &record) {
+        }
+        match lookup.answer(query) {
+            HostAnswer::Alias(alias) => {
+                let rewritten = alias.rewrite(&asked);
+                let host = msg::query_domain(rewritten.query());
+                let resp = self.serve_past_hosts(&rewritten, &host, origin).await?;
+                return Ok(alias.restore(&asked, resp));
+            }
+            HostAnswer::Value(record) => {
+                let map = matches!(origin, Origin::Listener(_)).then_some(host.as_str());
+                if let Some(resp) = self.hosts_reply(&asked, map, &record) {
                     return Ok(resp);
                 }
             }
-            _ => {}
+            HostAnswer::Miss => {}
         }
-        self.serve_past_hosts(&asked, &host, initiator).await
+        self.serve_past_hosts(&asked, &host, origin).await
     }
 
     /// `None` when the script leaves the question to the rest of the chain.
@@ -165,7 +216,7 @@ impl Resolver {
                 let ttl = ttl.map_or(HOSTS_TTL, |ttl| {
                     u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX)
                 });
-                self.push_ips(&mut resp, query, host, &ips, ttl);
+                self.push_ips(&mut resp, query, Some(host), &ips, ttl);
             }
             DnsScriptAnswer::Servers(servers) => {
                 resp = self
@@ -177,28 +228,12 @@ impl Resolver {
         Ok(Some(resp))
     }
 
-    async fn serve_alias(
+    fn hosts_reply(
         &self,
         asked: &Asked<'_>,
-        target: &str,
-        initiator: Initiator,
-    ) -> io::Result<Message> {
-        let rewritten = match msg::fqdn_name(target) {
-            Some(name) => asked.renamed(name),
-            None => asked.to_owned(),
-        };
-        let host = msg::query_domain(rewritten.query());
-        let mut resp = self.serve_past_hosts(&rewritten, &host, initiator).await?;
-        let req = asked.message();
-        resp.metadata.id = req.metadata.id;
-        resp.queries.clone_from(&req.queries);
-        if let Some(cname) = msg::cname_record(&asked.query().name, HOSTS_TTL, target) {
-            resp.answers.insert(0, cname);
-        }
-        Ok(resp)
-    }
-
-    fn hosts_reply(&self, asked: &Asked<'_>, host: &str, record: &HostValue) -> Option<Message> {
+        host: Option<&str>,
+        record: &HostValue,
+    ) -> Option<Message> {
         let query = asked.query();
         let mut resp = msg::empty_answer(asked.message());
         match query.query_type {
@@ -215,7 +250,14 @@ impl Resolver {
         Some(resp)
     }
 
-    fn push_ips(&self, resp: &mut Message, query: &Query, host: &str, ips: &[IpAddr], ttl: u32) {
+    fn push_ips(
+        &self,
+        resp: &mut Message,
+        query: &Query,
+        host: Option<&str>,
+        ips: &[IpAddr],
+        ttl: u32,
+    ) {
         for ip in ips {
             match (ip, query.query_type) {
                 (IpAddr::V4(v4), RecordType::A) => {
@@ -226,7 +268,9 @@ impl Resolver {
                 }
                 _ => continue,
             }
-            self.enhancer.insert_mapping(*ip, host, None);
+            if let Some(host) = host {
+                self.enhancer.insert_mapping(*ip, host, None);
+            }
         }
     }
 
@@ -235,8 +279,11 @@ impl Resolver {
         &self,
         asked: &Asked<'_>,
         host: &str,
-        initiator: Initiator,
+        origin: Origin,
     ) -> io::Result<Message> {
+        let Origin::Listener(initiator) = origin else {
+            return self.resolve_asked(asked, origin).await;
+        };
         if self.mesh.is_some()
             && let Some(answer) = Box::pin(self.mesh_answer(asked.message())).await
         {
@@ -259,7 +306,7 @@ impl Resolver {
             }
         }
         let mut resp = if en.mode == DnsMode::Normal {
-            self.resolve_asked(asked, initiator).await?
+            self.resolve_asked(asked, origin).await?
         } else {
             self.resolve_mapped(asked, host, initiator).await?
         };
@@ -304,7 +351,7 @@ impl Resolver {
         host: &str,
         initiator: Initiator,
     ) -> io::Result<Message> {
-        let (resp, queries) = traced(self.resolve_asked(asked, initiator)).await;
+        let (resp, queries) = traced(self.resolve_asked(asked, Origin::Listener(initiator))).await;
         let resp = resp?;
         if msg::is_ip_request(asked.query()) {
             let ips = msg::ips_in(&resp).filter(|ip| concord_platform::is_global_unicast(*ip));
@@ -314,14 +361,23 @@ impl Resolver {
         Ok(resp)
     }
 
-    async fn resolve_asked(&self, asked: &Asked<'_>, initiator: Initiator) -> io::Result<Message> {
+    async fn resolve_asked(&self, asked: &Asked<'_>, origin: Origin) -> io::Result<Message> {
         let req = asked.message();
         let qtype = asked.query().query_type;
         if !self.enhancer.ipv6 && qtype == RecordType::AAAA {
             return Ok(msg::empty_answer(req));
         }
-        let group: &Arc<Group> = &self.main;
-        let mut resp = group.exchange_asked(asked, initiator).await?;
+        let mut resp = match origin {
+            Origin::Listener(initiator) => self.main.exchange_asked(asked, initiator).await?,
+            Origin::Upstream(cx) => {
+                // The caller owns the flight and deadline. Rejoining it would wait on ourselves.
+                let hop = DnsHop::Listener(Arc::from(msg::cache_key(asked.query())));
+                if through().contains(&hop) {
+                    return Err(io::Error::other("DNS upstream points back to dns.listen"));
+                }
+                passing(hop, self.main.run_query(asked, cx)).await?.msg
+            }
+        };
         let rcode = resp.metadata.response_code;
         msg::set_reply(&mut resp, req, rcode);
         resp.metadata.authoritative = true;
@@ -332,7 +388,7 @@ impl Resolver {
     }
 
     pub(crate) async fn answer(&self, req: &Message, initiator: Initiator) -> Message {
-        match self.serve(req, initiator).await {
+        match self.serve(req, Origin::Listener(initiator)).await {
             Ok(mut resp) => {
                 msg::echo_edns(req, &mut resp);
                 resp

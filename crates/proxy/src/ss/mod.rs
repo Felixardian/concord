@@ -24,7 +24,7 @@ use crate::ctx::{BuildCtx, BuildError, Clock};
 use crate::dgram::UdpRelay;
 use crate::lazy::Kick;
 use crate::link::shadow_tls_layer;
-use crate::node::{Link, info_for};
+use crate::node::Link;
 use crate::tlsmap::{TlsSpec, connector};
 use crate::uot;
 
@@ -200,14 +200,12 @@ pub(crate) fn build(
         shadowsocks::relay::tcprelay::set_clock(Box::new(move || clock()));
     }
     let link = plugin_link(def, opts, ctx)?;
-    let mut info = info_for(
-        def,
+    let info = link.egress.info(
         OutboundKind::Shadowsocks,
         &opts.server,
         opts.port,
         def.common.udp,
     );
-    info.name = link.egress.name().clone();
     let version = uot_version(opts)?;
     let uot = opts.udp_over_tcp.then_some(version);
     Ok(Arc::new(Shadowsocks {

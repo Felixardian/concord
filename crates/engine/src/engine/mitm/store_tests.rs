@@ -11,7 +11,7 @@ use concord_config::mitm::module::{InlineFile, ResourceDef, ResourceKind as ModR
 use concord_config::mitm::modules::{
     AppliedModule, MANAGED_DIR, ModuleProblem, RESOURCES_DIR, stored_name,
 };
-use concord_group::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
+use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
 use concord_mitm::{Mitm, MitmEnv};
 use concord_net::LoopbackGuard;
 use concord_tls::TrustStore;

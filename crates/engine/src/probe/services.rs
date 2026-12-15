@@ -10,7 +10,6 @@ use futures_util::future::{BoxFuture, join_all};
 
 use super::ctx::{Ctx, ProbeError};
 use super::fetch::{ProbeRequest, ProbeResult, Until, acquire};
-use super::hits::{HitRecorder, RouteHit};
 use super::rules::{self, Patterns};
 use super::{BROWSER_USER_AGENT, DEFAULT_PROBE_TIMEOUT, Prober, timeout_from_millis};
 
@@ -52,7 +51,6 @@ pub struct ServiceItem {
     pub checked_at: i64,
     pub core_epoch: u64,
     pub route_version: u64,
-    pub hits: Vec<RouteHit>,
 }
 
 impl ServiceItem {
@@ -81,7 +79,6 @@ pub struct ServiceEnv<'a> {
     pub ctx: &'a Ctx,
     pub proxy: &'a str,
     pub timeout: Duration,
-    pub hits: &'a Arc<HitRecorder>,
     pub patterns: &'a Patterns,
 }
 
@@ -102,7 +99,6 @@ impl ServiceEnv<'_> {
     pub async fn send(&self, mut request: ProbeRequest) -> Option<ProbeResult> {
         request.proxy = self.proxy.to_string();
         request.timeout = self.timeout;
-        request.recorder = Some(self.hits.clone());
         let mut headers = vec![("User-Agent".to_string(), BROWSER_USER_AGENT.to_string())];
         for (name, value) in request.headers {
             headers.retain(|(known, _)| !known.eq_ignore_ascii_case(&name));
@@ -264,7 +260,6 @@ impl Prober {
         timeout: Duration,
     ) -> ServiceItem {
         let stamp = self.env.stamp();
-        let hits = Arc::new(HitRecorder::default());
         let mut item = ServiceItem::with_status(FAILED);
         if ctx.err().is_none() {
             let env = ServiceEnv {
@@ -272,7 +267,6 @@ impl Prober {
                 ctx,
                 proxy,
                 timeout,
-                hits: &hits,
                 patterns: &self.services.patterns,
             };
             item = run_with_retry(&env, checker, timeout).await;
@@ -281,7 +275,6 @@ impl Prober {
         item.checked_at = now_millis();
         item.core_epoch = stamp.epoch;
         item.route_version = stamp.version;
-        item.hits = hits.list();
         item
     }
 }

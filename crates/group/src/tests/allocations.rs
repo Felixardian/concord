@@ -115,3 +115,25 @@ proxy-groups:
         assert_eq!(allocated, 0, "{name}");
     }
 }
+
+#[tokio::test]
+async fn a_smart_budget_needs_no_heap_for_a_routable_leaf() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let rig = Rig::new(
+        "proxy-groups:
+  - {name: s, type: smart, proxies: [DIRECT, REJECT, PASS]}
+",
+    );
+    let chain = [Arc::from("DIRECT"), Arc::from("s")];
+    let flow = Rig::flow("example.com");
+    rig.out
+        .smart_dial_succeeded(&chain, Duration::from_millis(50));
+    let budget = || {
+        rig.out
+            .smart_attempt_budget(&chain, &flow, None, &chain[..1])
+    };
+    assert_eq!(budget(), Some(Duration::from_secs(1)));
+    assert_eq!(counted(budget), (0, Some(Duration::from_secs(1))));
+}

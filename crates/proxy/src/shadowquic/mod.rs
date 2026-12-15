@@ -30,7 +30,7 @@ use self::wire::{
     unspecified,
 };
 use crate::ctx::{BuildCtx, BuildError};
-use crate::node::{Egress, info_for};
+use crate::node::Egress;
 use crate::quic::{Crypto, LinkTransport, QuicLink};
 use crate::session_slot::SessionSlot;
 use crate::util::parse_bps;
@@ -326,7 +326,9 @@ pub(crate) fn build(
         tasks: ctx.tasks.clone(),
     };
     Ok(Arc::new(ShadowQuic {
-        info: info_for(def, OutboundKind::ShadowQuic, &opts.server, opts.port, true),
+        info: link
+            .egress
+            .info(OutboundKind::ShadowQuic, &opts.server, opts.port, true),
         link,
         settings: Settings {
             over_stream: opts.udp_over_stream,

@@ -11,7 +11,7 @@ use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate,
 };
 use concord_config::geox::GeoConfig;
-use concord_group::{FetchRequest, Fetcher, Spilled};
+use concord_download::{FetchRequest, Fetcher, Spilled};
 use concord_platform::HomeDir;
 use concord_rules::geo::{GeoFile, GeoOpener, GeoStore};
 use tokio::time::sleep;
@@ -520,7 +520,7 @@ fn settle<R: Fn(ResourcePhase)>(
 #[cfg(test)]
 mod tests {
     use concord_common::NullSink;
-    use concord_group::{FetchError, FetchHead};
+    use concord_download::{FetchError, FetchHead};
 
     use super::*;
 

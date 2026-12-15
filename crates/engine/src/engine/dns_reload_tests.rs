@@ -184,15 +184,30 @@ async fn a_question_keeps_the_config_it_arrived_under_until_it_is_answered() {
         "dns: {{enable: true, listen: '127.0.0.1:{listen}', nameserver: ['127.0.0.1:{upstream}']}}\n\
          rules:\n  - MATCH,DIRECT\n"
     );
-    let (engine, mixed, home) = running(&config).await;
+    let (engine, mixed, home) =
+        running(&format!("hosts: {{peer.test: 192.0.2.1}}\n{config}")).await;
     let arrived_under = Arc::downgrade(&engine.runtime().unwrap());
+    let env = engine.runtime().unwrap().outbounds.env();
+    let session = env.session_resolver().clone();
 
     let answer = tokio::spawn(async move { ask(listen, "waiting.example").await });
     until("the upstream is asked", || asked.load(Ordering::SeqCst) > 0).await;
-    let next = format!("mixed-port: {mixed}\nmode: direct\n{config}");
+    let next =
+        format!("mixed-port: {mixed}\nmode: direct\nhosts: {{peer.test: 192.0.2.2}}\n{config}");
     std::fs::write(home.path().join("config.yaml"), next).unwrap();
     engine.setup(setup_request()).await.unwrap();
     assert!(arrived_under.upgrade().is_some());
+    for (resolver, last) in [(&env.resolver, 1), (&session, 2)] {
+        let found = resolver
+            .lookup(
+                "peer.test",
+                concord_common::IpVersion::Ipv4,
+                concord_common::Initiator::Proxy,
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.v4, [std::net::IpAddr::from([192, 0, 2, last])]);
+    }
 
     open.add_permits(Semaphore::MAX_PERMITS / 2);
     assert_eq!(answer.await.unwrap(), Some([127, 0, 0, 1]));
@@ -459,5 +474,40 @@ async fn a_question_over_tcp_taken_in_before_a_new_config_is_answered_by_the_con
     assert_eq!(*lock(&sink.chains), ["old-way", "DIRECT"]);
     serving.abort();
     outside.shutdown_background();
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dns_outbound_stream_follows_reload_and_releases_its_resolver() {
+    let config = |last| {
+        format!(
+            "hosts:\n  answer.test: 192.0.2.{last}\n\
+         dns: {{enable: true, enhanced-mode: redir-host, nameserver: ['127.0.0.1:1']}}\n\
+         proxies:\n  - {{name: dns-out, type: dns}}\n\
+         rules:\n  - MATCH,dns-out\n"
+        )
+    };
+    let (engine, mixed, home) = running(&config(1)).await;
+    let old = engine.runtime().unwrap();
+    let resolver = Arc::downgrade(&old.dns);
+    let env = old.outbounds.env();
+    let (mut client, _) = super::tests::socks(mixed, 1, ([192, 0, 2, 1], 53).into()).await;
+    send_frame(&mut client, "answer.test").await;
+    assert_eq!(read_frame(&mut client).await, Some([192, 0, 2, 1]));
+
+    std::fs::write(
+        home.path().join("config.yaml"),
+        format!("mixed-port: {mixed}\n{}", config(2)),
+    )
+    .unwrap();
+    engine.setup(setup_request()).await.unwrap();
+    send_frame(&mut client, "answer.test").await;
+    assert_eq!(read_frame(&mut client).await, Some([192, 0, 2, 2]));
+    drop(old);
+    until("the open DNS stream releases its old resolver", || {
+        resolver.upgrade().is_none()
+    })
+    .await;
+    drop((client, env));
     engine.shutdown().await;
 }

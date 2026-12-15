@@ -208,7 +208,6 @@ proxy-groups:
     let view_names: Vec<&str> = views
         .proxies
         .iter()
-        .filter(|(name, _)| rig.out.node(name).is_some())
         .map(|(name, _)| name.as_ref())
         .collect();
     assert_eq!(view_names, expected);
@@ -289,4 +288,30 @@ proxy-groups:
     assert_eq!(rig.out.group("fb").unwrap().now(&flow), "b");
     assert_eq!(rig.out.group("ut").unwrap().now(&flow), "b");
     assert_eq!(crate::group::take_url_test_scans(), 0);
+}
+
+#[tokio::test]
+async fn provider_winners_keep_the_live_items_position_after_renaming() {
+    let rig = Rig::new(
+        "proxy-providers:
+  p:
+    type: inline
+    override: {proxy-name: [{pattern: '^n-.+$', target: same}]}
+    payload:
+      - {name: n-a, type: easytier}
+      - {name: between, type: direct}
+      - {name: n-b, type: direct}
+      - {name: n-c, type: direct}
+proxy-groups: [{name: g, type: select, use: [p]}]",
+    );
+    let names: Vec<_> = rig
+        .out
+        .views()
+        .proxies
+        .into_iter()
+        .filter(|(name, _)| matches!(&**name, "same" | "between"))
+        .map(|(name, _)| name.to_string())
+        .collect();
+    assert_eq!(names, ["between", "same"]);
+    assert!(matches!(rig.resolve("same"), Resolved::Route { .. }));
 }

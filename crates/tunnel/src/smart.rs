@@ -7,8 +7,9 @@ use std::time::Duration;
 use concord_common::{Address, BoxStream, Network, OutboundKind};
 use concord_group::{FlowEnd, Outbounds, Resolved, SmartFlow};
 use concord_net::{Direction, Meter, RelayEnd, RelayOutcome};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 
+use crate::dns_upstream::Upstream;
 use crate::flow::FlowState;
 use crate::route::Decision;
 use crate::runtime::{Inner, Runtime};
@@ -136,7 +137,8 @@ pub(crate) async fn dial(
     runtime: &Runtime,
     flow: &mut FlowState,
     mut decision: Decision,
-    dst: &Address,
+    mut dst: Address,
+    mut upstream: Option<Upstream<'_>>,
 ) -> Result<(BoxStream, Decision), FailedDial> {
     let outbounds = &runtime.outbounds;
     let site = Outbounds::smart_site(&flow.meta, flow.host.as_deref());
@@ -165,8 +167,20 @@ pub(crate) async fn dial(
             None
         };
         let deadline = attempt_deadline(started, overall, budget);
-        let proxied_before = inner.table.total(true).1;
-        let outcome = dial_once(runtime, flow, &mut decision, dst, deadline).await;
+        let mut proxied_before = None;
+        let outcome = async {
+            if attempts > 1
+                && let Some(dns) = &mut upstream
+            {
+                dst = match dns.aim(runtime, flow, &decision) {
+                    Some(target) => target,
+                    None => timeout_at(deadline, dns.lookup.lookup(&flow.meta.dst)).await??,
+                };
+            }
+            proxied_before = Some(inner.table.total(true).1);
+            dial_once(runtime, flow, &mut decision, &dst, deadline).await
+        }
+        .await;
         let elapsed = started.elapsed();
         let err = match outcome {
             Ok(remote) => {
@@ -182,30 +196,32 @@ pub(crate) async fn dial(
         let now = Instant::now();
         let can_retry =
             attempts < MAX_ATTEMPTS && now < overall && Outbounds::smart_retryable(&err);
-        let quiet = can_retry && budget_ran_out(&err, deadline, overall, now);
-        if !quiet {
-            attempt.report_failure(&decision, &err, elapsed, proxied_before);
+        let mut quiet = None;
+        if let Some(before) = proxied_before {
+            if can_retry && budget_ran_out(&err, deadline, overall, now) {
+                quiet = Some(before);
+            } else {
+                attempt.report_failure(&decision, &err, elapsed, before);
+            }
         }
         let next = if can_retry {
-            match outbounds.smart_retry(&decision.chain, &flow.meta, flow.host.as_deref(), &tried) {
-                Some((
-                    Resolved::Route {
-                        leaf,
-                        chain,
-                        provider_chain,
-                        exit_group,
-                        ..
-                    },
-                    member,
-                )) => Some((leaf, chain, provider_chain, exit_group, member)),
-                _ => None,
-            }
+            outbounds.smart_retry(&decision.chain, &flow.meta, flow.host.as_deref(), &tried)
         } else {
             None
         };
-        let Some((leaf, chain, provider_chain, exit_group, member)) = next else {
+        let Some((
+            Resolved::Route {
+                leaf,
+                chain,
+                provider_chain,
+                exit_group,
+                ..
+            },
+            member,
+        )) = next
+        else {
             attempt.settle(slow, false);
-            if quiet {
+            if let Some(proxied_before) = quiet {
                 attempt.report_failure(&decision, &err, elapsed, proxied_before);
             }
             return Err(FailedDial::logged(flow, decision, err));
@@ -217,7 +233,7 @@ pub(crate) async fn dial(
             flow.remote_text(),
             attempts + 1
         );
-        if quiet {
+        if let Some(proxied_before) = quiet {
             slow.push(Slow {
                 chain: decision.chain.clone(),
                 kind: decision.leaf.info().kind,

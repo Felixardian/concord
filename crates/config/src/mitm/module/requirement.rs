@@ -1,9 +1,7 @@
 //! Surge's requirement expressions (manual.nssurge.com/profile/requirement.html).
 
-use serde::Serialize;
-
 /// The values requirement expressions read.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Environment {
     /// As Surge names it (`macOS`, `iOS`, `tvOS`); empty on a system Surge does not run on.
     pub system: String,

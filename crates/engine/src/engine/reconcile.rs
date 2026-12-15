@@ -65,7 +65,13 @@ impl Engine {
         if address.is_empty() {
             return;
         }
-        match DnsServer::start(address, mark, runtime.clone(), &self.own) {
+        match DnsServer::start(
+            address,
+            mark,
+            runtime.clone(),
+            &self.own,
+            self.shared.dns_endpoint.clone(),
+        ) {
             Ok(started) => {
                 tracing::info!("DNS server listening at: {address}");
                 *server = Some(started);

@@ -293,29 +293,39 @@ fn exact(hir: &Hir) -> Option<Vec<Vec<u8>>> {
             found.dedup();
             (found.len() <= MOST).then_some(found)
         }
-        HirKind::Concat(parts) => parts.iter().try_fold(vec![Vec::new()], |found, part| {
-            product(&found, &exact(part)?)
+        HirKind::Concat(parts) => parts.iter().try_fold(vec![Vec::new()], |mut found, part| {
+            product(&mut found, &exact(part)?).then_some(found)
         }),
         HirKind::Repetition(_) => None,
     }
 }
 
-/// Each of `left` followed by each of `right`, while they are at most [MOST].
-fn product(left: &[Vec<u8>], right: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+/// Returns `true` after replacing `left` with the sorted, deduplicated concatenations
+/// of each prefix and each suffix. If the product exceeds [MOST], returns `false`
+/// and leaves `left` unchanged.
+fn product(left: &mut Vec<Vec<u8>>, right: &[Vec<u8>]) -> bool {
     if left.len() * right.len() > MOST {
-        return None;
+        return false;
     }
-    let mut found = Vec::with_capacity(left.len() * right.len());
-    for head in left {
-        for tail in right {
-            let mut literal = head.clone();
-            literal.extend_from_slice(tail);
-            found.push(literal);
+    if let [tail] = right {
+        for head in left.iter_mut() {
+            head.extend_from_slice(tail);
         }
+    } else {
+        let mut found = Vec::with_capacity(left.len() * right.len());
+        for head in left.iter() {
+            for tail in right {
+                let mut literal = Vec::with_capacity(head.len() + tail.len());
+                literal.extend_from_slice(head);
+                literal.extend_from_slice(tail);
+                found.push(literal);
+            }
+        }
+        *left = found;
     }
-    found.sort_unstable();
-    found.dedup();
-    Some(found)
+    left.sort_unstable();
+    left.dedup();
+    true
 }
 
 /// Literals one of which every match of `hir` contains, the strongest set found, and whether
@@ -357,12 +367,9 @@ fn required(hir: &Hir) -> Option<(Vec<Vec<u8>>, bool)> {
             let mut run_at_start = true;
             for part in parts {
                 if let Some(part_exact) = exact(part) {
-                    match product(&run, &part_exact) {
-                        Some(longer) => run = longer,
-                        None => {
-                            keep(std::mem::replace(&mut run, part_exact), run_at_start);
-                            run_at_start = false;
-                        }
+                    if !product(&mut run, &part_exact) {
+                        keep(std::mem::replace(&mut run, part_exact), run_at_start);
+                        run_at_start = false;
                     }
                     continue;
                 }

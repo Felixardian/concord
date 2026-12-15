@@ -1,5 +1,5 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
@@ -106,9 +106,15 @@ impl fmt::Display for Ignored {
     }
 }
 
+struct Field<'a> {
+    original: &'a str,
+    value: &'a Value,
+    read: Cell<bool>,
+}
+
 pub struct Fields<'a> {
     map: &'a Map,
-    folded: Option<HashMap<String, &'a Value>>,
+    folded: Option<IndexMap<Cow<'a, str>, Field<'a>>>,
     path: String,
     missing: Vec<String>,
     replace_underscore: bool,
@@ -119,23 +125,36 @@ pub struct Fields<'a> {
 
 impl<'a> Fields<'a> {
     pub fn new(map: &'a Map, path: &str, replace_underscore: bool) -> Self {
-        let clean = map.keys().all(|key| {
-            !key.bytes()
+        Self::build(map, path, replace_underscore, false)
+    }
+
+    pub(crate) fn tracked(map: &'a Map, replace_underscore: bool) -> Self {
+        Self::build(map, "", replace_underscore, true)
+    }
+
+    fn build(map: &'a Map, path: &str, replace_underscore: bool, track: bool) -> Self {
+        let needs_fold = |key: &str| {
+            key.bytes()
                 .any(|b| b.is_ascii_uppercase() || (replace_underscore && b == b'_'))
-        });
-        let folded = if clean {
-            None
-        } else {
-            let mut folded = HashMap::with_capacity(map.len());
-            for (key, value) in map {
-                let mut key = key.to_ascii_lowercase();
-                if replace_underscore {
-                    key = key.replace('_', "-");
-                }
-                folded.entry(key).or_insert(value);
-            }
-            Some(folded)
         };
+        let folded = (track || map.keys().any(|key| needs_fold(key))).then(|| {
+            let mut folded = IndexMap::with_capacity(map.len());
+            for (original, value) in map {
+                let mut key = Cow::Borrowed(original.as_str());
+                if needs_fold(original) {
+                    key.to_mut().make_ascii_lowercase();
+                    if replace_underscore && key.contains('_') {
+                        key = Cow::Owned(key.replace('_', "-"));
+                    }
+                }
+                folded.entry(key).or_insert(Field {
+                    original,
+                    value,
+                    read: Cell::new(false),
+                });
+            }
+            folded
+        });
         Fields {
             map,
             folded,
@@ -182,7 +201,10 @@ impl<'a> Fields<'a> {
         };
         match &self.folded {
             None => self.map.get(key),
-            Some(folded) => folded.get(key).copied(),
+            Some(folded) => folded.get(key).map(|field| {
+                field.read.set(true);
+                field.value
+            }),
         }
     }
 
@@ -483,6 +505,18 @@ impl<'a> Fields<'a> {
             key: self.name(key),
             why,
         });
+    }
+
+    pub(crate) fn note_unknown(&self, known: impl Fn(&str) -> bool) {
+        for (key, field) in self.folded.iter().flatten() {
+            if !field.read.get() && !known(key) {
+                self.note(
+                    Kind::Info("unknown_key"),
+                    field.original,
+                    "unknown key".into(),
+                );
+            }
+        }
     }
 
     pub fn take_ignored(&mut self) -> Vec<Ignored> {

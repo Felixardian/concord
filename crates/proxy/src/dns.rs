@@ -8,7 +8,7 @@ use concord_common::dns_relay::{RELAY_TIMEOUT, answer_datagram, serve_stream};
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, DialCx, HostResolver, Outbound, OutboundInfo, OutboundKind, PacketBuf,
-    PacketSession, Tasks,
+    PacketSession, Tasks, UdpIp,
 };
 use tokio::sync::mpsc;
 
@@ -52,7 +52,7 @@ impl Outbound for Dns {
     }
 
     async fn connect(&self, cx: &DialCx<'_>, _dst: &Address) -> io::Result<BoxStream> {
-        let resolver = cx.env.resolver.clone();
+        let resolver = cx.env.session_resolver().clone();
         if resolver.dns_server().is_none() {
             return Err(not_served());
         }
@@ -70,20 +70,20 @@ impl Outbound for Dns {
         cx: &DialCx<'_>,
         _hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>> {
-        if cx.env.resolver.dns_server().is_none() {
+        if cx.env.session_resolver().dns_server().is_none() {
             return Err(not_served());
         }
         let (answers, queue) = mpsc::channel(ANSWER_QUEUE);
         Ok(Arc::new(DnsSession {
-            resolver: cx.env.resolver.clone(),
+            resolver: cx.env.session_resolver().clone(),
             answers,
             queue: Mutex::new(queue),
             tasks: self.tasks.clone(),
         }))
     }
 
-    async fn resolve_udp(&self, _cx: &DialCx<'_>, _host: &str) -> Option<io::Result<IpAddr>> {
-        Some(Ok(IpAddr::V4(UNRESOLVED)))
+    async fn resolve_udp(&self, _cx: &DialCx<'_>, _host: &str) -> Option<io::Result<UdpIp>> {
+        Some(Ok(IpAddr::V4(UNRESOLVED).into()))
     }
 }
 
@@ -304,7 +304,7 @@ mod tests {
         let ip = Dns::new("dns-out", crate::testing::test_tasks())
             .resolve_udp(&cx, "dns.test")
             .await;
-        assert_eq!(ip.unwrap().unwrap(), IpAddr::V4(UNRESOLVED));
+        assert_eq!(ip.unwrap().unwrap().addr, IpAddr::V4(UNRESOLVED));
     }
 
     #[tokio::test]

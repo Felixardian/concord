@@ -427,7 +427,7 @@ mod sys {
         use std::net::UdpSocket as StdSocket;
         use std::time::Duration;
 
-        use concord_common::Datagram;
+        use concord_common::{Address, Datagram};
 
         use super::super::SplitDatagram;
         use super::*;
@@ -700,7 +700,10 @@ mod sys {
             while got.len() < payloads.len() {
                 socket.readable().await.unwrap();
                 match recv_udp_batch(&socket, &mut batch) {
-                    Ok(()) => got.extend(batch.iter().map(|(p, from)| (p.to_vec(), from))),
+                    Ok(()) => got.extend(batch.iter().map(|(p, from)| match from {
+                        Address::Socket(from) => (p.to_vec(), *from),
+                        Address::Domain(..) => panic!("a socket names no domain"),
+                    })),
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                     Err(err) => panic!("{err}"),
                 }
@@ -783,7 +786,8 @@ mod sys {
 
             assert_eq!(calls, 2);
             let got: Vec<_> = batch.iter().map(|(p, from)| (p.len(), from)).collect();
-            assert_eq!(got, [(4, SocketAddr::from(([0, 0, 0, 0], 53)))]);
+            let from = Address::Socket(SocketAddr::from(([0, 0, 0, 0], 53)));
+            assert_eq!(got, [(4, &from)]);
         }
 
         #[allow(clippy::disallowed_methods, reason = "a loopback socket")]
@@ -829,6 +833,9 @@ impl UdpBatch {
     /// Whether WireGuard and OpenVPN read their own carrier socket with [`recv`](Self::recv);
     /// narrower than [`RECEIVES`](Self::RECEIVES) because neither was measured on macOS.
     pub const CARRIER_RECEIVES: bool = cfg!(any(target_os = "linux", target_os = "android"));
+    /// Whether a proxy's UDP relay socket is read with [`recv`](Self::recv); measured on
+    /// macOS only.
+    pub const RELAY_RECEIVES: bool = cfg!(target_os = "macos");
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -896,7 +903,7 @@ impl UdpBatch {
 #[cfg(target_os = "macos")]
 impl UdpBatch {
     /// Sends from the front of `batch` on a connected socket, at most [`UDP_BATCH`] datagrams,
-    /// none of them empty, and returns how many left. After an error some may have left too.
+    /// none empty. Returns the count consumed, including attempts with unknown progress.
     /// `WouldBlock` clears the socket's write readiness, so the caller polls it again.
     pub fn send_connected(
         &self,

@@ -708,7 +708,7 @@ pub(super) mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use concord_common::{IpVersion, SockOpts};
+    use concord_common::SockOpts;
     use concord_tsnet::{Event, Host};
     use tokio::sync::oneshot;
 
@@ -1423,7 +1423,6 @@ pub(super) mod tests {
                     attempt,
                     exit: Arc::new(Mutex::new(Some(exit))),
                     platform: crate::testing::test_platform(),
-                    version: IpVersion::default(),
                 },
                 &node_tasks,
             );
@@ -1567,7 +1566,6 @@ pub(super) mod tests {
             attempt: attempt.clone(),
             exit: Arc::new(Mutex::new(Some(exit))),
             platform: crate::testing::test_platform(),
-            version: IpVersion::default(),
         };
         // Cancel parent `Tasks` BEFORE `Launch::spawn_with` spawns `supervise` so the future is
         // dropped before its first poll; pre-constructed `AttemptExit` must still fail
@@ -1835,7 +1833,6 @@ pub(super) mod tests {
             attempt: attempt.clone(),
             exit: Arc::new(Mutex::new(Some(exit))),
             platform: crate::testing::test_platform(),
-            version: IpVersion::Dual,
         };
         let state = Arc::new(MockState::default());
         state.no_rx.store(true, Ordering::SeqCst);

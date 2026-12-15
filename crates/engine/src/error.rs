@@ -5,7 +5,7 @@ use concord_common::budget::BudgetExceeded;
 use concord_config::ConfigError;
 use concord_config::provider::RuleProviderDef;
 use concord_dns::QueryError;
-use concord_group::FetchError;
+use concord_download::FetchError;
 use concord_rules::geo::GeoError;
 use concord_rules::{CompileSetError, RuleSetError};
 

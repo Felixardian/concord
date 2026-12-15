@@ -39,6 +39,25 @@ fn ignored(def: &ModuleDef) -> Vec<(u32, IgnoreReason)> {
 }
 
 #[test]
+fn rejected_qx_and_stash_header_values_escape_controls() {
+    for text in [
+        r#"http:
+  header-rewrite:
+    - "^a request-add Location https://user:secret@cdn.test/token\x01"
+"#,
+        "^a url echo-response text/html\\r\\nLocation: https://user:secret@cdn.test/token\x01 echo-response local.js",
+    ] {
+        let def = read(text, &[]);
+        assert_eq!(def.ignored.len(), 1);
+        assert_eq!(def.ignored[0].reason, IgnoreReason::Unreadable);
+        assert_eq!(
+            def.ignored[0].detail.as_deref(),
+            Some(r#"invalid header value "https://user:secret@cdn.test/token\x01""#)
+        );
+    }
+}
+
+#[test]
 fn a_quantumult_x_snippet_reads_without_sections() {
     let def = read(
         r#"hostname = a.test, *.b.test

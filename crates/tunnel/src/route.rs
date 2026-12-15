@@ -575,6 +575,32 @@ async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn forwarded_udp_rule_lookup_preserves_a_subnet_claim() {
+        use crate::udp::tests::{
+            inner,
+            lifecycle::{joined_runtime, named_state},
+        };
+        let (tunnel, inner) = inner();
+        let runtime = joined_runtime(
+            &tunnel,
+            &inner,
+            true,
+            "hosts: {sub.test: 100.64.0.9}\nrules: ['IP-CIDR,100.64.0.0/10,DIRECT']",
+        );
+        let mut flow = named_state();
+        let mut decision = match_rules(&mut flow, &runtime, Touch::No, Some("sub.test"))
+            .await
+            .unwrap();
+        assert!(flow.ip_resolved);
+        assert_eq!(decision.claimed_ip(), Some("100.64.0.9".parse().unwrap()));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (target, _) = crate::target::datagram_target(&runtime, &flow, &mut decision, deadline)
+            .await
+            .unwrap();
+        assert!(!target.exit);
+    }
+
     #[test]
     fn a_rule_script_reads_every_address_the_rules_resolved() {
         let meta = concord_common::FlowMeta {

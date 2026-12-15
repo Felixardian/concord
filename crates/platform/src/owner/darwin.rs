@@ -23,8 +23,8 @@ const SOI_PROTOCOL: usize = 24 + 156;
 const SOI_KIND: usize = 24 + 232;
 const INSI: usize = 24 + 240;
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Pcb {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pcb {
     pub local: SocketAddr,
     pub v4: bool,
     pub pid: u32,
@@ -36,27 +36,26 @@ fn word(buf: &[u8], at: usize) -> Option<u32> {
 
 /// `pcblist_n` is a stream of `{len, kind, ..}` records per socket after an `xinpgen`
 /// header, each padded to 8 bytes, so the walk does not depend on per-release struct sizes.
-pub fn parse_pcblist(buf: &[u8]) -> Vec<Pcb> {
-    let mut sockets = Vec::new();
-    let mut pending: Option<(SocketAddr, bool)> = None;
+fn parse_pcblist(buf: &[u8]) -> impl Iterator<Item = Pcb> {
+    let mut pending = None;
     let mut at = word(buf, 0).unwrap_or(0) as usize;
-    while let (Some(len), Some(kind)) = (word(buf, at), word(buf, at + 4)) {
-        let len = len as usize;
-        let Some(record) = buf.get(at..at + len).filter(|_| len >= 8) else {
-            break;
-        };
-        at += len.next_multiple_of(8);
-        if kind == XSO_INPCB && len >= MIN_INPCB {
-            pending = parse_inpcb(record);
-        } else if kind == XSO_SOCKET
-            && len >= MIN_SOCKET
-            && let (Some((local, v4)), Some(pid)) = (pending.take(), word(record, 68))
-            && has_descriptor(record)
-        {
-            sockets.push(Pcb { local, v4, pid });
+    std::iter::from_fn(move || {
+        loop {
+            let len = word(buf, at)? as usize;
+            let kind = word(buf, at + 4)?;
+            let record = buf.get(at..at + len).filter(|_| len >= 8)?;
+            at += len.next_multiple_of(8);
+            if kind == XSO_INPCB && len >= MIN_INPCB {
+                pending = parse_inpcb(record);
+            } else if kind == XSO_SOCKET
+                && len >= MIN_SOCKET
+                && let (Some((local, v4)), Some(pid)) = (pending.take(), word(record, 68))
+                && has_descriptor(record)
+            {
+                return Some(Pcb { local, v4, pid });
+            }
         }
-    }
-    sockets
+    })
 }
 
 /// A closed socket lingering on a live socket's address keeps its last pid. MPTCP subflows never
@@ -104,12 +103,8 @@ fn bound(local: SocketAddr, v4: bool, network: Network, src: SocketAddr) -> Opti
     }
 }
 
-pub fn select(sockets: &[Pcb], network: Network, src: SocketAddr) -> Option<u32> {
-    closest_bind(
-        sockets
-            .iter()
-            .filter_map(|pcb| Some((bound(pcb.local, pcb.v4, network, src)?, pcb.pid))),
-    )
+fn select(sockets: impl Iterator<Item = Pcb>, network: Network, src: SocketAddr) -> Option<u32> {
+    closest_bind(sockets.filter_map(|pcb| Some((bound(pcb.local, pcb.v4, network, src)?, pcb.pid))))
 }
 
 fn read_pcblist(network: Network) -> Option<Vec<u8>> {
@@ -170,7 +165,7 @@ fn path_of(pid: u32) -> Option<String> {
 /// caller, as a desktop host app starts Concord. libproc still reads the descriptors of every
 /// process of the same user, as lsof does, so a miss there falls back to walking them.
 pub fn find(network: Network, src: SocketAddr) -> Option<ProcessInfo> {
-    let listed = read_pcblist(network).and_then(|dump| select(&parse_pcblist(&dump), network, src));
+    let listed = read_pcblist(network).and_then(|dump| select(parse_pcblist(&dump), network, src));
     let pid = listed.or_else(|| find_by_descriptors(network, src))?;
     let path = path_of(pid)?;
     let name = Path::new(&path)
@@ -403,7 +398,7 @@ mod tests {
         let trailer = record(0x10, 24, &[]);
 
         let dump = [header, inpcb, socket, ignored, trailer].concat();
-        let sockets = parse_pcblist(&dump);
+        let sockets: Vec<_> = parse_pcblist(&dump).collect();
         assert_eq!(
             sockets,
             vec![Pcb {
@@ -413,13 +408,59 @@ mod tests {
             }]
         );
         assert_eq!(
-            select(&sockets, Network::Tcp, "10.0.0.7:8080".parse().unwrap()),
+            select(
+                parse_pcblist(&dump),
+                Network::Tcp,
+                "10.0.0.7:8080".parse().unwrap()
+            ),
             Some(4321)
         );
         assert_eq!(
-            select(&sockets, Network::Tcp, "10.0.0.8:8080".parse().unwrap()),
+            select(
+                parse_pcblist(&dump),
+                Network::Tcp,
+                "10.0.0.8:8080".parse().unwrap()
+            ),
             None
         );
+    }
+
+    #[test]
+    fn streaming_selection_matches_the_list_at_every_truncation() {
+        let mut dump = record(0, 24, &[]);
+        let mut complete = Vec::new();
+        for (ip, pid) in [([0, 0, 0, 0], 1u32), ([10, 0, 0, 7], 2), ([10, 0, 0, 7], 3)] {
+            dump.extend(record(
+                XSO_INPCB,
+                104,
+                &[(18, &8080u16.to_be_bytes()), (44, &[INP_IPV4]), (76, &ip)],
+            ));
+            dump.extend(record(XSO_SOCKET, 120, &[(68, &pid.to_ne_bytes())]));
+            complete.push((
+                dump.len(),
+                Pcb {
+                    local: SocketAddr::from((ip, 8080)),
+                    v4: true,
+                    pid,
+                },
+            ));
+        }
+        for end in 0..=dump.len() {
+            for network in [Network::Tcp, Network::Udp] {
+                for addr in ["10.0.0.7:8080", "10.0.0.8:8080"] {
+                    let src = addr.parse().unwrap();
+                    let listed = complete
+                        .iter()
+                        .filter(|(len, _)| *len <= end)
+                        .map(|(_, pcb)| *pcb);
+                    assert_eq!(
+                        select(parse_pcblist(&dump[..end]), network, src),
+                        select(listed, network, src),
+                        "end={end}"
+                    );
+                }
+            }
+        }
     }
 
     fn pcb(local: &str, pid: u32) -> Pcb {
@@ -432,7 +473,7 @@ mod tests {
     }
 
     fn owner(sockets: &[Pcb], network: Network, src: &str) -> Option<u32> {
-        select(sockets, network, src.parse().unwrap())
+        select(sockets.iter().copied(), network, src.parse().unwrap())
     }
 
     #[test]
@@ -534,7 +575,7 @@ mod tests {
             socket(3, 0, 0),
         ]
         .concat();
-        let pids: Vec<u32> = parse_pcblist(&dump).iter().map(|pcb| pcb.pid).collect();
+        let pids: Vec<u32> = parse_pcblist(&dump).map(|pcb| pcb.pid).collect();
         assert_eq!(pids, [2, 3]);
     }
 
@@ -564,9 +605,7 @@ mod tests {
         // one that was never filtered stays listed while its peer is open, so it still fails.
         let own = std::process::id();
         let listed = || {
-            let sockets = parse_pcblist(&read_pcblist(Network::Tcp).unwrap());
-            sockets
-                .iter()
+            parse_pcblist(&read_pcblist(Network::Tcp).unwrap())
                 .filter(|pcb| pcb.local == src && pcb.pid == own)
                 .count()
         };

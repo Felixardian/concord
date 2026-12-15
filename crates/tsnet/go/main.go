@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime/debug"
+	"runtime/metrics"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -169,11 +170,6 @@ func (n *node) control(datagram bool) func(network, address string, c syscall.Ra
 	}
 }
 
-func (n *node) dial(ctx context.Context, network, address string) (net.Conn, error) {
-	d := net.Dialer{Control: n.control(false)}
-	return d.DialContext(ctx, network, address)
-}
-
 func (n *node) listenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
 	lc := net.ListenConfig{Control: n.control(true)}
 	return lc.ListenPacket(ctx, network, address)
@@ -282,13 +278,17 @@ func (b serverBackend) setExitNodeIP(ctx context.Context, exitNode string) error
 }
 
 // lookupAddrs is mihomo's LookupHook: control and DERP hosts resolve as a proxy server's do.
-func (n *node) lookupAddrs(ctx context.Context, host string) ([]netip.Addr, error) {
+func (n *node) lookupAddrs(_ context.Context, host string) ([]netip.Addr, error) {
+	return n.lookupFamily(host, 0)
+}
+
+func (n *node) lookupFamily(host string, family int32) ([]netip.Addr, error) {
 	var out [1024]byte
 	if !n.gate.enter() {
 		return nil, net.ErrClosed
 	}
 	p, l := cstr(host)
-	got := C.cts_call_lookup(n.cb, p, l, (*C.char)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
+	got := C.cts_call_lookup(n.cb, p, l, C.int32_t(family), (*C.char)(unsafe.Pointer(&out[0])), C.size_t(len(out)))
 	n.gate.leave()
 	if got < 0 {
 		return nil, fmt.Errorf("concord could not resolve %s", host)
@@ -475,6 +475,23 @@ func lookup(h C.int64_t) *node {
 	nodesMu.Lock()
 	defer nodesMu.Unlock()
 	return nodes[int64(h)]
+}
+
+//export cts_runtime_bytes
+func cts_runtime_bytes() C.int64_t {
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+	}
+	metrics.Read(samples)
+	total, released := samples[0].Value, samples[1].Value
+	if total.Kind() != metrics.KindUint64 || released.Kind() != metrics.KindUint64 {
+		return -1
+	}
+	if total.Uint64() < released.Uint64() {
+		return -1
+	}
+	return C.int64_t(total.Uint64() - released.Uint64())
 }
 
 //export cts_abi_version

@@ -17,7 +17,7 @@ debug = []
 
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
-concord-engine = { workspace = true, features = ["mitm"] }
+concord-engine = { workspace = true }
 concord-proto = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 tokio-util = { workspace = true }

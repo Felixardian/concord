@@ -7,10 +7,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "mitm")]
-use concord_common::ResourceUpdate;
 use concord_common::sync::lock;
-use concord_common::{Change, CoreEvent, EventSink, Origin, StateChange, Tasks};
+use concord_common::{Change, CoreEvent, EventSink, Origin, ResourceUpdate, StateChange, Tasks};
 
 #[derive(Default)]
 struct QueueState {
@@ -34,7 +32,6 @@ impl OrderedEvents {
         }
     }
 
-    #[cfg(feature = "mitm")]
     pub(crate) fn sink(&self) -> &Arc<dyn EventSink> {
         &self.sink
     }
@@ -50,7 +47,6 @@ impl OrderedEvents {
         }));
     }
 
-    #[cfg(feature = "mitm")]
     pub(crate) fn enqueue_mitm_resource(&self, update: ResourceUpdate) {
         self.enqueue(CoreEvent::Resource(update));
     }

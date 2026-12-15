@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, EventSink};
+use concord_download::Fetcher;
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::deps::{DEFAULT_TEST_TIMEOUT, GroupDeps, NodeFactory, RouteMoved, TestDefaults};
-use crate::fetch::Fetcher;
 use crate::selection::SelectionStore;
 
 const LOOP_REPORT_INTERVAL: Duration = Duration::from_secs(3);

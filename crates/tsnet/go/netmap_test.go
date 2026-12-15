@@ -347,6 +347,7 @@ func TestStopCancelsAndWaitsForAControlRequestInFlight(t *testing.T) {
 	close(n.startDone)
 	var returned atomic.Bool
 	blocked := blockedLogout{&fakeBackend{}, make(chan struct{}), &returned}
+	n.logins = n.newLogins()
 	n.backend = blocked
 	h := nextID.Add(1)
 	nodesMu.Lock()

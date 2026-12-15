@@ -12,7 +12,7 @@ use super::condition::Match;
 use super::{Out, Refusal, unreadable};
 use crate::mitm::module::ArgumentDef;
 use crate::mitm::script::split_script_line;
-use crate::mitm::text::decode_base64;
+use crate::mitm::text::{decode_base64, quote};
 use crate::mitm::{
     BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef, LineError,
     MapLocalBody, UrlAction, UrlRewriteDef, parse_url_rewrite,
@@ -214,8 +214,9 @@ fn header_edits(verb: &str, values: &[&str]) -> Result<Vec<HeaderEditDef>, LineE
             let name = name(chunk.first().copied().unwrap_or_default())?;
             let value = |at: usize| {
                 let text = chunk.get(at).copied().unwrap_or_default();
-                HeaderValue::from_str(text)
-                    .map_err(|_| LineError::invalid(format!("invalid header value {text:?}")))
+                HeaderValue::from_str(text).map_err(|_| {
+                    LineError::invalid(format!("invalid header value {}", quote(text)))
+                })
             };
             Ok(match verb {
                 "header-add" => HeaderEditDef::Add(name, value(1)?),
@@ -374,9 +375,9 @@ fn mock_def(
 ) -> Result<crate::mitm::MapLocalDef, LineError> {
     let mut params = BTreeMap::new();
     for value in values {
-        let (key, value) = value
-            .split_once('=')
-            .ok_or_else(|| LineError::syntax(format!("expected key=value, got {value:?}")))?;
+        let (key, value) = value.split_once('=').ok_or_else(|| {
+            LineError::syntax(format!("expected key=value, got {}", quote(value)))
+        })?;
         params.insert(key.to_ascii_lowercase(), value);
     }
     let kind = params.get("data-type").copied().unwrap_or("text");
@@ -403,7 +404,7 @@ fn mock_def(
             .ok()
             .filter(|code| (200..=599).contains(code))
             .and_then(|code| StatusCode::from_u16(code).ok())
-            .ok_or_else(|| LineError::invalid(format!("invalid status-code {text:?}")))?;
+            .ok_or_else(|| LineError::invalid(format!("invalid status-code {}", quote(text))))?;
     }
     Ok(local(matched, body, data, status, content_type, request))
 }

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use concord_common::domain::lowercase;
-use concord_config::domain::{InvalidDomain, check, valid_and_split};
+use concord_config::domain::{InvalidDomain, check};
 
 use crate::DomainMatch;
 
@@ -46,23 +46,22 @@ impl<T: Clone> DomainTrie<T> {
     }
 
     pub fn insert(&mut self, domain: &str, data: T) -> Result<(), InvalidDomain> {
-        let mut parts = valid_and_split(domain)?;
-        if parts.first().is_some_and(|first| first == "+") {
-            self.insert_parts(parts.get(1..).unwrap_or_default(), data.clone());
-            if let Some(first) = parts.first_mut() {
-                first.clear();
-            }
-        }
-        self.insert_parts(&parts, data);
-        Ok(())
-    }
-
-    fn insert_parts(&mut self, parts: &[String], data: T) {
+        check(domain).map_err(|reason| InvalidDomain {
+            domain: domain.to_owned(),
+            reason,
+        })?;
         let mut node = &mut self.root;
-        for part in parts.iter().rev() {
-            node = node.children.entry(part.clone()).or_insert_with(Node::new);
+        for label in lowercase(domain).rsplit('.') {
+            let key = if label == "+" {
+                node.data = Some(data.clone());
+                String::new()
+            } else {
+                label.to_owned()
+            };
+            node = node.children.entry(key).or_insert_with(Node::new);
         }
         node.data = Some(data);
+        Ok(())
     }
 
     pub fn search(&self, domain: &str) -> Option<&T> {
@@ -175,6 +174,22 @@ mod tests {
         assert_eq!(t.search("x.y.qq.com"), Some(&3));
         assert_eq!(t.search("test.zz.example.org"), Some(&4));
         assert_eq!(t.search("WWW.Example.COM"), Some(&0));
+    }
+
+    #[test]
+    fn plus_overwrites_both_entries_and_each_can_be_replaced_alone() {
+        let mut t = trie(&["A.test", ".a.test", "+.a.test"]);
+        assert_eq!(t.search("a.test"), Some(&2));
+        assert_eq!(t.search("x.y.a.test"), Some(&2));
+        t.insert("a.test", 3).unwrap();
+        assert_eq!(t.search("a.test"), Some(&3));
+        assert_eq!(t.search("x.a.test"), Some(&2));
+        t.insert(".A.test", 4).unwrap();
+        assert_eq!(t.search("a.test"), Some(&3));
+        assert_eq!(t.search("x.a.test"), Some(&4));
+        let err = t.insert("bad.+.A.test", 5).unwrap_err();
+        assert_eq!(err.domain, "bad.+.A.test");
+        assert_eq!(t.search("a.test"), Some(&3));
     }
 
     #[test]

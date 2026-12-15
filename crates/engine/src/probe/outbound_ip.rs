@@ -1,5 +1,4 @@
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::sync::lock;
@@ -11,7 +10,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::ctx::{Ctx, ProbeError, Stop};
 use super::fetch::ProbeRequest;
-use super::hits::{HitRecorder, RouteHit, resolve_exit, with_hit};
 use super::{BROWSER_USER_AGENT, DEFAULT_PROBE_TIMEOUT, LookupClaim, Prober, timeout_from_millis};
 
 const STAGGER: Duration = Duration::from_millis(800);
@@ -26,8 +24,6 @@ pub struct OutboundIpResult {
     pub error: Option<&'static str>,
     pub core_epoch: u64,
     pub route_version: u64,
-    pub hits: Vec<RouteHit>,
-    pub node_hits: Vec<RouteHit>,
 }
 
 type Race<'a> = FuturesUnordered<BoxFuture<'a, Option<OutboundIpResult>>>;
@@ -52,7 +48,6 @@ struct Sources<'a> {
     urls: &'a [String],
     proxy: &'a str,
     timeout: Duration,
-    hits: &'a Arc<HitRecorder>,
     next: usize,
 }
 
@@ -67,7 +62,6 @@ impl<'a> Sources<'a> {
             url,
             self.proxy,
             self.timeout,
-            self.hits,
         )));
     }
 }
@@ -83,12 +77,10 @@ impl Prober {
         timeout_ms: i64,
     ) -> OutboundIpResult {
         let stamp = self.env.stamp();
-        let hits = Arc::new(HitRecorder::default());
         let failure = |kind: ProbeError| OutboundIpResult {
             error: Some(kind.as_str()),
             core_epoch: stamp.epoch,
             route_version: stamp.version,
-            hits: hits.list(),
             ..OutboundIpResult::default()
         };
         if urls.is_empty() {
@@ -105,7 +97,6 @@ impl Prober {
             urls,
             proxy,
             timeout,
-            hits: &hits,
             next: 0,
         };
         let mut running: Race<'_> = FuturesUnordered::new();
@@ -148,19 +139,16 @@ impl Prober {
         url: &str,
         proxy: &str,
         timeout: Duration,
-        hits: &Arc<HitRecorder>,
     ) -> Option<OutboundIpResult> {
         let mut request = ProbeRequest::get(url);
         request.proxy = proxy.to_string();
         request.headers = vec![("User-Agent".to_string(), BROWSER_USER_AGENT.to_string())];
         request.timeout = timeout;
         request.max_body = MAX_BODY;
-        request.recorder = Some(hits.clone());
         let result = self.run_probe(ctx, request).await?;
         if result.error.is_some() || result.status != 200 || !mentions_ip(&result.body) {
             return None;
         }
-        let node_hits = self.node_hits(&result.chains, proxy, &result.hits);
         Some(OutboundIpResult {
             url: url.to_string(),
             body: result.body,
@@ -169,29 +157,7 @@ impl Prober {
             error: None,
             core_epoch: result.core_epoch,
             route_version: result.route_version,
-            hits: result.hits,
-            node_hits,
         })
-    }
-
-    /// The hits as if the node the answer left through had been asked for: a load
-    /// balancer above it is the exit of the target, never of the node.
-    fn node_hits(&self, chains: &[String], proxy: &str, hits: &[RouteHit]) -> Vec<RouteHit> {
-        let Some(node) = chains.first().filter(|node| node.as_str() != proxy) else {
-            return Vec::new();
-        };
-        let mut through = Vec::new();
-        for hit in hits {
-            with_hit(
-                &mut through,
-                RouteHit {
-                    host: hit.host.clone(),
-                    proxy: node.clone(),
-                    exit: resolve_exit(&*self.env, &hit.host, node),
-                },
-            );
-        }
-        through
     }
 }
 

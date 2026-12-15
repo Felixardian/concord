@@ -270,10 +270,14 @@ impl XhttpClient {
     async fn dial_packet_up(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
         let session = self.ids.generate();
         let (download, down_lease, up_lease) = self.open_session(&session, scope).await?;
+        let mut upload = scope.clone();
+        if let Some(env) = &mut upload.env {
+            Arc::make_mut(env).resolver = env.session_resolver().clone();
+        }
         let writer = PacketUp::start(
             self.up.factory.clone(),
             up_lease.unwrap_or_else(|| Lease::owned(down_lease.shared())),
-            scope.clone(),
+            upload,
             session,
             self.settings.sc_max_each_post_bytes.rand(),
             self.settings.sc_min_posts_interval_ms,

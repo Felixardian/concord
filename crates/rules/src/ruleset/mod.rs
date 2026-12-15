@@ -102,6 +102,7 @@ enum Body {
     Ip(IpCidrSet),
     Classical {
         prog: Prog,
+        heap_bytes: usize,
         demands: Demands,
     },
     /// Bare domains and bare IP ranges in one list; it counts as classical.
@@ -153,12 +154,26 @@ impl GeoFault {
 }
 
 impl RuleSet {
+    fn heap_bytes(&self) -> usize {
+        let domains = |set: &Option<DomainSet>| set.as_ref().map_or(0, DomainSet::heap_bytes);
+        let ranges = |set: &IpCidrSet| {
+            std::mem::size_of_val(set.v4_ranges()) + std::mem::size_of_val(set.v6_ranges())
+        };
+        match &self.body {
+            Body::Domain(set) => domains(set),
+            Body::Ip(set) => ranges(set),
+            Body::Classical { heap_bytes, .. } => *heap_bytes,
+            Body::Mixed { domains: set, ips } => domains(set) + ranges(ips),
+        }
+    }
+
     pub fn empty(behavior: Behavior) -> RuleSet {
         let body = match behavior {
             Behavior::Domain => Body::Domain(None),
             Behavior::IpCidr => Body::Ip(IpCidrSet::new()),
             Behavior::Classical => Body::Classical {
                 prog: Prog::default(),
+                heap_bytes: 0,
                 demands: Demands::default(),
             },
         };
@@ -261,6 +276,7 @@ impl RuleSet {
                 geo_faults = built.geo_faults;
                 count = built.count;
                 Body::Classical {
+                    heap_bytes: built.prog.heap_bytes(),
                     prog: built.prog,
                     demands: built.demands,
                 }
@@ -478,6 +494,22 @@ impl RuleSetStore {
 
     pub fn get(&self, name: &str) -> Option<Arc<RuleSetHandle>> {
         self.lock().get(name).cloned()
+    }
+
+    pub(crate) fn memory_usage(&self) -> Option<(usize, u64)> {
+        let sets: Vec<_> = self
+            .handles
+            .try_lock()
+            .ok()?
+            .values()
+            .map(|handle| handle.set.load_full())
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let bytes = sets
+            .iter()
+            .filter(|set| seen.insert(Arc::as_ptr(set)))
+            .try_fold(0u64, |sum, set| sum.checked_add(set.heap_bytes() as u64))?;
+        Some((seen.len(), bytes))
     }
 
     pub fn names(&self) -> Vec<String> {

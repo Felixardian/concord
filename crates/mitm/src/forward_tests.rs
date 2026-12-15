@@ -242,7 +242,7 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
         "body permits must remain held while timed-out jq thread is still running"
     );
     assert_eq!(
-        jq.slots.active_count(),
+        jq.slots.used(),
         1,
         "timed-out jq job must keep occupying its jq_slots permit until thread exit"
     );
@@ -270,9 +270,7 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
     );
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        while timeout_pool.available_permits() < 1024
-            || jq.slots.active_count() > 0
-            || jq.memory.used() > 0
+        while timeout_pool.available_permits() < 1024 || jq.slots.used() > 0 || jq.memory.used() > 0
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -424,7 +422,7 @@ async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_d
     assert!(!rewritten);
     assert!(matches!(tbody.state, BodyState::Sealed(_)));
     tokio::time::timeout(Duration::from_secs(10), async {
-        while jq.slots.active_count() > 0 {
+        while jq.slots.used() > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -708,7 +706,7 @@ async fn a_jq_rewrite_waits_for_room_for_its_parse_tree() {
         first_field(&jq, Duration::from_millis(20)).await.is_none(),
         "with no room the body goes on as it came"
     );
-    assert_eq!(jq.slots.active_count(), 0, "giving up frees the slot");
+    assert_eq!(jq.slots.used(), 0, "giving up frees the slot");
 
     let waiting = first_field(&jq, Duration::from_secs(10));
     tokio::pin!(waiting);

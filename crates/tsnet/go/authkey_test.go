@@ -3,9 +3,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/metacubex/tailscale/ipn"
+	"github.com/metacubex/tailscale/tsnet"
 )
 
 type keyedNode struct {
@@ -139,6 +144,30 @@ func TestAKeyIsNotSentAgainAfterALogout(t *testing.T) {
 	n.start("tskey-second")
 	n.wantKey("tskey-second")
 	n.waitIn()
+}
+
+func TestAKeyRetiresOnTheNextStateAfterAWriteFailure(t *testing.T) {
+	const key = "tskey-spent"
+	next := newKeyedNode(t, startFakeControl(t))
+	next.stateDir = filepath.Join(next.stateDir, "node")
+	s := openNodeStore(t, next.stateDir)
+	n := &node{cb: testCallbacks(), gate: newGate(), server: &tsnet.Server{Store: s}, authKey: key}
+	n.signingIn.Store(true)
+	withStateDirOffline(t, next.stateDir, func() {
+		n.retireAuthKeyOnceIn(ipn.Starting)
+	})
+	if _, err := s.ReadState(retiredAuthKey); err != ipn.ErrStateNotExist {
+		t.Fatalf("failed write left a retirement record: %v", err)
+	}
+	n.retireAuthKeyOnceIn(ipn.Running)
+	if n.signingIn.Load() {
+		t.Error("retirement still pending after recovery")
+	}
+	if got, err := openNodeStore(t, next.stateDir).ReadState(retiredAuthKey); err != nil || !bytes.Equal(got, hashAuthKey(key)) {
+		t.Errorf("retired key hash missing after recovery: %v", err)
+	}
+	next.start(key)
+	next.wantKey("")
 }
 
 func TestARefusedKeyIsNotSentAgainAfterASignInByHand(t *testing.T) {

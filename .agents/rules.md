@@ -8,7 +8,7 @@
   depends on a binary.
 - Cycles are broken by traits in `concord-common` (or the lower crate) that the engine injects: `FlowHandler` hands
   inbound flows to the tunnel, `SocketFactory`, `HostResolver` and `NodeDialer` reach sockets, DNS and named nodes
-  from `proxy`, `dns::UpstreamDialer` lets DNS dial through the tunnel, `group::Fetcher` lets providers download through
+  from `proxy`, `dns::UpstreamDialer` lets DNS dial through the tunnel, `download::Fetcher` lets providers download through
   it, and `common::intercept` connects MITM. Add a trait at the lower layer rather than an upward dependency.
 - Each concern has one owner, and a change lands there: socket creation and `protect` in `concord-net::Sockets` and
   `concord-platform`; starting a child process in `concord_platform::run_quiet`; platform `cfg` in `concord-platform`

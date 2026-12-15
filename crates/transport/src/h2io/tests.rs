@@ -1011,3 +1011,26 @@ async fn a_ping_waits_a_full_interval_after_the_last_frame_read() {
         .unwrap();
     assert_eq!(peer.await.unwrap(), (32, 47));
 }
+
+#[tokio::test(start_paused = true)]
+async fn reset_and_close_each_wake_the_ping_driver() {
+    let (near, mut far) = duplex(1 << 16);
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+    let interval = Some(Duration::from_secs(30));
+    let (_sender, activity) = spawn_handshake(&client_builder(), Box::new(near), &tasks, interval)
+        .await
+        .unwrap();
+    far.write_all(&SETTINGS).await.unwrap();
+    far.read_exact(&mut [0; 24]).await.unwrap();
+    while !matches!(read_raw_frame(&mut far).await.unwrap(), (4, 1, _)) {}
+
+    let start = Instant::now();
+    activity.ping_for_reset();
+    while !matches!(read_raw_frame(&mut far).await.unwrap(), (6, 0, _)) {}
+    assert_eq!(start.elapsed(), Duration::ZERO, "reset waited for idle");
+
+    activity.close();
+    assert_eq!(far.read(&mut [0]).await.unwrap(), 0);
+    assert!(activity.ended());
+    assert_eq!(start.elapsed(), Duration::ZERO, "close waited for a PONG");
+}
