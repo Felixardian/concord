@@ -344,7 +344,7 @@ fn a_failed_rewrite_declares_no_trailer_that_never_came() {
 }
 
 #[tokio::test]
-async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_drop() {
+async fn an_overflow_frame_keeps_its_charge_after_eof() {
     use http_body_util::BodyExt;
     use hyper::body::Body as _;
 
@@ -354,8 +354,6 @@ async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_d
     );
     let jq = crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY);
 
-    // 1. Overflow: the raw permit stays with the body until it has been sent (while
-    //    discarded expansion headroom is released immediately).
     let pool = crate::body_pool::BodyPool::new(64);
     let raw_bytes = Bytes::from_static(b"aaaaaaaaaaaaaaaa");
     let permit = pool.try_acquire(raw_bytes.len()).unwrap();
@@ -371,7 +369,7 @@ async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_d
             limit: 64,
             rules: rules(&[r"http-response ^http:// a bbbbbbbbbbbb"]),
             coding: crate::body::Coding::Identity,
-            jq: jq.clone(),
+            jq,
         },
         &tasks,
         Duration::from_secs(5),
@@ -393,11 +391,18 @@ async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_d
     assert!(sent.is_end_stream());
     assert_eq!(pool.used(), raw_bytes.len(), "held with the last frame out");
     assert!(sent.frame().await.is_none());
-    assert_eq!(pool.used(), 0, "given back at the end of the body");
-    drop(sent);
+    assert_eq!(pool.used(), raw_bytes.len());
+    drop(frame);
+    assert_eq!(pool.used(), 0);
+}
 
-    // 2. Timeout: even AFTER the timed-out background worker exits, the raw permit stays held
-    //    until the body is dropped.
+#[tokio::test]
+async fn a_timeout_frame_keeps_its_charge_after_the_worker_and_body_end() {
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let jq = crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY);
     let tpool = crate::body_pool::BodyPool::new(1024);
     let tpermit = tpool.try_acquire(128).unwrap();
     let mut tbody = ExchangeBody::open(
@@ -438,14 +443,18 @@ async fn rewrite_body_retains_raw_permit_on_overflow_and_timeout_until_permits_d
     assert_eq!(&frame[..], b"{}");
     assert_eq!(tpool.used(), 128, "held with the last frame out");
     drop(sent);
-    assert_eq!(
-        tpool.used(),
-        0,
-        "given back by dropping the body unfinished"
-    );
+    assert_eq!(tpool.used(), 128);
+    drop(frame);
+    assert_eq!(tpool.used(), 0);
+}
 
-    // 3. Unchanged hands the collected bytes on without pre-copying before rewrite, and
-    //    retains permits until dropped.
+#[tokio::test]
+async fn an_unchanged_body_returns_its_charge_when_discarded() {
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let jq = crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY);
     let upool = crate::body_pool::BodyPool::new(256);
     let ubytes = Bytes::from_static(b"unchanged-body");
     let upermit = upool.try_acquire(ubytes.len()).unwrap();
@@ -507,17 +516,28 @@ fn run_work_off_runtime_non_jq_registers_blocking_work_in_tasks_tracker() {
         let pool = crate::body_pool::BodyPool::new(1024);
         let payload = Bytes::from_static(b"hello world");
         let permit = pool.try_acquire(payload.len()).unwrap();
-        let timed = run_work_off_runtime(
-            Content::Plain(payload.clone()),
-            rules(&[r"http-response ^http:// hello hi"]),
-            1024,
-            BodyLease::from_permit(permit),
-            Duration::from_millis(5),
-            crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY),
+        let mut body =
+            ExchangeBody::open(full(payload.clone()), None, BodyLease::from_permit(permit));
+        rewrite_body(
+            &mut HeaderMap::new(),
+            &mut body,
+            RewriteInput {
+                limit: 1024,
+                rules: rules(&[r"http-response ^http:// hello hi"]),
+                coding: crate::body::Coding::Identity,
+                jq: crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY),
+            },
             &tasks,
+            Duration::from_millis(5),
         )
-        .await;
-        assert!(timed.is_none());
+        .await
+        .unwrap();
+        assert!(matches!(body.state, BodyState::Sealed(_)));
+        let mut sent = body.into_body(&HeaderMap::new());
+        let frame = sent.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(frame, payload);
+        drop((sent, frame));
+        assert_eq!(pool.used(), payload.len());
         assert_eq!(
             tracker.len(),
             1,
@@ -531,6 +551,7 @@ fn run_work_off_runtime_non_jq_registers_blocking_work_in_tasks_tracker() {
             .await
             .expect("tracked blocking rewrite drained cleanly");
         assert_eq!(tracker.len(), 0);
+        assert_eq!(pool.used(), 0);
     });
 }
 
@@ -595,7 +616,7 @@ async fn body_lease_accounting_and_multiframe_rewritten_without_precopy() {
     else {
         panic!("expected a whole plain body");
     };
-    let data = data.clone();
+    let ptr = data.as_ptr();
     assert_eq!(&data[..], b"alpha BETA gamma");
     assert_eq!(pool.used(), 32, "the joined input and the output");
     let collected = exchange
@@ -607,9 +628,11 @@ async fn body_lease_accounting_and_multiframe_rewritten_without_precopy() {
     assert_eq!(&collected[..], b"alpha BETA gamma");
     assert_eq!(
         collected.as_ptr(),
-        data.as_ptr(),
+        ptr,
         "Rewritten output and what a script borrows must share the same Bytes allocation"
     );
+    assert_eq!(pool.used(), 32);
+    drop(collected);
     assert_eq!(pool.used(), 0);
 }
 
@@ -654,18 +677,19 @@ async fn an_unmatched_multiframe_body_gives_the_script_the_bytes_the_wire_carrie
     else {
         panic!("expected a whole plain body");
     };
-    let (data, ended) = (data.clone(), ended.clone());
+    assert_eq!(ended.as_ref(), Some(&trailers));
+    let ptr = data.as_ptr();
     let sent = exchange
         .into_body(&HeaderMap::new())
         .collect()
         .await
         .unwrap();
     assert_eq!(sent.trailers(), Some(&trailers));
-    assert_eq!(ended.as_ref(), Some(&trailers));
     let sent = sent.to_bytes();
-    assert_eq!(&data[..], &sent[..]);
     assert_eq!(&sent[..], b"alpha gamma");
-    assert_eq!(sent.as_ptr(), data.as_ptr());
+    assert_eq!(sent.as_ptr(), ptr);
+    assert!(pool.used() >= sent.len());
+    drop(sent);
     assert_eq!(pool.used(), 0);
 }
 

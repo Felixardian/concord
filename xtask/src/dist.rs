@@ -93,7 +93,10 @@ fn android(target: &str) -> bool {
 fn build(options: &Options) -> Result<Built, String> {
     let xtask = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace = xtask.parent().ok_or("xtask has no workspace")?;
-    let metadata = metadata(workspace, &options.target)?;
+    let deployment =
+        environment::deployment_target(&options.target, |name| std::env::var(name).ok());
+    let deployment = deployment.as_deref();
+    let metadata = metadata(workspace, &options.target, deployment)?;
     let request = environment::Request {
         workspace,
         target: &options.target,
@@ -101,7 +104,7 @@ fn build(options: &Options) -> Result<Built, String> {
         build_dirs: &metadata.build_dirs,
         plist: options.plist.as_deref(),
     };
-    let toolchain = environment::Toolchain::of(workspace)?;
+    let toolchain = environment::Toolchain::of(workspace, deployment)?;
     let changes = environment::release(&request, &toolchain, |name| std::env::var(name).ok())?;
 
     let package = if android(&options.target) {
@@ -109,19 +112,7 @@ fn build(options: &Options) -> Result<Built, String> {
     } else {
         "desktop"
     };
-    let mut cargo = Command::new(env!("CARGO"));
-    cargo
-        .current_dir(workspace)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            &options.target,
-        ])
-        .args(["-p", &format!("concord-{package}")])
-        .arg("--message-format=json-render-diagnostics")
-        .envs(changes.iter().map(|(name, value)| (name, value)));
+    let mut cargo = build_command(workspace, &options.target, package, &changes, deployment);
     if let Some(sdk) = macos_sdk(&options.target)? {
         cargo.env("SDKROOT", sdk);
     }
@@ -154,6 +145,23 @@ fn build(options: &Options) -> Result<Built, String> {
         version: artifacts.version,
         inputs,
     })
+}
+
+fn build_command(
+    workspace: &Path,
+    target: &str,
+    package: &str,
+    changes: &[(String, OsString)],
+    deployment: Option<&str>,
+) -> Command {
+    let mut cargo = Command::new(env!("CARGO"));
+    environment::pin_deployment_target(&mut cargo, deployment)
+        .current_dir(workspace)
+        .args(["build", "--release", "--locked", "--target", target])
+        .args(["-p", &format!("concord-{package}")])
+        .arg("--message-format=json-render-diagnostics")
+        .envs(changes.iter().map(|(name, value)| (name, value)));
+    cargo
 }
 
 /// Xcode's build phases put the toolchain's clang, which has no default SDK, ahead of
@@ -264,17 +272,17 @@ struct Metadata {
 
 /// Resolved for `target` alone, so a host that fetched only that target's dependencies can
 /// run it offline.
-fn metadata_command(workspace: &Path, target: &str) -> Command {
+fn metadata_command(workspace: &Path, target: &str, deployment: Option<&str>) -> Command {
     let mut cargo = Command::new(env!("CARGO"));
-    cargo
+    environment::pin_deployment_target(&mut cargo, deployment)
         .current_dir(workspace)
         .args(["metadata", "--format-version", "1", "--locked"])
         .args(["--filter-platform", target]);
     cargo
 }
 
-fn metadata(workspace: &Path, target: &str) -> Result<Metadata, String> {
-    let output = metadata_command(workspace, target)
+fn metadata(workspace: &Path, target: &str, deployment: Option<&str>) -> Result<Metadata, String> {
+    let output = metadata_command(workspace, target, deployment)
         .stderr(Stdio::inherit())
         .stdout(Stdio::piped())
         .output()
@@ -717,9 +725,39 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_tool_of_a_macos_build_sees_one_deployment_target() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let target = "x86_64-apple-darwin";
+        assert!(environment::Toolchain::of(workspace, Some("")).is_err());
+        for (host, wanted) in [(None, "13.0"), (Some(""), "13.0"), (Some("14.0"), "14.0")] {
+            let deployment = environment::deployment_target(target, |name| {
+                (name == "MACOSX_DEPLOYMENT_TARGET").then(|| host.map(str::to_string))?
+            });
+            assert_eq!(deployment.as_deref(), Some(wanted));
+            environment::Toolchain::of(workspace, deployment.as_deref()).unwrap();
+            for command in [
+                metadata_command(workspace, target, deployment.as_deref()),
+                build_command(workspace, target, "desktop", &[], deployment.as_deref()),
+            ] {
+                let seen = command
+                    .get_envs()
+                    .find(|(name, _)| *name == "MACOSX_DEPLOYMENT_TARGET");
+                assert_eq!(
+                    seen,
+                    Some((
+                        OsStr::new("MACOSX_DEPLOYMENT_TARGET"),
+                        Some(OsStr::new(wanted))
+                    ))
+                );
+            }
+        }
+    }
+
     #[test]
     fn metadata_resolves_the_target_alone() {
-        let cargo = metadata_command(Path::new("/w"), "aarch64-linux-android");
+        let cargo = metadata_command(Path::new("/w"), "aarch64-linux-android", None);
         let args: Vec<&OsStr> = cargo.get_args().collect();
         let filter = args.windows(2).find(|pair| pair[0] == "--filter-platform");
         assert_eq!(

@@ -62,7 +62,8 @@ none), the build is a release one that requires the library, and the host's own 
 `CONCORD_MACOS_INFO_PLIST` are not read, in whatever form a cargo config gives them. Hosts do not set it themselves. The host passes what is its
 own: `CONCORD_PRODUCT_NAME`, `MACOSX_DEPLOYMENT_TARGET`, and for Android the NDK compiler variables. Two runs that
 share a cargo target directory and a triple, with different product names or plists, must not overlap: one could
-take the other's executable.
+take the other's executable. `boring-sys` does not rebuild when `MACOSX_DEPLOYMENT_TARGET` changes, so before switching
+it in a target directory that already holds a build, run `cargo clean -p boring-sys --target <triple>`.
 
 Windows compiles BoringSSL from source with CMake, the MSVC build tools and LLVM (`libclang` for bindgen), plus NASM
 for `x86_64-pc-windows-msvc`, or `clang-cl` and Ninja for `aarch64-pc-windows-msvc` (its assembly is `.S`, which the

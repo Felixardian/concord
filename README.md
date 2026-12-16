@@ -2,8 +2,8 @@
 
 Concord is a proxy core written in Rust. It reads Clash profiles, routes connections by rules through proxy groups to
 an outbound protocol, and runs either on its own or inside an application over a control API. Across its published
-benchmarks against the Go cores mihomo and `sing-box`, it averages 16% more throughput, 30% less CPU for the same work
-and 56% less memory; the worst single result among those three is 20.7% more CPU per GB than `sing-box`, on `direct`
+benchmarks against the Go cores mihomo and `sing-box`, it averages 16% more throughput, 31% less CPU for the same work
+and 56% less memory; the worst single result among those three is 19.6% more CPU per GB than `sing-box`, on SOCKS5
 UDP over TUN in a Windows virtual machine (see [Performance](#performance)). It also includes capabilities mihomo does
 not ship, notably HTTPS interception (MITM) with Surge, Loon, Quantumult X and Stash modules, and a NaiveProxy outbound.
 
@@ -36,12 +36,12 @@ not ship, notably HTTPS interception (MITM) with Surge, Loon, Quantumult X and S
 | Linux, WireGuard outbound | mihomo | +29% | -40% | — | none behind |
 | Linux, TUN, `direct` | `sing-box` | +30% | -12% | -64% | +19.4% CPU, UDP request/response |
 | macOS, SOCKS5 port | mihomo | +11% | -35% | -67% | -7.8% new connections/s, `direct` (not judged) |
-| macOS, TUN | `sing-box` | +2% | -10% | -46% | +10.2% CPU, SOCKS5 UDP |
-| Windows (ARM64 VM), TUN | `sing-box` | +5% | -13% | -67% | +20.7% CPU, `direct` UDP |
+| macOS, TUN | `sing-box` | +2% | -11% | -46% | -4.9% download throughput, Shadowsocks 2022 (tie) |
+| Windows (ARM64 VM), TUN | `sing-box` | +5% | -13% | -67% | +19.6% CPU, SOCKS5 UDP |
 | Android (Snapdragon 888), `direct` | FlClash's mihomo core | — | -45% | -55% | none behind |
 | Android (Snapdragon 888), proxied | FlClash's mihomo core | — | -31% | -49% | none behind |
 | Android (Snapdragon 888), proxied | SFA (`sing-box`) | — | -43% | -45% | none behind |
-| Android emulator | SFA (`sing-box`) | +8% | -13% | -42% | -12.7% upload throughput, MTU 9000 (tie) |
+| Android emulator | SFA (`sing-box`) | +10% | -15% | -42% | -3.7% upload throughput, MTU 9000 (tie) |
 
 Geometric mean of Concord-to-other ratios over the row's published results, ties and deficits included (the opening
 figures take all rows together, and a memory range counts as its smaller saving); throughput and CPU cover bytes,
@@ -57,6 +57,25 @@ phone's link-bound rates are left out. Figures, method and
 | Linux | arm64, x86_64 | Executable `concord` |
 | Windows | arm64, x86_64 | Executable `concord.exe` |
 | Android | arm64, armv7, x86_64 | Library `libconcord.so` |
+
+## Download And Verify
+
+From [Releases](https://github.com/concord-net/concord/releases), download `SHA256SUMS` and the build for your system
+and CPU (x86_64 or aarch64). Each build comes as the executable on its own, which is all a profile needs unless it
+turns on `mesh.tailscale`, and as an archive that adds the Tailscale library. Linux builds require glibc, and macOS
+builds macOS 13 or later. The binaries are unsigned and macOS builds are not notarized. A rebuild number in the release
+tag uses a dot in the file names: for `v0.1.0+1`, the Linux x86_64 executable is
+`concord-v0.1.0.1-x86_64-unknown-linux-gnu` and its archive `concord-v0.1.0.1-x86_64-unknown-linux-gnu.tar.gz`. The
+Windows executable ends in `.exe` and its archive in `.zip`. [CHANGELOG.md](CHANGELOG.md) lists what each release
+changes.
+
+On Linux or macOS, run `shasum -a 256 <file>` and compare the digest with the line for that filename in `SHA256SUMS`.
+On Windows, use `Get-FileHash <file> -Algorithm SHA256` in PowerShell. Use the file only if the digests match.
+
+On Linux and macOS, make a downloaded executable runnable with `chmod +x <file>`. On macOS, a file downloaded in a
+browser, and anything extracted from such an archive, is quarantined, and Gatekeeper stops the executable when it first
+runs; remove the quarantine before that with `xattr -d com.apple.quarantine <file>`. From the archive, keep the
+Tailscale library beside the executable, which checks the library's hash.
 
 ## Build And Run
 

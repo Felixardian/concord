@@ -1048,7 +1048,11 @@ func (t *Wrapper) injectedRead(res tunInjectedRead, outBuffs [][]byte, sizes []i
 		}
 	}
 
-	invertGSOChecksum(pkt, gso)
+	// Concord: raw injected packets (TSMP replies and pings, disco key adverts) already carry a
+	// complete checksum and are injected in builds without netstack too, upstream fe0d7d1dc.
+	if res.packet != nil {
+		invertGSOChecksum(pkt, gso)
+	}
 	// Check if this is a packet for conn25-style app connectors,
 	// and perform the necessary NAT. The main case that requires
 	// NAT from netstack toward WireGuard is an SNAT on return traffic
@@ -1070,7 +1074,9 @@ func (t *Wrapper) injectedRead(res tunInjectedRead, outBuffs [][]byte, sizes []i
 		}
 	}
 	pc.snat(p)
-	invertGSOChecksum(pkt, gso)
+	if res.packet != nil {
+		invertGSOChecksum(pkt, gso)
+	}
 
 	if res.packet != nil {
 		var gsoOptions tun.GSOOptions

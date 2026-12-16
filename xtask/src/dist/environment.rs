@@ -11,7 +11,7 @@ pub struct Toolchain {
 
 impl Toolchain {
     /// The compiler the cargo that built xtask uses, which need not be on PATH.
-    pub fn of(workspace: &Path) -> Result<Self, String> {
+    pub fn of(workspace: &Path, deployment: Option<&str>) -> Result<Self, String> {
         let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| {
             let beside = Path::new(env!("CARGO"))
                 .with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
@@ -22,7 +22,7 @@ impl Toolchain {
             }
         });
         let ask = |args: &[&str]| {
-            let output = Command::new(&rustc)
+            let output = pin_deployment_target(&mut Command::new(&rustc), deployment)
                 .current_dir(workspace)
                 .args(args)
                 .output()
@@ -45,6 +45,36 @@ impl Toolchain {
             commit,
             sysroot: PathBuf::from(ask(&["--print", "sysroot"])?),
         })
+    }
+}
+
+/// What an unset `MACOSX_DEPLOYMENT_TARGET` becomes. Without it the core keeps rustc's default
+/// and cgo's clang takes the building machine's SDK, so the Tailscale library would refuse to
+/// load on any older macOS. It is the oldest macOS the Go release in `crates/tsnet/go/go.mod`
+/// supports, which its linker also defaults to.
+const MACOS_MINIMUM: &str = "13.0";
+
+const DEPLOYMENT_TARGET: &str = "MACOSX_DEPLOYMENT_TARGET";
+
+/// The `MACOSX_DEPLOYMENT_TARGET` every process of a build for `target` sees: the host's, else
+/// `MACOS_MINIMUM` for an Apple target. rustc refuses an empty one, so that counts as unset.
+pub fn deployment_target(target: &str, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    env(DEPLOYMENT_TARGET)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            target
+                .ends_with("-apple-darwin")
+                .then(|| MACOS_MINIMUM.to_string())
+        })
+}
+
+pub fn pin_deployment_target<'a>(
+    command: &'a mut Command,
+    deployment: Option<&str>,
+) -> &'a mut Command {
+    match deployment {
+        Some(value) => command.env(DEPLOYMENT_TARGET, value),
+        None => command.env_remove(DEPLOYMENT_TARGET),
     }
 }
 
@@ -444,6 +474,27 @@ mod tests {
         assert!(value(&spaced, "CARGO_ENCODED_RUSTFLAGS").is_some());
         let cflags = value(&spaced, "CFLAGS_x86_64_unknown_linux_gnu").unwrap();
         assert!(!cflags.contains("/a b/w"), "{cflags}");
+    }
+
+    #[test]
+    fn a_macos_build_has_a_fixed_minimum_unless_the_host_sets_one() {
+        let resolved = |target: &str, host: Option<&str>| {
+            deployment_target(target, |name| {
+                (name == DEPLOYMENT_TARGET).then(|| host.map(str::to_string))?
+            })
+        };
+        for target in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
+            for host in [None, Some("")] {
+                assert_eq!(resolved(target, host).as_deref(), Some("13.0"));
+            }
+            assert_eq!(resolved(target, Some("14.0")).as_deref(), Some("14.0"));
+        }
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-linux-android"] {
+            for host in [None, Some("")] {
+                assert_eq!(resolved(target, host), None, "{target}");
+            }
+            assert_eq!(resolved(target, Some("14.0")).as_deref(), Some("14.0"));
+        }
     }
 
     #[test]

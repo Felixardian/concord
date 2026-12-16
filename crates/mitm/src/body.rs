@@ -135,6 +135,17 @@ fn append(
     true
 }
 
+struct LeasedBytes {
+    data: Bytes,
+    _lease: BodyLease,
+}
+
+impl AsRef<[u8]> for LeasedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 /// A body whose first wire bytes were already read, followed by an optional triggering frame
 /// that exceeded the limit, then an optional untouched upstream tail stream and any trailers.
 pub(crate) struct ResumedBody {
@@ -160,11 +171,15 @@ impl ResumedBody {
     }
 
     pub(crate) fn from_buffered(
-        head: Bytes,
-        lease: BodyLease,
+        mut head: Bytes,
+        mut lease: BodyLease,
         trailers: Option<HeaderMap>,
         length: Option<u64>,
     ) -> Self {
+        if head.is_empty() {
+            head = Bytes::new();
+            lease.release();
+        }
         Self {
             head,
             lease,
@@ -200,7 +215,12 @@ impl ResumedBody {
     /// The next data in replay order, gathering any trailers into `self.trailers`.
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
         if !self.head.is_empty() {
-            return Poll::Ready(Ok(Some(std::mem::take(&mut self.head))));
+            let empty = self.lease.sibling();
+            let data = Bytes::from_owner(LeasedBytes {
+                data: std::mem::take(&mut self.head),
+                _lease: std::mem::replace(&mut self.lease, empty),
+            });
+            return Poll::Ready(Ok(Some(data)));
         }
         if let Some(overflow) = self.overflow.take()
             && !overflow.is_empty()
@@ -236,11 +256,6 @@ impl HttpBody for ResumedBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        // The buffered prefix has been handed out; release its permit before yielding any
-        // triggering overflow frame or streaming the unbuffered tail.
-        if self.head.is_empty() {
-            self.lease.release();
-        }
         Poll::Ready(match ready!(self.poll_data(cx)) {
             Ok(Some(data)) => Some(Ok(Frame::data(data))),
             Ok(None) => self
@@ -291,6 +306,12 @@ impl Content {
         match self {
             Content::Plain(data) => data,
             Content::Encoded { wire, .. } => wire,
+        }
+    }
+
+    fn into_wire(self) -> Bytes {
+        match self {
+            Content::Plain(wire) | Content::Encoded { wire, .. } => wire,
         }
     }
 
@@ -434,7 +455,7 @@ impl ExchangeBody {
 }
 
 impl BodyState {
-    /// The body as it is sent: what is held for it is given back once it has been.
+    /// Buffered data carries its lease until the last holder of the sent bytes drops it.
     fn into_body(self) -> Body {
         match self {
             BodyState::Open(rest) => rest.into_body(),
@@ -445,7 +466,7 @@ impl BodyState {
                 length,
                 lease,
             } => {
-                let wire = content.wire().clone();
+                let wire = content.into_wire();
                 ResumedBody::from_buffered(wire, lease, trailers, length).boxed_unsync()
             }
         }

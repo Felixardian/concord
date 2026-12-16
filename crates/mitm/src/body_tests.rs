@@ -537,6 +537,115 @@ fn stream_chunks(chunks: Vec<Bytes>) -> Body {
     http_body_util::StreamBody::new(stream::iter(frames)).boxed_unsync()
 }
 
+fn whole(pool: &Arc<BodyPool>) -> Body {
+    let lease = BodyLease::from_permit(pool.try_acquire(4).unwrap());
+    let mut body = ExchangeBody::open(empty(), None, lease);
+    body.replace("data", None);
+    body.into_body(&HeaderMap::new())
+}
+
+#[test]
+fn an_empty_replay_discards_the_allocation_behind_the_empty_view() {
+    let pool = BodyPool::new(4);
+    let lease = BodyLease::from_permit(pool.try_acquire(4).unwrap());
+    let head = Bytes::from(Vec::<u8>::with_capacity(4));
+    assert!(head.is_empty() && head.is_unique());
+    let replay = ResumedBody::from_buffered(head, lease, None, Some(0));
+    assert_eq!(pool.used(), 0);
+    assert!(replay.head.is_empty() && !replay.head.is_unique());
+}
+
+#[test]
+fn an_empty_whole_body_drops_its_storage_before_returning_the_charge() {
+    struct Storage(Arc<BodyPool>, std::sync::mpsc::Sender<usize>);
+
+    impl AsRef<[u8]> for Storage {
+        fn as_ref(&self) -> &[u8] {
+            &[]
+        }
+    }
+
+    impl Drop for Storage {
+        fn drop(&mut self) {
+            let _ = self.1.send(self.0.used());
+        }
+    }
+
+    let pool = BodyPool::new(4);
+    let lease = BodyLease::from_permit(pool.try_acquire(4).unwrap());
+    let mut body = ExchangeBody::open(empty(), None, lease);
+    let (tx, at_drop) = std::sync::mpsc::channel();
+    body.replace(Bytes::from_owner(Storage(pool.clone(), tx)), None);
+    let sent = body.into_body(&HeaderMap::new());
+    assert_eq!(at_drop.try_recv(), Ok(4));
+    assert_eq!(pool.used(), 0);
+    drop(sent);
+}
+
+#[tokio::test]
+async fn a_trailers_only_body_returns_its_charge_before_the_first_poll() {
+    let pool = BodyPool::new(4);
+    let lease = BodyLease::from_permit(pool.try_acquire(4).unwrap());
+    let mut body = ExchangeBody::open(empty(), None, lease);
+    body.replace("data", None);
+    let mut trailers = HeaderMap::new();
+    trailers.insert("x-end", http::HeaderValue::from_static("1"));
+    body.replace(Bytes::new(), Some(trailers.clone()));
+    let mut sent = body.into_body(&HeaderMap::new());
+    let before = pool.used();
+    let frame = sent.frame().await.unwrap().unwrap();
+    assert_eq!(frame.into_trailers().unwrap(), trailers);
+    let after = pool.used();
+    assert!(sent.frame().await.is_none());
+    assert_eq!((before, after, pool.used()), (0, 0, 0));
+    assert!(pool.try_acquire(4).is_some());
+}
+
+#[tokio::test]
+async fn an_empty_replay_releases_only_the_senders_share() {
+    let pool = BodyPool::new(4);
+    let worker = BodyLease::from_permit(pool.try_acquire(4).unwrap());
+    let replay = ResumedBody::from_buffered(Bytes::new(), worker.clone(), None, Some(0));
+    let mut sent = BodyState::Sealed(replay).into_body();
+    assert_eq!(sent.size_hint().exact(), Some(0));
+    assert_eq!(pool.used(), 4);
+    drop(worker);
+    assert_eq!(pool.used(), 0);
+    assert!(sent.frame().await.is_none());
+}
+
+#[tokio::test]
+async fn a_request_slice_keeps_the_charge_after_upload_cancellation() {
+    let pool = BodyPool::new(4);
+    let mut request = whole(&pool);
+    let data = request.frame().await.unwrap().unwrap().into_data().unwrap();
+    let slice = data.slice(1..);
+    drop((request, data));
+    assert_eq!(slice, "ata");
+    assert!(pool.try_acquire(1).is_none());
+    drop(slice);
+    assert_eq!(pool.used(), 0);
+}
+
+#[tokio::test]
+async fn a_response_clone_keeps_the_charge_past_the_taps_end() {
+    let pool = BodyPool::new(4);
+    let mut response = Tap::new(whole(&pool), None, None);
+    let data = response
+        .frame()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    let copy = data.clone();
+    assert!(response.frame().await.is_none());
+    drop((response, data));
+    assert!(pool.try_acquire(1).is_none());
+    drop(copy);
+    assert_eq!(pool.used(), 0);
+}
+
 #[tokio::test]
 async fn a_prefix_handed_out_leaves_nothing_charged_while_the_tail_is_slow() {
     let pool = BodyPool::new(64);
@@ -548,6 +657,7 @@ async fn a_prefix_handed_out_leaves_nothing_charged_while_the_tail_is_slow() {
         ResumedBody::from_buffered(Bytes::from_static(b"12345678"), lease, None, None);
     resumed.tail = Some(tail.boxed_unsync());
     assert!(resumed.frame().await.unwrap().is_ok());
+    assert_eq!(pool.used(), 0);
     assert!(futures_util::FutureExt::now_or_never(resumed.frame()).is_none());
     assert_eq!(pool.used(), 0);
 }
@@ -677,8 +787,6 @@ async fn the_buffers_of_one_body_are_charged_together() {
 async fn rest_fallback_retains_prefix_permit_until_drained_or_cancelled() {
     let headers = HeaderMap::new();
 
-    // 1. Multi-frame wire-cap overflow: buffered prefix [f1, f2] (55 B) stays accounted in
-    //    BodyPool while ResumedBody is paused, and releases before yielding overflow frame f3.
     let pool = crate::body_pool::BodyPool::new(128);
     let initial = pool.try_acquire(30).unwrap();
     let f1 = Bytes::from(vec![b'a'; 30]);
@@ -708,17 +816,14 @@ async fn rest_fallback_retains_prefix_permit_until_drained_or_cancelled() {
     assert_eq!(pool.used(), 60, "permit stays held while prefix remains");
     let got3 = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(got3, f3);
-    assert_eq!(
-        pool.used(),
-        0,
-        "prefix permit releases once ResumedBody moves to triggering overflow frame"
-    );
+    assert_eq!(pool.used(), 60);
+    drop(got1);
+    assert_eq!(pool.used(), 0);
     let got4 = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(got4, f4);
     assert!(body.frame().await.is_none());
     assert_eq!(pool.used(), 0);
 
-    // 2. Cancelling/dropping ResumedBody mid-prefix releases the permit immediately.
     let p2 = pool.try_acquire(30).unwrap();
     let BodyState::Open(resumed) = rewrite_whole(
         &headers,
@@ -733,12 +838,13 @@ async fn rest_fallback_retains_prefix_permit_until_drained_or_cancelled() {
     };
     let mut body = resumed.into_body();
     assert_eq!(pool.used(), 60);
-    let _ = body.frame().await.unwrap().unwrap();
-    assert_eq!(pool.used(), 60);
+    let prefix = body.frame().await.unwrap().unwrap();
     drop(body);
+    assert_eq!(pool.used(), 60);
+    drop(prefix);
     assert_eq!(pool.used(), 0);
 
-    // 3. First frame alone exceeds cap (even after empty data frames): no approved prefix was
+    // First frame alone exceeds cap (even after empty data frames): no approved prefix was
     //    buffered, so unused initial permit releases immediately while triggering frame streams.
     let p3 = pool.try_acquire(60).unwrap();
     let big = Bytes::from(vec![b'x'; 80]);
@@ -756,7 +862,6 @@ async fn rest_fallback_retains_prefix_permit_until_drained_or_cancelled() {
     assert_eq!(pool.used(), 0);
     assert_eq!(drain(resumed.into_body()).await, big);
 
-    // 4. Multi-frame gzip decode overflow retains prefix permit until drained or dropped.
     let gz = gzip(&b"0123456789".repeat(100));
     let mid = gz.len() / 2;
     let gz_headers = header("gzip");
@@ -851,12 +956,9 @@ async fn a_second_read_replays_the_prefix_then_the_frame_it_has_no_room_for() {
 
     let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(first, f1);
-    assert!(
-        pool.used() >= 256,
-        "the permit is held until the poll after the prefix (used={})",
-        pool.used()
-    );
-
+    assert!(pool.used() >= 256);
+    drop(first);
+    assert_eq!(pool.used(), 0);
     let second = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(second, f2);
     assert_eq!(pool.used(), 0, "released before the overflow frame");
