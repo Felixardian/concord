@@ -295,9 +295,25 @@ impl Runtime {
                 TunnelMode::Global => "GLOBAL",
                 TunnelMode::Rule => {
                     let state = flow.route_state();
+                    // A SUBNET or CELLULAR-RADIO rule routes by the current
+                    // network, so the stamp must move when it does.
+                    let network = self
+                        .program
+                        .reads_network()
+                        .then(|| self.network_identity())
+                        .flatten();
+                    if let Some(identity) = &network {
+                        identity.kind.hash(hash);
+                        identity.ssid.hash(hash);
+                        identity.bssid.hash(hash);
+                        identity.routers.hash(hash);
+                        identity.radio.hash(hash);
+                        identity.mcc_mnc.hash(hash);
+                    }
                     let ctx = MatchCtx {
                         geo: &self.geo,
                         dscp: flow.dscp,
+                        network: network.as_deref(),
                     };
                     let mut run = self.program.start_uncounted();
                     match run.step(&flow.meta, &state, &ctx) {
