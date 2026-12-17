@@ -6,9 +6,9 @@ package eventbus
 import (
 	"reflect"
 
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/set"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/set"
 )
 
 // A Client can publish and subscribe to events on its attached

@@ -8,8 +8,7 @@ there. Toolchain: Rust as pinned in `rust-toolchain.toml`, edition 2024.
 ## Direction
 
 - **Performance before size.** The release binary's size is a reference, not a ceiling; a reasoned increase is fine,
-  and size never justifies a slower data path. Do not propose `panic = "abort"`, dropping aws-lc or dropping QuickJS
-  to save bytes.
+  and size never justifies a slower data path. Do not propose `panic = "abort"` or dropping QuickJS to save bytes.
 - **Lean.** Obsolete compatibility and options with a tiny audience are not implemented; code with no effect is
   deleted; a setting that maps onto an existing mechanism is mapped, not rebuilt.
 - **Modern.** Old protocols, ciphers and fingerprints are not replicated for their own sake. What is not supported is

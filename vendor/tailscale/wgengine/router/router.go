@@ -8,19 +8,19 @@ package router
 import (
 	"errors"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"net/netip"
 	"reflect"
 	"runtime"
+	"slices"
 
-	"github.com/metacubex/tailscale-wireguard-go/tun"
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/preftype"
-	"github.com/metacubex/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/preftype"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/wireguard-go/tun"
 )
 
 // Router is responsible for managing the system network stack.
@@ -131,8 +131,11 @@ type Config struct {
 	// flow logging and is otherwise ignored.
 	SubnetRoutes []netip.Prefix
 
+	// SNATSubnetRoutes enables SNAT for traffic to local subnets.
+	// Implemented on Linux (iptables/nftables) and FreeBSD (PF).
+	SNATSubnetRoutes bool
+
 	// Linux-only things below, ignored on other platforms.
-	SNATSubnetRoutes    bool                   // SNAT traffic to local subnets
 	StatefulFiltering   bool                   // Apply stateful filtering to inbound connections
 	NetfilterMode       preftype.NetfilterMode // how much to manage netfilter rules
 	NetfilterKind       string                 // what kind of netfilter to use ("nftables", "iptables", or "" to auto-detect)

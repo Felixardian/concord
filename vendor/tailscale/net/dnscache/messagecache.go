@@ -4,10 +4,10 @@
 package dnscache
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/cmp"
 	"io"
 	"sync"
 	"time"
@@ -139,9 +139,7 @@ func (c *MessageCache) ReplyFromCache(w io.Writer, dnsQueryMessage []byte) error
 	return err
 }
 
-var (
-	errNotCacheable = errors.New("question not cacheable")
-)
+var errNotCacheable = errors.New("question not cacheable")
 
 // AddCacheEntry adds a cache entry to the cache.
 // It returns an error if the entry could not be cached.

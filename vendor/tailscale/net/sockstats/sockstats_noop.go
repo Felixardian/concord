@@ -8,8 +8,8 @@ package sockstats
 import (
 	"context"
 
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/types/logger"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/types/logger"
 )
 
 const IsAvailable = false

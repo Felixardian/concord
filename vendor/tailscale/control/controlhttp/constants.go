@@ -5,19 +5,19 @@ package controlhttp
 
 import (
 	"crypto/x509"
-	"github.com/metacubex/http"
+	"net/http"
 	"net/url"
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/net/dnscache"
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/net/netx"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tstime"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/types/logger"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/net/dnscache"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/net/netx"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tstime"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/logger"
 )
 
 const (

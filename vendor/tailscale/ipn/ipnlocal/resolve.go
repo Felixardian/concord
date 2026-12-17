@@ -7,13 +7,14 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/net/dns/resolver"
-	"github.com/metacubex/tailscale/net/tsaddr"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/util/dnsname"
-	"github.com/metacubex/tailscale/wgengine"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/net/dns/resolver"
+	"github.com/sagernet/tailscale/net/tsaddr"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/util/dnsname"
+	"github.com/sagernet/tailscale/wgengine"
+	"github.com/sagernet/tailscale/wgengine/wgcfg"
 )
 
 // lookupPeerByIP returns the node public key for the peer that should
@@ -40,14 +41,13 @@ func (b *LocalBackend) lookupPeerByIP(ip netip.Addr) (key.NodePublic, bool) {
 	return key.NodePublic{}, false
 }
 
-// peerAllowedIPs returns the prefixes from which the peer with the
-// given public key is currently allowed to originate traffic, or
-// ok=false if the peer is unknown (or currently routable via no
+// peerConfig returns the WireGuard configuration for the peer with the given
+// public key, or ok=false if the peer is unknown (or currently routable via no
 // prefix at all). It is installed as the
 // [wgengine.Engine.SetPeerConfigFunc] callback, backing wireguard-go's
 // lazy peer creation and per-delta peer sync.
-func (b *LocalBackend) peerAllowedIPs(k key.NodePublic) (_ []netip.Prefix, ok bool) {
-	return b.currentNode().PeerAllowedIPs(k)
+func (b *LocalBackend) peerConfig(k key.NodePublic) (_ wgcfg.PeerConfig, ok bool) {
+	return b.currentNode().PeerWGConfig(k)
 }
 
 // resolveMagicDNS resolves a MagicDNS hostname to the owning node's IP
@@ -81,8 +81,8 @@ func (b *LocalBackend) resolveMagicDNS(hostname, network string) (_ netip.Addr, 
 // pushing a Hosts map of every node into it on every netmap change.
 // It is installed once at LocalBackend construction; going through
 // currentNode makes profile switches take effect immediately.
-// Short names ("foo") are only resolved if MagicDNS is enabled
-// for the current tailnet.
+// Unlike [LocalBackend.resolveMagicDNS], it never resolves short
+// names; see [nodeBackend.nodeByFQDNLocked].
 type magicDNSHosts struct{ b *LocalBackend }
 
 func (m magicDNSHosts) LookupHost(fqdn dnsname.FQDN) (ips []netip.Addr, ok bool) {
@@ -119,8 +119,7 @@ func nodeAddrForNetwork(n tailcfg.NodeView, network string) (_ netip.Addr, ok bo
 	want4 := strings.HasSuffix(network, "4")
 	want6 := strings.HasSuffix(network, "6")
 	var v6 netip.Addr
-	for i := 0; i < addrs.Len(); i++ {
-		pfx := addrs.At(i)
+	for _, pfx := range addrs.All() {
 		ip := pfx.Addr()
 		if want4 && ip.Is4() {
 			return ip, true

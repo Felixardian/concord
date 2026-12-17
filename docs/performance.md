@@ -342,9 +342,10 @@ was 17% below SFA's at 29% more CPU per GB.
 
 ## Tailscale Node Connections
 
-When a Tailscale node has a dialer-proxy, Concord carries the connections the node makes (control, DERP and
-WireGuard's UDP). A carried connection that has to wait for Concord parks a goroutine rather than holding a thread.
-Unlike the rest of this page, these figures compare Concord with its build from just before that change. Each figure
+When a Tailscale node has a dialer-proxy, Concord carries the node's TCP connections (control and DERP). A carried
+connection that has to wait for Concord parks a goroutine rather than holding a thread. Unlike the rest of this page,
+these figures compare Concord with its build from just before that change, both from a time when the dialer-proxy also
+carried WireGuard's UDP. Each figure
 is the mean over rounds, which alternate the builds, of the change within the round, with a 95% t interval; it counts
 only when the interval excludes no change, and is a tie otherwise. The download, upload and request/response run
 through a node whose dialer-proxy goes direct. Linux is the VM above. Windows is a Windows 11 ARM64 VM on the same

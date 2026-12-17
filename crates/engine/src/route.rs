@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::Mutex;
+use tokio::sync::watch;
 
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, EventSink, RouteStamp, RouteView};
@@ -17,6 +18,7 @@ struct State {
 pub struct RouteCounters {
     state: Mutex<State>,
     sink: Arc<dyn EventSink>,
+    rule_sets: watch::Sender<()>,
 }
 
 impl RouteCounters {
@@ -24,7 +26,17 @@ impl RouteCounters {
         RouteCounters {
             state: Mutex::new(State::default()),
             sink,
+            rule_sets: watch::Sender::new(()),
         }
+    }
+
+    /// A rule provider holds new content, or the providers themselves were replaced.
+    pub(crate) fn rule_sets_changed(&self) {
+        self.rule_sets.send_replace(());
+    }
+
+    pub(crate) fn rule_sets(&self) -> watch::Receiver<()> {
+        self.rule_sets.subscribe()
     }
 
     pub fn stamp(&self) -> RouteStamp {

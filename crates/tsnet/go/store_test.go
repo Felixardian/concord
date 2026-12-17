@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/store"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/store"
 )
 
 func openNodeStore(t *testing.T, dir string) ipn.StateStore {

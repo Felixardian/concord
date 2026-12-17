@@ -6,8 +6,8 @@ package goroutines
 import (
 	"sync/atomic"
 
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/util/set"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/util/set"
 )
 
 // Tracker tracks a set of goroutines.

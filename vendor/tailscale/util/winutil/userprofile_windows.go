@@ -8,10 +8,10 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/winutil/winenv"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/winutil/winenv"
 )
 
 type _PROFILEINFO struct {

@@ -8,7 +8,7 @@ package magicsock
 import (
 	"net/netip"
 
-	"github.com/metacubex/tailscale/types/opt"
+	"github.com/sagernet/tailscale/types/opt"
 )
 
 // All knobs are disabled on iOS and Wasm.

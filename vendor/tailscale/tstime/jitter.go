@@ -4,7 +4,7 @@
 package tstime
 
 import (
-	rand "github.com/metacubex/randv2"
+	"math/rand/v2"
 	"time"
 )
 

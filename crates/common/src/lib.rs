@@ -103,7 +103,7 @@ pub use flow::{
 #[cfg(feature = "io")]
 pub use outbound::{
     DialCx, DialEnv, Found, HostResolver, LookupIps, NodeDialer, Outbound, OutboundInfo,
-    OutboundKind, SockOpts, SocketFactory, arrange, candidates,
+    OutboundKind, ProbeRoute, SockOpts, SocketFactory, Underlay, arrange, candidates,
 };
 #[cfg(feature = "io")]
 pub use owned_tcp::{Guarded, OwnedTcp, TcpRead};

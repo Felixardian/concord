@@ -8,9 +8,9 @@ package ipset
 import (
 	"net/netip"
 
-	"github.com/metacubex/bart"
-	"github.com/metacubex/tailscale/types/views"
-	"github.com/metacubex/tailscale/util/set"
+	"github.com/gaissmai/bart"
+	"github.com/sagernet/tailscale/types/views"
+	"github.com/sagernet/tailscale/util/set"
 )
 
 // FalseContainsIPFunc is shorthand for NewContainsIPFunc(views.Slice[netip.Prefix]{}).
@@ -75,10 +75,9 @@ func NewContainsIPFunc(addrs views.Slice[netip.Prefix]) func(ip netip.Addr) bool
 		pathForTest("bart")
 		// Built a bart table.
 		t := &bart.Lite{}
-		addrs.All()(func(_ int, p netip.Prefix) bool {
+		for _, p := range addrs.All() {
 			t.Insert(p)
-			return true
-		})
+		}
 		return t.Contains
 	}
 	// Fast paths for 1 and 2 IPs:
@@ -93,9 +92,8 @@ func NewContainsIPFunc(addrs views.Slice[netip.Prefix]) func(ip netip.Addr) bool
 	// General case:
 	pathForTest("ip-map")
 	m := set.Set[netip.Addr]{}
-	addrs.All()(func(_ int, p netip.Prefix) bool {
+	for _, p := range addrs.All() {
 		m.Add(p.Addr())
-		return true
-	})
+	}
 	return ipInMap(m)
 }

@@ -55,9 +55,9 @@ mod sweep;
 const ASSOCIATE_TIMEOUT: Duration = Duration::from_secs(5);
 /// mihomo's per-session sender holds 128 datagrams (`senderCapacity` in tunnel.go); a
 /// queued one keeps only its bytes.
-const PENDING_CAPACITY: usize = 128;
+pub(crate) const PENDING_CAPACITY: usize = 128;
 const OVERFLOW_CAPACITY: usize = 128;
-const MAX_FLOWS: usize = 16_384;
+pub(crate) const MAX_FLOWS: usize = 16_384;
 
 /// The source a NAT key holds: the client's address, or none where `conn` names the
 /// inbound connection, so the flows of a client whose address changes stay its own.

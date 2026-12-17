@@ -8,10 +8,9 @@ import (
 	"net/netip"
 	"sync/atomic"
 
-	"github.com/metacubex/tailscale/net/netaddr"
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/types/result"
-	"github.com/metacubex/tailscale/util/lineiter"
+	"github.com/sagernet/tailscale/net/netaddr"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/util/lineiter"
 	"go4.org/mem"
 	"golang.org/x/sys/unix"
 )
@@ -53,48 +52,42 @@ func likelyHomeRouterIPAndroid() (ret netip.Addr, myIP netip.Addr, ok bool) {
 	if !procNetRouteErr.Load() {
 		lineNum := 0
 		var f []mem.RO
-		var readError bool
-		lineiter.File(procNetRoutePath)(func(lr result.Of[[]byte]) bool {
+		for lr := range lineiter.File(procNetRoutePath) {
 			line, err := lr.Value()
 			if err != nil {
 				procNetRouteErr.Store(true)
-				readError = true
-				return false
+				return likelyHomeRouterIP()
 			}
 
 			lineNum++
 			if lineNum == 1 {
 				// Skip header line.
-				return true
+				continue
 			}
 			if lineNum > maxProcNetRouteRead {
-				return false
+				break
 			}
 			f = mem.AppendFields(f[:0], mem.B(line))
 			if len(f) < 4 {
-				return true
+				continue
 			}
 			gwHex, flagsHex := f[2], f[3]
 			flags, err := mem.ParseUint(flagsHex, 16, 16)
 			if err != nil {
-				return true // ignore error, skip line and keep going
+				continue // ignore error, skip line and keep going
 			}
 			if flags&(unix.RTF_UP|unix.RTF_GATEWAY) != unix.RTF_UP|unix.RTF_GATEWAY {
-				return true
+				continue
 			}
 			ipu32, err := mem.ParseUint(gwHex, 16, 32)
 			if err != nil {
-				return true // ignore error, skip line and keep going
+				continue // ignore error, skip line and keep going
 			}
 			ip := netaddr.IPv4(byte(ipu32), byte(ipu32>>8), byte(ipu32>>16), byte(ipu32>>24))
 			if ip.IsPrivate() {
 				ret = ip
-				return false
+				break
 			}
-			return true
-		})
-		if readError {
-			return likelyHomeRouterIP()
 		}
 		if ret.IsValid() {
 			// Try to get the local IP of the interface associated with

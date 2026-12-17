@@ -10,8 +10,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/metacubex/tailscale/types/tkatype"
-	"github.com/metacubex/tailscale/util/ed25519consensus"
+	"github.com/hdevalence/ed25519consensus"
+	"github.com/sagernet/tailscale/types/tkatype"
 )
 
 // signatureVerify returns a nil error if the signature is valid over the

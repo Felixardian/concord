@@ -89,7 +89,7 @@ func (d *DeferredInit) doSlow() (err *error) {
 	}()
 	for _, f := range d.funcs {
 		if err := f(); err != nil {
-			return newError(err)
+			return new(err)
 		}
 	}
 	return nilErrPtr

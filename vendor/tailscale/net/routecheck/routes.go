@@ -6,9 +6,9 @@ package routecheck
 import (
 	"net/netip"
 
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/views"
-	"github.com/metacubex/tailscale/util/mak"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/types/views"
+	"github.com/sagernet/tailscale/util/mak"
 )
 
 // RoutersByPrefix represents a map of nodes grouped by the subnet that they route.
@@ -45,13 +45,12 @@ func GroupRoutersByPrefix(nodes []tailcfg.NodeView) RoutersByPrefix {
 // The result omits any prefix that is one of the node’s local addresses.
 func routes(n tailcfg.NodeView) []netip.Prefix {
 	var routes []netip.Prefix
-	n.AllowedIPs().All()(func(_ int, pfx netip.Prefix) bool {
+	for _, pfx := range n.AllowedIPs().All() {
 		// Routers never forward their own local addresses.
 		if views.SliceContains(n.Addresses(), pfx) {
-			return true
+			continue
 		}
 		routes = append(routes, pfx)
-		return true
-	})
+	}
 	return routes
 }

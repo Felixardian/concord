@@ -4,13 +4,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::Tasks;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::AddressSets;
 use crate::device::{Device, Keeper, TunDevice};
 use crate::dns::{DnsHijack, DnsMatcher};
 use crate::options::TunOptions;
+#[cfg(target_os = "linux")]
+use crate::redirect::{self, AutoRedirect};
+use crate::redirect::{RedirectOptions, Refusal};
 use crate::route::{
     self, IfaceInfo, Op, Os, Plan, RouteBackend, RouteSession, RuleRange, Step, Swept,
 };
@@ -21,6 +25,7 @@ pub enum StartStep {
     DnsRules,
     Device,
     Routes,
+    Redirect,
 }
 
 impl fmt::Display for StartStep {
@@ -29,6 +34,7 @@ impl fmt::Display for StartStep {
             StartStep::DnsRules => "dns-hijack rules",
             StartStep::Device => "tun device",
             StartStep::Routes => "routes",
+            StartStep::Redirect => "auto-redirect",
         })
     }
 }
@@ -55,14 +61,17 @@ pub struct TunDeps {
     pub dns: Option<Arc<dyn DnsHijack>>,
     pub congestion: Congestion,
     pub exclusion: Option<Arc<dyn SelfExclusion>>,
+    /// What the rule providers of the `auto-redirect` route sets hold, as they change.
+    pub address_sets: Option<watch::Receiver<AddressSets>>,
     /// Where each generation's task, its stack and its DNS answers run.
     pub tasks: Tasks,
 }
 
 /// Keeps the core's own sockets off the device while the device's routes are in place.
 pub trait SelfExclusion: Send + Sync {
-    /// The device is open and no route leads to it yet.
-    fn exclude(&self, device: &str);
+    /// The device is open and no route leads to it yet. `output_mark` is the firewall mark the
+    /// generation tells the owner's sockets apart by, if it uses one.
+    fn exclude(&self, device: &str, output_mark: Option<u32>);
 
     /// The device is closed, or never had routes.
     fn release(&self);
@@ -113,6 +122,11 @@ fn platform_backend(tasks: &Tasks) -> io::Result<BoxedBackend> {
 
 pub(crate) struct Platform {
     pub device_name: String,
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "read by auto-redirect")
+    )]
+    pub device_index: u32,
     pub backend: BoxedBackend,
     pub plan: Plan,
 }
@@ -152,11 +166,28 @@ pub struct TunRunner {
     device_name: String,
     stats: Arc<StackStats>,
     notes: Vec<String>,
-    stack_ended: CancellationToken,
+    stack_ended: watch::Receiver<Option<(io::ErrorKind, String)>>,
     /// Resolves once the generation is undone, or its task is gone.
     closing: oneshot::Receiver<()>,
     /// The only sender: dropping it is the request to close.
     close: oneshot::Sender<()>,
+}
+
+/// The receive loop can end before its owner has taken the runner. Its result belongs to this generation alone.
+pub struct StackExit(watch::Receiver<Option<(io::ErrorKind, String)>>);
+
+impl StackExit {
+    pub async fn wait(&mut self) -> io::Error {
+        let _ = self.0.changed().await;
+        match self.0.borrow().as_ref() {
+            Some((kind, message)) => io::Error::new(*kind, message.clone()),
+            None => io::Error::other("the tun stack ended"),
+        }
+    }
+
+    pub fn belongs_to(&self, runner: &TunRunner) -> bool {
+        self.0.same_channel(&runner.stack_ended)
+    }
 }
 
 fn failed(step: StartStep, err: &io::Error) -> StartError {
@@ -214,6 +245,7 @@ async fn open(
     let backend = platform_backend(tasks).map_err(|err| failed(StartStep::Routes, &err))?;
     let platform = Platform {
         device_name: iface.name,
+        device_index: iface.index,
         backend,
         plan,
     };
@@ -247,6 +279,8 @@ where
 }
 
 struct Generation {
+    #[cfg(target_os = "linux")]
+    redirect: Option<AutoRedirect>,
     stop: CancellationToken,
     stack: Option<JoinHandle<Option<io::Result<()>>>>,
     session: Option<RouteSession<BoxedBackend>>,
@@ -258,6 +292,10 @@ impl Generation {
     /// sing-box's order (`lifecycle.go:128-142`). On Linux and macOS the device closes last; a
     /// Windows adapter goes with the stack. Returns how the stack ended.
     async fn close(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(redirect) = self.redirect.take() {
+            redirect.close().await;
+        }
         self.stop.cancel();
         let stack = match self.stack.take() {
             Some(task) => match task.await {
@@ -330,8 +368,11 @@ async fn bring_up<D: Device>(
         congestion,
         exclusion,
         tasks,
+        address_sets,
         ..
     } = deps;
+    #[cfg(not(target_os = "linux"))]
+    drop(address_sets);
     let stats = Arc::new(StackStats::default());
     let stack_options = StackOptions {
         mtu: options.effective_mtu(),
@@ -340,27 +381,33 @@ async fn bring_up<D: Device>(
         udp_timeout: options.udp_timeout,
         disable_icmp_forwarding: options.disable_icmp_forwarding,
         congestion,
-        dns,
+        dns: dns.clone(),
         stats: Arc::clone(&stats),
         tasks: tasks.clone(),
     };
     let stop = CancellationToken::new();
     let mut generation = Generation {
+        #[cfg(target_os = "linux")]
+        redirect: None,
         stop: stop.clone(),
         stack: None,
         session: None,
         exclusion: None,
         keeper,
     };
+    #[cfg(target_os = "linux")]
+    let redirected = Arc::clone(&sink);
     let (work, ready) = match NetStack::new(stack_options).prepare(device, sink, stop) {
         Ok(prepared) => prepared,
         Err(err) => return Err(failed(StartStep::Device, &err)),
     };
-    let stack_ended = CancellationToken::new();
-    let ended = stack_ended.clone().drop_guard();
+    let (ended, stack_ended) = watch::channel(None);
     generation.stack = Some(tasks.spawn_returning(async move {
-        let _ended = ended;
-        work.await
+        let result = work.await;
+        if let Err(err) = &result {
+            ended.send_replace(Some((err.kind(), err.to_string())));
+        }
+        result
     }));
     if let Err(error) = ready.await {
         let failure = generation.close().await.err().unwrap_or(error);
@@ -369,11 +416,15 @@ async fn bring_up<D: Device>(
 
     let Platform {
         device_name,
+        #[cfg(target_os = "linux")]
+        device_index,
         backend,
         plan,
+        ..
     } = platform;
+    let output_mark = output_mark(&options);
     if let Some(exclusion) = exclusion {
-        exclusion.exclude(&device_name);
+        exclusion.exclude(&device_name, output_mark);
         generation.exclusion = Some(exclusion);
     }
     let session = generation.session.insert(RouteSession::new(backend, plan));
@@ -381,13 +432,31 @@ async fn bring_up<D: Device>(
         Ok(notes) => notes,
         Err(err) => {
             let _ = generation.close().await;
-            return Err(StartError {
-                step: StartStep::Routes,
-                kind: io::ErrorKind::Other,
-                detail: err.to_string(),
-            });
+            let err = io::Error::other(err.to_string());
+            return Err(failed(StartStep::Routes, &err));
         }
     };
+
+    #[cfg(target_os = "linux")]
+    if let Some(redirect_options) = &options.auto_redirect {
+        let start = redirect::Start {
+            options: &options,
+            redirect: redirect_options,
+            device: &device_name,
+            device_index,
+            sink: redirected,
+            dns,
+            sets: address_sets,
+            tasks: &tasks,
+        };
+        match AutoRedirect::start(start).await {
+            Ok(redirect) => generation.redirect = Some(redirect),
+            Err(err) => {
+                let _ = generation.close().await;
+                return Err(failed(StartStep::Redirect, &err));
+            }
+        }
+    }
 
     let (close, closed) = oneshot::channel::<()>();
     let (undone, closing) = oneshot::channel();
@@ -407,12 +476,62 @@ async fn bring_up<D: Device>(
     })
 }
 
+fn output_mark(options: &TunOptions) -> Option<u32> {
+    match options.auto_redirect.as_ref()? {
+        RedirectOptions::Mark(marks) => Some(marks.output()),
+        RedirectOptions::Device => None,
+    }
+}
+
+impl From<Refusal> for StartError {
+    fn from(refusal: Refusal) -> Self {
+        StartError {
+            step: StartStep::Redirect,
+            kind: io::ErrorKind::InvalidInput,
+            detail: refusal.to_string(),
+        }
+    }
+}
+
+/// Settles whether this generation redirects, and so whether it marks. It comes before the plan,
+/// whose rules depend on it.
+fn settle_redirect(
+    options: &mut TunOptions,
+    os: Os,
+    available: impl FnOnce() -> io::Result<bool>,
+) -> Result<(), StartError> {
+    let Some(requested) = options.auto_redirect.take().filter(|_| os == Os::Linux) else {
+        return Ok(());
+    };
+    let supported = || available().map_err(|err| failed(StartStep::Redirect, &err));
+    options.auto_redirect =
+        crate::redirect::settle(options.auto_route, options.routing_mark, supported, || {
+            Ok(requested)
+        })?;
+    if options.auto_redirect.is_none() {
+        tracing::warn!(
+            "[TUN] auto-redirect is off: this kernel has no nftables, and TCP goes through the TUN"
+        );
+    }
+    Ok(())
+}
+
 async fn begin(
-    options: TunOptions,
+    mut options: TunOptions,
     source: DeviceSource,
     deps: TunDeps,
 ) -> Result<Live, StartError> {
     let dns = dns_config(&options, &deps)?;
+    let os = routes_on(&source);
+    #[cfg(target_os = "linux")]
+    {
+        settle_redirect(&mut options, os, redirect::available)?;
+        if os == Os::Linux && options.auto_route && options.auto_redirect.is_none() {
+            redirect::remove_stale();
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    settle_redirect(&mut options, os, || Ok(false))?;
     let (device, keeper, platform) = open(&options, source, &deps.tasks).await?;
     bring_up(options, device, keeper, platform, deps, dns).await
 }
@@ -461,7 +580,11 @@ impl TunRunner {
 
     /// The stack stopped on its own; the routes stay until the owner stops the runner.
     pub fn is_finished(&self) -> bool {
-        self.stack_ended.is_cancelled()
+        self.stack_ended.has_changed().unwrap_or(true)
+    }
+
+    pub fn stack_exit(&self) -> StackExit {
+        StackExit(self.stack_ended.clone())
     }
 
     pub async fn stop(self) {
@@ -525,6 +648,7 @@ mod tests {
             dns: None,
             congestion: Congestion::Cubic,
             exclusion,
+            address_sets: None,
             tasks: Tasks::current(Default::default(), Default::default()),
         }
     }
@@ -536,6 +660,7 @@ mod tests {
         };
         Platform {
             plan: route::plan(os, options, &iface).unwrap(),
+            device_index: iface.index,
             device_name: iface.name,
             backend: Box::new(recorder),
         }
@@ -661,7 +786,7 @@ mod tests {
     }
 
     impl SelfExclusion for Excluded {
-        fn exclude(&self, device: &str) {
+        fn exclude(&self, device: &str, _output_mark: Option<u32>) {
             assert_eq!(device, "tun0");
             let done = lock(&self.routes.log).len();
             lock(&self.seen).push(("exclude", done));
@@ -814,7 +939,7 @@ mod tests {
         let installed = lock(&recorder.log).len();
         probe.fail.store(true, Ordering::SeqCst);
         probe.waker.wake();
-        runner.stack_ended.cancelled().await;
+        runner.stack_exit().wait().await;
         assert!(runner.is_finished());
         assert!(!done(&finished));
         assert_eq!(lock(&recorder.log).len(), installed, "nothing undone yet");
@@ -893,6 +1018,7 @@ mod tests {
         let released = Arc::new(AtomicUsize::new(0));
         let platform = Platform {
             device_name: "tun0".into(),
+            device_index: 3,
             backend: Box::new(Held(Arc::clone(&released))),
             plan: Plan::default(),
         };
@@ -967,6 +1093,59 @@ mod tests {
             panic!("the rule should be refused");
         };
         assert_eq!(err.step, StartStep::DnsRules);
+    }
+
+    #[test]
+    fn redirect_is_refused_without_auto_route_and_off_where_the_tun_owns_no_routes() {
+        let mut o = options();
+        o.auto_redirect = Some(crate::RedirectOptions::Device);
+        o.auto_route = false;
+        let err = settle_redirect(&mut o, Os::Linux, || Ok(true)).unwrap_err();
+        assert_eq!(err.step, StartStep::Redirect);
+        assert_eq!(err.kind, io::ErrorKind::InvalidInput);
+        for os in [Os::Other, Os::MacOs, Os::Windows] {
+            o.auto_redirect = Some(crate::RedirectOptions::Device);
+            settle_redirect(&mut o, os, || Ok(true)).unwrap();
+            assert!(o.auto_redirect.is_none(), "{os:?}");
+        }
+    }
+
+    fn marking(routing_mark: u32, mark_mode: bool) -> TunOptions {
+        TunOptions {
+            auto_redirect: Some(if mark_mode {
+                crate::RedirectOptions::Mark(crate::Marks::default())
+            } else {
+                crate::RedirectOptions::Device
+            }),
+            routing_mark,
+            ..options()
+        }
+    }
+
+    #[test]
+    fn a_kernel_without_nftables_leaves_a_plain_tun_that_marks_nothing() {
+        for routing_mark in [0, 6666] {
+            let mut o = marking(routing_mark, true);
+            assert_eq!(output_mark(&o), Some(0x2024));
+            settle_redirect(&mut o, Os::Linux, || Ok(false)).unwrap();
+            assert!(o.auto_redirect.is_none());
+            assert_eq!(output_mark(&o), None);
+        }
+    }
+
+    #[test]
+    fn a_routing_mark_conflicts_only_with_a_generation_that_marks() {
+        let mut o = marking(6666, true);
+        let err = settle_redirect(&mut o, Os::Linux, || Ok(true)).unwrap_err();
+        assert!(
+            err.detail.contains("routing-mark 0x1a0a conflicts"),
+            "{err}"
+        );
+        for (routing_mark, mark_mode) in [(0, true), (0x2024, true), (6666, false)] {
+            let mut o = marking(routing_mark, mark_mode);
+            settle_redirect(&mut o, Os::Linux, || Ok(true)).unwrap();
+            assert!(o.auto_redirect.is_some());
+        }
     }
 
     #[tokio::test]

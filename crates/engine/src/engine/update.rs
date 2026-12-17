@@ -97,7 +97,28 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(test)]
+    /// Stops the next setup after its peer ports are checked, still holding the config guard.
+    /// The receiver resolves once it is there, and the sender lets it go on.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_next_setup(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (resume, resume_rx) = tokio::sync::oneshot::channel();
+        *lock(&self.pause_after_setup_read_before_prepare) = Some((entered_tx, resume_rx));
+        (entered, resume)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn peer_ports_in_force(&self) -> Option<concord_common::mesh::InboundPorts> {
+        let state = self.state.lock().await;
+        state.as_ref().map(|applied| applied.peer_ports.clone())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) async fn pause_after_setup_read(&self) {
         let hook = lock(&self.pause_after_setup_read_before_prepare).take();
         if let Some((entered_tx, resume_rx)) = hook {
@@ -331,6 +352,7 @@ impl Engine {
         if let Some(on_committed) = on_committed {
             on_committed(Outcome::Installed {
                 general: &applied.general,
+                controller: None,
             });
         }
         *seq
@@ -361,6 +383,11 @@ impl Engine {
     pub fn set_host_credential(&self, line: &str) {
         *lock(&self.host_credential) = concord_inbound::parse_credential(line);
     }
+}
+
+/// Whether an [`UpdateRequest`] takes a URL under this `geox-url` key.
+pub fn is_geox_key(key: &str) -> bool {
+    crate::resources::GeoUrls::default().set(key, String::new())
 }
 
 /// Whether `a` and `b` are one home: one directory under one access policy, as an init
@@ -399,6 +426,7 @@ impl Engine {
         save: Option<Vec<u8>>,
         host_credential: Option<String>,
         on_committed: Option<super::OnCommitted>,
+        controller: String,
     ) -> Result<(), Failure> {
         let crate::apply::Built {
             runtime,
@@ -415,7 +443,7 @@ impl Engine {
         let mut on_committed = on_committed;
         let committed = async {
             let mesh = self
-                .plan_mesh_for_setup(applied.mesh.clone())
+                .plan_mesh_for_setup(&applied)
                 .await
                 .map_err(|concord_mesh::Stale| Failure::core("mesh candidate is stale"))?;
             let next_watchdog = self
@@ -464,6 +492,7 @@ impl Engine {
                 } else {
                     Outcome::Installed {
                         general: &applied_ref.general,
+                        controller: Some(&controller),
                     }
                 });
             }
@@ -530,6 +559,10 @@ impl Engine {
         self.shared
             .tunnel
             .set_status(concord_tunnel::TunnelStatus::Running);
+        // Before the TUN is reconciled: its route address sets are resolved against these.
+        self.shared
+            .rule_providers
+            .store(Some(Arc::clone(&rule_providers)));
         // The old config's DNS and listeners are handed over before the MITM index is written and
         // before its saver is told to stop: its credentials must not admit anyone during a disk wait,
         // and a query its resolver took after the last snapshot would hand out an address no file holds.
@@ -568,7 +601,7 @@ impl Engine {
             &answered,
         );
         rule_providers.start(applied.stop.clone(), answered, &self.tasks);
-        self.shared.rule_providers.store(Some(rule_providers));
+        self.route.rule_sets_changed();
         self.route.reset(self.is_running());
         self.shared.geo.sync_auto(
             applied.general.geo_auto_update,

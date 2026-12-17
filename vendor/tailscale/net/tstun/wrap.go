@@ -4,52 +4,57 @@
 package tstun
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"io"
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/bart"
-	"github.com/metacubex/tailscale-wireguard-go/conn"
-	"github.com/metacubex/tailscale-wireguard-go/device"
-	"github.com/metacubex/tailscale-wireguard-go/tun"
-	"github.com/metacubex/tailscale/disco"
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/net/packet"
-	"github.com/metacubex/tailscale/net/packet/checksum"
-	"github.com/metacubex/tailscale/net/routemanager"
-	"github.com/metacubex/tailscale/net/tsaddr"
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/tstime/mono"
-	"github.com/metacubex/tailscale/types/events"
-	"github.com/metacubex/tailscale/types/ipproto"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/netlogfunc"
-	"github.com/metacubex/tailscale/util/clientmetric"
-	"github.com/metacubex/tailscale/util/eventbus"
-	"github.com/metacubex/tailscale/util/usermetric"
-	"github.com/metacubex/tailscale/wgengine/filter"
-	"github.com/metacubex/tailscale/wgengine/netstack/gro"
-	"github.com/metacubex/tailscale/wgengine/wgcfg"
+	"github.com/gaissmai/bart"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/tailscale/disco"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/net/packet"
+	"github.com/sagernet/tailscale/net/packet/checksum"
+	"github.com/sagernet/tailscale/net/routemanager"
+	"github.com/sagernet/tailscale/net/tsaddr"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/tstime/mono"
+	"github.com/sagernet/tailscale/types/events"
+	"github.com/sagernet/tailscale/types/ipproto"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/lazy"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/netlogfunc"
+	"github.com/sagernet/tailscale/util/clientmetric"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/util/usermetric"
+	"github.com/sagernet/tailscale/wgengine/filter"
+	"github.com/sagernet/tailscale/wgengine/wgcfg"
+	"github.com/sagernet/wireguard-go/conn"
+	"github.com/sagernet/wireguard-go/device"
+	"github.com/sagernet/wireguard-go/tun"
 	"go4.org/mem"
 )
 
-const maxBufferSize = device.MaxMessageSize
-
-// PacketStartOffset is the minimal amount of leading space that must exist
-// before &packet[offset] in a packet passed to Read, Write, or InjectInboundDirect.
-// This is necessary to avoid reallocation in wireguard-go internals.
-const PacketStartOffset = device.MessageTransportHeaderSize
+// WritePacketStartOffset is the minimal amount of leading space that must exist
+// before &packet[offset] in a packet passed to [tun.Device.Write], which includes
+// "injected" packet code paths. This leading space is required by [tun.Device]
+// implementations.
+//
+// TODO(jwhited): consider collapsing with and renaming [tun.ReadPacketSpacing]
+// for simplicity's sake. Exact math between [tun.Device] implementation and
+// direction varies, but we can just pick the maximum value to reduce cognitive
+// burden.
+const WritePacketStartOffset = device.MessageTransportHeaderSize
 
 // MaxPacketSize is the maximum size (in bytes)
 // of a packet that can be injected into a tstun.Wrapper.
@@ -68,7 +73,7 @@ var (
 var (
 	errPacketTooBig   = errors.New("packet too big")
 	errOffsetTooBig   = errors.New("offset larger than buffer length")
-	errOffsetTooSmall = errors.New("offset smaller than PacketStartOffset")
+	errOffsetTooSmall = errors.New("offset smaller than WritePacketStartOffset")
 )
 
 // parsedPacketPool holds a pool of Parsed structs for use in filtering.
@@ -78,17 +83,9 @@ var parsedPacketPool = sync.Pool{New: func() any { return new(packet.Parsed) }}
 
 // FilterFunc is a packet-filtering function with access to the Wrapper device.
 // It must not hold onto the packet struct, as its backing storage will be reused.
+//
+// Must be safe to call concurrently.
 type FilterFunc func(*packet.Parsed, *Wrapper) filter.Response
-
-// GROFilterFunc is a FilterFunc extended with a *gro.GRO, enabling increased
-// throughput where GRO is supported by a packet.Parsed interceptor, e.g.
-// netstack/gVisor, and we are handling a vector of packets. Callers must pass a
-// nil g for the first packet in a given vector, and continue passing the
-// returned *gro.GRO for all remaining packets in said vector. If the returned
-// *gro.GRO is non-nil after the last packet for a given vector is passed
-// through the GROFilterFunc, the caller must also call Flush() on it to deliver
-// any previously Enqueue()'d packets.
-type GROFilterFunc func(p *packet.Parsed, w *Wrapper, g *gro.GRO) (filter.Response, *gro.GRO)
 
 // Wrapper augments a tun.Device with packet filtering and injection.
 //
@@ -106,10 +103,7 @@ type Wrapper struct {
 
 	closeOnce sync.Once
 
-	// lastActivityAtomic is read/written atomically.
-	// On 32 bit systems, if the fields above change,
-	// you might need to add an align64 field here.
-	lastActivityAtomic mono.Time // time of last send or receive
+	lastActivity mono.AtomicTime // time of last send or receive
 
 	discoKey syncs.AtomicValue[key.DiscoPublic]
 
@@ -119,43 +113,19 @@ type Wrapper struct {
 	// peerConfig stores the current NAT configuration.
 	peerConfig atomic.Pointer[peerConfigTable]
 
-	// vectorBuffer stores the oldest unconsumed packet vector from tdev. It is
-	// allocated in wrap() and the underlying arrays should never grow.
-	vectorBuffer [][]byte
-	// bufferConsumedMu protects bufferConsumed from concurrent sends, closes,
-	// and send-after-close (by way of bufferConsumedClosed).
-	bufferConsumedMu sync.Mutex
-	// bufferConsumedClosed is true when bufferConsumed has been closed. This is
-	// read by bufferConsumed writers to prevent send-after-close.
-	bufferConsumedClosed bool
-	// bufferConsumed synchronizes access to vectorBuffer (shared by Read() and
-	// pollVector()).
-	//
-	// Close closes bufferConsumed and sets bufferConsumedClosed to true.
-	bufferConsumed chan struct{}
+	// readQueues wrap the queues of the underlying device.
+	readQueues []*wrapperQueue
+	// injectionQueue is the Wrapper's read queue for injected packets.
+	injectionQueue *injectionQueue
+	// writeTo is tdev's queue-aware write.
+	writeTo func(flow int, bufs [][]byte, offset int) (int, error)
 
-	// closed signals poll (by closing) when the device is closed.
+	// closed signals the queues (by closing) when the device is closed.
 	closed chan struct{}
-	// outboundMu protects outbound and vectorOutbound from concurrent sends,
-	// closes, and send-after-close (by way of outboundClosed).
-	outboundMu sync.Mutex
-	// outboundClosed is true when outbound or vectorOutbound have been closed.
-	// This is read by outbound and vectorOutbound writers to prevent
-	// send-after-close.
-	outboundClosed bool
-	// vectorOutbound is the queue by which packets leave the TUN device.
-	//
-	// The directions are relative to the network, not the device:
-	// inbound packets arrive via UDP and are written into the TUN device;
-	// outbound packets are read from the TUN device and sent out via UDP.
-	// This queue is needed because although inbound writes are synchronous,
-	// the other direction must wait on a WireGuard goroutine to poll it.
-	//
-	// Empty reads are skipped by WireGuard, so it is always legal
-	// to discard an empty packet instead of sending it through vectorOutbound.
-	//
-	// Close closes vectorOutbound and sets outboundClosed to true.
-	vectorOutbound chan tunVectorReadResult
+
+	// forTest holds the test-only helpers of [Wrapper.ForTest], which read
+	// every queue and so must exist at most once.
+	forTest lazy.SyncValue[*forTest]
 
 	// eventsUpDown yields up and down tun.Events that arrive on a Wrapper's events channel.
 	eventsUpDown chan tun.Event
@@ -175,14 +145,15 @@ type Wrapper struct {
 	PreFilterPacketInboundFromWireGuard FilterFunc
 	// PostFilterPacketInboundFromWireGuardAppConnector runs after the filter, but before PostFilterPacketInboundFromWireGuard.
 	// Non-app connector traffic is passed along. Invalid app connector traffic is dropped.
-	PostFilterPacketInboundFromWireGuardAppConnector FilterFunc
+	// It may be set while the Wrapper is running.
+	PostFilterPacketInboundFromWireGuardAppConnector syncs.AtomicValue[FilterFunc]
 	// PostFilterPacketInboundFromWireGuard is the inbound filter function that runs after the main filter.
-	PostFilterPacketInboundFromWireGuard GROFilterFunc
+	PostFilterPacketInboundFromWireGuard FilterFunc
 	// PreFilterPacketOutboundToWireGuardNetstackIntercept is a filter function that runs before the main filter
 	// for packets from the local system. This filter is populated by netstack to hook
 	// packets that should be handled by netstack. If set, this filter runs before
 	// PreFilterFromTunToEngine.
-	PreFilterPacketOutboundToWireGuardNetstackIntercept GROFilterFunc
+	PreFilterPacketOutboundToWireGuardNetstackIntercept FilterFunc
 	// PreFilterPacketOutboundToWireGuardEngineIntercept is a filter function that runs before the main filter
 	// for packets from the local system. This filter is populated by wgengine to hook
 	// packets which it handles internally. If both this and PreFilterFromTunToNetstack
@@ -190,8 +161,8 @@ type Wrapper struct {
 	PreFilterPacketOutboundToWireGuardEngineIntercept FilterFunc
 	// PreFilterPacketOutboundToWireGuardAppConnectorIntercept runs after PreFilterPacketOutboundToWireGuardEngineIntercept
 	// for app connector specific traffic. Non-app connector traffic is passed along. Invalid app connector traffic is
-	// dropped.
-	PreFilterPacketOutboundToWireGuardAppConnectorIntercept FilterFunc
+	// dropped. It may be set while the Wrapper is running.
+	PreFilterPacketOutboundToWireGuardAppConnectorIntercept syncs.AtomicValue[FilterFunc]
 	// PostFilterPacketOutboundToWireGuard is the outbound filter function that runs after the main filter.
 	PostFilterPacketOutboundToWireGuard FilterFunc
 
@@ -205,8 +176,9 @@ type Wrapper struct {
 
 	// OnUnmappedTransitIPMessage, if non-nil, is called when a TSMP message is
 	// received indicating that a packet was rejected by a connector due to a
-	// missing transit IP->real IP mapping.
-	OnUnmappedTransitIPMessage func(packet.TailscaleRejectedHeader)
+	// missing transit IP->real IP mapping. It may be set while the Wrapper
+	// is running.
+	OnUnmappedTransitIPMessage syncs.AtomicValue[func(packet.TailscaleRejectedHeader)]
 
 	// PeerAPIPort, if non-nil, returns the peerapi port that's
 	// running for the given IP address.
@@ -223,10 +195,23 @@ type Wrapper struct {
 
 	captureHook syncs.AtomicValue[packet.CaptureCallback]
 
+	// inputDevice is the wireguard-go device fed by InputPackets.
+	inputDevice atomic.Pointer[device.Device]
+	// returnPath, when set, is offered decrypted packet batches in Write
+	// after dnat and before the inbound filter.
+	returnPath atomic.Pointer[returnPathState]
+
 	metrics *metrics
 
 	eventClient              *eventbus.Client
 	discoKeyAdvertisementPub *eventbus.Publisher[events.DiscoKeyAdvertisement]
+
+	// connReject is storage for the optional connection-rejection
+	// callback installed via [SetConnRejectCallback]. The type is
+	// defined per build tag (see connreject.go / connreject_stub.go)
+	// so this always-built file does not reference
+	// tailscale.com/net/connreject.
+	connReject connRejectState
 
 	// tunDevStatsCloser closes TUN device stats polling. It may be nil if
 	// [HookPollTUNDevStats] is unset, or the hook func returned an error.
@@ -247,26 +232,39 @@ func registerMetrics(reg *usermetric.Registry) *metrics {
 
 // tunInjectedRead is an injected packet pretending to be a tun.Read().
 type tunInjectedRead struct {
-	// Only one of packet or data should be set, and are read in that order of
+	// Only one of packets or data should be set, and are read in that order of
 	// precedence.
-	packet *netstack_PacketBuffer
-	data   []byte
+	packets []*buf.Buffer
+	data    []byte
 }
 
-// tunVectorReadResult is the result of a tun.Read(), or an injected packet
-// pretending to be a tun.Read().
-type tunVectorReadResult struct {
-	// When err AND data are nil, injected will be set with meaningful data
-	// (injected packet). If either err OR data is non-nil, injected should be
-	// ignored (a "real" tun.Read).
-	err      error
-	data     [][]byte
-	injected tunInjectedRead
-
-	dataOffset int
+// wrapperQueue is one read queue of a [Wrapper], wrapping a single queue of
+// the underlying [tun.Device]. Distinct wrapperQueues may be read concurrently.
+type wrapperQueue struct {
+	w *Wrapper
+	q tun.Queue
 }
 
-// Start unblocks any Wrapper.Read calls that have already started
+// File implements [tun.Queue].
+func (q *wrapperQueue) File() *os.File { return q.q.File() }
+
+// injectionQueue is a [Wrapper]'s read queue for injected packets.
+type injectionQueue struct {
+	w *Wrapper
+
+	// ch carries injected packets to the reader.
+	// ch is never closed, senders and the reader select on [Wrapper.closed].
+	// Packets left in ch after Close are released by [Wrapper.drainInjected].
+	ch chan tunInjectedRead
+
+	pendingAccess sync.Mutex
+	pending       []*buf.Buffer
+}
+
+// File implements [tun.Queue]. An injectionQueue has no file descriptor.
+func (q *injectionQueue) File() *os.File { return nil }
+
+// Start unblocks any queue reads that have already started
 // and makes the Wrapper functional.
 //
 // Start must be called exactly once after the various Tailscale
@@ -287,23 +285,29 @@ func Wrap(logf logger.Logf, tdev tun.Device, m *usermetric.Registry, bus *eventb
 func wrap(logf logger.Logf, tdev tun.Device, isTAP bool, m *usermetric.Registry, bus *eventbus.Bus) *Wrapper {
 	logf = logger.WithPrefix(logf, "tstun: ")
 	w := &Wrapper{
-		logf:        logf,
-		limitedLogf: logger.RateLimitedFn(logf, 1*time.Minute, 2, 10),
-		isTAP:       isTAP,
-		tdev:        tdev,
-		// bufferConsumed is conceptually a condition variable:
-		// a goroutine should not block when setting it, even with no listeners.
-		bufferConsumed: make(chan struct{}, 1),
-		closed:         make(chan struct{}),
-		// vectorOutbound can be unbuffered; the buffer is an optimization.
-		vectorOutbound: make(chan tunVectorReadResult, 1),
-		eventsUpDown:   make(chan tun.Event),
-		eventsOther:    make(chan tun.Event),
+		logf:         logf,
+		limitedLogf:  logger.RateLimitedFn(logf, 1*time.Minute, 2, 10),
+		isTAP:        isTAP,
+		tdev:         tdev,
+		writeTo:      tun.WriteToOf(tdev),
+		closed:       make(chan struct{}),
+		eventsUpDown: make(chan tun.Event),
+		eventsOther:  make(chan tun.Event),
 		// TODO(dmytro): (highly rate-limited) hexdumps should happen on unknown packets.
 		filterFlags: filter.LogAccepts | filter.LogDrops,
 		startCh:     make(chan struct{}),
 		metrics:     registerMetrics(m),
 	}
+	for _, q := range tun.QueuesOf(tdev) {
+		w.readQueues = append(w.readQueues, &wrapperQueue{w: w, q: q})
+	}
+	// Wireguard-go calls back into [Wrapper.filterPacketInboundFromWireGuard]
+	// during write. That may inject a TSMP reject via [Wrapper.InjectOutbound].
+	// With depth 0, inbound delivery (shared among the ReceiveFunc peers)
+	// blocks until the outbound routine picks the reject up.
+	// Depth 1 raises the threshold from one reject to two, and replicates the
+	// past vectorOutbound behaviour.
+	w.injectionQueue = &injectionQueue{w: w, ch: make(chan tunInjectedRead, 1)}
 
 	if buildfeatures.HasTUNDevStats {
 		if f, ok := HookPollTUNDevStats.GetOk(); ok {
@@ -318,15 +322,7 @@ func wrap(logf logger.Logf, tdev tun.Device, isTAP bool, m *usermetric.Registry,
 	w.eventClient = bus.Client("net.tstun")
 	w.discoKeyAdvertisementPub = eventbus.Publish[events.DiscoKeyAdvertisement](w.eventClient)
 
-	w.vectorBuffer = make([][]byte, tdev.BatchSize())
-	for i := range w.vectorBuffer {
-		w.vectorBuffer[i] = make([]byte, maxBufferSize)
-	}
-	go w.pollVector()
-
 	go w.pumpEvents()
-	// The buffer starts out consumed.
-	w.bufferConsumed <- struct{}{}
 	w.noteActivity()
 
 	return w
@@ -369,28 +365,41 @@ func (t *Wrapper) isSelfDisco(p *packet.Parsed) bool {
 	return selfDiscoPub == discoSrc
 }
 
+// Close closes the Wrapper and the underlying [tun.Device].
+//
+// It requires that tdev.Close return any read blocked in one of tdev's
+// queues: wireguard-go's device.Close waits for the goroutines parked there.
 func (t *Wrapper) Close() error {
 	var err error
 	t.closeOnce.Do(func() {
-		if t.started.CompareAndSwap(false, true) {
-			close(t.startCh)
-		}
 		close(t.closed)
-		t.bufferConsumedMu.Lock()
-		t.bufferConsumedClosed = true
-		close(t.bufferConsumed)
-		t.bufferConsumedMu.Unlock()
-		t.outboundMu.Lock()
-		t.outboundClosed = true
-		close(t.vectorOutbound)
-		t.outboundMu.Unlock()
 		err = t.tdev.Close()
 		t.eventClient.Close()
 		if t.tunDevStatsCloser != nil {
 			t.tunDevStatsCloser.Close()
 		}
 	})
+	// Drain outside closeOnce: packet release callbacks may reenter Close.
+	t.drainInjected()
 	return err
+}
+
+// drainInjected releases packets queued for the injection queue's reader
+// without waiting for more.
+func (t *Wrapper) drainInjected() {
+	q := t.injectionQueue
+	q.pendingAccess.Lock()
+	buf.ReleaseMulti(q.pending)
+	q.pending = nil
+	q.pendingAccess.Unlock()
+	for {
+		select {
+		case r := <-q.ch:
+			buf.ReleaseMulti(r.packets)
+		default:
+			return
+		}
+	}
 }
 
 // isClosed reports whether t is closed.
@@ -461,93 +470,84 @@ func (t *Wrapper) Name() (string, error) {
 	return t.tdev.Name()
 }
 
-const ethernetFrameSize = 14 // 2 six byte MACs, 2 bytes ethertype
+var (
+	_ tun.MultiQueueDevice = (*Wrapper)(nil)
+	_ tun.Queue            = (*wrapperQueue)(nil)
+	_ tun.Queue            = (*injectionQueue)(nil)
+)
 
-// pollVector polls t.tdev.Read(), placing the oldest unconsumed packet vector
-// into t.vectorBuffer. This is needed because t.tdev.Read() in general may
-// block (it does on Windows), so packets may be stuck in t.vectorOutbound if
-// t.Read() called t.tdev.Read() directly.
-func (t *Wrapper) pollVector() {
-	sizes := make([]int, len(t.vectorBuffer))
-	readOffset := PacketStartOffset
-	reader := t.tdev.Read
-	if t.isTAP {
-		type tapReader interface {
-			ReadEthernet(buffs [][]byte, sizes []int, offset int) (int, error)
-		}
-		if r, ok := t.tdev.(tapReader); ok {
-			readOffset = PacketStartOffset - ethernetFrameSize
-			reader = r.ReadEthernet
-		}
+// Queues implements [tun.MultiQueueDevice] with one queue per queue of the
+// underlying device, followed by the queue carrying injected packets.
+func (t *Wrapper) Queues() []tun.Queue {
+	qs := make([]tun.Queue, 0, len(t.readQueues)+1)
+	for _, q := range t.readQueues {
+		qs = append(qs, q)
 	}
-
-	for range t.bufferConsumed {
-		for i := range t.vectorBuffer {
-			t.vectorBuffer[i] = t.vectorBuffer[i][:cap(t.vectorBuffer[i])]
-		}
-		var n int
-		var err error
-		for n == 0 && err == nil {
-			if t.isClosed() {
-				return
-			}
-			n, err = reader(t.vectorBuffer[:], sizes, readOffset)
-			if t.isTAP && TAPDebug {
-				s := fmt.Sprintf("% x", t.vectorBuffer[0][:])
-				for strings.HasSuffix(s, " 00") {
-					s = strings.TrimSuffix(s, " 00")
-				}
-				t.logf("TAP read %v, %v: %s", n, err, s)
-			}
-		}
-		for i := range sizes[:n] {
-			t.vectorBuffer[i] = t.vectorBuffer[i][:readOffset+sizes[i]]
-		}
-		t.sendVectorOutbound(tunVectorReadResult{
-			data:       t.vectorBuffer[:n],
-			dataOffset: PacketStartOffset,
-			err:        err,
-		})
-	}
+	return append(qs, t.injectionQueue)
 }
 
-// sendBufferConsumed does t.bufferConsumed <- struct{}{}.
-func (t *Wrapper) sendBufferConsumed() {
-	t.bufferConsumedMu.Lock()
-	defer t.bufferConsumedMu.Unlock()
-	if t.bufferConsumedClosed {
-		return
-	}
-	t.bufferConsumed <- struct{}{}
+// InjectionQueue returns [tun.Queue] carrying injected packets.
+func (t *Wrapper) InjectionQueue() tun.Queue {
+	return t.injectionQueue
 }
 
-// injectOutbound does t.vectorOutbound <- r
-func (t *Wrapper) injectOutbound(r tunInjectedRead) {
-	t.outboundMu.Lock()
-	defer t.outboundMu.Unlock()
-	if t.outboundClosed {
-		return
+// injectOutbound transfers r to the injection queue or releases it on error.
+func (t *Wrapper) injectOutbound(ctx context.Context, r tunInjectedRead) (err error) {
+	defer func() {
+		if err != nil {
+			buf.ReleaseMulti(r.packets)
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if t.isClosed() {
+		return ErrClosed
+	}
+	// Avoid a cancellation select when the queue has space.
+	select {
+	case t.injectionQueue.ch <- r:
+		t.drainIfClosed()
+		return nil
+	default:
 	}
 	select {
-	case t.vectorOutbound <- tunVectorReadResult{injected: r}:
+	case t.injectionQueue.ch <- r:
+		t.drainIfClosed()
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-t.closed:
+		return ErrClosed
 	}
 }
 
-// sendVectorOutbound does t.vectorOutbound <- r.
-func (t *Wrapper) sendVectorOutbound(r tunVectorReadResult) {
-	t.outboundMu.Lock()
-	defer t.outboundMu.Unlock()
-	if t.outboundClosed {
-		return
+// drainIfClosed is called after a send to the injection queue. A send can race
+// with Close; if Close's drain may have missed it, release it here.
+func (t *Wrapper) drainIfClosed() {
+	if t.isClosed() {
+		t.drainInjected()
+	}
+}
+
+// tryInjectOutbound queues data for the injection queue's reader without
+// waiting. It drops data if the queue is full.
+func (t *Wrapper) tryInjectOutbound(data []byte) error {
+	if t.isClosed() {
+		return ErrClosed
 	}
 	select {
-	case t.vectorOutbound <- r:
-	case <-t.closed:
+	case t.injectionQueue.ch <- tunInjectedRead{data: data}:
+		t.drainIfClosed()
+		return nil
+	default:
 	}
+	t.metrics.outboundDroppedPacketsTotal.Add(usermetric.DropLabels{Reason: usermetric.ReasonQueueFull}, 1)
+	return ErrInjectionQueueFull
 }
 
 // snat does SNAT on p if the destination address requires a different source address.
+// snat never mutates packet length or IP address family.
 func (pc *peerConfigTable) snat(p *packet.Parsed) {
 	oldSrc := p.Src.Addr()
 	newSrc := pc.selectSrcIP(oldSrc, p.Dst.Addr())
@@ -556,7 +556,8 @@ func (pc *peerConfigTable) snat(p *packet.Parsed) {
 	}
 }
 
-// dnat does destination NAT on p.
+// dnat does destination NAT on p. dnat never mutates packet length or IP address
+// family.
 func (pc *peerConfigTable) dnat(p *packet.Parsed) {
 	oldDst := p.Dst.Addr()
 	newDst := pc.mapDstIP(p.Src.Addr(), oldDst)
@@ -742,7 +743,7 @@ var (
 	magicDNSIPPortv6 = netip.AddrPortFrom(tsaddr.TailscaleServiceIPv6(), 0)
 )
 
-func (t *Wrapper) filterPacketOutboundToWireGuard(p *packet.Parsed, pc *peerConfigTable, gro *gro.GRO) (filter.Response, *gro.GRO) {
+func (t *Wrapper) filterPacketOutboundToWireGuard(p *packet.Parsed, pc *peerConfigTable) filter.Response {
 	// Fake ICMP echo responses to MagicDNS (100.100.100.100).
 	if p.IsEchoRequest() {
 		switch p.Dst {
@@ -751,13 +752,13 @@ func (t *Wrapper) filterPacketOutboundToWireGuard(p *packet.Parsed, pc *peerConf
 			header.ToResponse()
 			outp := packet.Generate(&header, p.Payload())
 			t.InjectInboundCopy(outp)
-			return filter.DropSilently, gro // don't pass on to OS; already handled
+			return filter.DropSilently // don't pass on to OS; already handled
 		case magicDNSIPPortv6:
 			header := p.ICMP6Header()
 			header.ToResponse()
 			outp := packet.Generate(&header, p.Payload())
 			t.InjectInboundCopy(outp)
-			return filter.DropSilently, gro // don't pass on to OS; already handled
+			return filter.DropSilently // don't pass on to OS; already handled
 		}
 	}
 
@@ -766,7 +767,7 @@ func (t *Wrapper) filterPacketOutboundToWireGuard(p *packet.Parsed, pc *peerConf
 	if p.IPProto == ipproto.TSMP {
 		t.limitedLogf("[unexpected] received TSMP out packet over tstun; dropping")
 		metricPacketOutDropTSMP.Add(1)
-		return filter.DropSilently, gro
+		return filter.DropSilently
 	}
 
 	// Issue 1526 workaround: if we sent disco packets over
@@ -777,28 +778,26 @@ func (t *Wrapper) filterPacketOutboundToWireGuard(p *packet.Parsed, pc *peerConf
 		t.isSelfDisco(p) {
 		t.limitedLogf("[unexpected] received self disco out packet over tstun; dropping")
 		metricPacketOutDropSelfDisco.Add(1)
-		return filter.DropSilently, gro
+		return filter.DropSilently
 	}
 
 	if t.PreFilterPacketOutboundToWireGuardNetstackIntercept != nil {
-		var res filter.Response
-		res, gro = t.PreFilterPacketOutboundToWireGuardNetstackIntercept(p, t, gro)
-		if res.IsDrop() {
+		if res := t.PreFilterPacketOutboundToWireGuardNetstackIntercept(p, t); res.IsDrop() {
 			// Handled by netstack.Impl.handleLocalPackets (quad-100 DNS primarily)
-			return res, gro
+			return res
 		}
 	}
 	if t.PreFilterPacketOutboundToWireGuardEngineIntercept != nil {
 		if res := t.PreFilterPacketOutboundToWireGuardEngineIntercept(p, t); res.IsDrop() {
 			// Handled by userspaceEngine.handleLocalPackets (primarily handles
 			// quad-100 if netstack is not installed).
-			return res, gro
+			return res
 		}
 	}
-	if t.PreFilterPacketOutboundToWireGuardAppConnectorIntercept != nil {
-		if res := t.PreFilterPacketOutboundToWireGuardAppConnectorIntercept(p, t); res.IsDrop() {
+	if f := t.PreFilterPacketOutboundToWireGuardAppConnectorIntercept.Load(); f != nil {
+		if res := f(p, t); res.IsDrop() {
 			// Handled by userspaceEngine's configured hook for Connectors 2025 app connectors.
-			return res, gro
+			return res
 		}
 	}
 
@@ -811,7 +810,7 @@ func (t *Wrapper) filterPacketOutboundToWireGuard(p *packet.Parsed, pc *peerConf
 		filt = t.filter.Load()
 	}
 	if filt == nil {
-		return filter.Drop, gro
+		return filter.Drop
 	}
 
 	if resp, reason := filt.RunOut(p, t.filterFlags); resp != filter.Accept {
@@ -821,20 +820,20 @@ func (t *Wrapper) filterPacketOutboundToWireGuard(p *packet.Parsed, pc *peerConf
 				Reason: reason,
 			}, 1)
 		}
-		return filter.Drop, gro
+		return filter.Drop
 	}
 
 	if t.PostFilterPacketOutboundToWireGuard != nil {
 		if res := t.PostFilterPacketOutboundToWireGuard(p, t); res.IsDrop() {
-			return res, gro
+			return res
 		}
 	}
-	return filter.Accept, gro
+	return filter.Accept
 }
 
 // noteActivity records that there was a read or write at the current time.
 func (t *Wrapper) noteActivity() {
-	t.lastActivityAtomic.StoreAtomic(mono.Now())
+	t.lastActivity.Store(mono.Now())
 }
 
 // IdleDuration reports how long it's been since the last read or write to this device.
@@ -842,22 +841,15 @@ func (t *Wrapper) noteActivity() {
 // Its value should only be presumed accurate to roughly 10ms granularity.
 // If there's never been activity, the duration is since the wrapper was created.
 func (t *Wrapper) IdleDuration() time.Duration {
-	return mono.Since(t.lastActivityAtomic.LoadAtomic())
-}
-
-// ProbeLocks acquires and releases Wrapper's internal mutexes.
-func (t *Wrapper) ProbeLocks() {
-	t.bufferConsumedMu.Lock()
-	t.bufferConsumedMu.Unlock()
-
-	t.outboundMu.Lock()
-	t.outboundMu.Unlock()
+	return mono.Since(t.lastActivity.Load())
 }
 
 func (t *Wrapper) awaitStart() {
 	for {
 		select {
 		case <-t.startCh:
+			return
+		case <-t.closed:
 			return
 		case <-time.After(1 * time.Second):
 			// Multiple times while remixing tailscaled I (Brad) have forgotten
@@ -868,40 +860,57 @@ func (t *Wrapper) awaitStart() {
 	}
 }
 
-func (t *Wrapper) Read(buffs [][]byte, sizes []int, offset int) (int, error) {
+// Read implements [tun.Device.Read].
+//
+// Deprecated: Injected packets arrive on their own queue. Read [Wrapper.Queues] instead.
+func (t *Wrapper) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
+	// TODO: panic?
+	return t.readQueues[0].Read(slab, packets)
+}
+
+// Read implements [tun.Reader]. It reads and filters in place: surviving
+// packets stay where the underlying queue put them in slab, and packets is
+// compacted down to their descriptors.
+func (q *wrapperQueue) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
+	t := q.w
 	if !t.started.Load() {
 		t.awaitStart()
 	}
-	// packet from OS read and sent to WG
-	res, ok := <-t.vectorOutbound
-	if !ok {
-		return 0, io.EOF
+	var n int
+	var err error
+	// Empty reads are skipped by WireGuard, it is legal to discard an empty read.
+	for n == 0 && err == nil {
+		if t.isClosed() {
+			return 0, io.EOF
+		}
+		n, err = q.q.Read(slab, packets)
+		if t.isTAP && TAPDebug {
+			s := fmt.Sprintf("% x", slab)
+			for strings.HasSuffix(s, " 00") {
+				s = strings.TrimSuffix(s, " 00")
+			}
+			t.logf("TAP read: %v, %v: %s", n, err, s)
+		}
 	}
-	if res.err != nil && len(res.data) == 0 {
-		return 0, res.err
+	if err != nil && n == 0 {
+		return 0, err
 	}
-	if res.data == nil {
-		return t.injectedRead(res.injected, buffs, sizes, offset)
-	}
+	metricPacketOut.Add(int64(n))
 
-	metricPacketOut.Add(int64(len(res.data)))
-
-	var buffsPos int
+	var numPackets int
 	p := parsedPacketPool.Get().(*packet.Parsed)
 	defer parsedPacketPool.Put(p)
 	captHook := t.captureHook.Load()
 	pc := t.peerConfig.Load()
-	var buffsGRO *gro.GRO
-	for _, data := range res.data {
-		p.Decode(data[res.dataOffset:])
+	for _, meta := range packets[:n] {
+		data := slab[meta.Offset : meta.Offset+meta.Size]
+		p.Decode(data)
 
 		if buildfeatures.HasCapture && captHook != nil {
 			captHook(packet.FromLocal, t.now(), p.Buffer(), p.CaptureMeta)
 		}
 		if !t.disableFilter {
-			var response filter.Response
-			response, buffsGRO = t.filterPacketOutboundToWireGuard(p, pc, buffsGRO)
-			if response != filter.Accept {
+			if t.filterPacketOutboundToWireGuard(p, pc) != filter.Accept {
 				metricPacketOutDrop.Add(1)
 				continue
 			}
@@ -915,110 +924,71 @@ func (t *Wrapper) Read(buffs [][]byte, sizes []int, offset int) (int, error) {
 		// Make sure to do SNAT after filtering, so that any flow tracking in
 		// the filter sees the original source address. See #12133.
 		pc.snat(p)
-		n := copy(buffs[buffsPos][offset:], p.Buffer())
-		if n != len(data)-res.dataOffset {
-			panic(fmt.Sprintf("short copy: %d != %d", n, len(data)-res.dataOffset))
-		}
-		sizes[buffsPos] = n
-		buffsPos++
-	}
-	if buffsGRO != nil {
-		buffsGRO.Flush()
-	}
-
-	// t.vectorBuffer has a fixed location in memory.
-	// TODO(raggi): add an explicit field and possibly method to the tunVectorReadResult
-	// to signal when sendBufferConsumed should be called.
-	if &res.data[0] == &t.vectorBuffer[0] {
-		// We are done with t.buffer. Let poll() re-use it.
-		t.sendBufferConsumed()
+		packets[numPackets] = meta
+		numPackets++
 	}
 
 	t.noteActivity()
-	return buffsPos, res.err
+	return numPackets, err
 }
 
-const (
-	minTCPHeaderSize = 20
-)
-
-func stackGSOToTunGSO(pkt []byte, gso netstack_GSO) (tun.GSOOptions, error) {
-	if !buildfeatures.HasNetstack {
-		panic("unreachable")
+// Read implements [tun.Reader]. It blocks until a packet is injected or the
+// Wrapper is closed.
+func (q *injectionQueue) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
+	t := q.w
+	if !t.started.Load() {
+		t.awaitStart()
 	}
-	options := tun.GSOOptions{
-		CsumStart:  gso.L3HdrLen,
-		CsumOffset: gso.CsumOffset,
-		GSOSize:    gso.MSS,
-		NeedsCsum:  gso.NeedsCsum,
+	q.pendingAccess.Lock()
+	pending := q.pending
+	q.pending = nil
+	q.pendingAccess.Unlock()
+	if pending == nil {
+		var r tunInjectedRead
+		select {
+		case r = <-q.ch:
+		case <-t.closed:
+			return 0, io.EOF
+		}
+		if r.packets == nil {
+			return t.injectedRead(r.data, slab, packets, tun.ReadPacketSpacing), nil
+		}
+		pending = r.packets
 	}
-	switch gso.Type {
-	case netstack_GSONone:
-		options.GSOType = tun.GSONone
-		return options, nil
-	case netstack_GSOTCPv4:
-		options.GSOType = tun.GSOTCPv4
-	case netstack_GSOTCPv6:
-		options.GSOType = tun.GSOTCPv6
-	default:
-		return tun.GSOOptions{}, fmt.Errorf("unsupported gVisor GSOType: %v", gso.Type)
+	var n int
+	offset := tun.ReadPacketSpacing
+	for len(pending) > 0 && n < len(packets) {
+		buffer := pending[0]
+		if n > 0 && offset+buffer.Len()+tun.ReadPacketSpacing > len(slab) {
+			break
+		}
+		pending = pending[1:]
+		if t.injectedRead(buffer.Bytes(), slab, packets[n:], offset) > 0 {
+			offset += packets[n].Size + tun.ReadPacketSpacing
+			n++
+		}
+		buffer.Release()
 	}
-	// options.HdrLen is both layer 3 and 4 together, whereas gVisor only
-	// gives us layer 3 length. We have to gather TCP header length
-	// ourselves.
-	if len(pkt) < int(gso.L3HdrLen)+minTCPHeaderSize {
-		return tun.GSOOptions{}, errors.New("gVisor GSOTCP packet length too short")
+	if len(pending) > 0 {
+		q.pendingAccess.Lock()
+		q.pending = pending
+		q.pendingAccess.Unlock()
+		t.drainIfClosed()
 	}
-	tcphLen := uint16(pkt[int(gso.L3HdrLen)+12] >> 4 * 4)
-	options.HdrLen = gso.L3HdrLen + tcphLen
-	return options, nil
-}
-
-// invertGSOChecksum inverts the transport layer checksum in pkt if gVisor
-// handed us a segment with a partial checksum. A partial checksum is not a
-// ones' complement of the sum, and incremental checksum updating is not yet
-// partial checksum aware. This may be called twice for a single packet,
-// both before and after partial checksum updates where later checksum
-// offloading still expects a partial checksum.
-// TODO(jwhited): plumb partial checksum awareness into net/packet/checksum.
-func invertGSOChecksum(pkt []byte, gso netstack_GSO) {
-	if !buildfeatures.HasNetstack {
-		panic("unreachable")
-	}
-	if gso.NeedsCsum != true {
-		return
-	}
-	at := int(gso.L3HdrLen + gso.CsumOffset)
-	if at+1 > len(pkt)-1 {
-		return
-	}
-	pkt[at] = ^pkt[at]
-	pkt[at+1] = ^pkt[at+1]
+	return n, nil
 }
 
 // injectedRead handles injected reads. Injected packets bypass the outbound
 // filter rules, but UDP/SCTP flow state is still recorded via
 // [filter.Filter.UpdateOutboundFlowState] so inbound replies are admitted by
 // [filter.Filter.RunIn].
-func (t *Wrapper) injectedRead(res tunInjectedRead, outBuffs [][]byte, sizes []int, offset int) (n int, err error) {
-	var gso netstack_GSO
-
-	pkt := outBuffs[0][offset:]
-	if res.packet != nil {
-		if !buildfeatures.HasNetstack {
-			panic("unreachable")
-		}
-		bufN := copy(pkt, res.packet.NetworkHeader().Slice())
-		bufN += copy(pkt[bufN:], res.packet.TransportHeader().Slice())
-		bufN += copy(pkt[bufN:], res.packet.Data().AsRange().ToSlice())
-		gso = res.packet.GSOOptions
-		pkt = pkt[:bufN]
-		defer res.packet.DecRef() // defer DecRef so we may continue to reference it
-	} else {
-		sizes[0] = copy(pkt, res.data)
-		pkt = pkt[:sizes[0]]
-		n = 1
+func (t *Wrapper) injectedRead(data []byte, slab []byte, packets []tun.ReadPacket, offset int) int {
+	pkt := slab[offset : len(slab)-tun.ReadPacketSpacing]
+	packets[0] = tun.ReadPacket{
+		Offset: offset,
+		Size:   copy(pkt, data),
 	}
+	pkt = pkt[:packets[0].Size]
 
 	pc := t.peerConfig.Load()
 
@@ -1048,11 +1018,6 @@ func (t *Wrapper) injectedRead(res tunInjectedRead, outBuffs [][]byte, sizes []i
 		}
 	}
 
-	// Concord: raw injected packets (TSMP replies and pings, disco key adverts) already carry a
-	// complete checksum and are injected in builds without netstack too, upstream fe0d7d1dc.
-	if res.packet != nil {
-		invertGSOChecksum(pkt, gso)
-	}
 	// Check if this is a packet for conn25-style app connectors,
 	// and perform the necessary NAT. The main case that requires
 	// NAT from netstack toward WireGuard is an SNAT on return traffic
@@ -1066,41 +1031,27 @@ func (t *Wrapper) injectedRead(res tunInjectedRead, outBuffs [][]byte, sizes []i
 	//
 	// Cross-tailnet conn25 app connector connections are not supported,
 	// so at most one of this hook and the following pc.snat should modify the packet.
-	if t.PreFilterPacketOutboundToWireGuardAppConnectorIntercept != nil {
-		if r := t.PreFilterPacketOutboundToWireGuardAppConnectorIntercept(p, t); r.IsDrop() {
+	if f := t.PreFilterPacketOutboundToWireGuardAppConnectorIntercept.Load(); f != nil {
+		if r := f(p, t); r.IsDrop() {
 			metricPacketOut.Add(1)
 			metricPacketOutDrop.Add(1)
-			return 0, nil
+			return 0
 		}
 	}
 	pc.snat(p)
-	if res.packet != nil {
-		invertGSOChecksum(pkt, gso)
-	}
-
-	if res.packet != nil {
-		var gsoOptions tun.GSOOptions
-		gsoOptions, err = stackGSOToTunGSO(pkt, gso)
-		if err != nil {
-			return 0, err
-		}
-		n, err = tun.GSOSplit(pkt, gsoOptions, outBuffs, sizes, offset)
-	}
 
 	if buildfeatures.HasNetLog {
 		if update := t.connCounter.Load(); update != nil {
-			for i := 0; i < n; i++ {
-				updateConnCounter(update, outBuffs[i][offset:offset+sizes[i]], false)
-			}
+			updateConnCounter(update, pkt, false)
 		}
 	}
 
 	t.noteActivity()
-	metricPacketOut.Add(int64(n))
-	return n, err
+	metricPacketOut.Add(1)
+	return 1
 }
 
-func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook packet.CaptureCallback, pc *peerConfigTable, gro *gro.GRO) (filter.Response, *gro.GRO) {
+func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook packet.CaptureCallback, pc *peerConfigTable) filter.Response {
 	if captHook != nil {
 		captHook(packet.FromPeer, t.now(), p.Buffer(), p.CaptureMeta)
 	}
@@ -1109,23 +1060,22 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
 		if pingReq, ok := p.AsTSMPPing(); ok {
 			t.noteActivity()
 			t.injectOutboundPong(p, pingReq)
-			return filter.DropSilently, gro
+			return filter.DropSilently
 		} else if discoKeyAdvert, ok := p.AsTSMPDiscoAdvertisement(); ok {
-			if buildfeatures.HasCacheNetMap && envknob.BoolDefaultTrue("TS_USE_CACHED_NETMAP") &&
-				!discoKeyAdvert.Key.IsZero() {
+			if !discoKeyAdvert.Key.IsZero() {
 				t.discoKeyAdvertisementPub.Publish(events.DiscoKeyAdvertisement{
 					Src: discoKeyAdvert.Src,
 					Key: discoKeyAdvert.Key,
 				})
 			}
-			return filter.DropSilently, gro
+			return filter.DropSilently
 		} else if data, ok := p.AsTSMPPong(); ok {
 			if f := t.OnTSMPPongReceived; f != nil {
 				f(data)
 			}
 		} else if data, ok := p.AsTailscaleRejectedHeader(); ok {
 			if data.Reason == packet.RejectedDueToUnknownAppConnectorTransitIP {
-				if f := t.OnUnmappedTransitIPMessage; f != nil {
+				if f := t.OnUnmappedTransitIPMessage.Load(); f != nil {
 					f(data)
 				}
 			}
@@ -1136,7 +1086,7 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
 		if f := t.OnICMPEchoResponseReceived; f != nil && f(p) {
 			// Note: this looks dropped in metrics, even though it was
 			// handled internally.
-			return filter.DropSilently, gro
+			return filter.DropSilently
 		}
 	}
 
@@ -1148,12 +1098,12 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
 		t.isSelfDisco(p) {
 		t.limitedLogf("[unexpected] received self disco in packet over tstun; dropping")
 		metricPacketInDropSelfDisco.Add(1)
-		return filter.DropSilently, gro
+		return filter.DropSilently
 	}
 
 	if t.PreFilterPacketInboundFromWireGuard != nil {
 		if res := t.PreFilterPacketInboundFromWireGuard(p, t); res.IsDrop() {
-			return res, gro
+			return res
 		}
 	}
 
@@ -1164,7 +1114,7 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
 		filt = t.filter.Load()
 	}
 	if filt == nil {
-		return filter.Drop, gro
+		return filter.Drop
 	}
 	outcome := filt.RunIn(p, t.filterFlags)
 
@@ -1201,64 +1151,75 @@ func (t *Wrapper) filterPacketInboundFromWireGuard(p *packet.Parsed, captHook pa
 			if filt.ShieldsUp() {
 				rj.Reason = packet.RejectedDueToShieldsUp
 			}
-			pkt := packet.Generate(rj, nil)
-			t.InjectOutbound(pkt)
+			t.TryInjectOutbound(packet.Generate(rj, nil))
 
 			// TODO(bradfitz): also send a TCP RST, after the TSMP message.
+
+			t.notifyConnRejectTSMPSent(rj)
 		}
 
-		return filter.Drop, gro
+		return filter.Drop
 	}
 
-	if t.PostFilterPacketInboundFromWireGuardAppConnector != nil {
-		if res := t.PostFilterPacketInboundFromWireGuardAppConnector(p, t); res.IsDrop() {
+	if f := t.PostFilterPacketInboundFromWireGuardAppConnector.Load(); f != nil {
+		if res := f(p, t); res.IsDrop() {
 			// Handled by userspaceEngine's configured hook for Connectors 2025 app connectors.
-			return res, gro
+			return res
 		}
 	}
 
 	if t.PostFilterPacketInboundFromWireGuard != nil {
-		var res filter.Response
-		res, gro = t.PostFilterPacketInboundFromWireGuard(p, t, gro)
-		if res.IsDrop() {
-			return res, gro
+		if res := t.PostFilterPacketInboundFromWireGuard(p, t); res.IsDrop() {
+			return res
 		}
 	}
 
-	return filter.Accept, gro
+	return filter.Accept
 }
 
-// Write accepts incoming packets. The packets begin at buffs[:][offset:],
+// Write accepts incoming packets. It is equivalent to [Wrapper.WriteTo]
+// with a zero flow.
+func (t *Wrapper) Write(buffs [][]byte, offset int) (int, error) {
+	return t.WriteTo(0, buffs, offset)
+}
+
+// WriteTo implements [tun.MultiQueueDevice]. The packets begin at buffs[:][offset:],
 // like wireguard-go/tun.Device.Write. Write is called per-peer via
 // wireguard-go/device.Peer.RoutineSequentialReceiver, so it MUST be
 // thread-safe.
-func (t *Wrapper) Write(buffs [][]byte, offset int) (int, error) {
+//
+// Packets are dispatched to the write queue selected by flow.
+func (t *Wrapper) WriteTo(flow int, buffs [][]byte, offset int) (int, error) {
 	metricPacketIn.Add(int64(len(buffs)))
+	var consumed int
+	var dnatApplied bool
+	if state := t.returnPath.Load(); state != nil && len(buffs) > 0 && offset >= state.headroom {
+		remaining := t.offerReturnPath(state, buffs, offset)
+		consumed = len(buffs) - len(remaining)
+		buffs = remaining
+		dnatApplied = true
+	}
 	i := 0
 	p := parsedPacketPool.Get().(*packet.Parsed)
 	defer parsedPacketPool.Put(p)
 	captHook := t.captureHook.Load()
 	pc := t.peerConfig.Load()
-	var buffsGRO *gro.GRO
 	for _, buff := range buffs {
 		p.Decode(buff[offset:])
-		pc.dnat(p)
+		if !dnatApplied {
+			pc.dnat(p)
+		}
 		if !t.disableFilter {
-			var res filter.Response
 			// TODO(jwhited): name and document this filter code path
 			//  appropriately. It is not only responsible for filtering, it
-			//  also routes packets towards gVisor/netstack.
-			res, buffsGRO = t.filterPacketInboundFromWireGuard(p, captHook, pc, buffsGRO)
-			if res != filter.Accept {
+			//  also routes packets towards netstack.
+			if t.filterPacketInboundFromWireGuard(p, captHook, pc) != filter.Accept {
 				metricPacketInDrop.Add(1)
 			} else {
 				buffs[i] = buff
 				i++
 			}
 		}
-	}
-	if buffsGRO != nil {
-		buffsGRO.Flush()
 	}
 	if t.disableFilter {
 		i = len(buffs)
@@ -1267,18 +1228,21 @@ func (t *Wrapper) Write(buffs [][]byte, offset int) (int, error) {
 
 	if len(buffs) > 0 {
 		t.noteActivity()
-		_, err := t.tdevWrite(buffs, offset)
+		_, err := t.tdevWrite(flow, buffs, offset)
 		if err != nil {
 			t.metrics.inboundDroppedPacketsTotal.Add(usermetric.DropLabels{
 				Reason: usermetric.ReasonError,
 			}, int64(len(buffs)))
 		}
-		return len(buffs), err
+		return consumed + len(buffs), err
 	}
-	return 0, nil
+	if consumed > 0 {
+		t.noteActivity()
+	}
+	return consumed, nil
 }
 
-func (t *Wrapper) tdevWrite(buffs [][]byte, offset int) (int, error) {
+func (t *Wrapper) tdevWrite(flow int, buffs [][]byte, offset int) (int, error) {
 	if buildfeatures.HasNetLog {
 		if update := t.connCounter.Load(); update != nil {
 			for i := range buffs {
@@ -1286,7 +1250,7 @@ func (t *Wrapper) tdevWrite(buffs [][]byte, offset int) (int, error) {
 			}
 		}
 	}
-	return t.tdev.Write(buffs, offset)
+	return t.writeTo(flow, buffs, offset)
 }
 
 func (t *Wrapper) GetFilter() *filter.Filter {
@@ -1305,76 +1269,25 @@ func (t *Wrapper) SetJailedFilter(filt *filter.Filter) {
 	t.jailedFilter.Store(filt)
 }
 
-// InjectInboundPacketBuffer makes the Wrapper device behave as if a packet
-// (pkt) with the given contents was received from the network.
-// It takes ownership of one reference count on pkt. The injected
-// packet will not pass through inbound filters.
-//
-// pkt will be copied into buffs before writing to the underlying tun.Device.
-// Therefore, callers must allocate and pass a buffs slice that is sized
-// appropriately for holding pkt.Size() + PacketStartOffset as a single
-// element (buffs[0]) and split across multiple elements if the originating
-// stack supports GSO. sizes must be sized with similar consideration,
-// len(buffs) should be equal to len(sizes). If any len(buffs[<index>]) was
-// mutated by InjectInboundPacketBuffer it will be reset to cap(buffs[<index>])
-// before returning.
-//
-// This path is typically used to deliver synthesized packets to the
-// host networking stack.
-func (t *Wrapper) InjectInboundPacketBuffer(pkt *netstack_PacketBuffer, buffs [][]byte, sizes []int) error {
-	if !buildfeatures.HasNetstack {
-		panic("unreachable")
+func (t *Wrapper) InjectInboundBuffer(buffer *buf.Buffer) error {
+	defer buffer.Release()
+	if buffer.Len() > MaxPacketSize {
+		return errPacketTooBig
 	}
-	buf := buffs[0][PacketStartOffset:]
-
-	bufN := copy(buf, pkt.NetworkHeader().Slice())
-	bufN += copy(buf[bufN:], pkt.TransportHeader().Slice())
-	bufN += copy(buf[bufN:], pkt.Data().AsRange().ToSlice())
-	if bufN != pkt.Size() {
-		panic("unexpected packet size after copy")
+	parsed := parsedPacketPool.Get().(*packet.Parsed)
+	defer parsedPacketPool.Put(parsed)
+	parsed.Decode(buffer.Bytes())
+	capture := t.captureHook.Load()
+	if capture != nil {
+		capture(packet.SynthesizedToLocal, t.now(), parsed.Buffer(), parsed.CaptureMeta)
 	}
-	buf = buf[:bufN]
-	defer pkt.DecRef()
-
-	pc := t.peerConfig.Load()
-
-	p := parsedPacketPool.Get().(*packet.Parsed)
-	defer parsedPacketPool.Put(p)
-	p.Decode(buf)
-	captHook := t.captureHook.Load()
-	if captHook != nil {
-		captHook(packet.SynthesizedToLocal, t.now(), p.Buffer(), p.CaptureMeta)
+	t.peerConfig.Load().dnat(parsed)
+	if buffer.Start() < WritePacketStartOffset {
+		return t.InjectInboundCopy(buffer.Bytes())
 	}
-
-	invertGSOChecksum(buf, pkt.GSOOptions)
-	pc.dnat(p)
-	invertGSOChecksum(buf, pkt.GSOOptions)
-
-	gso, err := stackGSOToTunGSO(buf, pkt.GSOOptions)
-	if err != nil {
-		return err
-	}
-
-	// TODO(jwhited): support GSO passthrough to t.tdev. If t.tdev supports
-	//  GSO we don't need to split here and coalesce inside wireguard-go,
-	//  we can pass a coalesced segment all the way through.
-	n, err := tun.GSOSplit(buf, gso, buffs, sizes, PacketStartOffset)
-	if err != nil {
-		if errors.Is(err, tun.ErrTooManySegments) {
-			t.limitedLogf("InjectInboundPacketBuffer: GSO split overflows buffs")
-		} else {
-			return err
-		}
-	}
-	for i := 0; i < n; i++ {
-		buffs[i] = buffs[i][:PacketStartOffset+sizes[i]]
-	}
-	defer func() {
-		for i := 0; i < n; i++ {
-			buffs[i] = buffs[i][:cap(buffs[i])]
-		}
-	}()
-	_, err = t.tdevWrite(buffs[:n], PacketStartOffset)
+	buffer.ExtendHeader(WritePacketStartOffset)
+	packets := [1][]byte{buffer.Bytes()}
+	_, err := t.tdevWrite(0, packets[:], WritePacketStartOffset)
 	return err
 }
 
@@ -1384,8 +1297,11 @@ func (t *Wrapper) InjectInboundPacketBuffer(pkt *netstack_PacketBuffer, buffs []
 // The injected packet will not pass through inbound filters.
 //
 // The packet contents are to start at &buf[offset].
-// offset must be greater or equal to PacketStartOffset.
+// offset must be greater or equal to WritePacketStartOffset.
 // The space before &buf[offset] will be used by WireGuard.
+//
+// Injecting packets from a valid peer will lead to TUN queue switching,
+// and TCP reorders.
 func (t *Wrapper) InjectInboundDirect(buf []byte, offset int) error {
 	if len(buf) > MaxPacketSize {
 		return errPacketTooBig
@@ -1393,18 +1309,21 @@ func (t *Wrapper) InjectInboundDirect(buf []byte, offset int) error {
 	if len(buf) < offset {
 		return errOffsetTooBig
 	}
-	if offset < PacketStartOffset {
+	if offset < WritePacketStartOffset {
 		return errOffsetTooSmall
 	}
 
 	// Write to the underlying device to skip filters.
-	_, err := t.tdevWrite([][]byte{buf}, offset) // TODO(jwhited): alloc?
+	_, err := t.tdevWrite(0, [][]byte{buf}, offset) // TODO(jwhited): alloc?
 	return err
 }
 
 // InjectInboundCopy takes a packet without leading space,
 // reallocates it to conform to the InjectInboundDirect interface
 // and calls InjectInboundDirect on it. Injecting a nil packet is a no-op.
+//
+// Injecting packets from a valid peer will lead to TUN queue switching,
+// and TCP reorders.
 func (t *Wrapper) InjectInboundCopy(packet []byte) error {
 	// We duplicate this check from InjectInboundDirect here
 	// to avoid wasting an allocation on an oversized packet.
@@ -1415,10 +1334,10 @@ func (t *Wrapper) InjectInboundCopy(packet []byte) error {
 		return nil
 	}
 
-	buf := make([]byte, PacketStartOffset+len(packet))
-	copy(buf[PacketStartOffset:], packet)
+	buf := make([]byte, WritePacketStartOffset+len(packet))
+	copy(buf[WritePacketStartOffset:], packet)
 
-	return t.InjectInboundDirect(buf, PacketStartOffset)
+	return t.InjectInboundDirect(buf, WritePacketStartOffset)
 }
 
 func (t *Wrapper) injectOutboundPong(pp *packet.Parsed, req packet.TSMPPingRequest) {
@@ -1441,58 +1360,83 @@ func (t *Wrapper) injectOutboundPong(pp *packet.Parsed, req packet.TSMPPingReque
 		return
 	}
 
-	t.InjectOutbound(packet.Generate(pong, nil))
+	t.TryInjectOutbound(packet.Generate(pong, nil))
 }
 
 // InjectOutbound makes the Wrapper device behave as if a packet
 // with the given contents was sent to the network.
-// It does not block, but takes ownership of the packet.
+// It blocks until the packet can be queued or the Wrapper closes, and takes
+// ownership of the packet. Only reads from InjectionQueue can make space.
 // The injected packet will not pass through outbound filter rules,
 // but UDP/SCTP flow state is recorded so inbound replies are admitted.
 // Injecting an empty packet is a no-op.
 func (t *Wrapper) InjectOutbound(pkt []byte) error {
+	return t.InjectOutboundContext(context.Background(), pkt)
+}
+
+// TryInjectOutbound is InjectOutbound, but drops pkt rather than waiting for
+// queue space. Use it for best-effort replies generated while processing
+// packets, which must not stall behind the injection queue's reader.
+// Dropped packets are counted as queue_full outbound drops, and the returned
+// error matches syscall.ENOBUFS via errors.Is on platforms that define it,
+// so callers can test for buffer exhaustion generically.
+func (t *Wrapper) TryInjectOutbound(pkt []byte) error {
 	if len(pkt) > MaxPacketSize {
 		return errPacketTooBig
 	}
 	if len(pkt) == 0 {
 		return nil
 	}
-	t.injectOutbound(tunInjectedRead{data: pkt})
-	return nil
+	return t.tryInjectOutbound(pkt)
 }
 
-// InjectOutboundPacketBuffer logically behaves as InjectOutbound. It takes ownership of one
-// reference count on the packet, and the packet may be mutated. The packet refcount will be
-// decremented after the injected buffer has been read.
-func (t *Wrapper) InjectOutboundPacketBuffer(pkt *netstack_PacketBuffer) error {
-	if !buildfeatures.HasNetstack {
-		panic("unreachable")
-	}
-	size := pkt.Size()
-	if size > MaxPacketSize {
-		pkt.DecRef()
+// InjectOutboundContext is InjectOutbound with a cancellable wait for queue
+// space. Cancellation does not retract a packet that has already been queued.
+func (t *Wrapper) InjectOutboundContext(ctx context.Context, pkt []byte) error {
+	if len(pkt) > MaxPacketSize {
 		return errPacketTooBig
 	}
-	if size == 0 {
-		pkt.DecRef()
+	if len(pkt) == 0 {
 		return nil
 	}
-	if capt := t.captureHook.Load(); capt != nil {
-		b := pkt.ToBuffer()
-		capt(packet.SynthesizedToPeer, t.now(), b.Flatten(), packet.CaptureMeta{})
-	}
+	return t.injectOutbound(ctx, tunInjectedRead{data: pkt})
+}
 
-	t.injectOutbound(tunInjectedRead{packet: pkt})
+func (t *Wrapper) InjectOutboundBuffers(ctx context.Context, buffers []*buf.Buffer) error {
+	for _, buffer := range buffers {
+		if buffer.Len() > MaxPacketSize {
+			buf.ReleaseMulti(buffers)
+			return errPacketTooBig
+		}
+	}
+	pending := buffers[:0]
+	capture := t.captureHook.Load()
+	for _, buffer := range buffers {
+		if buffer.IsEmpty() {
+			buffer.Release()
+			continue
+		}
+		if capture != nil {
+			capture(packet.SynthesizedToPeer, t.now(), buffer.Bytes(), packet.CaptureMeta{})
+		}
+		pending = append(pending, buffer)
+	}
+	batchSize := t.BatchSize()
+	for len(pending) > 0 {
+		count := min(batchSize, len(pending))
+		batch := slices.Clone(pending[:count])
+		pending = pending[count:]
+		err := t.injectOutbound(ctx, tunInjectedRead{packets: batch})
+		if err != nil {
+			buf.ReleaseMulti(pending)
+			return err
+		}
+	}
 	return nil
 }
 
 func (t *Wrapper) BatchSize() int {
 	if runtime.GOOS == "linux" {
-		// Always setup Linux to handle vectors, even in the very rare case that
-		// the underlying t.tdev returns 1. gVisor GSO is always enabled for
-		// Linux, and we cannot make a determination on gVisor usage at
-		// wireguard-go.Device startup, which is when this value matters for
-		// packet memory init.
 		return conn.IdealBatchSize
 	}
 	return t.tdev.BatchSize()
@@ -1512,6 +1456,8 @@ func (t *Wrapper) SetConnectionCounter(fn netlogfunc.ConnectionCounter) {
 }
 
 var (
+	metricQueues = clientmetric.NewGauge("tstun_queues")
+
 	metricPacketIn              = clientmetric.NewCounter("tstun_in_from_wg")
 	metricPacketInDrop          = clientmetric.NewCounter("tstun_in_from_wg_drop")
 	metricPacketInDropFilter    = clientmetric.NewCounter("tstun_in_from_wg_drop_filter")

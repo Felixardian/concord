@@ -4,7 +4,7 @@
 // Package ringlog contains a limited-size concurrency-safe generic ring log.
 package ringlog
 
-import "github.com/metacubex/tailscale/syncs"
+import "github.com/sagernet/tailscale/syncs"
 
 // New creates a new [RingLog] containing at most max items.
 func New[T any](max int) *RingLog[T] {
@@ -50,7 +50,7 @@ func (rb *RingLog[T]) GetAll() []T {
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
 	out := make([]T, len(rb.buf))
-	for i := 0; i < len(rb.buf); i++ {
+	for i := range len(rb.buf) {
 		x := (rb.pos + i) % rb.max
 		out[i] = rb.buf[x]
 	}
@@ -70,7 +70,12 @@ func (rb *RingLog[T]) Len() int {
 }
 
 // Clear will empty the ring log.
+//
+// It does nothing if rb is nil.
 func (rb *RingLog[T]) Clear() {
+	if rb == nil {
+		return
+	}
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
 	rb.pos = 0

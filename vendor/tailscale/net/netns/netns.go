@@ -19,10 +19,11 @@ import (
 	"net/netip"
 	"runtime"
 	"sync/atomic"
+	"syscall"
 
-	"github.com/metacubex/tailscale/net/netknob"
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/types/logger"
+	"github.com/sagernet/tailscale/net/netknob"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/types/logger"
 )
 
 var disabled atomic.Bool
@@ -94,10 +95,13 @@ func Listener(logf logger.Logf, netMon *netmon.Monitor) *net.ListenConfig {
 	if disabled.Load() {
 		return new(net.ListenConfig)
 	}
+	if f := netMon.ControlFunc(); f != nil {
+		return &net.ListenConfig{Control: f}
+	}
 	return &net.ListenConfig{Control: control(logf, netMon)}
 }
 
-// NewDialer returns a new Dialer using a net.Dialer with its Control
+// NewDialer returns a new Dialer using a net.Dialer with its ControlContext
 // hook func initialized as necessary to run in a logical network
 // namespace that doesn't route back into Tailscale. It also handles
 // using a SOCKS if configured in the environment with ALL_PROXY.
@@ -107,25 +111,68 @@ func NewDialer(logf logger.Logf, netMon *netmon.Monitor) Dialer {
 	}
 	return FromDialer(logf, netMon, &net.Dialer{
 		KeepAlive: netknob.PlatformTCPKeepAlive(),
-	})
+	}, false)
 }
 
-// FromDialer returns sets d.Control as necessary to run in a logical
-// network namespace that doesn't route back into Tailscale. It also
-// handles using a SOCKS if configured in the environment with
-// ALL_PROXY.
-func FromDialer(logf logger.Logf, netMon *netmon.Monitor, d *net.Dialer) Dialer {
+func NewDialerAlwaysDirect(logf logger.Logf, netMon *netmon.Monitor) Dialer {
+	if netMon == nil {
+		panic("netns.NewDialer called with nil netMon")
+	}
+	return FromDialer(logf, netMon, &net.Dialer{
+		KeepAlive: netknob.PlatformTCPKeepAlive(),
+	}, true)
+}
+
+// FromDialer configures d to run in a logical network namespace that doesn't
+// route back into Tailscale. Namespace setup runs before any caller-supplied
+// ControlContext hook; if setup fails, the caller's hook is not run.
+// FromDialer panics if d.Control is non-nil; use ControlContext instead, even
+// when netns is disabled.
+//
+// FromDialer modifies d and may wrap it to use SOCKS if configured by ALL_PROXY.
+// The hooks apply to the underlying socket (to the proxy when using SOCKS).
+// When netns is disabled, d gets no namespace setup but may still be wrapped
+// to use SOCKS.
+func FromDialer(logf logger.Logf, netMon *netmon.Monitor, d *net.Dialer, ad bool) Dialer {
 	if netMon == nil {
 		panic("netns.FromDialer called with nil netMon")
 	}
-	if disabled.Load() {
-		return d
+	if dialer := netMon.Dialer(); dialer != nil && !ad {
+		return dialerWrapper{dialer}
 	}
-	d.Control = control(logf, netMon)
+	if d.Control != nil {
+		panic("netns.FromDialer: use ControlContext instead of Control")
+	}
+	// Disabling netns only turns off the namespace setup. Processes that
+	// disable it, such as userspace-only clients that never route traffic
+	// back into themselves, may still need to honor ALL_PROXY.
+	if !disabled.Load() {
+		if f := netMon.ControlFunc(); f != nil {
+			setNamespaceControl(d, f)
+		} else {
+			setNamespaceControl(d, control(logf, netMon))
+		}
+	}
 	if wrapDialer != nil {
 		return wrapDialer(d)
 	}
 	return d
+}
+
+// setNamespaceControl installs namespace setup without discarding the caller's
+// socket configuration, such as TCP keepalive or user-timeout options. Namespace
+// setup runs first; the caller's ControlContext hook runs only if it succeeds.
+func setNamespaceControl(d *net.Dialer, namespaceControl func(string, string, syscall.RawConn) error) {
+	callerControlContext := d.ControlContext
+	d.ControlContext = func(ctx context.Context, network, address string, c syscall.RawConn) error {
+		if err := namespaceControl(network, address, c); err != nil {
+			return err
+		}
+		if callerControlContext != nil {
+			return callerControlContext(ctx, network, address, c)
+		}
+		return nil
+	}
 }
 
 // IsSOCKSDialer reports whether d is SOCKS-proxying dialer as returned by

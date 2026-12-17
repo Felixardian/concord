@@ -9,22 +9,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/iter"
-	"github.com/metacubex/tailscale/util/go120/maps"
-	"github.com/metacubex/tailscale/util/go120/slices"
+	"iter"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
-	"github.com/metacubex/tailscale/atomicfile"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/store/mem"
-	"github.com/metacubex/tailscale/paths"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/mak"
-	"github.com/metacubex/tailscale/util/testenv"
+	"github.com/sagernet/tailscale/atomicfile"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/store/mem"
+	"github.com/sagernet/tailscale/paths"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/mak"
+	"github.com/sagernet/tailscale/util/testenv"
 )
 
 // Provider returns a StateStore for the provided path.
@@ -174,7 +174,7 @@ func NewFileStore(logf logger.Logf, path string) (ipn.StateStore, error) {
 		if os.IsNotExist(err) {
 			// Write out an initial file, to verify that we can write
 			// to the path.
-			if err = atomicfile.WriteFile(path, []byte("{}"), 0600); err != nil {
+			if err = atomicfile.WriteFile(path, []byte("{}"), 0o600); err != nil {
 				return nil, err
 			}
 			return &FileStore{
@@ -222,7 +222,7 @@ func (s *FileStore) WriteState(id ipn.StateKey, bs []byte) error {
 	}
 	bs, err := json.MarshalIndent(s.cache, "", "  ")
 	if err == nil {
-		err = atomicfile.WriteFile(s.path, bs, 0600)
+		err = atomicfile.WriteFile(s.path, bs, 0o600)
 	}
 	if err != nil {
 		// Concord: an uncommitted value would make a retry of the same write a no-op.
@@ -335,16 +335,10 @@ func maybeMigrateLocalStateFile(logf logger.Logf, path string) error {
 	// Copy all the items. This is pretty inefficient, because both stores
 	// write the file to disk for each WriteState, but that's ok for a one-time
 	// migration.
-	var copyErr error
-	fromExp.All()(func(k ipn.StateKey, v []byte) bool {
+	for k, v := range fromExp.All() {
 		if err := to.WriteState(k, v); err != nil {
-			copyErr = err
-			return false
+			return err
 		}
-		return true
-	})
-	if copyErr != nil {
-		return copyErr
 	}
 
 	// Finally, overwrite the state file with the new one we created at

@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::Instant;
 
 use crate::addr::{Address, IpVersion, Network};
@@ -47,6 +47,7 @@ pub enum OutboundKind {
     AnyTls,
     ShadowQuic,
     Naive,
+    EasyTier,
 }
 
 impl OutboundKind {
@@ -81,6 +82,7 @@ impl OutboundKind {
             OutboundKind::AnyTls => "AnyTLS",
             OutboundKind::ShadowQuic => "ShadowQuic",
             OutboundKind::Naive => "Naive",
+            OutboundKind::EasyTier => "EasyTier",
         }
     }
 
@@ -97,7 +99,8 @@ impl OutboundKind {
             | OutboundKind::WireGuard
             | OutboundKind::Masque
             | OutboundKind::OpenVpn
-            | OutboundKind::Tailscale => true,
+            | OutboundKind::Tailscale
+            | OutboundKind::EasyTier => true,
             OutboundKind::Reject
             | OutboundKind::RejectDrop
             | OutboundKind::Pass
@@ -143,12 +146,37 @@ pub struct Rematch {
     pub sub_rule: Option<Arc<str>>,
 }
 
+/// What a node is configured to have the device send its traffic through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Underlay<'a> {
+    /// The node itself, so its kind says whether that is direct.
+    Own,
+    Device,
+    /// A policy by name.
+    Policy(&'a str),
+}
+
+pub struct ProbeRoute<'a> {
+    pub config: u64,
+    pub server: Option<&'a Address>,
+    pub dialer: Option<&'a str>,
+}
+
 #[async_trait]
 pub trait Outbound: Send + Sync + 'static {
     fn info(&self) -> &OutboundInfo;
 
+    /// None when the current configuration cannot describe the actual TCP carrier.
+    fn probe_route(&self) -> Option<ProbeRoute<'_>> {
+        None
+    }
+
     fn rematch(&self) -> Option<&Rematch> {
         None
+    }
+
+    fn underlay(&self) -> Underlay<'_> {
+        Underlay::Own
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream>;
@@ -191,6 +219,12 @@ pub trait Outbound: Send + Sync + 'static {
     async fn resolve_udp(&self, _cx: &DialCx<'_>, _host: &str) -> Option<io::Result<UdpIp>> {
         None
     }
+
+    /// The node's own answer to a DNS query, for a nameserver that names the node, as
+    /// `easytier://` does; `None` when the node has no DNS of its own.
+    async fn exchange_dns(&self, _cx: &DialCx<'_>, _query: &[u8]) -> Option<io::Result<Vec<u8>>> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -218,7 +252,36 @@ pub trait SocketFactory: Send + Sync {
         Ok(Box::new(self.connect_tcp(target, opts).await?))
     }
 
+    /// `connect_stream` to exactly `endpoint`, for a caller that applied `ip4p` itself and
+    /// decided something on the result.
+    async fn connect_endpoint(
+        &self,
+        endpoint: SocketAddr,
+        opts: &SockOpts,
+    ) -> io::Result<BoxStream> {
+        let _ = (endpoint, opts);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
     fn bind_udp(&self, peer: IpAddr, opts: &SockOpts) -> io::Result<UdpSocket>;
+
+    /// A UDP socket on a chosen local address, for a node that sends to many peers from one port.
+    /// On an IPv6 address it takes IPv6 traffic only, as does `listen_tcp`.
+    fn bind_udp_at(&self, local: SocketAddr, opts: &SockOpts) -> io::Result<UdpSocket> {
+        let _ = (local, opts);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    /// A TCP listener for a node's own peers. With `shared`, other sockets may bind its port.
+    fn listen_tcp(
+        &self,
+        local: SocketAddr,
+        shared: bool,
+        opts: &SockOpts,
+    ) -> io::Result<TcpListener> {
+        let _ = (local, shared, opts);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 
     /// Routes a socket another library opened the way this factory routes its own: `protect`, the
     /// interface binding and the routing mark. `dest` is where it connects; a socket bound for
@@ -451,6 +514,9 @@ pub struct DialCx<'a> {
     /// Where the attempt's target was reached, told by the dialer that reached it; a remote
     /// resolution leaves it unset. A dial on its way through another node does not see it.
     pub reached: Option<&'a OnceLock<IpAddr>>,
+    /// When a dialer hands the attempt to another node, whoever resolves that node says here
+    /// whether what it dials counts as direct.
+    pub carrier: Option<&'a OnceLock<bool>>,
 }
 
 impl<'a> DialCx<'a> {
@@ -468,6 +534,7 @@ impl<'a> DialCx<'a> {
             mesh_name: None,
             inbound: None,
             reached: None,
+            carrier: None,
         }
     }
 
@@ -569,6 +636,7 @@ impl<'a> DialCx<'a> {
             mesh_name: self.mesh_name,
             inbound: None,
             reached: None,
+            carrier: None,
         })
     }
 

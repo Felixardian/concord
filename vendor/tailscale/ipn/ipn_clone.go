@@ -6,15 +6,16 @@
 package ipn
 
 import (
-	"github.com/metacubex/tailscale/util/go120/maps"
+	"maps"
 	"net/netip"
 	"time"
 
-	"github.com/metacubex/tailscale/drive"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/opt"
-	"github.com/metacubex/tailscale/types/persist"
-	"github.com/metacubex/tailscale/types/preftype"
+	"github.com/sagernet/tailscale/drive"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tailcfg/peercap"
+	"github.com/sagernet/tailscale/types/opt"
+	"github.com/sagernet/tailscale/types/persist"
+	"github.com/sagernet/tailscale/types/preftype"
 )
 
 // Clone makes a deep copy of LoginProfile.
@@ -64,8 +65,7 @@ func (src *Prefs) Clone() *Prefs {
 		}
 	}
 	if dst.RelayServerPort != nil {
-		port := *src.RelayServerPort
-		dst.RelayServerPort = &port
+		dst.RelayServerPort = new(*src.RelayServerPort)
 	}
 	dst.RelayServerStaticEndpoints = append(src.RelayServerStaticEndpoints[:0:0], src.RelayServerStaticEndpoints...)
 	dst.Persist = src.Persist.Clone()
@@ -104,6 +104,7 @@ var _PrefsCloneNeedsRegeneration = Prefs(struct {
 	AppConnector               AppConnectorPrefs
 	PostureChecking            bool
 	NetfilterKind              string
+	Tailnet                    string
 	RemoteConfig               bool
 	DriveShares                []*drive.Share
 	RelayServerPort            *uint16
@@ -125,8 +126,7 @@ func (src *ServeConfig) Clone() *ServeConfig {
 			if v == nil {
 				dst.TCP[k] = nil
 			} else {
-				vv := *v
-				dst.TCP[k] = &vv
+				dst.TCP[k] = new(*v)
 			}
 		}
 	}
@@ -188,8 +188,7 @@ func (src *ServiceConfig) Clone() *ServiceConfig {
 			if v == nil {
 				dst.TCP[k] = nil
 			} else {
-				vv := *v
-				dst.TCP[k] = &vv
+				dst.TCP[k] = new(*v)
 			}
 		}
 	}
@@ -250,7 +249,7 @@ var _HTTPHandlerCloneNeedsRegeneration = HTTPHandler(struct {
 	Path          string
 	Proxy         string
 	Text          string
-	AcceptAppCaps []tailcfg.PeerCapability
+	AcceptAppCaps []peercap.Cap
 	Redirect      string
 }{})
 

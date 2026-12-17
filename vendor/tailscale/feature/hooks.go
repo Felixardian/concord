@@ -4,14 +4,14 @@
 package feature
 
 import (
-	"github.com/metacubex/http"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
+	"sync"
 
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/persist"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/persist"
 )
 
 // HookRegisterLogSinkFlags is a hook for the syslog feature to register
@@ -33,7 +33,7 @@ var HookLogSink Hook[func() io.Writer]
 // to conditionally initialize.
 var HookCanAutoUpdate Hook[func() bool]
 
-var testAllowAutoUpdate = syncs.OnceValue(func() bool {
+var testAllowAutoUpdate = sync.OnceValue(func() bool {
 	return os.Getenv("TS_TEST_ALLOW_AUTO_UPDATE") == "1"
 })
 

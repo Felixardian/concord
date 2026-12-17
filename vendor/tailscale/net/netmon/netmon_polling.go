@@ -6,8 +6,8 @@
 package netmon
 
 import (
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/eventbus"
 )
 
 func newOSMon(_ *eventbus.Bus, logf logger.Logf, m *Monitor) (osMon, error) {

@@ -143,3 +143,71 @@ pub(crate) fn test_env() -> DialEnv {
 pub(crate) fn test_platform() -> Arc<dyn Platform> {
     Arc::new(TestPlatform)
 }
+
+/// Records which UDP associations a port table has open, the observable half of admission.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct AdmissionProbe {
+    opened: std::sync::Mutex<Vec<Arc<ProbeAssoc>>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ProbeAssoc(std::sync::atomic::AtomicBool);
+
+#[cfg(test)]
+impl concord_common::UdpAssoc for ProbeAssoc {
+    fn handle(
+        &self,
+        _flow: concord_common::UdpFlow<'_>,
+        _payload: concord_common::UdpPayload<'_>,
+        _reply: &Arc<dyn concord_common::UdpReply>,
+    ) {
+    }
+
+    fn close(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+impl concord_common::FlowHandler for AdmissionProbe {
+    fn handle_tcp(&self, _meta: concord_common::FlowMeta, _stream: BoxStream) {}
+
+    fn handle_udp(
+        &self,
+        _flow: concord_common::UdpFlow<'_>,
+        _payload: concord_common::UdpPayload<'_>,
+        _reply: &Arc<dyn concord_common::UdpReply>,
+    ) {
+    }
+
+    fn open_udp_assoc_fixed(&self) -> Option<Arc<dyn concord_common::UdpAssoc>> {
+        let assoc = Arc::new(ProbeAssoc::default());
+        concord_common::sync::lock(&self.opened).push(assoc.clone());
+        Some(assoc)
+    }
+}
+
+#[cfg(test)]
+impl AdmissionProbe {
+    pub(crate) fn inbound(self: &Arc<Self>, udp: &[u16]) -> crate::slot::Inbound {
+        crate::slot::Inbound {
+            ports: concord_common::mesh::InboundPorts {
+                udp: udp.iter().copied().collect(),
+                ..Default::default()
+            },
+            handler: self.clone(),
+        }
+    }
+
+    pub(crate) fn opened(&self) -> usize {
+        concord_common::sync::lock(&self.opened).len()
+    }
+
+    pub(crate) fn open(&self) -> usize {
+        let opened = concord_common::sync::lock(&self.opened);
+        let closed = |assoc: &&Arc<ProbeAssoc>| assoc.0.load(std::sync::atomic::Ordering::SeqCst);
+        opened.len() - opened.iter().filter(closed).count()
+    }
+}

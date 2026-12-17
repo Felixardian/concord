@@ -11,9 +11,9 @@ import (
 	"net/url"
 
 	"github.com/coder/websocket"
-	"github.com/metacubex/tailscale/control/controlbase"
-	"github.com/metacubex/tailscale/control/controlhttp/controlhttpcommon"
-	"github.com/metacubex/tailscale/net/wsconn"
+	"github.com/sagernet/tailscale/control/controlbase"
+	"github.com/sagernet/tailscale/control/controlhttp/controlhttpcommon"
+	"github.com/sagernet/tailscale/net/wsconn"
 )
 
 // Variant of Dial that tunnels the request over WebSockets, since we cannot do

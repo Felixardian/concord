@@ -4,30 +4,30 @@
 package ipnlocal
 
 import (
+	"cmp"
 	"crypto"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/cmp"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"io"
 	"runtime"
+	"slices"
 	"strings"
 
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnext"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tstime"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/persist"
-	"github.com/metacubex/tailscale/util/clientmetric"
-	"github.com/metacubex/tailscale/util/eventbus"
-	"github.com/metacubex/tailscale/util/testenv"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnext"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tstime"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/persist"
+	"github.com/sagernet/tailscale/util/clientmetric"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/util/testenv"
 )
 
 var debug = envknob.RegisterBool("TS_DEBUG_PROFILES")
@@ -194,7 +194,7 @@ func (pm *profileManager) SwitchToProfile(profile ipn.LoginProfileView) (cp ipn.
 		f(pm.currentProfile, pm.prefs, false)
 	}
 	// Do not call pm.extHost.NotifyProfileChange here; it is invoked in
-	// [LocalBackend.resetForProfileChangeLockedOnEntry] after the netmap reset.
+	// [LocalBackend.resetForProfileChangeLocked] after the netmap reset.
 	// TODO(nickkhyl): Consider moving it here (or into the stateChangeCb handler
 	// in [LocalBackend]) once the profile/node state, including the netmap,
 	// is actually tied to the current profile.
@@ -381,7 +381,7 @@ func (pm *profileManager) SetPrefs(prefsIn ipn.PrefsView, np ipn.NetworkProfile)
 	// WantRunning and possibly other fields. This may not be the desired behavior.
 	//
 	// Additionally, LocalBackend doesn't treat it as a proper profile switch, meaning that
-	// [LocalBackend.resetForProfileChangeLockedOnEntry] is not called and certain
+	// [LocalBackend.resetForProfileChangeLocked] is not called and certain
 	// node/profile-specific state may not be reset as expected.
 	//
 	// However, [profileManager] notifies [ipnext.Extension]s about the profile change,
@@ -889,6 +889,19 @@ func ReadStartupPrefsForTest(logf logger.Logf, store ipn.StateStore) (ipn.PrefsV
 	return pm.CurrentPrefs(), nil
 }
 
+// ReadDefaultUserPrefsForTest reads uid's default profile prefs from disk, or a new profile's prefs if uid has none.
+func ReadDefaultUserPrefsForTest(logf logger.Logf, store ipn.StateStore, uid ipn.WindowsUserID) (ipn.PrefsView, error) {
+	testenv.AssertInTest()
+	bus := eventbus.New()
+	defer bus.Close()
+	ht := health.NewTracker(bus) // in tests, don't care about the health status
+	pm, err := newProfileManager(store, logf, ht)
+	if err != nil {
+		return ipn.PrefsView{}, err
+	}
+	return pm.profilePrefs(pm.DefaultUserProfile(uid))
+}
+
 // newProfileManager creates a new [profileManager] using the provided [ipn.StateStore].
 // It also loads the list of known profiles from the store.
 func newProfileManager(store ipn.StateStore, logf logger.Logf, health *health.Tracker) (*profileManager, error) {
@@ -962,7 +975,6 @@ func newProfileManagerWithGOOS(store ipn.StateStore, logf logger.Logf, ht *healt
 		// No known profiles, try a migration.
 		pm.dlogf("no known profiles; trying to migrate from legacy prefs")
 		if initialProfile, err = pm.migrateFromLegacyPrefs(pm.currentUserID); err != nil {
-
 		}
 	}
 	if !initialProfile.Valid() {

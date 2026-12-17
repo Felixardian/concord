@@ -6,9 +6,9 @@ package controlclient
 import (
 	"reflect"
 
-	"github.com/metacubex/tailscale/types/netmap"
-	"github.com/metacubex/tailscale/types/persist"
-	"github.com/metacubex/tailscale/types/structs"
+	"github.com/sagernet/tailscale/types/netmap"
+	"github.com/sagernet/tailscale/types/persist"
+	"github.com/sagernet/tailscale/types/structs"
 )
 
 type Status struct {

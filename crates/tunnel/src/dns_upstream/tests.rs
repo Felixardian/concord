@@ -129,3 +129,28 @@ proxy-groups: [{name: smart, type: smart, proxies: [first, DIRECT, last], url: '
     assert!(lock(&direct.targets).is_empty());
     assert_eq!(err.to_string(), "udp-only gate last");
 }
+
+#[tokio::test]
+async fn a_node_asked_for_the_joined_networks_own_lookup_is_barred_from_the_network() {
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let profile = concord_config::load_str(
+        "proxies: [{name: et, type: socks5, server: 192.0.2.3, port: 1080}]",
+        &Default::default(),
+    )
+    .unwrap();
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        tunnel.inner(),
+        GateOutbound::direct(true),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile,
+    );
+    let general = runtime.upstreams.general().upgrade().unwrap().begin();
+    assert_eq!(general.exchange_node("et", b"q").await.unwrap(), b"");
+    let own = runtime.upstreams.own().upgrade().unwrap().begin();
+    assert_eq!(
+        own.exchange_node("et", b"q").await.unwrap(),
+        concord_common::mesh::TAILSCALE.as_bytes()
+    );
+}

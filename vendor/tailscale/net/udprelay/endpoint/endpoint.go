@@ -9,8 +9,8 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/metacubex/tailscale/tstime"
-	"github.com/metacubex/tailscale/types/key"
+	"github.com/sagernet/tailscale/tstime"
+	"github.com/sagernet/tailscale/types/key"
 )
 
 // ServerRetryAfter is the default

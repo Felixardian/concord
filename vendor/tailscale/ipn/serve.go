@@ -6,21 +6,24 @@ package ipn
 import (
 	"errors"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/iter"
-	"github.com/metacubex/tailscale/util/go120/slices"
+	"iter"
 	"net"
 	"net/netip"
 	"net/url"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/metacubex/tailscale/ipn/ipnstate"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/ipproto"
-	"github.com/metacubex/tailscale/util/dnsname"
-	"github.com/metacubex/tailscale/util/mak"
-	"github.com/metacubex/tailscale/util/set"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/ipn/ipnstate"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tailcfg/nodecap"
+	"github.com/sagernet/tailscale/tailcfg/peercap"
+	"github.com/sagernet/tailscale/types/ipproto"
+	"github.com/sagernet/tailscale/util/dnsname"
+	"github.com/sagernet/tailscale/util/mak"
+	"github.com/sagernet/tailscale/util/set"
 )
 
 // ServeConfigKey returns a StateKey that stores the
@@ -171,7 +174,7 @@ type HTTPHandler struct {
 
 	Text string `json:",omitempty"` // plaintext to serve (primarily for testing)
 
-	AcceptAppCaps []tailcfg.PeerCapability `json:",omitempty"` // peer capabilities to forward in grant header, e.g. example.com/cap/mon
+	AcceptAppCaps []peercap.Cap `json:",omitempty"` // peer capabilities to forward in grant header, e.g. example.com/cap/mon
 
 	// Redirect, if not empty, is the target URL to redirect requests to.
 	// By default, we redirect with HTTP 302 (Found) status.
@@ -618,7 +621,7 @@ func (v ServeConfigView) IsFunnelOn() bool { return v.ж.IsFunnelOn() }
 
 // IsFunnelOn reports whether any funnel endpoint is currently enabled for this node.
 func (sc *ServeConfig) IsFunnelOn() bool {
-	if sc == nil {
+	if !buildfeatures.HasServe || sc == nil {
 		return false
 	}
 	for _, b := range sc.AllowFunnel {
@@ -652,10 +655,10 @@ func CheckFunnelAccess(port uint16, node *ipnstate.PeerStatus) error {
 // NodeCanFunnel returns an error if the given node is not configured to allow
 // for Tailscale Funnel usage.
 func NodeCanFunnel(node *ipnstate.PeerStatus) error {
-	if !node.HasCap(tailcfg.CapabilityHTTPS) {
+	if !node.HasCap(nodecap.HTTPS) {
 		return errors.New("Funnel not available; HTTPS must be enabled. See https://tailscale.com/s/https.")
 	}
-	if !node.HasCap(tailcfg.NodeAttrFunnel) {
+	if !node.HasCap(nodecap.Funnel) {
 		return errors.New("Funnel not available; \"funnel\" node attribute not set. See https://tailscale.com/s/no-funnel.")
 	}
 	return nil
@@ -682,14 +685,14 @@ func CheckFunnelPort(wantedPort uint16, node *ipnstate.PeerStatus) error {
 			return "", deny("")
 		}
 		u.RawQuery = ""
-		if u.String() != string(tailcfg.CapabilityFunnelPorts) {
+		if u.String() != string(nodecap.FunnelPorts) {
 			return "", deny("")
 		}
 		return portsStr, nil
 	}
 	for attr := range node.CapMap {
 		attr := string(attr)
-		if !strings.HasPrefix(attr, string(tailcfg.CapabilityFunnelPorts)) {
+		if !strings.HasPrefix(attr, string(nodecap.FunnelPorts)) {
 			continue
 		}
 		var err error
@@ -702,7 +705,7 @@ func CheckFunnelPort(wantedPort uint16, node *ipnstate.PeerStatus) error {
 	if portsStr == "" {
 		for attr := range node.CapMap {
 			attr := string(attr)
-			if !strings.HasPrefix(attr, string(tailcfg.CapabilityFunnelPorts)) {
+			if !strings.HasPrefix(attr, string(nodecap.FunnelPorts)) {
 				continue
 			}
 			var err error
@@ -717,7 +720,7 @@ func CheckFunnelPort(wantedPort uint16, node *ipnstate.PeerStatus) error {
 		return deny("")
 	}
 	wantedPortString := strconv.Itoa(int(wantedPort))
-	for _, ps := range strings.Split(portsStr, ",") {
+	for ps := range strings.SplitSeq(portsStr, ",") {
 		if ps == "" {
 			continue
 		}
@@ -829,7 +832,7 @@ func ExpandProxyTargetValue(target string, supportedSchemes []string, defaultSch
 		return "", fmt.Errorf("invalid port %q", u.Port())
 	}
 
-	u.Host = fmt.Sprintf("%s:%d", u.Hostname(), port)
+	u.Host = net.JoinHostPort(u.Hostname(), strconv.Itoa(int(port)))
 
 	return u.String(), nil
 }
@@ -840,52 +843,43 @@ func ExpandProxyTargetValue(target string, supportedSchemes []string, defaultSch
 // The key is the port number.
 func (v ServeConfigView) TCPs() iter.Seq2[uint16, TCPPortHandlerView] {
 	return func(yield func(uint16, TCPPortHandlerView) bool) {
-		keepGoing := true
-		v.TCP().All()(func(k uint16, handler TCPPortHandlerView) bool {
-			keepGoing = yield(k, handler)
-			return keepGoing
-		})
-		if !keepGoing {
-			return
+		for k, v := range v.TCP().All() {
+			if !yield(k, v) {
+				return
+			}
 		}
-		v.Foreground().All()(func(_ string, conf ServeConfigView) bool {
-			conf.TCP().All()(func(k uint16, handler TCPPortHandlerView) bool {
-				keepGoing = yield(k, handler)
-				return keepGoing
-			})
-			return keepGoing
-		})
+		for _, conf := range v.Foreground().All() {
+			for k, v := range conf.TCP().All() {
+				if !yield(k, v) {
+					return
+				}
+			}
+		}
 	}
 }
 
 // Webs returns an iterator over both background and foreground Web configurations.
 func (v ServeConfigView) Webs() iter.Seq2[HostPort, WebServerConfigView] {
 	return func(yield func(HostPort, WebServerConfigView) bool) {
-		keepGoing := true
-		v.Web().All()(func(k HostPort, handler WebServerConfigView) bool {
-			keepGoing = yield(k, handler)
-			return keepGoing
-		})
-		if !keepGoing {
-			return
+		for k, v := range v.Web().All() {
+			if !yield(k, v) {
+				return
+			}
 		}
-		v.Foreground().All()(func(_ string, conf ServeConfigView) bool {
-			conf.Web().All()(func(k HostPort, handler WebServerConfigView) bool {
-				keepGoing = yield(k, handler)
-				return keepGoing
-			})
-			return keepGoing
-		})
-		if !keepGoing {
-			return
+		for _, conf := range v.Foreground().All() {
+			for k, v := range conf.Web().All() {
+				if !yield(k, v) {
+					return
+				}
+			}
 		}
-		v.Services().All()(func(_ tailcfg.ServiceName, service ServiceConfigView) bool {
-			service.Web().All()(func(k HostPort, handler WebServerConfigView) bool {
-				keepGoing = yield(k, handler)
-				return keepGoing
-			})
-			return keepGoing
-		})
+		for _, service := range v.Services().All() {
+			for k, v := range service.Web().All() {
+				if !yield(k, v) {
+					return
+				}
+			}
+		}
 	}
 }
 
@@ -923,14 +917,10 @@ func (v ServeConfigView) FindTCP(port uint16) (res TCPPortHandlerView, ok bool) 
 // prefers a foreground match first followed by a background search if none
 // existed.
 func (v ServeConfigView) FindWeb(hp HostPort) (res WebServerConfigView, ok bool) {
-	v.Foreground().All()(func(_ string, conf ServeConfigView) bool {
-		if res, ok = conf.Web().GetOk(hp); ok {
-			return false
+	for _, conf := range v.Foreground().All() {
+		if res, ok := conf.Web().GetOk(hp); ok {
+			return res, ok
 		}
-		return true
-	})
-	if ok {
-		return res, ok
 	}
 	return v.Web().GetOk(hp)
 }
@@ -938,13 +928,12 @@ func (v ServeConfigView) FindWeb(hp HostPort) (res WebServerConfigView, ok bool)
 // FindForegroundTCP returns the first foreground TCP handler matching the input
 // port.
 func (v ServeConfigView) FindForegroundTCP(port uint16) (res TCPPortHandlerView, ok bool) {
-	v.Foreground().All()(func(_ string, conf ServeConfigView) bool {
-		if res, ok = conf.TCP().GetOk(port); ok {
-			return false
+	for _, conf := range v.Foreground().All() {
+		if res, ok := conf.TCP().GetOk(port); ok {
+			return res, ok
 		}
-		return true
-	})
-	return res, ok
+	}
+	return res, false
 }
 
 // HasAllowFunnel returns whether this config has at least one AllowFunnel
@@ -953,15 +942,12 @@ func (v ServeConfigView) HasAllowFunnel() bool {
 	if v.AllowFunnel().Len() > 0 {
 		return true
 	}
-	found := false
-	v.Foreground().All()(func(_ string, conf ServeConfigView) bool {
+	for _, conf := range v.Foreground().All() {
 		if conf.AllowFunnel().Len() > 0 {
-			found = true
-			return false
+			return true
 		}
-		return true
-	})
-	return found
+	}
+	return false
 }
 
 // FindFunnel reports whether target exists in either the background AllowFunnel
@@ -970,15 +956,12 @@ func (v ServeConfigView) HasFunnelForTarget(target HostPort) bool {
 	if v.AllowFunnel().Get(target) {
 		return true
 	}
-	found := false
-	v.Foreground().All()(func(_ string, conf ServeConfigView) bool {
+	for _, conf := range v.Foreground().All() {
 		if conf.AllowFunnel().Get(target) {
-			found = true
-			return false
+			return true
 		}
-		return true
-	})
-	return found
+	}
+	return false
 }
 
 // ServicePortRange returns the list of tailcfg.ProtoPortRange that represents
@@ -994,12 +977,11 @@ func (v ServiceConfigView) ServicePortRange() []tailcfg.ProtoPortRange {
 
 	// Deduplicate the ports.
 	servePorts := make(set.Set[uint16])
-	v.TCP().All()(func(port uint16, _ TCPPortHandlerView) bool {
+	for port := range v.TCP().All() {
 		if port > 0 {
 			servePorts.Add(uint16(port))
 		}
-		return true
-	})
+	}
 	dedupedServePorts := servePorts.Slice()
 	slices.Sort(dedupedServePorts)
 

@@ -1,7 +1,8 @@
 use crate::Map;
 use crate::error::{ConfigError, Result};
-use crate::lenient::{Fields, to_bool, value_to_strings};
+use crate::lenient::{Fields, MihomoType, to_bool, value_to_strings};
 use crate::net::{IpCidr, PortRange, parse_port_ranges};
+use crate::shape::Judge;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SniffProtocol {
@@ -91,48 +92,100 @@ fn ip_entries(values: Vec<String>, what: &str) -> Result<SniffIps> {
 
 impl SnifferConfig {
     pub fn from_map(map: &Map) -> Result<SnifferConfig> {
+        SnifferFields::decode(map, true)?.build()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SnifferFields {
+    scalars: SnifferConfig,
+    skip_src_address: Vec<String>,
+    skip_dst_address: Vec<String>,
+    sniff: Map,
+    port_whitelist: Vec<String>,
+    sniffing: Vec<String>,
+    deferred: Option<ConfigError>,
+}
+
+impl SnifferFields {
+    pub fn decode(map: &Map, as_written: bool) -> Result<SnifferFields> {
         let mut f = Fields::new(map, "sniffer", false);
-        let mut out = SnifferConfig {
-            enable: f.boolean("enable")?,
-            override_destination: f.boolean("override-destination")?,
-            force_dns_mapping: f.boolean("force-dns-mapping")?,
-            parse_pure_ip: f.boolean("parse-pure-ip")?,
-            force_domain: f.strings("force-domain")?,
-            skip_domain: f.strings("skip-domain")?,
+        let mut judge = Judge::new("sniffer", map, as_written);
+        let plain = MihomoType::Plain;
+        let scalars = SnifferConfig {
+            enable: judge.read(&mut f, "enable", plain, Fields::boolean)?,
+            override_destination: judge.read(
+                &mut f,
+                "override-destination",
+                plain,
+                Fields::boolean,
+            )?,
+            force_dns_mapping: judge.read(&mut f, "force-dns-mapping", plain, Fields::boolean)?,
+            parse_pure_ip: judge.read(&mut f, "parse-pure-ip", plain, Fields::boolean)?,
+            force_domain: judge.read(&mut f, "force-domain", plain, Fields::strings)?,
+            skip_domain: judge.read(&mut f, "skip-domain", plain, Fields::strings)?,
             ..SnifferConfig::default()
         };
-        out.skip_src_address = ip_entries(f.strings("skip-src-address")?, "skip-src-address")?;
-        out.skip_dst_address = ip_entries(f.strings("skip-dst-address")?, "skip-dst-address")?;
-        if let Some(sniff) = f.object("sniff")? {
-            for (name, value) in sniff {
-                let protocol = SniffProtocol::parse(name)
-                    .ok_or_else(|| ConfigError::new(format!("not find the sniffer[{name}]")))?;
-                let mut ports = Vec::new();
-                let mut override_destination = out.override_destination;
-                if let serde_json::Value::Object(entry) = value {
-                    if let Some(list) = entry.get("ports") {
-                        for text in value_to_strings(list) {
-                            ports.extend(parse_port_ranges(&text).map_err(|err| {
-                                err.prefixed(&format!("sniffer.sniff.{name}.ports: "))
-                            })?);
-                        }
-                    }
-                    if let Some(flag) = entry.get("override-destination").and_then(to_bool) {
-                        override_destination = flag;
+        let skip_src_address = judge.read(&mut f, "skip-src-address", plain, Fields::strings)?;
+        let skip_dst_address = judge.read(&mut f, "skip-dst-address", plain, Fields::strings)?;
+        let sniff = judge.read(&mut f, "sniff", plain, |f, key| f.object(key))?;
+        let sniff = sniff.cloned().unwrap_or_default();
+        // The older pair is read only in place of `sniff`.
+        let (port_whitelist, sniffing) = if sniff.is_empty() {
+            (
+                judge.read(&mut f, "port-whitelist", plain, Fields::strings)?,
+                judge.read(&mut f, "sniffing", plain, Fields::strings)?,
+            )
+        } else {
+            Default::default()
+        };
+        Ok(SnifferFields {
+            scalars,
+            skip_src_address,
+            skip_dst_address,
+            sniff,
+            port_whitelist,
+            sniffing,
+            deferred: judge.finish(),
+        })
+    }
+
+    pub fn build(self) -> Result<SnifferConfig> {
+        let within = |err: ConfigError| err.within("sniffer");
+        if let Some(err) = self.deferred {
+            return Err(within(err));
+        }
+        let mut out = self.scalars;
+        out.skip_src_address =
+            ip_entries(self.skip_src_address, "skip-src-address").map_err(within)?;
+        out.skip_dst_address =
+            ip_entries(self.skip_dst_address, "skip-dst-address").map_err(within)?;
+        for (name, value) in &self.sniff {
+            let protocol = protocol(name).map_err(within)?;
+            let mut ports = Vec::new();
+            let mut override_destination = out.override_destination;
+            if let serde_json::Value::Object(entry) = value {
+                if let Some(list) = entry.get("ports") {
+                    for text in value_to_strings(list) {
+                        ports.extend(parse_port_ranges(&text).map_err(|err| {
+                            within(err.prefixed(&format!("sniffer.sniff.{name}.ports: ")))
+                        })?);
                     }
                 }
-                out.sniff.push(SniffEntry {
-                    protocol,
-                    ports,
-                    override_destination,
-                });
+                if let Some(flag) = entry.get("override-destination").and_then(to_bool) {
+                    override_destination = flag;
+                }
             }
+            out.sniff.push(SniffEntry {
+                protocol,
+                ports,
+                override_destination,
+            });
         }
         if out.sniff.is_empty() {
-            let ports = parse_port_ranges_list(f.strings("port-whitelist")?)?;
-            for name in f.strings("sniffing")? {
-                let protocol = SniffProtocol::parse(&name)
-                    .ok_or_else(|| ConfigError::new(format!("not find the sniffer[{name}]")))?;
+            let ports = parse_port_ranges_list(self.port_whitelist).map_err(within)?;
+            for name in &self.sniffing {
+                let protocol = protocol(name).map_err(within)?;
                 out.sniff.retain(|entry| entry.protocol != protocol);
                 out.sniff.push(SniffEntry {
                     protocol,
@@ -143,6 +196,11 @@ impl SnifferConfig {
         }
         Ok(out)
     }
+}
+
+fn protocol(name: &str) -> Result<SniffProtocol> {
+    SniffProtocol::parse(name)
+        .ok_or_else(|| ConfigError::new(format!("not find the sniffer[{name}]")))
 }
 
 fn parse_port_ranges_list(values: Vec<String>) -> Result<Vec<PortRange>> {

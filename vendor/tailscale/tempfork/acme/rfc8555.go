@@ -14,7 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"github.com/metacubex/http"
+	"net/http"
 	"time"
 )
 

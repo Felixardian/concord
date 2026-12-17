@@ -15,14 +15,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/net/dns"
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/net/tsdial"
-	"github.com/metacubex/tailscale/types/dnstype"
-	"github.com/metacubex/tailscale/util/dnsname"
-	"github.com/metacubex/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/net/dns"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/net/tsdial"
+	"github.com/sagernet/tailscale/types/dnstype"
+	"github.com/sagernet/tailscale/util/dnsname"
+	"github.com/sagernet/tailscale/util/eventbus"
 	"golang.org/x/net/dns/dnsmessage"
 )
 

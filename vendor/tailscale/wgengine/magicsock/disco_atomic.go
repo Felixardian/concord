@@ -6,7 +6,7 @@ package magicsock
 import (
 	"sync/atomic"
 
-	"github.com/metacubex/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/key"
 )
 
 type discoKeyPair struct {

@@ -1111,3 +1111,105 @@ async fn a_loon_module_runs_the_scripts_it_fetched_one_of_which_returns_from_its
     ));
     drop(rig.shutdown_into_dir().await);
 }
+
+/// Module `a` asks for the URL first and is answered with `older` only after module `b`, which
+/// asked later, has published `newer`. Returns the rig once both refreshes have ended.
+async fn answered_out_of_order(newer: &[u8], older: (u16, &[u8])) -> Rig {
+    let rig = Rig::new();
+    rig.answers.set(URL, 200, b"v0");
+    rig.apply_modules(vec![
+        reading_named("a", &[URL], &[]),
+        reading_named("b", &[URL], &[]),
+    ])
+    .await;
+    rig.wait_idle().await;
+
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    lock(&rig.answers.gate).push_back((entered_tx, release_rx));
+    let fill = |name: &str| {
+        let which = Refetch::Module(name.into());
+        rig.store.fill(rig.mitm.clone(), which).unwrap();
+    };
+    fill("a");
+    tokio::time::timeout(TIMEOUT, entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let ended = rig.sink.module_phases("b").len() + 2;
+    rig.answers.set(URL, 200, newer);
+    fill("b");
+    tokio::time::timeout(TIMEOUT, async {
+        while rig.sink.module_phases("b").len() < ended {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the later request publishes while the earlier one waits");
+
+    rig.answers.set(URL, older.0, older.1);
+    release.send(()).unwrap();
+    rig.wait_idle().await;
+    rig
+}
+
+#[tokio::test]
+async fn an_older_response_does_not_replace_what_a_later_request_published() {
+    let rig = answered_out_of_order(b"v2", (200, b"v1")).await;
+    let newest = Some(managed_rel(&stored_name(URL, b"v2")));
+    assert_eq!(rig.store.stored(URL), newest);
+    let reopened = Rig::at(rig.shutdown_into_dir().await);
+    assert_eq!(reopened.store.stored(URL), newest);
+    drop(reopened.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn an_older_response_does_not_replace_content_a_later_request_confirmed() {
+    let rig = answered_out_of_order(b"v0", (200, b"v1")).await;
+    assert_eq!(
+        rig.store.stored(URL),
+        Some(managed_rel(&stored_name(URL, b"v0")))
+    );
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn an_older_failure_is_not_recorded_over_what_a_later_request_published() {
+    let rig = answered_out_of_order(b"v2", (404, b"")).await;
+    let (stored, state, error) = rig.store.state_of_for_module("b", URL);
+    assert_eq!(stored, Some(managed_rel(&stored_name(URL, b"v2"))));
+    assert_eq!((state, error), (ResourceState::Ok, None));
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_download_that_cannot_be_written_into_place_fails_the_refresh_and_keeps_the_index() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rig = Rig::new();
+    let kept = rig.fetched(URL, b"v1").await;
+    let index = std::fs::read(rig.dir.path().join(index_path())).unwrap();
+    let managed = rig.dir.path().join(MANAGED_DIR);
+    let writable = std::fs::metadata(&managed).unwrap().permissions();
+    std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    rig.answers.set(URL, 200, b"v2");
+    rig.store.fill(rig.mitm.clone(), Refetch::All).unwrap();
+    rig.wait_idle().await;
+    std::fs::set_permissions(&managed, writable).unwrap();
+
+    let phases = rig.sink.module_phases("m");
+    assert!(
+        matches!(phases.last(), Some(ResourcePhase::Failed(detail)) if detail.contains("denied")),
+        "{phases:?}"
+    );
+    assert_eq!(rig.store.stored(URL), Some(kept));
+    assert_eq!(rig.store.state_of_for_module("m", URL).1, ResourceState::Ok);
+    assert_eq!(
+        std::fs::read(rig.dir.path().join(index_path())).unwrap(),
+        index
+    );
+    drop(rig.shutdown_into_dir().await);
+}

@@ -13,14 +13,21 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use rand::rngs::StdRng;
-use rand::{RngCore, SeedableRng};
+// Concord: rand 0.10 names `RngCore` `Rng`.
+use rand::{Rng as RngCore, SeedableRng};
 
 /// A table of unique session IDs.
 ///
 /// All peers share a single `IndexTable` to ensure no two sessions use the same index.
 /// Indices are random `u32`s and freed automatically when the returned [`Index`] is dropped.
-#[derive(Clone)]
 pub struct IndexTable<Rng = StdRng>(Arc<Mutex<(Rng, HashSet<u32>)>>);
+
+// Concord: rand 0.10's `StdRng` is not `Clone`, which a derive would require.
+impl<Rng> Clone for IndexTable<Rng> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
 
 /// A 32-bit index that locally represents the other peer, analogous to IPsec’s “SPI”.
 ///
@@ -77,9 +84,10 @@ impl<Rng> IndexTable<Rng>
 where
     Rng: SeedableRng + RngCore,
 {
-    /// Create a new [`IndexTable`] seeded using [`SeedableRng::from_os_rng`].
+    /// Create a new [`IndexTable`] seeded using [`rand::make_rng`].
     pub fn from_os_rng() -> Self {
-        Self::from_rng(Rng::from_os_rng())
+        // Concord: rand 0.10 replaces `SeedableRng::from_os_rng`.
+        Self::from_rng(rand::make_rng())
     }
 }
 
@@ -126,18 +134,21 @@ mod tests {
         divisor: u32,
     }
 
-    impl RngCore for ModCounter {
-        fn next_u32(&mut self) -> u32 {
+    // Concord: rand 0.10 derives `Rng` from an infallible `TryRng`.
+    impl rand::TryRng for ModCounter {
+        type Error = std::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
             let v = self.dividend % self.divisor;
             self.dividend += 1;
-            v
+            Ok(v)
         }
 
-        fn next_u64(&mut self) -> u64 {
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
             unimplemented!()
         }
 
-        fn fill_bytes(&mut self, _: &mut [u8]) {
+        fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), Self::Error> {
             unimplemented!()
         }
     }

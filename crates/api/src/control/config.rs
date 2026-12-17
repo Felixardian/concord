@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
 
+use concord_common::mesh::InboundPorts;
 use concord_common::sync::lock;
 use concord_common::{CoreOptions, Origin};
 use concord_engine::{
-    ControllerCors, Failure, IpCidr, LifeTicket, OnCommitted, Outcome, ProfileSource, SetupRequest,
-    TunPatch as EngineTunPatch, UpdateRequest, ops,
+    ControllerCors, Failure, General, IpCidr, LifeTicket, OnCommitted, Outcome, PeerAdmission,
+    ProfileSource, SetupRequest, TunPatch as EngineTunPatch, UpdateRequest, inbound_table,
+    is_geox_key, ops,
 };
 use concord_proto::ApiError;
 use concord_proto::types::*;
@@ -19,6 +21,39 @@ pub enum Reload {
     Path(String),
     /// The file the core was started with, or the working profile.
     Started,
+}
+
+#[derive(Default)]
+struct Apply {
+    /// The profile's own controller settings take effect with it.
+    loads: bool,
+    keep_listener_settings: bool,
+}
+
+/// A value the engine would pass over while committing the rest of the patch.
+fn patchable(params: &ConfigPatchParams) -> Result<(), ApiError> {
+    if let Some(hours) = params.geo_update_interval
+        && u32::try_from(hours).is_err()
+    {
+        return Err(ApiError::invalid_field(
+            "geoUpdateInterval",
+            format!("{hours} is not a number of hours"),
+        ));
+    }
+    if let Some(key) = params.geox_url.keys().find(|key| !is_geox_key(key)) {
+        return Err(ApiError::invalid_field(
+            "geoxUrl",
+            format!("unknown geo resource {key:?}"),
+        ));
+    }
+    let lines = params.authentication.iter().flatten();
+    if lines.into_iter().any(|line| !line.contains(':')) {
+        return Err(ApiError::invalid_field(
+            "authentication",
+            "a line is not `user:password`",
+        ));
+    }
+    Ok(())
 }
 
 fn core_options(options: Options) -> CoreOptions {
@@ -56,6 +91,16 @@ impl Control {
         &self,
         origin: Origin,
         reload: Reload,
+    ) -> Result<ConfigApplyResult, ApiError> {
+        self.reload_profile_forcing(origin, reload, true).await
+    }
+
+    /// `PUT /configs`: without `force` the global ports and LAN settings stay as they are.
+    pub async fn reload_profile_forcing(
+        &self,
+        origin: Origin,
+        reload: Reload,
+        force: bool,
     ) -> Result<ConfigApplyResult, ApiError> {
         let ticket = self.life_ticket()?;
         self.require_initialized()?;
@@ -99,7 +144,11 @@ impl Control {
         };
         let params = ConfigApplyParams::default();
         let loads = origin == Origin::Host;
-        self.config_apply_with(ticket, origin, source, params, profile_error, loads)
+        let apply = Apply {
+            loads,
+            keep_listener_settings: !force,
+        };
+        self.config_apply_with(ticket, origin, source, params, profile_error, apply)
             .await
     }
 
@@ -124,7 +173,8 @@ impl Control {
             }
             (None, None) => ProfileSource::Working,
         };
-        self.config_apply_with(ticket, origin, source, params, core_error, false)
+        let apply = Apply::default();
+        self.config_apply_with(ticket, origin, source, params, core_error, apply)
             .await
     }
 
@@ -135,15 +185,21 @@ impl Control {
         source: ProfileSource,
         params: ConfigApplyParams,
         error: impl FnOnce(Failure) -> ApiError,
-        loads: bool,
+        apply: Apply,
     ) -> Result<ConfigApplyResult, ApiError> {
+        let loads = apply.loads;
         self.require_initialized()?;
         let _answering = self.engine.hold_first_loads();
         let mut host = params.host.unwrap_or_default();
         let host_credential = host.host_credential.take();
+        let admission = PeerAdmission {
+            host_ports: self.host_peer_ports(params.tailscale_inbound)?,
+            controller: self.controller_address(&host, loads),
+            keep_listener_settings: apply.keep_listener_settings,
+        };
         let warnings = self
             .engine
-            .setup_with(
+            .setup_admitting(
                 ticket,
                 origin,
                 SetupRequest {
@@ -153,6 +209,7 @@ impl Control {
                 },
                 host_credential,
                 Some(self.on_committed(ticket, host, loads)),
+                admission,
             )
             .await
             .map_err(error)?;
@@ -171,20 +228,70 @@ impl Control {
         })
     }
 
+    /// The ports a host's request opens to tailnet peers. A core that owns its profile reads
+    /// them from the profile, whatever a request says.
+    fn host_peer_ports(&self, table: Option<TailscaleInbound>) -> Result<InboundPorts, ApiError> {
+        if !self.host_owned() {
+            return Ok(InboundPorts::default());
+        }
+        let table = table.unwrap_or_default();
+        inbound_table("tailscaleInbound", &table.tcp, &table.udp)
+            .map_err(|err| ApiError::invalid_field("tailscaleInbound", err.to_string()))
+    }
+
+    /// Where the controller listens once the request has committed. The engine asks while it
+    /// holds the config guard, so the value in force is read no earlier than that.
+    fn controller_address(
+        &self,
+        host: &HostSettings,
+        loads: bool,
+    ) -> Box<dyn FnOnce(&General) -> String + Send> {
+        let control = self.this.clone();
+        let sent = host.external_controller.clone();
+        Box::new(move |general| {
+            let Some(control) = control.upgrade() else {
+                return String::new();
+            };
+            if loads {
+                return general.external_controller.clone();
+            }
+            match sent.filter(|_| control.host_owned()) {
+                Some(sent) => sent,
+                None => control.controller.borrow().address.clone(),
+            }
+        })
+    }
+
     /// Publishes how a commit of `ticket` ended; the controller settings take effect only with
     /// the request's own profile or patch: a host's from what it sent, a core running on its
     /// own, when it `loads` its profile, from the profile it installed.
-    fn settle(&self, ticket: LifeTicket, outcome: Outcome<'_>, host: HostSettings, loads: bool) {
+    fn settle(
+        &self,
+        ticket: LifeTicket,
+        outcome: Outcome<'_>,
+        mut host: HostSettings,
+        loads: bool,
+    ) {
         match outcome {
-            Outcome::Installed { general } => {
+            Outcome::Installed {
+                general,
+                controller,
+            } => {
                 self.bus.gate().set_level(general.log_level);
                 if loads {
                     self.set_external_controller(ControllerSettings {
-                        address: general.external_controller.clone(),
+                        address: controller
+                            .unwrap_or(&general.external_controller)
+                            .to_owned(),
                         secret: general.secret.clone(),
                         cors: general.external_controller_cors.clone(),
                     });
                 } else {
+                    if let (Some(address), Some(checked)) =
+                        (&mut host.external_controller, controller)
+                    {
+                        checked.clone_into(address);
+                    }
                     self.adopt_host_controller(host);
                 }
                 self.publish(Some(ticket), None);
@@ -216,6 +323,7 @@ impl Control {
         params: ConfigPatchParams,
     ) -> Result<ChangeSeq, ApiError> {
         let ticket = self.life_ticket()?;
+        patchable(&params)?;
         let host = HostSettings {
             external_controller: params.external_controller.clone(),
             secret: params.secret.clone(),

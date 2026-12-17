@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/util/mak"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/util/mak"
 )
 
 // Mapper tracks which localhost ip:ports correspond to which remote Tailscale

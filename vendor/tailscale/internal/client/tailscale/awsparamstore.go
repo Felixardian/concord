@@ -6,7 +6,7 @@ package tailscale
 import (
 	"context"
 
-	"github.com/metacubex/tailscale/feature"
+	"github.com/sagernet/tailscale/feature"
 )
 
 // ResolvePrefixAWSParameterStore is the string prefix for values that can be

@@ -169,6 +169,24 @@ impl UpstreamDialer for Dialing {
         dialed.map(|(stream, _)| stream)
     }
 
+    async fn exchange_node(&self, node: &str, query: &[u8]) -> io::Result<Vec<u8>> {
+        let held = self
+            .held
+            .as_ref()
+            .ok_or_else(|| io_error("the core is not running"))?;
+        let not_dns = || io_error(format!("proxy {node:?} does not provide EasyTier DNS"));
+        let Some(concord_group::Node::Leaf(leaf)) = held.runtime.outbounds.node(node) else {
+            return Err(not_dns());
+        };
+        let env = held.runtime.outbounds.env();
+        let cx = concord_common::DialCx::new(&env, concord_common::Initiator::Other, None);
+        let cx = self.mesh_use.admit(cx, node)?;
+        leaf.outbound()
+            .exchange_dns(&cx, query)
+            .await
+            .unwrap_or_else(|| Err(not_dns()))
+    }
+
     async fn bind_udp(&self, via: &str, target: &Address) -> io::Result<Arc<dyn PacketSession>> {
         let (held, own) = self.own(via, target, None)?;
         tcp::associate_inner(&held.inner, &held.runtime, own).await

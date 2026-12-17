@@ -17,7 +17,7 @@ async fn static_covers_preserves_max_timeout_extra_urls_and_3000_node_lookup() {
     for i in 0..3000 {
         yaml.push_str(&format!("  - {{name: n{i}, type: direct}}\n"));
     }
-    yaml.push_str("proxy-providers:\n  p:\n    type: inline\n    health-check:\n      enable: true\n      url: 'http://prov.test/204'\n      timeout: 7000\n    payload:\n      - {name: prov-a, type: direct}\n      - {name: ghost-ts, type: easytier}\n");
+    yaml.push_str("proxy-providers:\n  p:\n    type: inline\n    health-check:\n      enable: true\n      url: 'http://prov.test/204'\n      timeout: 7000\n    payload:\n      - {name: prov-a, type: direct}\n      - {name: ghost-ts, type: zerotier}\n");
     yaml.push_str("proxy-groups:\n  - name: g_short\n    type: url-test\n    url: 'http://probe.test/generate_204'\n    timeout: 3000\n    proxies:\n");
     for i in 0..3000 {
         yaml.push_str(&format!("      - n{i}\n"));
@@ -207,7 +207,7 @@ async fn smart_attempt_budget_prechecks_without_building_candidates_or_locking_h
   q:
     type: inline
     payload:
-      - {{name: ts, type: easytier}}
+      - {{name: ts, type: zerotier}}
 proxy-groups:
   - name: bad
     type: select
@@ -820,6 +820,7 @@ proxy-groups:
     let err = io::Error::new(io::ErrorKind::TimedOut, "timed out");
     for _ in 0..3 {
         rig.out.smart_dial_failed(
+            rig.out.network_epoch(),
             &chain_sa,
             Some("site-a.test"),
             &err,
@@ -827,6 +828,7 @@ proxy-groups:
             true,
         );
         rig.out.smart_dial_failed(
+            rig.out.network_epoch(),
             &chain_sa,
             Some("site-b.test"),
             &err,
@@ -1121,6 +1123,7 @@ proxy-groups:
     for rig in both {
         for _ in 0..3 {
             rig.out.smart_dial_failed(
+                rig.out.network_epoch(),
                 &chain_sa,
                 Some("site-a.test"),
                 &err,
@@ -1128,6 +1131,7 @@ proxy-groups:
                 true,
             );
             rig.out.smart_dial_failed(
+                rig.out.network_epoch(),
                 &chain_sa,
                 Some("site-b.test"),
                 &err,

@@ -7,15 +7,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/metacubex/http"
-	"github.com/metacubex/tailscale/util/go120/maps"
-	"github.com/metacubex/tls"
 	"io"
+	"maps"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"runtime"
@@ -25,28 +25,28 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/control/controlknobs"
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/net/dns/publicdns"
-	"github.com/metacubex/tailscale/net/dnscache"
-	"github.com/metacubex/tailscale/net/neterror"
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/net/netx"
-	"github.com/metacubex/tailscale/net/sockstats"
-	"github.com/metacubex/tailscale/net/tsdial"
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/types/dnstype"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/nettype"
-	"github.com/metacubex/tailscale/types/views"
-	"github.com/metacubex/tailscale/util/cloudenv"
-	"github.com/metacubex/tailscale/util/dnsname"
-	"github.com/metacubex/tailscale/util/mak"
-	"github.com/metacubex/tailscale/util/race"
-	"github.com/metacubex/tailscale/version"
+	"github.com/sagernet/tailscale/control/controlknobs"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/net/dns/publicdns"
+	"github.com/sagernet/tailscale/net/dnscache"
+	"github.com/sagernet/tailscale/net/neterror"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/net/netx"
+	"github.com/sagernet/tailscale/net/sockstats"
+	"github.com/sagernet/tailscale/net/tsdial"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/types/dnstype"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/nettype"
+	"github.com/sagernet/tailscale/types/views"
+	"github.com/sagernet/tailscale/util/cloudenv"
+	"github.com/sagernet/tailscale/util/dnsname"
+	"github.com/sagernet/tailscale/util/mak"
+	"github.com/sagernet/tailscale/util/race"
+	"github.com/sagernet/tailscale/version"
 	dns "golang.org/x/net/dns/dnsmessage"
 )
 
@@ -106,11 +106,21 @@ const (
 	// udpRaceTimeout is the timeout after which we will start a DNS query
 	// over TCP while waiting for the UDP query to complete.
 	udpRaceTimeout = 2 * time.Second
-
-	// tcpQueryTimeout is the timeout for a DNS query performed over TCP.
-	// It matches the default 5sec timeout of the 'dig' utility.
-	tcpQueryTimeout = 5 * time.Second
 )
+
+// tcpQueryTimeout is the timeout for a DNS query performed over TCP.
+// It matches the default 5sec timeout of the 'dig' utility.
+//
+// It's a var only so tests can shorten it.
+var tcpQueryTimeout = 5 * time.Second
+
+// rcodeHoldGrace is how long forwardWithDestChan holds an upstream REFUSED or
+// SERVFAIL after every resolver has started, in case a healthier one answers.
+// It matches udpRaceTimeout, since a resolver can't be treated as hung before
+// its UDP query has had a chance to escalate to TCP.
+//
+// It's a var only so tests can shorten it.
+var rcodeHoldGrace = udpRaceTimeout
 
 // txid identifies a DNS transaction.
 //
@@ -281,6 +291,9 @@ type route struct {
 	Suffix    dnsname.FQDN
 	Resolvers []resolverAndDelay
 	cloud     bool // Concord: added for a cloud host, not configured.
+	// ambient marks cloud-host resolvers not configured by tailnet policy.
+	// See [forwarder.HasConfiguredRouteFor].
+	ambient bool
 }
 
 // resolverAndDelay is an upstream DNS resolver and a delay for how
@@ -367,7 +380,7 @@ func newForwarder(logf logger.Logf, netMon *netmon.Monitor, linkSel ForwardLinkS
 		dialer:       dialer,
 		health:       health,
 		controlKnobs: knobs,
-		verboseFwd:   true,
+		verboseFwd:   verboseDNSForward(),
 	}
 	f.ctx, f.ctxCancel = context.WithCancel(context.Background())
 	return f
@@ -476,6 +489,7 @@ func (f *forwarder) setRoutesFrom(routesBySuffix map[dnsname.FQDN][]*dnstype.Res
 			routes = append(routes, route{
 				Suffix:    suffix,
 				Resolvers: cloudHostFallback,
+				ambient:   true,
 			})
 		} else {
 			routes = append(routes, route{
@@ -491,6 +505,7 @@ func (f *forwarder) setRoutesFrom(routesBySuffix map[dnsname.FQDN][]*dnstype.Res
 				Suffix:    "internal.",
 				Resolvers: cloudHostFallback,
 				cloud:     true,
+				ambient:   true,
 			})
 		}
 	}
@@ -507,11 +522,20 @@ func (f *forwarder) setRoutesFrom(routesBySuffix map[dnsname.FQDN][]*dnstype.Res
 	f.cloudHostFallback = cloudHostFallback
 }
 
+// Concord
+type hostPacketListener func(ctx context.Context, network, address string) (nettype.PacketConn, error)
+
+func (l hostPacketListener) ListenPacket(ctx context.Context, network, address string) (nettype.PacketConn, error) {
+	return l(ctx, network, address)
+}
+
 var stdNetPacketListener nettype.PacketListenerWithNetIP = nettype.MakePacketListenerWithNetIP(new(net.ListenConfig))
 
 func (f *forwarder) packetListener(ip netip.Addr) (nettype.PacketListenerWithNetIP, error) {
-	if f.dialer.SystemPacketListener != nil {
-		return nettype.MakePacketListenerWithNetIP(netx.ListenPacketFunc(f.dialer.SystemPacketListen)), nil
+	// Concord: a host that opens the node's UDP sockets opens these too, which is where it
+	// protects them and binds them to its network.
+	if listen := f.netMon.ListenPacketFunc(); listen != nil {
+		return hostPacketListener(listen), nil
 	}
 	if f.linkSel == nil || initListenConfig == nil {
 		return stdNetPacketListener, nil
@@ -542,6 +566,62 @@ func (f *forwarder) getKnownDoHClientForProvider(urlBase string) (c *http.Client
 	if len(allIPs) == 0 {
 		return nil, false
 	}
+	return f.newDoHClientLocked(urlBase, urlBase, allIPs)
+}
+
+// getDoHClientForResolver returns an HTTP client for the DoH server described
+// by r. Known public providers ([publicdns.DoHIPsOfBase]) work as before. For
+// arbitrary providers — typically enterprise resolvers recovered from the
+// OS's base configuration — the resolver must either carry a
+// BootstrapResolution, or its URL host must be an IP literal (which needs no
+// bootstrap): we cannot resolve the DoH server's own name through DNS without
+// recursing through ourselves.
+func (f *forwarder) getDoHClientForResolver(r *dnstype.Resolver) (c *http.Client, ok bool) {
+	urlBase := r.Addr
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := dohClientCacheKey(urlBase, r.BootstrapResolution)
+	if c, ok := f.dohClient[key]; ok {
+		return c, true
+	}
+	allIPs := publicdns.DoHIPsOfBase(urlBase)
+	if len(allIPs) == 0 {
+		if len(r.BootstrapResolution) > 0 {
+			allIPs = r.BootstrapResolution
+		} else {
+			// A URL whose host is an IP literal dials itself; no bootstrap
+			// resolution is needed.
+			u, err := url.Parse(urlBase)
+			if err != nil {
+				return nil, false
+			}
+			ip, err := netip.ParseAddr(u.Hostname())
+			if err != nil {
+				return nil, false
+			}
+			allIPs = []netip.Addr{ip}
+		}
+	}
+	return f.newDoHClientLocked(key, urlBase, allIPs)
+}
+
+// dohClientCacheKey distinguishes cached clients: bootstrap results can change
+// with the underlying network, unlike known public provider IPs.
+func dohClientCacheKey(urlBase string, bootstrap []netip.Addr) string {
+	if len(bootstrap) == 0 || len(publicdns.DoHIPsOfBase(urlBase)) > 0 {
+		return urlBase
+	}
+	ips := make([]string, len(bootstrap))
+	for i, ip := range bootstrap {
+		ips[i] = ip.String()
+	}
+	return urlBase + "\x00" + strings.Join(ips, ",")
+}
+
+// newDoHClientLocked builds a DoH HTTP client that dials urlBase's host at
+// the given IPs, caching the client under cacheKey (which differs from
+// urlBase when bootstrap results vary). f.mu must be held.
+func (f *forwarder) newDoHClientLocked(cacheKey, urlBase string, allIPs []netip.Addr) (c *http.Client, ok bool) {
 	dohURL, err := url.Parse(urlBase)
 	if err != nil {
 		return nil, false
@@ -577,13 +657,14 @@ func (f *forwarder) getKnownDoHClientForProvider(urlBase string) (c *http.Client
 	if f.dohClient == nil {
 		f.dohClient = map[string]*http.Client{}
 	}
-	f.dohClient[urlBase] = c
+	f.dohClient[cacheKey] = c
 	return c, true
 }
 
 const dohType = "application/dns-message"
 
-func (f *forwarder) sendDoH(ctx context.Context, urlBase string, c *http.Client, packet []byte) ([]byte, error) {
+// sendDoH sends packet as a DoH query to urlBase using client c.
+func (f *forwarder) sendDoH(ctx context.Context, urlBase string, c *http.Client, packet []byte) (*Response, error) {
 	ctx = sockstats.WithSockStats(ctx, sockstats.LabelDNSForwarderDoH, f.logf)
 	metricDNSFwdDoH.Add(1)
 	req, err := http.NewRequestWithContext(ctx, "POST", urlBase, bytes.NewReader(packet))
@@ -613,13 +694,21 @@ func (f *forwarder) sendDoH(ctx context.Context, urlBase string, c *http.Client,
 		return nil, fmt.Errorf("unexpected response Content-Type %q", ct)
 	}
 	res, err := io.ReadAll(hres.Body)
-	if err != nil {
-		metricDNSFwdDoHErrorBody.Add(1)
-	}
+	// Check truncated flag regardless of error.
 	if truncatedFlagSet(res) {
 		metricDNSFwdTruncated.Add(1)
 	}
-	return res, err
+	if err != nil {
+		metricDNSFwdDoHErrorBody.Add(1)
+		return nil, err
+	}
+	return &Response{
+		Bs: res,
+		DoHMeta: &DoHMetadata{
+			RequestURL:     hres.Request.URL,
+			ResponseHeader: hres.Header,
+		},
+	}, nil
 }
 
 var (
@@ -634,14 +723,17 @@ var (
 // send sends packet to dst. It is best effort.
 //
 // send expects the reply to have the same txid as txidOut.
-func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDelay) (ret []byte, err error) {
-	var id uint64
+func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDelay) (ret *Response, err error) {
 	if f.verboseFwd {
-		id = forwarderCount.Add(1)
+		id := forwarderCount.Add(1)
 		domain, typ, _ := nameFromQuery(fq.packet)
 		f.logf("forwarder.send(%q, %d, %v, %d) from %v [%d] ...", rr.name.Addr, fq.txid, typ, len(domain), fq.src, id)
 		defer func() {
-			f.logf("forwarder.send(%q, %d, %v, %d) from %v [%d] = %v, %v", rr.name.Addr, fq.txid, typ, len(domain), fq.src, id, len(ret), err)
+			var n int
+			if ret != nil {
+				n = len(ret.Bs)
+			}
+			f.logf("forwarder.send(%q, %d, %v, %d) from %v [%d] = %v, %v", rr.name.Addr, fq.txid, typ, len(domain), fq.src, id, n, err)
 		}()
 	}
 	if strings.HasPrefix(rr.name.Addr, "http://") {
@@ -653,28 +745,27 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
 			return nil, err
 		}
 		// Check response size and set TC flag if needed (only for UDP queries)
-		res = checkResponseSizeAndSetTC(res, fq.packet, fq.family, f.logf)
+		res.Bs = checkResponseSizeAndSetTC(res.Bs, fq.packet, fq.family, f.logf)
 		return res, nil
 	}
 	if strings.HasPrefix(rr.name.Addr, "https://") {
-		// Only known DoH providers are supported currently. Specifically, we
-		// only support DoH providers where we can TCP connect to them on port
-		// 443 at the same IP address they serve normal UDP DNS from (1.1.1.1,
-		// 8.8.8.8, 9.9.9.9, etc.) That's why OpenDNS and custom DoH providers
-		// aren't currently supported. There's no backup DNS resolution path for
-		// them.
-		urlBase := rr.name.Addr
-		if hc, ok := f.getKnownDoHClientForProvider(urlBase); ok {
-			res, err := f.sendDoH(ctx, urlBase, hc, fq.packet)
+		// Known DoH providers (see tailscale.com/net/dns/publicdns) are dialed
+		// at their well-known IPs. Arbitrary providers — typically enterprise
+		// resolvers recovered from the OS's base DNS configuration — are only
+		// usable when the resolver carries a bootstrap resolution, or when the
+		// URL's host is an IP literal, since we cannot resolve the DoH
+		// server's own name through DNS without recursing through ourselves.
+		if hc, ok := f.getDoHClientForResolver(rr.name); ok {
+			res, err := f.sendDoH(ctx, rr.name.Addr, hc, fq.packet)
 			if err != nil {
 				return nil, err
 			}
 			// Check response size and set TC flag if needed (only for UDP queries)
-			res = checkResponseSizeAndSetTC(res, fq.packet, fq.family, f.logf)
+			res.Bs = checkResponseSizeAndSetTC(res.Bs, fq.packet, fq.family, f.logf)
 			return res, nil
 		}
 		metricDNSFwdErrorType.Add(1)
-		return nil, fmt.Errorf("arbitrary https:// resolvers not supported yet")
+		return nil, fmt.Errorf("cannot dial https:// resolver %q: no known IPs or bootstrap resolution", rr.name.Addr)
 	}
 	if strings.HasPrefix(rr.name.Addr, "tls://") {
 		metricDNSFwdErrorType.Add(1)
@@ -700,14 +791,15 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
 		}
 	}()
 
-	firstUDP := func(ctx context.Context) (ret []byte, err error) {
-		if f.verboseFwd {
-			defer func() {
-				f.logf("forwarder.sendUDP(%q) [%d] = %v, %v", rr.name.Addr, id, len(ret), err)
-			}()
-		}
+	firstUDP := func(ctx context.Context) ([]byte, error) {
 		resp, err := f.sendUDP(ctx, fq, rr)
 		if err != nil {
+			if rcodeErr, ok := errors.AsType[rcodeResponseError](err); ok {
+				// An upstream REFUSED or SERVFAIL is a complete answer.
+				// Return it as the race's result so the race doesn't wait
+				// on a TCP retry. send converts it back to an error.
+				return rcodeErr.res, nil
+			}
 			return nil, err
 		}
 		if !truncatedFlagSet(resp) {
@@ -737,18 +829,10 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
 		explicitRetry.Store(true)
 		return nil, truncatedResponseError{resp}
 	}
-	thenTCP := func(ctx context.Context) (ret []byte, err error) {
-		if f.verboseFwd {
-			defer func() {
-				f.logf("forwarder.sendTCP(%q) [%d] = %v, %v", rr.name.Addr, id, len(ret), err)
-			}()
-		}
-		// If we're skipping the TCP fallback, then wait until the
-		// context is canceled and return that error (i.e. not
-		// returning anything).
+	thenTCP := func(ctx context.Context) ([]byte, error) {
+		// Report the disabled retry instead of waiting out the context.
 		if skipTCP {
-			<-ctx.Done()
-			return nil, ctx.Err()
+			return nil, errTCPRetryDisabled
 		}
 
 		return f.sendTCP(ctx, fq, rr)
@@ -765,13 +849,18 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
 	rh := race.New(timeout, firstUDP, thenTCP)
 	resp, err := rh.Start(ctx)
 	if err == nil {
-		return resp, nil
+		// firstUDP returns an upstream REFUSED or SERVFAIL as a result.
+		// Convert it back to the soft error callers expect.
+		switch rcode := getRCode(resp); rcode {
+		case dns.RCodeServerFailure, dns.RCodeRefused:
+			return nil, rcodeResponseError{rcode, resp}
+		}
+		return &Response{Bs: resp}, nil
 	}
 
 	// If we got a truncated UDP response, return that instead of an error.
-	var trErr truncatedResponseError
-	if ok := errors.As(err, &trErr); ok {
-		return trErr.res, nil
+	if trErr, ok := errors.AsType[truncatedResponseError](err); ok {
+		return &Response{Bs: trErr.res}, nil
 	}
 	return nil, err
 }
@@ -802,9 +891,16 @@ func (r rcodeResponseError) Unwrap() error {
 	return nil
 }
 
-var errRefused = errors.New("response code indicates refusal")
-var errServerFailure = errors.New("response code indicates server issue")
-var errTxIDMismatch = errors.New("txid doesn't match")
+var (
+	errRefused       = errors.New("response code indicates refusal")
+	errServerFailure = errors.New("response code indicates server issue")
+	errTxIDMismatch  = errors.New("txid doesn't match")
+)
+
+// errTCPRetryDisabled is what the TCP arm of the race in send reports when TCP
+// retries are disabled, so that a failed UDP query returns at once instead of
+// waiting out its deadline.
+var errTCPRetryDisabled = errors.New("no TCP retry: disabled by envknob or control knob")
 
 func (f *forwarder) sendUDP(ctx context.Context, fq *forwardQuery, rr resolverAndDelay) (ret []byte, err error) {
 	ipp, ok := rr.name.IPPort()
@@ -825,43 +921,68 @@ func (f *forwarder) sendUDP(ctx context.Context, fq *forwardQuery, rr resolverAn
 	defer fq.closeOnCtxDone.Remove(conn)
 
 	if _, err := conn.WriteToUDPAddrPort(fq.packet, ipp); err != nil {
-		metricDNSFwdUDPErrorWrite.Add(1)
 		if err := ctx.Err(); err != nil {
+			// The query is already done (e.g. another upstream answered
+			// first) and its cleanup closed conn, so this isn't an
+			// upstream write failure. Don't count it as one.
 			return nil, err
 		}
+		metricDNSFwdUDPErrorWrite.Add(1)
 		return nil, err
 	}
 	metricDNSFwdUDPWrote.Add(1)
 
 	// The 1 extra byte is to detect packet truncation.
 	out := make([]byte, maxResponseBytes+1)
-	n, _, err := conn.ReadFromUDPAddrPort(out)
-	if err != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+
+	// The conn is unconnected (see dialUDP), so datagrams can arrive from
+	// any address, not just the resolver we queried. A reply must come
+	// from the resolver's address and carry the transaction ID we sent.
+	// Datagrams that are neither are dropped rather than acted on, so
+	// neither a spoofed reply nor a single stray datagram can decide the
+	// query. The loop ends when the conn is closed, which the query's
+	// context cancellation does via fq.closeOnCtxDone.
+	var n int
+	for {
+		var src netip.AddrPort
+		var err error
+		n, src, err = conn.ReadFromUDPAddrPort(out)
+		if err != nil {
+			if err := ctx.Err(); err != nil {
+				metricDNSFwdUDPReadCtxDone.Add(1)
+				return nil, err
+			}
+			if !neterror.PacketWasTruncated(err) {
+				metricDNSFwdUDPErrorRead.Add(1)
+				return nil, err
+			}
+			// Windows reports a datagram larger than out as a
+			// truncation error, returning the bytes that fit in
+			// out but no source address. Fall through and let the
+			// txid check decide, since the source can't be checked.
+		} else if src != ipp {
+			// Not from the resolver we asked, so not a reply to
+			// this query.
+			metricDNSFwdUDPDropSrc.Add(1)
+			continue
 		}
-		if neterror.PacketWasTruncated(err) {
-			err = nil
-		} else {
-			metricDNSFwdUDPErrorRead.Add(1)
-			return nil, err
+		if n < headerBytes {
+			f.logf("recv: packet too small (%d bytes)", n)
+			continue
 		}
+		if getTxID(out[:n]) != fq.txid {
+			metricDNSFwdUDPErrorTxID.Add(1)
+			continue
+		}
+		break
 	}
 	truncated := n > maxResponseBytes
 	if truncated {
 		n = maxResponseBytes
 	}
-	if n < headerBytes {
-		f.logf("recv: packet too small (%d bytes)", n)
-	}
 	out = out[:n]
 	tcFlagAlreadySet := truncatedFlagSet(out)
 
-	txid := getTxID(out)
-	if txid != fq.txid {
-		metricDNSFwdUDPErrorTxID.Add(1)
-		return nil, errTxIDMismatch
-	}
 	rcode := getRCode(out)
 
 	// don't forward transient errors back to the client when the server fails
@@ -903,7 +1024,6 @@ func (f *forwarder) sendUDP(ctx context.Context, fq *forwardQuery, rr resolverAn
 // reach it. Same dispatch as [tsdial.Dialer.dialOneUser].
 func (f *forwarder) dialUDP(ctx context.Context, ipp netip.AddrPort) (nettype.PacketConn, error) {
 	if f.dialer.UseNetstackForIP != nil && f.dialer.UseNetstackForIP(ipp.Addr()) {
-		f.logf("forwarder.dialUDP: dialing %v via netstack", ipp)
 		if f.dialer.NetstackDialUDP == nil {
 			return nil, errors.New("dialer not initialized correctly: no NetstackDialUDP")
 		}
@@ -914,7 +1034,6 @@ func (f *forwarder) dialUDP(ctx context.Context, ipp netip.AddrPort) (nettype.Pa
 		return &netstackPacketConn{Conn: conn, peer: ipp}, nil
 	}
 
-	f.logf("forwarder.dialUDP: dialing %v via packet listener", ipp)
 	ln, err := f.packetListener(ipp.Addr())
 	if err != nil {
 		return nil, err
@@ -973,7 +1092,7 @@ func ShouldUseRoutes(knobs *controlknobs.Knobs) bool {
 	switch runtime.GOOS {
 	case "android", "ios":
 		// On mobile platforms with lower memory limits (e.g., 50MB on iOS),
-		// this behavior is still gated by the "user-dial-routes" nodeAttr.
+		// this behavior is still gated by the "user-dial-routes" nodecap.
 		return knobs != nil && knobs.UserDialUseRoutes.Load()
 	default:
 		// On all other platforms, it is the default behavior,
@@ -984,7 +1103,10 @@ func ShouldUseRoutes(knobs *controlknobs.Knobs) bool {
 }
 
 func (f *forwarder) getDialerType() netx.DialFunc {
-	return f.dialer.UserDial
+	if ShouldUseRoutes(f.controlKnobs) {
+		return f.dialer.UserDial
+	}
+	return f.dialer.SystemDial
 }
 
 func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAndDelay) (ret []byte, err error) {
@@ -1007,11 +1129,19 @@ func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAn
 
 	conn, err := f.getDialerType()(ctx, tcpFam, ipp.String())
 	if err != nil {
-		f.logf("forwarder.sendTCP: dialing %v via UserDial failed: %v", ipp, err)
 		return nil, err
 	}
-	f.logf("forwarder.sendTCP: dialing %v via UserDial succeeded", ipp)
 	defer conn.Close()
+
+	// Canceling ctx can't interrupt reads blocked in the runtime, so the
+	// deadline has to go on the conn. ctx already carries
+	// min(caller's deadline, tcpQueryTimeout).
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			// Best effort. The caller's ctx still bounds the read.
+			f.logf("sendTCP: setting conn deadline: %v", err)
+		}
+	}
 
 	fq.closeOnCtxDone.Add(conn)
 	defer fq.closeOnCtxDone.Remove(conn)
@@ -1076,7 +1206,7 @@ func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAn
 	}
 
 	// TODO(andrew): do we need to do this?
-	//clampEDNSSize(out, maxResponseBytes)
+	// clampEDNSSize(out, maxResponseBytes)
 	metricDNSFwdTCPSuccess.Add(1)
 	return out, nil
 }
@@ -1157,6 +1287,24 @@ func (f *forwarder) resolversFor(domain dnsname.FQDN, splitOnly bool) []resolver
 	return cloudHostFallback // or nil if no fallback
 }
 
+// HasConfiguredRouteFor reports whether a configured split or global (".")
+// DNS route matches name. Ambient cloud-host fallback resolvers are
+// excluded.
+func (f *forwarder) HasConfiguredRouteFor(name dnsname.FQDN) bool {
+	f.mu.Lock()
+	routes := f.routes
+	f.mu.Unlock()
+	for _, route := range routes {
+		if route.ambient {
+			continue
+		}
+		if route.Suffix == "." || route.Suffix.Contains(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // GetUpstreamResolvers returns the resolvers that would be used to resolve
 // the given FQDN.
 func (f *forwarder) GetUpstreamResolvers(name dnsname.FQDN) []*dnstype.Resolver {
@@ -1235,7 +1383,7 @@ type forwardQuery struct {
 //
 // If resolvers is non-empty, it's used explicitly (notably, for exit
 // node DNS proxy queries), otherwise f.resolvers is used.
-func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, responseChan chan<- packet, resolvers ...resolverAndDelay) error {
+func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, responseChan chan<- *Response, resolvers ...resolverAndDelay) error {
 	metricDNSFwd.Add(1)
 	domain, typ, err := nameFromQuery(query.bs)
 	if err != nil {
@@ -1260,7 +1408,7 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("waiting to send NXDOMAIN: %w", ctx.Err())
-		case responseChan <- res:
+		case responseChan <- &Response{Bs: res.bs}:
 			return nil
 		}
 	}
@@ -1288,7 +1436,7 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 			select {
 			case <-ctx.Done():
 				return fmt.Errorf("waiting to send SERVFAIL: %w", ctx.Err())
-			case responseChan <- res:
+			case responseChan <- &Response{Bs: res.bs}:
 				return nil
 			}
 		} else {
@@ -1303,7 +1451,13 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 		src:            query.addr,
 		closeOnCtxDone: new(closePool),
 	}
-	defer fq.closeOnCtxDone.Close()
+	defer func() {
+		// cancel must run first. The close wakes a blocked reader with
+		// net.ErrClosed, which sendUDP counts as an upstream read failure
+		// unless ctx is already done.
+		cancel()
+		fq.closeOnCtxDone.Close()
+	}()
 
 	if f.verboseFwd {
 		domainSha256 := sha256.Sum256([]byte(domain))
@@ -1311,8 +1465,9 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 		f.logf("request(%d, %v, %d, %s) %d...", fq.txid, typ, len(domain), domainSig, len(fq.packet))
 	}
 
-	resc := make(chan []byte, 1) // it's fine buffered or not
-	errc := make(chan error, 1)  // it's fine buffered or not too
+	resc := make(chan *Response, 1) // it's fine buffered or not
+	errc := make(chan error, 1)     // it's fine buffered or not too
+	raceStart := time.Now()         // when the startDelay of each resolver below starts running
 	for i := range resolvers {
 		go func(rr *resolverAndDelay) {
 			if rr.startDelay > 0 {
@@ -1340,88 +1495,114 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 		}(&resolvers[i])
 	}
 
-	var firstErr error
+	// heldErr is the error deliverHeldResponse answers from, and the error
+	// returned when no response can be sent. A REFUSED never displaces another
+	// error and any other error displaces a REFUSED, so heldErr is a REFUSED
+	// only when every resolver refused.
+	var heldErr error
 	var numErr int
-	var sawNonRefused bool
+
+	noteErr := func(err error) {
+		numErr++
+		if heldErr == nil || (errors.Is(heldErr, errRefused) && !errors.Is(err, errRefused)) {
+			heldErr = err
+		}
+	}
+
+	// deliverSuccess gives the client an upstream's successful response.
+	deliverSuccess := func(v *Response) error {
+		select {
+		case <-ctx.Done():
+			metricDNSFwdErrorContext.Add(1)
+			return fmt.Errorf("waiting to send response: %w", ctx.Err())
+		case responseChan <- v:
+			if f.verboseFwd {
+				f.logf("response(%d, %v, %d) = %d, nil", fq.txid, typ, len(domain), len(v.Bs))
+			}
+			metricDNSFwdSuccess.Add(1)
+			f.health.SetHealthy(dnsForwarderFailing)
+			return nil
+		}
+	}
+
+	// deliverHeldResponse gives the client the upstream response heldErr
+	// carries, or a synthesized SERVFAIL when it carries none. Like
+	// forwardWithDestChan, it either sends to responseChan and returns nil, or
+	// returns heldErr without sending.
+	deliverHeldResponse := func() error {
+		var res *Response
+		if rcodeErr, ok := errors.AsType[rcodeResponseError](heldErr); ok {
+			res = &Response{Bs: rcodeErr.res}
+		} else {
+			r, err := servfailResponse(query)
+			if err != nil {
+				f.logf("building servfail response: %v", err)
+				return heldErr
+			}
+			res = &Response{Bs: r.bs}
+		}
+		select {
+		case <-ctx.Done():
+			metricDNSFwdErrorContext.Add(1)
+			metricDNSFwdErrorContextGotError.Add(1)
+			var resolverAddrs []string
+			for _, rr := range resolvers {
+				resolverAddrs = append(resolverAddrs, rr.name.Addr)
+			}
+			if f.acceptDNS {
+				f.health.SetUnhealthy(dnsForwarderFailing, health.Args{health.ArgDNSServers: strings.Join(resolverAddrs, ",")})
+			}
+		case responseChan <- res:
+			if f.verboseFwd {
+				f.logf("forwarder response(%d, %v, %d) = %d, %v", fq.txid, typ, len(domain), len(res.Bs), heldErr)
+			}
+			return nil
+		}
+		return heldErr
+	}
+
+	// holdC stays nil, and a nil channel never fires, until an rcode error
+	// arrives with an upstream response to hold.
+	var holdC <-chan time.Time
+
 	for {
 		select {
 		case v := <-resc:
-			select {
-			case <-ctx.Done():
-				metricDNSFwdErrorContext.Add(1)
-				return fmt.Errorf("waiting to send response: %w", ctx.Err())
-			case responseChan <- packet{v, query.family, query.addr}:
-				if f.verboseFwd {
-					f.logf("response(%d, %v, %d) = %d, nil", fq.txid, typ, len(domain), len(v))
-				}
-				metricDNSFwdSuccess.Add(1)
-				f.health.SetHealthy(dnsForwarderFailing)
-				return nil
-			}
+			return deliverSuccess(v)
 		case err := <-errc:
-			if firstErr == nil {
-				firstErr = err
-			}
-			if !errors.Is(err, errRefused) {
-				sawNonRefused = true
-			}
-			numErr++
+			noteErr(err)
 			if numErr == len(resolvers) {
-				var res packet
-				if sawNonRefused {
-					// At least one server failed with SERVFAIL or a transport error
-					// (e.g. network failure, TxID mismatch, unsupported resolver type).
-					// All such errors map to SERVFAIL at the client level.
-					// Prefer returning the upstream SERVFAIL bytes from firstErr if
-					// available; otherwise synthesize a SERVFAIL response. Note the
-					// rcode guard: firstErr may be a REFUSED rcodeResponseError if it
-					// arrived before the SERVFAIL that set sawNonRefused.
-					var rcodeErr rcodeResponseError
-					if ok := errors.As(firstErr, &rcodeErr); ok && rcodeErr.rcode == dns.RCodeServerFailure {
-						res = packet{rcodeErr.res, query.family, query.addr}
-					} else {
-						r, err := servfailResponse(query)
-						if err != nil {
-							f.logf("building servfail response: %v", err)
-							return firstErr
-						}
-						res = r
-					}
-				} else {
-					// !sawNonRefused means every error was an rcodeResponseError with rcode REFUSED,
-					// so firstErr is guaranteed to wrap one.
-					var rcodeErr rcodeResponseError
-					ok := errors.As(firstErr, &rcodeErr)
-					if !ok {
-						f.logf("unexpected: all errors were REFUSED but firstErr is not rcodeResponseError: %v", firstErr)
-						return firstErr
-					}
-					res = packet{rcodeErr.res, query.family, query.addr}
-				}
-				select {
-				case <-ctx.Done():
-					metricDNSFwdErrorContext.Add(1)
-					metricDNSFwdErrorContextGotError.Add(1)
-					var resolverAddrs []string
-					for _, rr := range resolvers {
-						resolverAddrs = append(resolverAddrs, rr.name.Addr)
-					}
-					if f.acceptDNS {
-						f.health.SetUnhealthy(dnsForwarderFailing, health.Args{health.ArgDNSServers: strings.Join(resolverAddrs, ",")})
-					}
-				case responseChan <- res:
-					if f.verboseFwd {
-						f.logf("forwarder response(%d, %v, %d) = %d, %v", fq.txid, typ, len(domain), len(res.bs), firstErr)
-					}
-					return nil
-				}
-				return firstErr
+				return deliverHeldResponse()
 			}
+			// Hold this upstream's response in case nothing better arrives.
+			if _, ok := errors.AsType[rcodeResponseError](err); ok && holdC == nil {
+				timer := time.NewTimer(rcodeHoldDelay(resolvers, time.Since(raceStart)))
+				defer timer.Stop()
+				holdC = timer.C
+			}
+		case <-holdC:
+			// The select above may have picked the timer over an answer or an
+			// error that was ready at the same time. Take those first.
+			select {
+			case v := <-resc:
+				return deliverSuccess(v)
+			default:
+			}
+		drain:
+			for {
+				select {
+				case err := <-errc:
+					noteErr(err)
+				default:
+					break drain
+				}
+			}
+			return deliverHeldResponse()
 		case <-ctx.Done():
 			metricDNSFwdErrorContext.Add(1)
-			if firstErr != nil {
+			if heldErr != nil {
 				metricDNSFwdErrorContextGotError.Add(1)
-				return firstErr
+				return heldErr
 			}
 
 			// If we haven't got an error or a successful response,
@@ -1440,6 +1621,18 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 }
 
 var initListenConfig func(_ *net.ListenConfig, _ *netmon.Monitor, tunName string) error
+
+// rcodeHoldDelay returns how much longer to hold an upstream REFUSED or
+// SERVFAIL before giving it to the client. The hold ends rcodeHoldGrace after
+// the last resolver's startDelay. elapsed is how long ago the resolvers were
+// started.
+func rcodeHoldDelay(resolvers []resolverAndDelay, elapsed time.Duration) time.Duration {
+	var lastStart time.Duration
+	for _, rr := range resolvers {
+		lastStart = max(lastStart, rr.startDelay)
+	}
+	return max(lastStart+rcodeHoldGrace-elapsed, 0)
+}
 
 // nameFromQuery extracts the normalized query name from bs.
 func nameFromQuery(bs []byte) (dnsname.FQDN, dns.Type, error) {
@@ -1554,4 +1747,39 @@ func (p *closePool) Close() error {
 		c.Close()
 	}
 	return nil
+}
+
+// DoHMetadata captures data about the HTTP
+// request and response when a DNS request is
+// forwarded to a DoH server, e.g. PeerAPI DoH for
+// exit nodes or app connectors.
+//
+// As of 2026-09-24, the only known consumer is
+// feature/conn25, which uses the data to track
+// which app connector served a DNS request for
+// a client, and to extract authorization tokens
+// from the response headers, which it then uses
+// in further communication with the connector.
+type DoHMetadata struct {
+	// RequestURL is the URL of the DoH request
+	// that produced the response.
+	// It is passed as a pointer to avoid allocations.
+	// It should not be modified.
+	RequestURL *url.URL
+	// ResponseHeader is the DoH HTTP response headers.
+	// It references the actual headers which may or may
+	// not have been sent to the HTTP client.
+	// It should not be modified.
+	ResponseHeader http.Header
+}
+
+// Response is a DNS response in bytes, along with metadata
+// from the DoH server that served it, if it was served
+// by a DoH server.
+type Response struct {
+	// Bs is the wire-encoded DNS response.
+	Bs []byte
+	// DoHMeta is non-nil if the response came
+	// from a DoH server, and nil otherwise.
+	DoHMeta *DoHMetadata
 }

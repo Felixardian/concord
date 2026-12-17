@@ -10,6 +10,7 @@ import (
 	"bufio"
 	"bytes"
 	"container/list"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,12 +20,11 @@ import (
 	"sync"
 	"time"
 
-	"context"
-
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/util/ctxkey"
-	"github.com/metacubex/tailscale/util/jsonv1"
-	"github.com/metacubex/tailscale/util/testenv"
+	jsonv2 "github.com/go-json-experiment/json"
+	jsonv1 "github.com/go-json-experiment/json/v1"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/util/ctxkey"
+	"github.com/sagernet/tailscale/util/testenv"
 	"go4.org/mem"
 )
 
@@ -75,14 +75,14 @@ func (logf Logf) JSON(level int, recType string, v any) {
 	je.enc.Encode(recType)
 	je.buf.Truncate(je.buf.Len() - 1) // remove newline from prior Encode
 	je.buf.WriteByte(':')
-	if err := jsonv1.MarshalWrite(&je.buf, v); err != nil {
+	if err := je.enc.Encode(v); err != nil {
 		logf("[unexpected]: failed to encode structured JSON log record of type %q / %T: %v", recType, v, err)
 		return
 	}
+	je.buf.Truncate(je.buf.Len() - 1) // remove newline from prior Encode
 	je.buf.WriteByte('}')
 	// Magic prefix recognized by logtail:
 	logf("[v\x00JSON]%d%s", level%10, je.buf.Bytes())
-
 }
 
 // FromContext extracts a log function from ctx.
@@ -379,7 +379,10 @@ func AsJSON(v any) fmt.Formatter {
 type asJSONResult struct{ v any }
 
 func (a asJSONResult) Format(s fmt.State, verb rune) {
-	err := jsonv1.MarshalWrite(s, a.v)
+	// Write directly to s rather than going through json.Marshal's
+	// returned []byte to avoid an allocation. The explicit v1
+	// options keep the output identical to encoding/json.
+	err := jsonv2.MarshalWrite(s, a.v, jsonv1.DefaultOptionsV1())
 	if err != nil {
 		fmt.Fprintf(s, "%%!JSON-ERROR:%v", err)
 	}

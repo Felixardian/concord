@@ -4,10 +4,10 @@
 package set
 
 import (
-	"github.com/metacubex/tailscale/util/go120/iter"
-	"github.com/metacubex/tailscale/util/go120/maps"
+	"iter"
+	"maps"
 
-	"github.com/metacubex/tailscale/types/structs"
+	"github.com/sagernet/tailscale/types/structs"
 )
 
 // SmallSet is a set that is optimized for reducing memory overhead when the

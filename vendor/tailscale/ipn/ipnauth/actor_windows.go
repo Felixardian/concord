@@ -7,9 +7,9 @@ import (
 	"context"
 	"errors"
 
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/types/lazy"
 	"golang.org/x/sys/windows"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/types/lazy"
 )
 
 // WindowsActor implements [Actor].

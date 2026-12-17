@@ -9,12 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"github.com/metacubex/http"
+	"net/http"
 	"os"
 	"path"
 
-	"github.com/metacubex/tailscale/drive"
-	"github.com/metacubex/tailscale/util/httpm"
+	"github.com/sagernet/tailscale/drive"
+	"github.com/sagernet/tailscale/util/httpm"
 )
 
 func init() {

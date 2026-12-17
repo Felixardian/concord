@@ -10,7 +10,7 @@ use concord_common::mesh::{Refused, TAILSCALE, same_name};
 use concord_common::packet::{UdpIp, UdpTarget};
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, HostResolver, Initiator, IpVersion, LookupIps, Outbound,
-    OutboundInfo, PacketSession,
+    OutboundInfo, PacketSession, Underlay,
 };
 use concord_net::dial_found;
 use concord_platform::Platform;
@@ -27,6 +27,7 @@ pub(crate) struct TailscaleOutbound {
     pub(crate) slot: TailnetSlot,
     pub(crate) platform: Arc<dyn Platform>,
     pub(crate) info: OutboundInfo,
+    pub(crate) dialer_proxy: Option<Arc<str>>,
 }
 
 /// Tailscale's service addresses (`net/tsaddr`), which only netstack answered. An exit node must
@@ -355,6 +356,13 @@ async fn open_tcp(tunnel: &Tunnel, deadline: Instant, target: SocketAddr) -> io:
 impl Outbound for TailscaleOutbound {
     fn info(&self) -> &OutboundInfo {
         &self.info
+    }
+
+    fn underlay(&self) -> Underlay<'_> {
+        match &self.dialer_proxy {
+            None => Underlay::Device,
+            Some(policy) => Underlay::Policy(policy),
+        }
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
@@ -752,6 +760,7 @@ mod tests {
             let dst = Address::new("private.mesh.test", 80);
             let outbound = TailscaleOutbound {
                 slot: slot.clone(),
+                dialer_proxy: None,
                 platform: test_platform(),
                 info: test_outbound_info(),
             };
@@ -843,6 +852,7 @@ mod tests {
                 env.resolver = resolver.clone();
                 let outbound = TailscaleOutbound {
                     slot: slot.clone(),
+                    dialer_proxy: None,
                     platform: test_platform(),
                     info: test_outbound_info(),
                 };
@@ -950,6 +960,7 @@ mod tests {
         });
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -1080,6 +1091,7 @@ mod tests {
         });
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -1252,6 +1264,7 @@ mod tests {
             let cx = DialCx::new(&env, Initiator::Direct, None);
             let outbound = TailscaleOutbound {
                 slot: slot.clone(),
+                dialer_proxy: None,
                 platform: test_platform(),
                 info: test_outbound_info(),
             };
@@ -1320,6 +1333,7 @@ mod tests {
         env.resolver = resolver.clone();
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -1415,6 +1429,7 @@ mod tests {
         let cx = DialCx::new(&env, Initiator::Direct, None);
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -1545,6 +1560,7 @@ mod tests {
         })));
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -1640,6 +1656,7 @@ mod tests {
 
         let outbound = TailscaleOutbound {
             slot: slot_b.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -1884,6 +1901,7 @@ mod tests {
         });
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -2027,6 +2045,7 @@ mod tests {
         let cx2 = DialCx::new(&env2, Initiator::Direct, None);
         let outbound_r = TailscaleOutbound {
             slot: slot_refuse.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -2084,6 +2103,7 @@ mod tests {
         let cx = DialCx::new(&env, Initiator::Direct, None);
         let outbound = TailscaleOutbound {
             slot,
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -2182,6 +2202,7 @@ mod tests {
         let cx = DialCx::new(&env, Initiator::Direct, None);
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -2243,6 +2264,7 @@ mod tests {
         let cx = DialCx::new(&env, Initiator::Direct, None);
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -2313,6 +2335,7 @@ mod tests {
         );
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -2389,6 +2412,7 @@ mod tests {
         );
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -2502,6 +2526,7 @@ mod tests {
         let cx = DialCx::new(&env, Initiator::Direct, None);
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -2588,6 +2613,7 @@ mod tests {
         let cx = DialCx::new(&env, Initiator::Direct, None);
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -2756,6 +2782,7 @@ mod tests {
 
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -2968,6 +2995,7 @@ mod tests {
         let cx = DialCx::new(&env, Initiator::Direct, None);
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -3131,6 +3159,7 @@ mod tests {
         let cx = DialCx::new(&env, Initiator::Direct, None);
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -3266,6 +3295,7 @@ mod tests {
         cx.reached = Some(&reached);
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -3434,6 +3464,7 @@ mod tests {
         let cx = DialCx::new(&env, Initiator::Direct, None);
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };
@@ -3567,6 +3598,7 @@ mod tests {
         let cx = DialCx::new(&env, Initiator::Direct, None);
         let outbound = TailscaleOutbound {
             slot: slot.clone(),
+            dialer_proxy: None,
             platform: test_platform(),
             info: test_outbound_info(),
         };

@@ -31,6 +31,7 @@ const NAMES: &[&str] = &[
     "yamux",
     "wireguard-go",
     "mieru",
+    "EasyTier",
     "shadowsocks-rust",
     "naiveproxy",
     "cronet-go",

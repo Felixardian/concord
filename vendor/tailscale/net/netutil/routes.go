@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/metacubex/tailscale/net/tsaddr"
+	"github.com/sagernet/tailscale/net/tsaddr"
 )
 
 // ValidateViaPrefix checks that the IP prefix is a valid 4via6 route.
@@ -45,8 +45,8 @@ func CalcAdvertiseRoutes(advertiseRoutes string, advertiseDefaultRoute bool) ([]
 	routeMap := map[netip.Prefix]bool{}
 	if advertiseRoutes != "" {
 		var default4, default6 bool
-		advroutes := strings.Split(advertiseRoutes, ",")
-		for _, s := range advroutes {
+		advroutes := strings.SplitSeq(advertiseRoutes, ",")
+		for s := range advroutes {
 			ipp, err := netip.ParsePrefix(s)
 			if err != nil {
 				return nil, fmt.Errorf("%q is not a valid IP address or CIDR prefix", s)

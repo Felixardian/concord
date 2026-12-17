@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"net/netip"
 
-	"github.com/metacubex/tailscale/net/tsaddr"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/opt"
-	"github.com/metacubex/tailscale/types/preftype"
+	"github.com/sagernet/tailscale/net/tsaddr"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/types/opt"
+	"github.com/sagernet/tailscale/types/preftype"
 )
 
 // ConfigVAlpha is the config file format for the "alpha0" version.

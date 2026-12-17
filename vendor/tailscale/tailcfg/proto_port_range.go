@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/metacubex/tailscale/types/ipproto"
-	"github.com/metacubex/tailscale/util/vizerror"
+	"github.com/sagernet/tailscale/types/ipproto"
+	"github.com/sagernet/tailscale/util/vizerror"
 )
 
 var (

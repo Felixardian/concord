@@ -1,14 +1,14 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build !ts_enable_debug
+//go:build ts_omit_debug
 
 package wgengine
 
 import (
-	"github.com/metacubex/tailscale/net/packet"
-	"github.com/metacubex/tailscale/net/tstun"
-	"github.com/metacubex/tailscale/wgengine/filter"
+	"github.com/sagernet/tailscale/net/packet"
+	"github.com/sagernet/tailscale/net/tstun"
+	"github.com/sagernet/tailscale/wgengine/filter"
 )
 
 type flowtrackTuple = struct{}

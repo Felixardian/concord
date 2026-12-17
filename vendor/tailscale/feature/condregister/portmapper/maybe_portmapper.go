@@ -5,4 +5,4 @@
 
 package portmapper
 
-import _ "github.com/metacubex/tailscale/feature/portmapper"
+import _ "github.com/sagernet/tailscale/feature/portmapper"

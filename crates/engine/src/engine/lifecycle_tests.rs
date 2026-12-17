@@ -253,56 +253,74 @@ async fn settled_tasks(engine: &Engine) -> usize {
         .expect("the engine's tasks never settled")
 }
 
+/// For a test that asserts a port is closed: it runs in a process where no other test starts a
+/// child. On macOS a child in its spawn phase may keep a reference to its parent's listener for a
+/// while, `FD_CLOEXEC` and `POSIX_SPAWN_CLOEXEC_DEFAULT` notwithstanding, so a listener closed
+/// meanwhile may still accept and its port may not bind.
+async fn alone(name: &str, test: impl Future<Output = ()>) {
+    let name = format!("engine::lifecycle_tests::{name}");
+    concord_test_support::in_test_process(&name, test).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn engine_stop_ends_everything_engine_start_began() {
-    let (engine, ports, fetched, _home) = engine_with_every_service().await;
-    apply(&engine).await;
-    fetched.assert_goes_on("applied, never started").await;
-    let applied = settled_tasks(&engine).await;
-    assert_eq!(
-        listening_checked(&engine, ports).await,
-        Listening::DNS_ONLY,
-        "applied, never started"
-    );
+    alone("engine_stop_ends_everything_engine_start_began", async {
+        let (engine, ports, fetched, _home) = engine_with_every_service().await;
+        apply(&engine).await;
+        fetched.assert_goes_on("applied, never started").await;
+        let applied = settled_tasks(&engine).await;
+        assert_eq!(
+            listening_checked(&engine, ports).await,
+            Listening::DNS_ONLY,
+            "applied, never started"
+        );
 
-    timeout(PATIENCE, engine.start_listeners()).await.unwrap();
-    assert_eq!(listening(ports).await, Listening::ALL, "started");
-    let started = settled_tasks(&engine).await;
+        timeout(PATIENCE, engine.start_listeners()).await.unwrap();
+        assert_eq!(listening(ports).await, Listening::ALL, "started");
+        let started = settled_tasks(&engine).await;
 
-    timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
-    assert_eq!(
-        listening_checked(&engine, ports).await,
-        Listening::DNS_ONLY,
-        "stopped"
-    );
-    fetched.assert_goes_on("stopped").await;
-    assert_eq!(
-        settled_tasks(&engine).await,
-        applied,
-        "a task engine.start began outlived engine.stop"
-    );
+        timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
+        assert_eq!(
+            listening_checked(&engine, ports).await,
+            Listening::DNS_ONLY,
+            "stopped"
+        );
+        fetched.assert_goes_on("stopped").await;
+        assert_eq!(
+            settled_tasks(&engine).await,
+            applied,
+            "a task engine.start began outlived engine.stop"
+        );
 
-    timeout(PATIENCE, engine.start_listeners()).await.unwrap();
-    assert_eq!(listening(ports).await, Listening::ALL, "started again");
-    assert_eq!(
-        settled_tasks(&engine).await,
-        started,
-        "a second start ran a different set of tasks"
-    );
-    timeout(PATIENCE, engine.shutdown()).await.unwrap();
-    assert_eq!(listening(ports).await, Listening::NONE, "shut down");
+        timeout(PATIENCE, engine.start_listeners()).await.unwrap();
+        assert_eq!(listening(ports).await, Listening::ALL, "started again");
+        assert_eq!(
+            settled_tasks(&engine).await,
+            started,
+            "a second start ran a different set of tasks"
+        );
+        timeout(PATIENCE, engine.shutdown()).await.unwrap();
+        assert_eq!(listening(ports).await, Listening::NONE, "shut down");
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_before_the_first_apply_opens_what_the_apply_brings() {
-    let (engine, ports, _fetched, _home) = engine_with_every_service().await;
-    timeout(PATIENCE, engine.start_listeners()).await.unwrap();
-    apply(&engine).await;
-    assert_eq!(listening(ports).await, Listening::ALL);
+    alone(
+        "a_start_before_the_first_apply_opens_what_the_apply_brings",
+        async {
+            let (engine, ports, _fetched, _home) = engine_with_every_service().await;
+            timeout(PATIENCE, engine.start_listeners()).await.unwrap();
+            apply(&engine).await;
+            assert_eq!(listening(ports).await, Listening::ALL);
 
-    timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
-    assert_eq!(listening_checked(&engine, ports).await, Listening::DNS_ONLY);
-    timeout(PATIENCE, engine.shutdown()).await.unwrap();
+            timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
+            assert_eq!(listening_checked(&engine, ports).await, Listening::DNS_ONLY);
+            timeout(PATIENCE, engine.shutdown()).await.unwrap();
+        },
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -490,35 +508,38 @@ async fn a_kept_alive_mitm_session_releases_the_replaced_runtime() {
 
 #[tokio::test]
 async fn shutdown_releases_dns_udp_and_tcp_ports_before_returning() {
-    let port = port_to_bind_later();
-    let home = tempfile::tempdir().unwrap();
-    let config = format!(
-        "dns:\n  enable: true\n  listen: 127.0.0.1:{port}\n  nameserver:\n    - 127.0.0.1:1\n\
-         rules:\n  - MATCH,DIRECT\n"
-    );
-    std::fs::write(home.path().join("config.yaml"), config).unwrap();
-    let engine = bare_engine();
-    engine
-        .init_async(home.path().to_str().unwrap(), 0)
-        .await
-        .unwrap();
-    apply(&engine).await;
-    timeout(PATIENCE, engine.start_listeners()).await.unwrap();
-    assert!(
-        engine.faults.list().is_empty(),
-        "{:?}",
-        engine.faults.list()
-    );
+    alone("shutdown_releases_dns_udp_and_tcp_ports_before_returning", async {
+        let port = port_to_bind_later();
+        let home = tempfile::tempdir().unwrap();
+        let config = format!(
+            "dns:\n  enable: true\n  listen: 127.0.0.1:{port}\n  nameserver:\n    - 127.0.0.1:1\n\
+             rules:\n  - MATCH,DIRECT\n"
+        );
+        std::fs::write(home.path().join("config.yaml"), config).unwrap();
+        let engine = bare_engine();
+        engine
+            .init_async(home.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
+        apply(&engine).await;
+        timeout(PATIENCE, engine.start_listeners()).await.unwrap();
+        assert!(
+            engine.faults.list().is_empty(),
+            "{:?}",
+            engine.faults.list()
+        );
 
-    timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
-    assert!(accepts(port).await, "a stop leaves dns.listen open");
-    timeout(PATIENCE, engine.shutdown()).await.unwrap();
-    let addr = (Ipv4Addr::LOCALHOST, port);
-    let tcp =
-        std::net::TcpListener::bind(addr).expect("DNS TCP port must be free when shutdown returns");
-    let udp =
-        std::net::UdpSocket::bind(addr).expect("DNS UDP port must be free when shutdown returns");
-    drop((tcp, udp));
+        timeout(PATIENCE, engine.stop_listeners()).await.unwrap();
+        assert!(accepts(port).await, "a stop leaves dns.listen open");
+        timeout(PATIENCE, engine.shutdown()).await.unwrap();
+        let addr = (Ipv4Addr::LOCALHOST, port);
+        let tcp = std::net::TcpListener::bind(addr)
+            .expect("DNS TCP port must be free when shutdown returns");
+        let udp = std::net::UdpSocket::bind(addr)
+            .expect("DNS UDP port must be free when shutdown returns");
+        drop((tcp, udp));
+    })
+    .await;
 }
 
 async fn first_health_check_reaches_a_node_named_through_dns_listen(

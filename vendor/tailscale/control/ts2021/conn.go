@@ -15,8 +15,8 @@ import (
 	"io"
 	"sync"
 
-	"github.com/metacubex/tailscale/control/controlbase"
-	"github.com/metacubex/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/control/controlbase"
+	"github.com/sagernet/tailscale/tailcfg"
 )
 
 // Conn is a wrapper around controlbase.Conn.
@@ -50,10 +50,7 @@ func NewConn(conn *controlbase.Conn, onClose func()) *Conn {
 	return &Conn{
 		Conn:              conn,
 		earlyPayloadReady: make(chan struct{}),
-		onClose: func() func() {
-			var once sync.Once
-			return func() { once.Do(onClose) }
-		}(),
+		onClose:           sync.OnceFunc(onClose),
 	}
 }
 

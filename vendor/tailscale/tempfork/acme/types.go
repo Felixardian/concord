@@ -10,7 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/metacubex/http"
+	"net/http"
 	"strings"
 	"time"
 )

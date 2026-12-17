@@ -52,6 +52,14 @@ pub trait UpstreamDialer: Send + Sync {
     ) -> io::Result<BoxStream>;
 
     async fn bind_udp(&self, via: &str, target: &Address) -> io::Result<Arc<dyn PacketSession>>;
+
+    /// A query answered by the node `node` itself, for `easytier://node`.
+    async fn exchange_node(&self, node: &str, query: &[u8]) -> io::Result<Vec<u8>> {
+        let _ = query;
+        Err(io::Error::other(format!(
+            "proxy {node:?} does not provide EasyTier DNS"
+        )))
+    }
 }
 
 /// How the name of an upstream is looked up: with default-nameserver, never the upstream.
@@ -219,6 +227,10 @@ pub(crate) struct Connector {
 }
 
 impl Connector {
+    pub(crate) fn direct(&self) -> bool {
+        matches!(self.via, Via::Direct)
+    }
+
     pub(crate) fn tasks(&self) -> &Tasks {
         &self.shared.tasks
     }

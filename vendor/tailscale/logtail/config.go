@@ -5,12 +5,12 @@ package logtail
 
 import (
 	"io"
-	"github.com/metacubex/http"
+	"net/http"
 	"time"
 
-	"github.com/metacubex/tailscale/tstime"
-	"github.com/metacubex/tailscale/types/logid"
-	"github.com/metacubex/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/tstime"
+	"github.com/sagernet/tailscale/types/logid"
+	"github.com/sagernet/tailscale/util/eventbus"
 )
 
 // DefaultHost is the default host name to upload logs to when
@@ -32,7 +32,6 @@ type Config struct {
 	BaseURL        string          // if empty defaults to "https://log.tailscale.com"
 	HTTPC          *http.Client    // if empty defaults to http.DefaultClient
 	SkipClientTime bool            // if true, client_time is not written to logs
-	LowMemory      bool            // if true, logtail minimizes memory use
 	Clock          tstime.Clock    // if set, Clock.Now substitutes uses of time.Now
 	Stderr         io.Writer       // if set, logs are sent here instead of os.Stderr
 	Bus            *eventbus.Bus   // if set, uses the eventbus for awaitInternetUp instead of callback

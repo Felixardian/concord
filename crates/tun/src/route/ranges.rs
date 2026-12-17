@@ -128,7 +128,7 @@ fn eight_ranges(v4: bool) -> Vec<Prefix> {
 /// (split in eight on macOS), minus `route-exclude-address`. A family without an interface
 /// address gets none. Without `auto_route`, Linux still adds `::/0` after exclusions when the
 /// interface carries IPv6 and no explicit IPv6 prefix was configured (`tun_linux.go:729-736`).
-pub(super) fn auto_route_ranges(options: &TunOptions, os: Os) -> Vec<Prefix> {
+pub(crate) fn auto_route_ranges(options: &TunOptions, os: Os) -> Vec<Prefix> {
     let darwin = os == Os::MacOs;
     let mut out = Vec::new();
     for v4 in [true, false] {

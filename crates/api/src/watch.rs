@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use concord_common::ConnRecord;
 use concord_engine::{
-    DelayTarget, Engine, GroupView, NodeView, ProxyView, ProxyViews, StatusRanges,
+    DelayTarget, Engine, GroupView, NodeStateView, NodeView, ProxyView, ProxyViews, StatusRanges,
 };
 use concord_proto::types::{
     ConnectionSnapshot, DelayRunEvent, EngineStatus, GroupInfo, MeshStatus, NodeInfo, ProxyDelta,
@@ -140,6 +140,25 @@ fn groups_of(views: &ProxyViews) -> ProxyGroups {
         groups,
         nodes,
     }
+}
+
+pub fn profile_proxies(
+    members: Vec<(ProxyView, NodeStateView)>,
+) -> (ProxyGroups, Vec<NodeStateView>) {
+    let mut proxies = ProxyGroups {
+        order: Vec::new(),
+        groups: Vec::new(),
+        nodes: Vec::new(),
+    };
+    let mut states = Vec::with_capacity(members.len());
+    for (view, state) in members {
+        match &view {
+            ProxyView::Group(group) => proxies.groups.push(convert::group_info(group)),
+            ProxyView::Node(node) => proxies.nodes.push(convert::node_info(node)),
+        }
+        states.push(state);
+    }
+    (proxies, states)
 }
 
 pub fn proxy_groups(engine: &Engine) -> ProxyGroups {

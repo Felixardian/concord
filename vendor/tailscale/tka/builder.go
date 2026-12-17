@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/metacubex/tailscale/types/tkatype"
+	"github.com/sagernet/tailscale/types/tkatype"
 )
 
 // Types implementing Signer can sign update messages.

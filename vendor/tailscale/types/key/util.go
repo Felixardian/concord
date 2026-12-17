@@ -9,12 +9,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"io"
 	"reflect"
+	"slices"
 
-	"github.com/metacubex/tailscale/util/set"
-	"github.com/metacubex/tailscale/util/testenv"
+	"github.com/sagernet/tailscale/util/set"
+	"github.com/sagernet/tailscale/util/testenv"
 	"go4.org/mem"
 )
 
@@ -56,15 +56,7 @@ func clamp25519Private(b []byte) {
 func appendHexKey(dst []byte, prefix string, key []byte) []byte {
 	dst = slices.Grow(dst, len(prefix)+hex.EncodedLen(len(key)))
 	dst = append(dst, prefix...)
-	var enc [512]byte
-	if len(key)*2 <= len(enc) {
-		hex.Encode(enc[:len(key)*2], key)
-		dst = append(dst, enc[:len(key)*2]...)
-	} else {
-		buf := make([]byte, len(key)*2)
-		hex.Encode(buf, key)
-		dst = append(dst, buf...)
-	}
+	dst = hex.AppendEncode(dst, key)
 	return dst
 }
 
@@ -132,12 +124,12 @@ func debug32(k [32]byte) string {
 func PrivateTypesForTest() set.Set[reflect.Type] {
 	testenv.AssertInTest()
 	return set.Of(
-		reflect.TypeOf((*ChallengePrivate)(nil)).Elem(),
-		reflect.TypeOf((*ControlPrivate)(nil)).Elem(),
-		reflect.TypeOf((*DiscoPrivate)(nil)).Elem(),
-		reflect.TypeOf((*MachinePrivate)(nil)).Elem(),
-		reflect.TypeOf((*NodePrivate)(nil)).Elem(),
-		reflect.TypeOf((*NLPrivate)(nil)).Elem(),
-		reflect.TypeOf((*HardwareAttestationKey)(nil)).Elem(),
+		reflect.TypeFor[ChallengePrivate](),
+		reflect.TypeFor[ControlPrivate](),
+		reflect.TypeFor[DiscoPrivate](),
+		reflect.TypeFor[MachinePrivate](),
+		reflect.TypeFor[NodePrivate](),
+		reflect.TypeFor[TLPrivate](),
+		reflect.TypeFor[HardwareAttestationKey](),
 	)
 }

@@ -151,7 +151,7 @@ impl Mesh {
             }
         };
         let claims: Arc<dyn MeshClaims> = Arc::new(ScopedClaims::new(slot.clone()));
-        let outbound = self.outbound_for(slot.clone());
+        let outbound = self.outbound_for(slot.clone(), &identity.config);
         Ok(Staged {
             token: StagedToken {
                 owner_id: self.inner.id,

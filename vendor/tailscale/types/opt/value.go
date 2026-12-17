@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"reflect"
 
-	jsonv2 "github.com/metacubex/jsonv2"
-	"github.com/metacubex/jsonv2/jsontext"
+	jsonv2 "github.com/go-json-experiment/json"
+	"github.com/go-json-experiment/json/jsontext"
 )
 
 // Value is an optional value to be JSON-encoded.
@@ -94,7 +94,7 @@ func (o Value[T]) Equal(v Value[T]) bool {
 	if eq, ok := ov.(equatable[T]); ok {
 		return eq.Equal(v.value)
 	}
-	if reflect.TypeOf((*T)(nil)).Elem().Comparable() {
+	if reflect.TypeFor[T]().Comparable() {
 		return ov == any(v.value)
 	}
 	return false

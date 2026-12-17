@@ -6,17 +6,18 @@
 package portmapper
 
 import (
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/net/netx"
-	"github.com/metacubex/tailscale/net/portmapper"
-	"github.com/metacubex/tailscale/net/portmapper/portmappertype"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/net/portmapper"
+	"github.com/sagernet/tailscale/net/portmapper/portmappertype"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/eventbus"
 )
 
 func init() {
-	feature.Register("portmapper")
+	if !feature.Register("portmapper") {
+		return
+	}
 	portmappertype.HookNewPortMapper.Set(newPortMapper)
 }
 
@@ -24,17 +25,13 @@ func newPortMapper(
 	logf logger.Logf,
 	bus *eventbus.Bus,
 	netMon *netmon.Monitor,
-	dialer netx.DialFunc,
-	packetListener netx.ListenPacketFunc,
 	disableUPnPOrNil func() bool,
-	onlyTCP443OrNil func() bool) portmappertype.Client {
-
+	onlyTCP443OrNil func() bool,
+) portmappertype.Client {
 	pm := portmapper.NewClient(portmapper.Config{
-		EventBus:       bus,
-		Logf:           logf,
-		NetMon:         netMon,
-		Dialer:         dialer,
-		PacketListener: packetListener,
+		EventBus: bus,
+		Logf:     logf,
+		NetMon:   netMon,
 		DebugKnobs: &portmapper.DebugKnobs{
 			DisableAll:      onlyTCP443OrNil,
 			DisableUPnPFunc: disableUPnPOrNil,

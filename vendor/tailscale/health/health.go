@@ -9,8 +9,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/metacubex/http"
-	"github.com/metacubex/tailscale/util/go120/maps"
+	"maps"
+	"net/http"
 	"os"
 	"runtime"
 	"sort"
@@ -18,46 +18,22 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tstime"
-	"github.com/metacubex/tailscale/types/opt"
-	"github.com/metacubex/tailscale/util/cibuild"
-	"github.com/metacubex/tailscale/util/eventbus"
-	"github.com/metacubex/tailscale/util/mak"
-	"github.com/metacubex/tailscale/version"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tstime"
+	"github.com/sagernet/tailscale/types/opt"
+	"github.com/sagernet/tailscale/util/cibuild"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/util/mak"
+	"github.com/sagernet/tailscale/version"
 )
 
 var (
 	mu           syncs.Mutex
 	debugHandler map[string]http.Handler
 )
-
-// ReceiveFunc is one of the three magicsock Receive funcs (IPv4, IPv6, or
-// DERP).
-type ReceiveFunc int
-
-// ReceiveFunc indices for Tracker.MagicSockReceiveFuncs.
-const (
-	ReceiveIPv4 ReceiveFunc = 0
-	ReceiveIPv6 ReceiveFunc = 1
-	ReceiveDERP ReceiveFunc = 2
-)
-
-func (f ReceiveFunc) String() string {
-	if f < 0 || int(f) >= len(receiveNames) {
-		return fmt.Sprintf("ReceiveFunc(%d)", f)
-	}
-	return receiveNames[f]
-}
-
-var receiveNames = []string{
-	ReceiveIPv4: "ReceiveIPv4",
-	ReceiveIPv6: "ReceiveIPv6",
-	ReceiveDERP: "ReceiveDERP",
-}
 
 // Tracker tracks the health of various Tailscale subsystems,
 // comparing each subsystems' state with each other to make sure
@@ -78,15 +54,6 @@ var receiveNames = []string{
 // emitted with ControlHealthChanged set to true. Recipients can fetch the set of
 // control-plane health messages by calling [Tracker.CurrentState]:
 type Tracker struct {
-	// MagicSockReceiveFuncs tracks the state of the three
-	// magicsock receive functions: IPv4, IPv6, and DERP.
-	MagicSockReceiveFuncs [3]ReceiveFuncStats // indexed by ReceiveFunc values
-
-	// initOnce guards the initialization of the Tracker.
-	// Notably, it initializes the MagicSockReceiveFuncs names.
-	// mu should not be held during init.
-	initOnce sync.Once
-
 	testClock tstime.Clock // nil means use time.Now / tstime.StdClock{}
 
 	eventClient *eventbus.Client
@@ -94,6 +61,8 @@ type Tracker struct {
 
 	// mu guards everything that follows.
 	mu sync.Mutex
+
+	magicSockReceiveFuncs []*ReceiveFuncStats // append-only and lazy, new Conn reuses existing entries
 
 	warnables   []*Warnable // keys ever set
 	warnableVal map[*Warnable]*warningState
@@ -115,11 +84,11 @@ type Tracker struct {
 	lastMapPollEndedAt          time.Time
 	lastStreamedMapResponse     time.Time
 	lastNoiseDial               time.Time
-	derpHomeRegion              int
+	derpHomeRegion              tailcfg.DERPRegionID
 	derpHomeless                bool
-	derpRegionConnected         map[int]bool
-	derpRegionHealthProblem     map[int]string
-	derpRegionLastFrame         map[int]time.Time
+	derpRegionConnected         map[tailcfg.DERPRegionID]bool
+	derpRegionHealthProblem     map[tailcfg.DERPRegionID]string
+	derpRegionLastFrame         map[tailcfg.DERPRegionID]time.Time
 	derpMap                     *tailcfg.DERPMap // last DERP map from control, could be nil if never received one
 	lastMapRequestHeard         time.Time        // time we got a 200 from control for a MapRequest
 	ipnState                    string
@@ -170,9 +139,7 @@ func (t *Tracker) awaitEventClientDone(ec *eventbus.Client) {
 		timer.Stop()
 	}
 	t.timer.Stop()
-	for k := range t.pendingVisibleTimers {
-		delete(t.pendingVisibleTimers, k)
-	}
+	clear(t.pendingVisibleTimers)
 }
 
 func (t *Tracker) now() time.Time {
@@ -302,10 +269,9 @@ type Warnable struct {
 	// the Args of the unhappy state, just like we do in the Text function.
 	Severity Severity
 	// DependsOn is a set of Warnables that this Warnable depends on and need to be healthy
-	// before this Warnable is relevant. The GUI can use this information to ignore
-	// this Warnable if one of its dependencies is unhealthy.
-	// That is, if any of these Warnables are unhealthy, then this Warnable is not relevant
-	// and should be considered healthy to bother the user about.
+	// before this Warnable is relevant. If any of these Warnables are unhealthy, the [Tracker]
+	// treats this Warnable as healthy and omits it from [State] and [Tracker.Strings],
+	// so clients do not need to check the dependencies themselves.
 	DependsOn []*Warnable
 
 	// MapDebugFlag is a MapRequest.DebugFlag that is sent to control when this Warnable is unhealthy
@@ -784,7 +750,7 @@ func (t *Tracker) GetInPollNetMap() bool {
 //
 // The homeless parameter is whether magicsock is running in DERP-disconnected
 // mode, without discovering and maintaining a connection to its home DERP.
-func (t *Tracker) SetMagicSockDERPHome(region int, homeless bool) {
+func (t *Tracker) SetMagicSockDERPHome(region tailcfg.DERPRegionID, homeless bool) {
 	if t.nil() {
 		return
 	}
@@ -811,7 +777,7 @@ func (t *Tracker) NoteMapRequestHeard(mr *tailcfg.MapRequest) {
 	t.selfCheckLocked()
 }
 
-func (t *Tracker) SetDERPRegionConnectedState(region int, connected bool) {
+func (t *Tracker) SetDERPRegionConnectedState(region tailcfg.DERPRegionID, connected bool) {
 	if t.nil() {
 		return
 	}
@@ -823,7 +789,7 @@ func (t *Tracker) SetDERPRegionConnectedState(region int, connected bool) {
 
 // SetDERPRegionHealth sets or clears any problem associated with the
 // provided DERP region.
-func (t *Tracker) SetDERPRegionHealth(region int, problem string) {
+func (t *Tracker) SetDERPRegionHealth(region tailcfg.DERPRegionID, problem string) {
 	if t.nil() {
 		return
 	}
@@ -839,7 +805,7 @@ func (t *Tracker) SetDERPRegionHealth(region int, problem string) {
 
 // NoteDERPRegionReceivedFrame is called to note that a frame was received from
 // the given DERP region at the current time.
-func (t *Tracker) NoteDERPRegionReceivedFrame(region int) {
+func (t *Tracker) NoteDERPRegionReceivedFrame(region tailcfg.DERPRegionID) {
 	if t.nil() {
 		return
 	}
@@ -852,7 +818,7 @@ func (t *Tracker) NoteDERPRegionReceivedFrame(region int) {
 // GetDERPRegionReceivedTime returns the last time that a frame was received
 // from the given DERP region, or the zero time if no communication with that
 // region has occurred.
-func (t *Tracker) GetDERPRegionReceivedTime(region int) time.Time {
+func (t *Tracker) GetDERPRegionReceivedTime(region tailcfg.DERPRegionID) time.Time {
 	if t.nil() {
 		return time.Time{}
 	}
@@ -875,7 +841,7 @@ func (t *Tracker) SetDERPMap(dm *tailcfg.DERPMap) {
 
 // derpRegionNameLocked returns the name of the DERP region with the given ID
 // or the empty string if unknown.
-func (t *Tracker) derpRegionNameLocked(regID int) string {
+func (t *Tracker) derpRegionNameLocked(regID tailcfg.DERPRegionID) string {
 	if t.derpMap == nil {
 		return ""
 	}
@@ -994,7 +960,6 @@ func (t *Tracker) timerSelfCheck() {
 	if t.nil() {
 		return
 	}
-	t.initOnce.Do(t.doOnceInit)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.checkReceiveFuncsLocked()
@@ -1232,8 +1197,7 @@ func (t *Tracker) updateBuiltinWarnablesLocked() {
 	_ = t.lastMapRequestHeard
 
 	shouldClearMagicsockWarnings := true
-	for i := range t.MagicSockReceiveFuncs {
-		f := &t.MagicSockReceiveFuncs[i]
+	for _, f := range t.magicSockReceiveFuncs {
 		if f.missing {
 			t.setUnhealthyLocked(magicsockReceiveFuncWarnable, Args{
 				ArgMagicsockFunctionName: f.name,
@@ -1325,7 +1289,7 @@ func (t *Tracker) showUpdateWarnable() (*Warnable, bool) {
 // ReceiveFuncStats tracks the calls made to a wireguard-go receive func.
 type ReceiveFuncStats struct {
 	// name is the name of the receive func.
-	// It's lazily populated.
+	// Immutable after initialization.
 	name string
 	// numCalls is the number of times the receive func has ever been called.
 	// It is required because it is possible for a receive func's wireguard-go goroutine
@@ -1337,6 +1301,8 @@ type ReceiveFuncStats struct {
 	prevNumCalls uint64
 	// inCall indicates whether the receive func is currently running.
 	inCall atomic.Bool
+	// broken is set by the receive func itself while it cannot read.
+	broken atomic.Bool
 	// missing indicates whether the receive func is not running.
 	missing bool
 }
@@ -1361,39 +1327,59 @@ func (s *ReceiveFuncStats) Exit() {
 	s.inCall.Store(false)
 }
 
+// SetBroken records whether the receive func is running but unable to read.
+// A broken func is reported like a missing one.
+//
+// s may be nil.
+func (s *ReceiveFuncStats) SetBroken(broken bool) {
+	if !buildfeatures.HasHealth || s == nil {
+		return
+	}
+	s.broken.Store(broken)
+}
+
+// Broken reports the value last set by [ReceiveFuncStats.SetBroken].
+//
+// s may be nil.
+func (s *ReceiveFuncStats) Broken() bool {
+	if !buildfeatures.HasHealth || s == nil {
+		return false
+	}
+	return s.broken.Load()
+}
+
 // ReceiveFuncStats returns the ReceiveFuncStats tracker for the given func
-// type.
+// name, creating it on first use. Repeated calls with the same name return
+// the same tracker.
 //
 // If t is nil, it returns nil.
-func (t *Tracker) ReceiveFuncStats(which ReceiveFunc) *ReceiveFuncStats {
+func (t *Tracker) ReceiveFuncStats(name string) *ReceiveFuncStats {
 	if !buildfeatures.HasHealth || t == nil {
 		return nil
 	}
-	t.initOnce.Do(t.doOnceInit)
-	return &t.MagicSockReceiveFuncs[which]
-}
-
-func (t *Tracker) doOnceInit() {
-	if !buildfeatures.HasHealth {
-		return
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, f := range t.magicSockReceiveFuncs {
+		if f.name == name {
+			return f
+		}
 	}
-	for i := range t.MagicSockReceiveFuncs {
-		f := &t.MagicSockReceiveFuncs[i]
-		f.name = (ReceiveFunc(i)).String()
-	}
+	f := &ReceiveFuncStats{name: name}
+	t.magicSockReceiveFuncs = append(t.magicSockReceiveFuncs, f)
+	return f
 }
 
 func (t *Tracker) checkReceiveFuncsLocked() {
-	for i := range t.MagicSockReceiveFuncs {
-		f := &t.MagicSockReceiveFuncs[i]
-		if runtime.GOOS == "js" && i < 2 {
-			// Skip IPv4 and IPv6 on js.
-			continue
-		}
+	for _, f := range t.magicSockReceiveFuncs {
 		f.missing = false
 		prev := f.prevNumCalls
 		numCalls := f.numCalls.Load()
 		f.prevNumCalls = numCalls
+		if f.broken.Load() {
+			// Not OK: the function is running, but not reading.
+			f.missing = true
+			continue
+		}
 		if numCalls > prev {
 			// OK: the function has gotten called since last we checked
 			continue

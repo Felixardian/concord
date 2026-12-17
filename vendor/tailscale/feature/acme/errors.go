@@ -4,11 +4,11 @@
 package acme
 
 import (
-	"github.com/metacubex/http"
+	"net/http"
 	"strconv"
 	"time"
 
-	"github.com/metacubex/tailscale/tsweb"
+	"github.com/sagernet/tailscale/tsweb"
 )
 
 // certRateLimitedError is returned when the upstream ACME CA rate-limited

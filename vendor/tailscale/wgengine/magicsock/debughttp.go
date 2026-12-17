@@ -7,17 +7,17 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"github.com/metacubex/http"
+	"net/http"
 	"net/netip"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tstime/mono"
-	"github.com/metacubex/tailscale/types/key"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tstime/mono"
+	"github.com/sagernet/tailscale/types/key"
 )
 
 // ServeHTTPDebug serves an HTML representation of the innards of c for debugging.
@@ -42,7 +42,7 @@ func (c *Conn) ServeHTTPDebug(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "<h2 id=derp><a href=#derp>#</a> DERP</h2><ul>")
 	if c.derpMap != nil {
 		type D struct {
-			regionID   int
+			regionID   tailcfg.DERPRegionID
 			lastWrite  time.Time
 			createTime time.Time
 		}
@@ -129,7 +129,7 @@ func (c *Conn) ServeHTTPDebug(w http.ResponseWriter, r *http.Request) {
 }
 
 func printEndpointHTML(w io.Writer, ep *endpoint) {
-	lastRecv := ep.lastRecvWG.LoadAtomic()
+	lastRecv := ep.lastRecvWG.Load()
 
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
@@ -189,7 +189,6 @@ func printEndpointHTML(w io.Writer, ep *endpoint) {
 		fmt.Fprintf(w, "</ul></li>\n")
 	}
 	io.WriteString(w, "</ul>")
-
 }
 
 func peerDebugName(p tailcfg.NodeView) string {

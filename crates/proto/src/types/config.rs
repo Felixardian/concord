@@ -141,6 +141,19 @@ dto! {
         /// from its first connection on. Absent keeps what is in force, as a patch does.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub host: Option<HostSettings>,
+        /// The ports tailnet peers may reach on this device's loopback, whole: absent opens
+        /// none. A core a host drives takes them from here only, never from the profile.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tailscale_inbound: Option<TailscaleInbound>,
+    }
+
+    /// Ports of the node's own tailnet addresses, each leading to the same port of loopback.
+    #[derive(Default)]
+    pub struct TailscaleInbound {
+        #[serde(default)]
+        pub tcp: Vec<i64>,
+        #[serde(default)]
+        pub udp: Vec<i64>,
     }
 
     /// The settings only a host gives a core it drives; each means what the field of the

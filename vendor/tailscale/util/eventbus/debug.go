@@ -4,18 +4,18 @@
 package eventbus
 
 import (
+	"cmp"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/cmp"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/types/logger"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/types/logger"
 )
 
 // slowSubscriberTimeout is a timeout after which a subscriber that does not
@@ -231,7 +231,7 @@ func logfForCaller(logf logger.Logf) logger.Logf {
 }
 
 func funcPackageName(funcName string) string {
-	ls := maxInt(strings.LastIndex(funcName, "/"), 0)
+	ls := max(strings.LastIndex(funcName, "/"), 0)
 	for {
 		i := strings.LastIndex(funcName, ".")
 		if i <= ls {
@@ -239,11 +239,4 @@ func funcPackageName(funcName string) string {
 		}
 		funcName = funcName[:i]
 	}
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

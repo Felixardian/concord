@@ -11,6 +11,8 @@ use concord_test_support::port_to_bind_later;
 use super::{Control, ControlOptions, Reload};
 use crate::bus::EventBus;
 
+mod peer_ports;
+
 fn embedded() -> Arc<Control> {
     control_with(ControlOptions::default())
 }

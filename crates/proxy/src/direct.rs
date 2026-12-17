@@ -12,6 +12,7 @@ use crate::node::Egress;
 
 pub(crate) struct Direct {
     info: OutboundInfo,
+    probe_key: u64,
     egress: Option<Egress>,
     loopback: Option<Arc<LoopbackGuard>>,
     tasks: Tasks,
@@ -25,6 +26,7 @@ impl Direct {
         tasks: Tasks,
     ) -> Self {
         Direct {
+            probe_key: crate::probe_route::digest(egress.as_ref().map(Egress::tcp_options)),
             info,
             egress,
             loopback,
@@ -42,6 +44,14 @@ impl Direct {
 
 #[async_trait]
 impl Outbound for Direct {
+    fn probe_route(&self) -> Option<concord_common::ProbeRoute<'_>> {
+        Some(concord_common::ProbeRoute {
+            config: self.probe_key,
+            server: None,
+            dialer: None,
+        })
+    }
+
     fn info(&self) -> &OutboundInfo {
         &self.info
     }
@@ -49,7 +59,7 @@ impl Outbound for Direct {
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         if let Some(policy) = cx.env.mesh_policy(dst) {
             let mut inner = cx.enter(&self.info.name)?;
-            inner.reached = cx.reached;
+            (inner.reached, inner.carrier) = (cx.reached, cx.carrier);
             return cx.env.nodes.dial_via(policy, &inner, dst).await;
         }
         if let (Some(guard), Some((src, arrived_at))) = (&self.loopback, cx.inbound) {

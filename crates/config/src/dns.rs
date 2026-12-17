@@ -5,11 +5,13 @@ use percent_encoding::percent_decode_str;
 
 use crate::Map;
 use crate::error::{ConfigError, Result};
-use crate::keys::{default_number, dns_defaults};
-use crate::lenient::{Fields, Ignored};
+use crate::lenient::Ignored;
 use crate::net::IpCidr;
 use crate::report::{Cause, Kind};
 use crate::rule::{self, Cond, RuleDef};
+
+mod fields;
+pub(crate) use fields::DnsFields;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rcode {
@@ -46,6 +48,8 @@ pub enum UpstreamScheme {
     System,
     Dhcp(String),
     Rcode(Rcode),
+    /// An `easytier` node's overlay names, answered by that node.
+    EasyTier,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,7 +206,18 @@ pub fn parse_upstream(server: &str) -> Result<Upstream> {
                 Rcode::parse(&name).ok_or_else(|| ConfigError::new("unsupported RCode type"))?;
             make(UpstreamScheme::Rcode(code), name, 0, String::new())
         }
-        "et" | "easytier" | "ts" | "tailscale" => {
+        "et" | "easytier" => {
+            if hostport.is_empty() {
+                return Err(ConfigError::new("missing EasyTier proxy name"));
+            }
+            make(
+                UpstreamScheme::EasyTier,
+                hostport.to_string(),
+                0,
+                String::new(),
+            )
+        }
+        "ts" | "tailscale" => {
             return Err(ConfigError::new(format!(
                 "unsupported DNS scheme {scheme}://, it names a node this core sets aside"
             )));
@@ -220,7 +235,6 @@ pub fn parse_upstream(server: &str) -> Result<Upstream> {
 fn overlay(server: &str) -> Option<&'static str> {
     let scheme = server.split_once("://").map_or("", |(scheme, _)| scheme);
     match scheme.to_ascii_lowercase().as_str() {
-        "et" | "easytier" => Some("easytier DNS is not supported by this core"),
         "ts" | "tailscale" => Some(
             "DNS through a tailscale node is not supported by this core; the node still carries connections",
         ),
@@ -576,13 +590,11 @@ fn cidr_entry(text: &str) -> Result<IpCidr> {
 }
 
 impl DnsConfig {
-    fn read_fake_ip(&mut self, f: &mut Fields<'_>, ipv6: bool) -> Result<()> {
-        self.fake_ip_range = fake_ip_range(&f.string("fake-ip-range")?, "fake-ip-range", true)?;
-        let range6 = f.string("fake-ip-range6")?;
+    fn read_fake_ip(&mut self, range: &str, range6: &str, ipv6: bool) -> Result<()> {
+        self.fake_ip_range = fake_ip_range(range, "fake-ip-range", true)?;
         if ipv6 {
-            self.fake_ip_range6 = fake_ip_range(&range6, "fake-ip-range6", false)?;
+            self.fake_ip_range6 = fake_ip_range(range6, "fake-ip-range6", false)?;
         }
-        self.fake_ip_filter = f.strings("fake-ip-filter")?;
         if self.enhanced_mode == EnhancedMode::FakeIp {
             if self.fake_ip_filter_mode == FakeIpFilterMode::Rule {
                 self.fake_ip_filter_rules = fake_ip_rules(&self.fake_ip_filter)?;
@@ -649,108 +661,9 @@ impl DnsConfig {
     /// out of range takes its default, returned as a note. `append-system`, a key a host sets
     /// for its user, puts `system://` last in `nameserver`, as the modules left it.
     pub fn read(map: &Map, ipv6: bool) -> Result<(DnsConfig, Vec<Ignored>)> {
-        let defaults = dns_defaults();
-        let mut notes = Vec::new();
-        let mut f = Fields::new(map, "dns", false);
-        let enable = f.boolean("enable")?;
-        let respect_rules = f.boolean("respect-rules")?;
-        let nameserver_text = with_system(f.strings("nameserver")?, f.boolean("append-system")?);
-        let proxy_server_text = f.strings("proxy-server-nameserver")?;
-        if enable && nameserver_text.is_empty() {
-            return Err(ConfigError::new(
-                "if DNS configuration is turned on, NameServer cannot be empty",
-            ));
-        }
-        if respect_rules && proxy_server_text.is_empty() {
-            return Err(ConfigError::new(
-                "if “respect-rules” is turned on, “proxy-server-nameserver” cannot be empty",
-            ));
-        }
-        let mut dns = DnsConfig {
-            enable,
-            respect_rules,
-            enhanced_mode: parse_enhanced(&f.string("enhanced-mode")?)?,
-            use_hosts: f.boolean("use-hosts")?,
-            use_system_hosts: f.boolean("use-system-hosts")?,
-            ipv6: f.boolean("ipv6")?,
-            prefer_h3: f.boolean("prefer-h3")?,
-            ipv6_timeout: f.loose("ipv6-timeout", default_number(&defaults, "ipv6-timeout"))?,
-            fake_ip_ttl: f.loose("fake-ip-ttl", default_number(&defaults, "fake-ip-ttl"))?,
-            fake_ip_filter_mode: parse_filter_mode(&f.string("fake-ip-filter-mode")?)?,
-            fallback_lazy_query: f.boolean("fallback-lazy-query")?,
-            direct_nameserver_follow_policy: f.boolean("direct-nameserver-follow-policy")?,
-            cache_algorithm: CacheAlgorithm::parse(&f.string("cache-algorithm")?),
-            cache_max_size: f.loose("cache-max-size", 0)?,
-            listen: f.string("listen")?,
-            listen_routing_mark: f.mark("listen-routing-mark")?,
-            ..DnsConfig::default()
-        };
-        dns.nameserver = parse_upstreams(&nameserver_text, "dns.nameserver", &mut notes)?;
-        dns.fallback = fallback(&f.strings("fallback")?, &nameserver_text, &mut notes)?;
-        dns.nameserver_policy = parse_policy(
-            f.object("nameserver-policy")?,
-            "dns.nameserver-policy",
-            &mut notes,
-        )?;
-        dns.proxy_server_nameserver = parse_upstreams(
-            &proxy_server_text,
-            "dns.proxy-server-nameserver",
-            &mut notes,
-        )?;
-        dns.proxy_server_nameserver_policy = parse_policy(
-            f.object("proxy-server-nameserver-policy")?,
-            "dns.proxy-server-nameserver-policy",
-            &mut notes,
-        )?;
-        if !dns.proxy_server_nameserver_policy.is_empty() && dns.proxy_server_nameserver.is_empty()
-        {
-            return Err(ConfigError::new(
-                "disallow empty `proxy-server-nameserver` when `proxy-server-nameserver-policy` is set",
-            ));
-        }
-        dns.direct_nameserver = parse_upstreams(
-            &f.strings("direct-nameserver")?,
-            "dns.direct-nameserver",
-            &mut notes,
-        )?;
-        let defaults = f.strings("default-nameserver")?;
-        if defaults.is_empty() {
-            return Err(ConfigError::new(
-                "default nameserver should have at least one nameserver",
-            ));
-        }
-        dns.default_nameserver = parse_upstreams(&defaults, "dns.default-nameserver", &mut notes)?;
-        let asked = |(_, text): &(usize, &String)| overlay(text).is_none();
-        for (index, text) in defaults.iter().enumerate().filter(asked) {
-            let server = parse_upstream(text)?;
-            if !server.is_pure_ip() {
-                return Err(ConfigError::new(format!(
-                    "dns.default-nameserver[{index}]: default nameserver should be pure IP"
-                )));
-            }
-        }
-        dns.read_fake_ip(&mut f, ipv6)?;
-        if let Some(mut filter) = f
-            .sub("fallback-filter")?
-            .filter(|_| !dns.fallback.is_empty())
-        {
-            dns.fallback_filter.geoip = filter.boolean("geoip")?;
-            dns.fallback_filter.geoip_code = filter.string("geoip-code")?;
-            dns.fallback_filter.geosite = filter.strings("geosite")?;
-            dns.fallback_filter.domain = filter.strings("domain")?;
-            for (index, pattern) in dns.fallback_filter.domain.iter().enumerate() {
-                check_domain(pattern, "dns.fallback-filter.domain", index)?;
-            }
-            for (index, text) in filter.strings("ipcidr")?.iter().enumerate() {
-                dns.fallback_filter
-                    .ipcidr
-                    .push(cidr_entry(text).map_err(|err| {
-                        ConfigError::new(format!("DNS FallbackIP[{index}] format error: {err}"))
-                    })?);
-            }
-        }
-        notes.extend(f.take_ignored());
-        Ok((dns, notes))
+        DnsFields::decode(map, true)
+            .map_err(|err| err.within("dns"))?
+            .build(ipv6)
     }
 
     pub fn upstream_proxy_names(&self) -> impl Iterator<Item = &str> {
@@ -883,12 +796,22 @@ mod tests {
     }
 
     #[test]
+    fn easytier_servers_name_their_node() {
+        for text in ["easytier://office", "et://office"] {
+            let up = parse_upstream(text).unwrap();
+            assert_eq!(
+                (up.scheme, up.host.as_str()),
+                (UpstreamScheme::EasyTier, "office")
+            );
+        }
+    }
+
+    #[test]
     fn unsupported_forms_are_errors() {
         for bad in [
             "ts://node",
             "tailscale://node",
-            "et://node",
-            "easytier://node",
+            "easytier://",
             "ftp://x",
             "rcode://nope",
             "tcp://a:b:c:d",

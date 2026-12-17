@@ -6,53 +6,54 @@ package localapi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/metacubex/http"
-	"github.com/metacubex/tailscale/util/go120/cmp"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/metacubex/tailscale/client/tailscale/apitype"
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/hostinfo"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnauth"
-	"github.com/metacubex/tailscale/ipn/ipnlocal"
-	"github.com/metacubex/tailscale/ipn/ipnstate"
-	"github.com/metacubex/tailscale/logtail"
-	"github.com/metacubex/tailscale/net/neterror"
-	"github.com/metacubex/tailscale/net/netns"
-	"github.com/metacubex/tailscale/net/netutil"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tstime"
-	"github.com/metacubex/tailscale/types/appctype"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/logid"
-	"github.com/metacubex/tailscale/util/clientmetric"
-	"github.com/metacubex/tailscale/util/def"
-	"github.com/metacubex/tailscale/util/eventbus"
-	"github.com/metacubex/tailscale/util/httpm"
-	"github.com/metacubex/tailscale/util/mak"
-	"github.com/metacubex/tailscale/util/osdiag"
-	"github.com/metacubex/tailscale/util/rands"
-	"github.com/metacubex/tailscale/util/syspolicy/pkey"
-	"github.com/metacubex/tailscale/version"
-	"github.com/metacubex/tailscale/wgengine/magicsock"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/tailscale/client/tailscale/apitype"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/hostinfo"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnauth"
+	"github.com/sagernet/tailscale/ipn/ipnlocal"
+	"github.com/sagernet/tailscale/ipn/ipnstate"
+	"github.com/sagernet/tailscale/logtail"
+	"github.com/sagernet/tailscale/net/neterror"
+	"github.com/sagernet/tailscale/net/netns"
+	"github.com/sagernet/tailscale/net/netutil"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tstime"
+	"github.com/sagernet/tailscale/types/appctype"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/logid"
+	"github.com/sagernet/tailscale/util/clientmetric"
+	"github.com/sagernet/tailscale/util/def"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/util/httpm"
+	"github.com/sagernet/tailscale/util/mak"
+	"github.com/sagernet/tailscale/util/osdiag"
+	"github.com/sagernet/tailscale/util/rands"
+	"github.com/sagernet/tailscale/util/syspolicy/pkey"
+	"github.com/sagernet/tailscale/version"
+	"github.com/sagernet/tailscale/wgengine/magicsock"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -124,6 +125,7 @@ func init() {
 	}
 	if buildfeatures.HasIPNBus {
 		Register("watch-ipn-bus", (*Handler).serveWatchIPNBus)
+		Register("resume-ipn-bus", (*Handler).serveResumeIPNBus)
 	}
 	if buildfeatures.HasDNS {
 		Register("dns-osconfig", (*Handler).serveDNSOSConfig)
@@ -191,6 +193,7 @@ func NewHandler(cfg HandlerConfig) *Handler {
 		backendLogID: cfg.LogID,
 		clock:        tstime.StdClock{},
 		eventBus:     cfg.EventBus,
+		dialer:       cfg.Dialer,
 	}
 }
 
@@ -202,6 +205,7 @@ type HandlerConfig struct {
 	Logf     logger.Logf
 	LogID    logid.PublicID
 	EventBus *eventbus.Bus
+	Dialer   N.Dialer
 }
 
 type Handler struct {
@@ -231,6 +235,8 @@ type Handler struct {
 	backendLogID logid.PublicID
 	clock        tstime.Clock
 	eventBus     *eventbus.Bus // read-only after initialization
+
+	dialer N.Dialer
 }
 
 func (h *Handler) Logf(format string, args ...any) {
@@ -870,12 +876,10 @@ func InUseOtherUserIPNStream(w http.ResponseWriter, r *http.Request, err error) 
 	if r.Method != httpm.GET || r.URL.Path != "/localapi/v0/watch-ipn-bus" {
 		return false
 	}
-	state := ipn.InUseOtherUser
-	errMessage := err.Error()
 	js, err := json.Marshal(&ipn.Notify{
 		Version:    version.Long(),
-		State:      &state,
-		ErrMessage: &errMessage,
+		State:      new(ipn.InUseOtherUser),
+		ErrMessage: new(err.Error()),
 	})
 	if err != nil {
 		return false
@@ -912,12 +916,6 @@ func (h *Handler) serveWatchIPNBus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	// NotifyInitialNetMap is permitted alongside NotifyPeerChanges /
-	// NotifyPeerPatches for backwards compatibility with clients that
-	// set both (e.g. the Apple client). On platforms where
-	// goosGetsLegacyNetmapNotify is true, the initial netmap is
-	// delivered regardless; peer-change subscribers simply receive
-	// deltas after that point.
 
 	w.Header().Set("Content-Type", "application/json")
 	ctx := r.Context()
@@ -933,6 +931,24 @@ func (h *Handler) serveWatchIPNBus(w http.ResponseWriter, r *http.Request) {
 		f.Flush()
 		return true
 	})
+}
+
+// serveResumeIPNBus resumes a suspended watch-ipn-bus session.
+// See [ipn.NotifySuspendWhenBehind].
+func (h *Handler) serveResumeIPNBus(w http.ResponseWriter, r *http.Request) {
+	if !h.PermitRead {
+		http.Error(w, "watch ipn bus access denied", http.StatusForbidden)
+		return
+	}
+	if r.Method != httpm.POST {
+		http.Error(w, "want POST", http.StatusBadRequest)
+		return
+	}
+	if err := h.b.ResumeWatchNotifications(r.Context(), r.FormValue("session")); err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *Handler) serveLoginInteractive(w http.ResponseWriter, r *http.Request) {
@@ -1767,7 +1783,7 @@ func (h *Handler) serveDNSQuery(w http.ResponseWriter, r *http.Request) {
 		qt = t
 	}
 
-	res, rrs, err := h.b.QueryDNS(name, qt)
+	res, rrs, err := h.b.QueryDNS(r.Context(), name, qt)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

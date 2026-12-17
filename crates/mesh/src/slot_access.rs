@@ -140,6 +140,7 @@ impl TailnetSlot {
             staged_leases: 0,
             canonical_dir,
             receipts,
+            inbound: Default::default(),
         };
         let view = ArcSwap::from_pointee(state.view());
         Self(Arc::new(SlotInner {
@@ -180,7 +181,7 @@ impl TailnetSlot {
         }
     }
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, SlotState> {
+    pub(super) fn lock_state(&self) -> std::sync::MutexGuard<'_, SlotState> {
         lock(&self.0.state)
     }
 
@@ -202,7 +203,7 @@ impl TailnetSlot {
         event: SlotEvent<'_>,
         refused: Option<&'static str>,
     ) -> (ApplyResult, SlotDeferred) {
-        let outcome = {
+        let mut outcome = {
             let mut state = self.lock_state();
             let outcome = state.apply(event);
             if let Some(why) = refused
@@ -216,6 +217,7 @@ impl TailnetSlot {
             self.finish_deferred_locked(&mut state, &outcome);
             outcome
         };
+        drop(std::mem::take(&mut outcome.revoked));
         self.split_outcome(outcome)
     }
 
@@ -227,7 +229,7 @@ impl TailnetSlot {
     /// 3. Under `SlotInner.state`: publish `target_rev`'s snapshot only if `published_rev < target_rev`
     ///    (never publishing an undrained newer `state.rev`).
     pub(crate) fn apply(&self, event: SlotEvent<'_>) -> ApplyResult {
-        let (outcome, pending_publish) = {
+        let (mut outcome, pending_publish) = {
             let mut state = self.lock_state();
             let outcome = state.apply(event);
             let pending = if outcome.effect.republish() {
@@ -238,6 +240,7 @@ impl TailnetSlot {
             };
             (outcome, pending)
         };
+        drop(std::mem::take(&mut outcome.revoked));
         if let Some((target_rev, drain_node, view)) = pending_publish {
             if let Some(node) = drain_node {
                 node.drain();
@@ -274,10 +277,8 @@ impl TailnetSlot {
 
     /// Step 1 of 3-step teardown (safe under `Mesh.current` lock; acquires only `SlotInner.state`).
     pub(crate) fn declare_teardown(&self, event: TeardownEvent) -> Option<Attempt> {
-        let (attempt, transitioned) = {
-            let mut state = self.lock_state();
-            state.declare_teardown(event)
-        };
+        let (attempt, transitioned, revoked) = self.lock_state().declare_teardown(event);
+        drop(revoked);
         if transitioned {
             self.0.notify.notify_waiters();
         }
@@ -298,10 +299,10 @@ impl TailnetSlot {
         env: &DialEnv,
         opts: &SockOpts,
     ) -> SameSlotDecision {
-        let (decision, transitioned) = {
-            let mut state = self.lock_state();
-            state.prepare_same_slot_commit(target, identities, lease, env, opts)
-        };
+        let (decision, transitioned, revoked) = self
+            .lock_state()
+            .prepare_same_slot_commit(target, identities, lease, env, opts);
+        drop(revoked);
         if transitioned {
             self.0.notify.notify_waiters();
         }

@@ -6,7 +6,7 @@ package packet
 import (
 	"encoding/binary"
 
-	"github.com/metacubex/tailscale/types/ipproto"
+	"github.com/sagernet/tailscale/types/ipproto"
 )
 
 // UDP6Header is an IPv6+UDP header.

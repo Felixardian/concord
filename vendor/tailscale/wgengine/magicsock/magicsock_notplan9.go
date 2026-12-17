@@ -9,7 +9,7 @@ import (
 	"errors"
 	"syscall"
 
-	"github.com/metacubex/tailscale/net/neterror"
+	"github.com/sagernet/tailscale/net/neterror"
 )
 
 // shouldRebind returns if the error is one that is known to be healed by a

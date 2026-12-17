@@ -8,6 +8,7 @@ use concord_common::mesh::MeshState;
 #[cfg(test)]
 use concord_common::sync::lock;
 use concord_common::{DialEnv, SockOpts, Tasks};
+use concord_proxy::stack::Retired;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +42,7 @@ struct SlotState {
     staged_leases: usize,
     canonical_dir: PathBuf,
     receipts: DirReceipts,
+    inbound: inbound::Admission,
 }
 
 impl ClosePlan {
@@ -204,7 +206,7 @@ impl SlotState {
     /// Step 1 of teardown (under slot lock): moves `Active` to `Closing` with its plan and reason
     /// without republishing the view. Competing callers may upgrade the plan to retirement
     /// and log a competing exit reason.
-    fn declare_teardown(&mut self, event: TeardownEvent) -> (Option<Attempt>, bool) {
+    fn declare_teardown(&mut self, event: TeardownEvent) -> (Option<Attempt>, bool, Retired) {
         let (target, reason, match_attempt) = match event {
             TeardownEvent::Admin { target, reason } => (target, reason, None),
             TeardownEvent::AttemptFail {
@@ -227,6 +229,7 @@ impl SlotState {
         );
         if is_matching_active {
             let plan = self.plan_close(target);
+            let revoked = self.detach_ready();
             let SlotPhase::Active {
                 authority,
                 attempt,
@@ -246,7 +249,7 @@ impl SlotState {
                 reason,
                 claims,
             };
-            return (Some(out), true);
+            return (Some(out), true, revoked);
         }
         let is_matching_closing = matches!(
             &self.phase,
@@ -266,9 +269,9 @@ impl SlotState {
                     why.into_message()
                 );
             }
-            return (Some(attempt.clone()), false);
+            return (Some(attempt.clone()), false, Retired::default());
         }
-        (None, false)
+        (None, false, Retired::default())
     }
 
     /// Rule M2: a commit the slot refused while closing toward `Stopped` leaves it `Failed`
@@ -364,47 +367,52 @@ impl SlotState {
         lease: &AtomicBool,
         env: &DialEnv,
         opts: &SockOpts,
-    ) -> (SameSlotDecision, bool) {
+    ) -> (SameSlotDecision, bool, Retired) {
         let can_keep = current == candidate;
         match &self.phase {
-            SlotPhase::Retired { .. } => (SameSlotDecision::Terminal, false),
-            SlotPhase::Closing { attempt, .. } => {
-                (SameSlotDecision::AssistTeardown(attempt.clone()), false)
-            }
-            SlotPhase::Sealed { .. } => (SameSlotDecision::Ready, false),
+            SlotPhase::Retired { .. } => (SameSlotDecision::Terminal, false, Retired::default()),
+            SlotPhase::Closing { attempt, .. } => (
+                SameSlotDecision::AssistTeardown(attempt.clone()),
+                false,
+                Retired::default(),
+            ),
+            SlotPhase::Sealed { .. } => (SameSlotDecision::Ready, false, Retired::default()),
             SlotPhase::Active { gen_env, .. } if can_keep && target == CommitTarget::Running => {
                 gen_env.swap(env, opts);
                 self.consume_lease(lease);
-                (SameSlotDecision::Kept, false)
+                (SameSlotDecision::Kept, false, Retired::default())
             }
             SlotPhase::Active { .. } => {
-                let (attempt, transitioned) = self.declare_teardown(TeardownEvent::Admin {
-                    target: ClosingTarget::Stopped,
-                    reason: None,
-                });
+                let (attempt, transitioned, revoked) =
+                    self.declare_teardown(TeardownEvent::Admin {
+                        target: ClosingTarget::Stopped,
+                        reason: None,
+                    });
                 let decision =
                     attempt.map_or(SameSlotDecision::Ready, SameSlotDecision::AssistTeardown);
-                (decision, transitioned)
+                (decision, transitioned, revoked)
             }
             SlotPhase::Stopped { .. } if can_keep && target == CommitTarget::Stopped => {
                 self.consume_lease(lease);
-                (SameSlotDecision::Kept, false)
+                (SameSlotDecision::Kept, false, Retired::default())
             }
             SlotPhase::Staged { .. } | SlotPhase::Stopped { .. } | SlotPhase::Failed { .. } => {
-                (SameSlotDecision::Ready, false)
+                (SameSlotDecision::Ready, false, Retired::default())
             }
         }
     }
 
     fn apply_fail(&mut self, attempt_id: u64, generation: u64, reason: ExitReason) -> StepOutcome {
-        let (declared, transitioned) = self.declare_teardown(TeardownEvent::AttemptFail {
+        let (declared, transitioned, revoked) = self.declare_teardown(TeardownEvent::AttemptFail {
             attempt_id,
             generation,
             reason,
         });
         if transitioned {
             let stop = declared.map(|attempt| attempt.stop);
-            StepOutcome::plain(ApplyResult::Applied, SlotEffect::Notify).with_teardown(stop, None)
+            StepOutcome::plain(ApplyResult::Applied, SlotEffect::Notify)
+                .with_teardown(stop, None)
+                .with_revoked(revoked)
         } else {
             StepOutcome::rejected()
         }
@@ -500,6 +508,7 @@ impl SlotState {
         update: TunnelUpdate,
     ) -> StepOutcome {
         let cur_gen = self.generation;
+        let mut before = None;
         let Some((cur_ver, slot)) = self.phase.tunnel_mut().filter(|_| generation == cur_gen)
         else {
             return StepOutcome::rejected();
@@ -517,9 +526,13 @@ impl SlotState {
         if !matches!(next, TunnelState::Ready(_)) && !advance_target_ver(cur_ver, target_ver) {
             return StepOutcome::rejected();
         }
-        *slot = next;
+        if let TunnelState::Ready(old) = std::mem::replace(slot, next) {
+            before = Some(old);
+        }
+        let revoked = self.tunnel_moved(before);
         self.maybe_confirm();
         StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
+            .with_revoked(revoked)
     }
 
     fn apply_netmap(&mut self, generation: u64, json: &str, links: &[(IpAddr, u8)]) -> StepOutcome {
@@ -705,7 +718,10 @@ struct SlotInner {
 
 #[path = "slot_access.rs"]
 mod access;
+#[path = "slot_inbound.rs"]
+mod inbound;
 pub(crate) use access::{ScopedClaims, SlotDeferred, TunnelGenErr};
+pub use inbound::Inbound;
 
 #[path = "slot_names.rs"]
 mod names;

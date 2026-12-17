@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/metacubex/tailscale/client/tailscale/apitype"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/util/syspolicy/pkey"
-	"github.com/metacubex/tailscale/util/syspolicy/policyclient"
+	"github.com/sagernet/tailscale/client/tailscale/apitype"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/util/syspolicy/pkey"
+	"github.com/sagernet/tailscale/util/syspolicy/policyclient"
 )
 
 type actorWithPolicyChecks struct{ Actor }

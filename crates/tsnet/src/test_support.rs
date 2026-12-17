@@ -206,7 +206,7 @@ impl Library {
         let raw = unsafe { libloading::Library::new(path) }
             .map_err(|err| LoadError::Stage(err.to_string()))?;
         let (bound, raw) = kept_on_error(raw, Library::bind)?;
-        Ok(Box::leak(Box::new(bound.into_library(raw))))
+        Ok(Box::leak(Box::new(bound.into_library(raw.into()))))
     }
 
     /// Compiles `crates/tsnet/go` with `ctstest` and the shipped `omit-tags.txt` into an

@@ -23,14 +23,18 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/hostinfo"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnstate"
-	"github.com/metacubex/tailscale/ipn/store/mem"
-	"github.com/metacubex/tailscale/net/dns"
-	"github.com/metacubex/tailscale/tsnet"
-	"github.com/metacubex/tailscale/util/dnsname"
+	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/hostinfo"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnstate"
+	"github.com/sagernet/tailscale/ipn/store/mem"
+	"github.com/sagernet/tailscale/net/dns"
+	"github.com/sagernet/tailscale/tsnet"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/nettype"
+	"github.com/sagernet/tailscale/util/dnsname"
+	"github.com/sagernet/tailscale/wgengine/router"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -47,8 +51,8 @@ type nodeConfig struct {
 	// ExtraRootCAs are DER certificates Concord trusts beyond the system's, as mihomo passes
 	// its custom certificates.
 	ExtraRootCAs [][]byte `json:"extra_root_cas"`
-	// Via sends the node's own traffic through Concord, which dials it through the node's
-	// dialer-proxy.
+	// Via sends the node's own TCP through Concord, which dials it through the node's
+	// dialer-proxy. Its UDP sockets stay the device's own.
 	Via bool `json:"via"`
 }
 
@@ -170,9 +174,30 @@ func (n *node) control(datagram bool) func(network, address string, c syscall.Ra
 	}
 }
 
-func (n *node) listenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+// socketControl prepares the sockets tailscale opens itself, such as the port mapper's.
+func (n *node) socketControl(network, address string, c syscall.RawConn) error {
+	return n.control(!strings.HasPrefix(network, "tcp"))(network, address, c)
+}
+
+func (n *node) listenPacket(ctx context.Context, network, address string) (nettype.PacketConn, error) {
 	lc := net.ListenConfig{Control: n.control(true)}
-	return lc.ListenPacket(ctx, network, address)
+	pc, err := lc.ListenPacket(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return pc.(*net.UDPConn), nil
+}
+
+// hostDialer is a dial function in the shape tsnet takes its dialer in; tailscale only dials
+// TCP through it.
+type hostDialer func(ctx context.Context, network, address string) (net.Conn, error)
+
+func (d hostDialer) DialContext(ctx context.Context, network string, to M.Socksaddr) (net.Conn, error) {
+	return d(ctx, network, to.String())
+}
+
+func (hostDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, errors.ErrUnsupported
 }
 
 func (n *node) prefs() *ipn.MaskedPrefs {
@@ -536,25 +561,29 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 		return refuse("allocating RX ring failed", why, whyLen)
 	}
 	n.via = newVia(cb, g)
-	dial, listenPacket := n.dial, n.listenPacket
+	dial := n.dial
+	var portMapDial func(context.Context, string, string) (net.Conn, error)
 	if cfg.Via {
-		dial, listenPacket = n.via.dial, n.via.listenPacket
+		dial, portMapDial = n.via.dial, n.dial
 	}
 	n.logins = n.newLogins()
 	n.server = &tsnet.Server{
-		HostLogin:            true,
-		Dir:                  cfg.StateDir,
-		Hostname:             resolveHostname(cfg.Hostname),
-		AuthKey:              cfg.AuthKey,
-		ControlURL:           cfg.ControlURL,
-		Ephemeral:            cfg.Ephemeral,
-		Tun:                  n.tun,
-		SystemDialer:         dial,
-		SystemPacketListener: listenPacket,
-		TailnetDial:          n.via.dialTailnet,
-		WithholdAuthKey:      n.withholdAuthKey,
-		ExtraRootCAs:         roots,
-		LookupHook:           n.lookupAddrs,
+		HostLogin:        true,
+		Dir:              cfg.StateDir,
+		Hostname:         resolveHostname(cfg.Hostname),
+		AuthKey:          cfg.AuthKey,
+		ControlURL:       cfg.ControlURL,
+		Ephemeral:        cfg.Ephemeral,
+		Tun:              n.tun,
+		Router:           router.NewFake(logger.Discard),
+		Dialer:           hostDialer(dial),
+		ControlFunc:      n.socketControl,
+		ListenPacketFunc: n.listenPacket,
+		PortMapDialer:    portMapDial,
+		TailnetDial:      n.via.dialTailnet,
+		WithholdAuthKey:  n.withholdAuthKey,
+		ExtraRootCAs:     roots,
+		LookupHook:       n.lookupAddrs,
 		UserLogf: func(format string, args ...any) {
 			n.emit(C.CTS_EVENT_LOG, fmt.Sprintf(format, args...))
 		},

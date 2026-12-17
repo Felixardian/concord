@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use arc_swap::ArcSwap;
 use concord_common::mesh::{MeshLogin, MeshState, NameClaim};
 use concord_common::{DialEnv, SockOpts};
+use concord_proxy::stack::Retired;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -196,6 +197,7 @@ impl SlotPhase {
         matches!(self, Self::Active { .. })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_closing(&self) -> bool {
         matches!(self, Self::Closing { .. })
     }
@@ -280,6 +282,8 @@ pub(crate) struct StepOutcome {
     pub(crate) stop_launch: Option<CancellationToken>,
     pub(crate) dropped_launch: Option<Arc<Launch>>,
     pub(crate) persist: Option<SuffixWrite>,
+    /// Ends what it admitted when dropped, so it leaves the state lock first.
+    pub(crate) revoked: Retired,
 }
 
 impl StepOutcome {
@@ -290,6 +294,7 @@ impl StepOutcome {
             stop_launch: None,
             dropped_launch: None,
             persist: None,
+            revoked: Retired::default(),
         }
     }
 
@@ -304,6 +309,11 @@ impl StepOutcome {
     ) -> Self {
         self.stop_launch = stop_launch;
         self.dropped_launch = dropped_launch;
+        self
+    }
+
+    pub(crate) fn with_revoked(mut self, revoked: Retired) -> Self {
+        self.revoked = revoked;
         self
     }
 

@@ -206,6 +206,10 @@ impl Hosts {
         Ok(hosts)
     }
 
+    pub(crate) fn excludes(&self, host: &str) -> bool {
+        self.system.is_none() && self.trie.search(host).is_none()
+    }
+
     /// Mirrors `Hosts.Search`: the value found and whether it has the shape
     /// the caller asked for. `is_domain` asks for an alias, otherwise for
     /// addresses; an alias is followed until the shape matches.
@@ -291,6 +295,16 @@ mod tests {
             expected
         );
         assert_eq!(hooks.runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn excluding_a_host_leaves_the_system_cache_cold() {
+        let hosts = Hosts {
+            system: Some(SystemHosts::new()),
+            ..Default::default()
+        };
+        assert!(!hosts.excludes("a.test"));
+        assert!(lock(&hosts.system.as_ref().unwrap().cache).is_none());
     }
 
     fn hosts() -> Hosts {

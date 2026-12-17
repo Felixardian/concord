@@ -18,7 +18,12 @@ impl Mesh {
     }
 
     pub fn outbound(self: &Arc<Self>) -> Arc<dyn Outbound> {
-        self.outbound_for((**self.inner.active.load()).clone())
+        let config = lock(&self.inner.current)
+            .spec
+            .as_ref()
+            .map(|spec| spec.mesh_config().clone())
+            .unwrap_or_default();
+        self.outbound_for((**self.inner.active.load()).clone(), &config)
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {

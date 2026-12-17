@@ -8,8 +8,8 @@ package netns
 import (
 	"syscall"
 
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/types/logger"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/types/logger"
 )
 
 func control(logger.Logf, *netmon.Monitor) func(network, address string, c syscall.RawConn) error {

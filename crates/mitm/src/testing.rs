@@ -742,3 +742,51 @@ impl tracing::Subscriber for Diagnostics {
 
     fn exit(&self, _: &tracing::span::Id) {}
 }
+
+/// A body whose rewrite stops inside `apply_rules`, on the thread running it: the first rule
+/// that rewrites it drops the original there, and that drop waits until the returned sender
+/// is dropped.
+pub(crate) fn content_held_at_first_rewrite(
+    data: &'static [u8],
+) -> (
+    crate::body::Content,
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    struct Held {
+        data: &'static [u8],
+        entered: Option<tokio::sync::oneshot::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl AsRef<[u8]> for Held {
+        fn as_ref(&self) -> &[u8] {
+            self.data
+        }
+    }
+    impl Drop for Held {
+        fn drop(&mut self) {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            let waited = self
+                .release
+                .recv_timeout(std::time::Duration::from_secs(10));
+            if waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                && !std::thread::panicking()
+            {
+                panic!(
+                    "held body was not released: if jq admission was refused or its thread \
+                     did not start, the body is dropped on the thread that would release it"
+                );
+            }
+        }
+    }
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let body = bytes::Bytes::from_owner(Held {
+        data,
+        entered: Some(entered_tx),
+        release: release_rx,
+    });
+    (crate::body::Content::Plain(body), entered, release)
+}

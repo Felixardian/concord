@@ -17,15 +17,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/metacubex/tailscale/hostinfo"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnstate"
-	"github.com/metacubex/tailscale/ipn/store/mem"
-	"github.com/metacubex/tailscale/net/dns"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tsnet"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/util/dnsname"
+	"github.com/sagernet/tailscale/hostinfo"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnstate"
+	"github.com/sagernet/tailscale/ipn/store/mem"
+	"github.com/sagernet/tailscale/net/dns"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tsnet"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/dnsname"
+	"github.com/sagernet/tailscale/wgengine/router"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -1106,8 +1108,8 @@ func TestRxRingAllocationFailureRefusesStartAndReturnsError(t *testing.T) {
 }
 
 func TestCTSSendNullZeroAndGSO(t *testing.T) {
-	if got := testABIVersion(); got != 12 {
-		t.Fatalf("cts_abi_version() = %d, want 12", got)
+	if got := testABIVersion(); got != 13 {
+		t.Fatalf("cts_abi_version() = %d, want 13", got)
 	}
 	pt := testTun()
 	defer pt.free()
@@ -1206,6 +1208,7 @@ func TestLinkChangeBeforeStartCompletesIsDeliveredOnceStarted(t *testing.T) {
 			ControlURL: deadControl,
 			Ephemeral:  true,
 			Tun:        n.tun,
+			Router:     router.NewFake(logger.Discard),
 			Store:      new(mem.Store),
 			UserLogf:   func(string, ...any) {},
 			Logf:       func(string, ...any) {},
@@ -1504,14 +1507,15 @@ func TestPrefsFailureStillClosesStartedServerOnStop(t *testing.T) {
 		t.Fatal("newPacketTun failed")
 	}
 	n.server = &tsnet.Server{
-		Dir:                  t.TempDir(),
-		Hostname:             "prefs-fail",
-		ControlURL:           deadControl,
-		Ephemeral:            true,
-		Store:                new(mem.Store),
-		Tun:                  n.tun,
-		SystemDialer:         n.dial,
-		SystemPacketListener: n.listenPacket,
+		Dir:              t.TempDir(),
+		Hostname:         "prefs-fail",
+		ControlURL:       deadControl,
+		Ephemeral:        true,
+		Store:            new(mem.Store),
+		Tun:              n.tun,
+		Router:           router.NewFake(logger.Discard),
+		Dialer:           hostDialer(n.dial),
+		ListenPacketFunc: n.listenPacket,
 		Logf: func(string, ...any) {
 			cancel()
 		},

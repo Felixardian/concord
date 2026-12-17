@@ -212,6 +212,13 @@ impl RuleSet {
         }
     }
 
+    pub fn ip_ranges(&self) -> Option<&IpCidrSet> {
+        match &self.body {
+            Body::Ip(set) => Some(set),
+            _ => None,
+        }
+    }
+
     /// Entries that were accepted.
     pub fn count(&self) -> usize {
         self.count

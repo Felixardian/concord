@@ -12,6 +12,8 @@ mod h2_tests;
 mod internal_marks;
 mod interop_peers;
 mod layers;
+#[cfg(test)]
+mod lockfile_generations;
 mod mihomo_keys;
 #[cfg(test)]
 mod mitm_fixtures;

@@ -8,10 +8,10 @@ package ipnlocal
 import (
 	"errors"
 
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/persist"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/persist"
 )
 
 func init() {

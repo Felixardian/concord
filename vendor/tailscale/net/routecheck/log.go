@@ -6,7 +6,7 @@ package routecheck
 import (
 	"log"
 
-	"github.com/metacubex/tailscale/envknob"
+	"github.com/sagernet/tailscale/envknob"
 )
 
 // Debugging tweakable.

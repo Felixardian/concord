@@ -34,6 +34,8 @@ use crate::options::{Prefix, TunOptions};
 pub use binding::InterfaceBinding;
 pub use desktop::{ManagerBackend, plan_desktop};
 pub use linux::plan_linux;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use ranges::auto_route_ranges;
 pub use ranges::{excluded_uids, subtract};
 pub use strict::{Cond, FilterSpec, Layer, StrictRoute, Verdict};
 
@@ -74,6 +76,7 @@ pub struct RuleSpec {
     pub sport: Option<(u16, u16)>,
     pub dport: Option<(u16, u16)>,
     pub suppress_prefixlen: Option<u32>,
+    pub fwmark: Option<(u32, u32)>,
 }
 
 impl RuleSpec {
@@ -91,6 +94,7 @@ impl RuleSpec {
             sport: None,
             dport: None,
             suppress_prefixlen: None,
+            fwmark: None,
         }
     }
 }
@@ -188,6 +192,10 @@ impl RuleRange {
             })?;
         Ok(RuleRange { start, end })
     }
+
+    fn holds(self, priority: u32) -> bool {
+        (self.start..=self.end).contains(&priority)
+    }
 }
 
 /// How the plan's rules are cleared: what an earlier run left, before they go in, and the
@@ -280,7 +288,7 @@ pub trait RuleTable: Send {
 pub async fn sweep<T: RuleTable>(table: &mut T, range: RuleRange) -> io::Result<Swept> {
     let mut swept = Swept::default();
     for (priority, rule) in table.list().await? {
-        if !(range.start..=range.end).contains(&priority) {
+        if !range.holds(priority) {
             continue;
         }
         match table.delete(rule).await {
@@ -420,7 +428,7 @@ impl<B: RouteBackend> RouteSession<B> {
                     step: sweep_name(range),
                     source,
                 };
-                match self.backend.sweep_rules(range).await {
+                let removed = match self.backend.sweep_rules(range).await {
                     Ok(swept) => {
                         failures.extend(swept.failures.into_iter().map(failed));
                         swept.removed
@@ -429,7 +437,17 @@ impl<B: RouteBackend> RouteSession<B> {
                         failures.push(failed(source));
                         0
                     }
+                };
+                // The fallback rule of `auto-redirect` sits after the main table's.
+                for step in &self.plan.steps {
+                    if let Step::Rule(rule) = step
+                        && let RulePriority::Fixed(priority) = rule.priority
+                        && !range.holds(priority)
+                    {
+                        delete(&mut self.backend, step, &mut failures).await;
+                    }
                 }
+                removed
             }
         };
         (removed, failures)

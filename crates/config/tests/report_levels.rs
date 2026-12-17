@@ -3,7 +3,7 @@ use concord_config::{Level, LoadOptions, Platform, Profile, load_str};
 const NODES: &str = "\
 proxies:
   - {name: a, type: socks5, server: 127.0.0.1, port: 1080}
-  - {name: ts, type: easytier}
+  - {name: ts, type: zerotier}
 ";
 
 /// Linux, where every key mihomo acts on anywhere is acted on.
@@ -46,7 +46,7 @@ fn what_changes_where_traffic_goes_or_which_nodes_work_is_a_warning() {
     ] {
         assert_reported(&groups, Level::Warning, code, path);
     }
-    let chained = "proxies:\n  - {name: ts, type: easytier}\n  \
+    let chained = "proxies:\n  - {name: ts, type: zerotier}\n  \
                    - {name: b, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: ts}\n";
     assert_reported(chained, Level::Warning, "proxy_quarantined", "proxies.b");
     assert_reported(
@@ -65,9 +65,9 @@ fn what_changes_where_traffic_goes_or_which_nodes_work_is_a_warning() {
 
 #[test]
 fn what_changes_how_dns_resolves_is_a_warning() {
-    let skipped = "dns:\n  nameserver: ['et://node', 8.8.8.8]\n";
+    let skipped = "dns:\n  nameserver: ['ts://node', 8.8.8.8]\n";
     assert_reported(skipped, Level::Warning, "not_applied", "dns.nameserver[0]");
-    let dropped = "dns:\n  nameserver: ['et://node']\n  fallback: [8.8.8.8]\n";
+    let dropped = "dns:\n  nameserver: ['ts://node']\n  fallback: [8.8.8.8]\n";
     assert_reported(dropped, Level::Warning, "not_applied", "dns.fallback");
     let dhcp = "dns:\n  enable: true\n  nameserver: ['dhcp://en0']\n";
     let found = levels(dhcp);
@@ -87,13 +87,15 @@ fn what_changes_how_dns_resolves_is_a_warning() {
 
 #[test]
 fn only_a_tun_key_that_moves_the_capture_scope_is_a_warning() {
-    let text = "tun:\n  enable: true\n  exclude-uid-range: ['1:2']\n  auto-redirect: true\n  \
-                route-address-set: [x]\n  \
+    let text = "tun:\n  enable: true\n  exclude-uid-range: ['1:2']\n  \
                 include-package: [a.b]\n  exclude-package: [c.d]\n  include-android-user: [0]\n  \
                 dns-mode: fake\n";
-    for path in ["tun.exclude-uid-range", "tun.route-address-set"] {
-        assert_reported(text, Level::Warning, "unsupported_key", path);
-    }
+    assert_reported(
+        text,
+        Level::Warning,
+        "unsupported_key",
+        "tun.exclude-uid-range",
+    );
     for path in [
         "tun.include-package",
         "tun.exclude-package",
@@ -228,19 +230,18 @@ fn a_node_option_read_differently_in_a_provider_is_info() {
 }
 
 #[test]
-fn tun_address_keys_warn_and_redirect_is_info() {
-    let text = "tun:\n  enable: true\n  inet6-address: ['fdfe::1/126']\n  auto-redirect: true\n  \
-                loopback-address: ['10.7.0.1']\n  auto-redirect-input-mark: 1\n  iproute2-table-index: 9\n";
+fn tun_address_keys_warn_and_a_table_index_is_info() {
+    let text = "tun:\n  enable: true\n  inet6-address: ['fdfe::1/126']\n  \
+                loopback-address: ['10.7.0.1']\n  iproute2-table-index: 9\n";
     for path in ["tun.inet6-address", "tun.loopback-address"] {
         assert_reported(text, Level::Warning, "unsupported_key", path);
     }
-    for path in [
-        "tun.auto-redirect",
-        "tun.auto-redirect-input-mark",
+    assert_reported(
+        text,
+        Level::Info,
+        "unsupported_key",
         "tun.iproute2-table-index",
-    ] {
-        assert_reported(text, Level::Info, "unsupported_key", path);
-    }
+    );
 }
 
 #[test]

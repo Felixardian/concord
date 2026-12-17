@@ -13,8 +13,8 @@ import (
 	"os"
 	"runtime"
 
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/ipn"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/ipn"
 )
 
 // Config describes a config file.

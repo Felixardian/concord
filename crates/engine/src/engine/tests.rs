@@ -2527,7 +2527,7 @@ proxy-providers:
 proxy-groups: [{name: g, type: select, use: [p]}]
 ";
     let body = "proxies:
-  - {name: n-a, type: easytier}
+  - {name: n-a, type: zerotier}
   - {name: n-b, type: socks5, server: 192.0.2.1, port: 1080}
 ";
     let file = home.path().join("p.yaml");

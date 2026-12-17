@@ -10,8 +10,8 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/types/logger"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/types/logger"
 )
 
 var (
@@ -100,7 +100,6 @@ func controlC(network, address string, c syscall.RawConn) error {
 			}
 		}
 	})
-
 	if err != nil {
 		return fmt.Errorf("RawConn.Control on %T: %w", c, err)
 	}

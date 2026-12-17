@@ -29,7 +29,7 @@
 - A data-path crate is built at `opt-level = 3` in the release profile and declared `Speed` in the layer table; the
   rest inherit `z` or use `s`. Moving a third-party crate to 3 needs a measurement that shows it.
 - `unsafe` is denied in the workspace and allowed only in `concord-platform`, `concord-tun`, `concord-ffi`,
-  `concord-tsnet`, the binaries and `tools/`, and in test files. Clippy's `undocumented_unsafe_blocks` holds every block
+  `concord-dylib`, `concord-easytier-host`, `concord-tsnet`, the binaries and `tools/`, and in test files. Clippy's `undocumented_unsafe_blocks` holds every block
   to a `// SAFETY:` comment above it; the bench harness alone states its argument in the `allow(unsafe_code)` reason
   instead. xtask's `unsafe_policy` test rejects an `allow` or `expect` of `unsafe_code` anywhere else. A file that must
   call FFI outside those crates is listed here with its reason and in that test's `EXEMPT`. One is today:

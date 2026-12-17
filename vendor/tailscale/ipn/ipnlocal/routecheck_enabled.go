@@ -6,8 +6,8 @@
 package ipnlocal
 
 import (
-	"github.com/metacubex/tailscale/net/routecheck"
-	"github.com/metacubex/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/net/routecheck"
+	"github.com/sagernet/tailscale/tailcfg"
 )
 
 func isRouteCheckEnabled(self tailcfg.NodeView) bool {

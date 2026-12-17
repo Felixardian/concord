@@ -13,27 +13,26 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"github.com/metacubex/http"
-	"github.com/metacubex/tls"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/derp/derpconst"
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/hostinfo"
-	"github.com/metacubex/tailscale/net/bakedroots"
-	"github.com/metacubex/tailscale/net/tlsdial/blockblame"
-	"github.com/metacubex/tailscale/types/logger"
+	"github.com/sagernet/tailscale/derp/derpconst"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/hostinfo"
+	"github.com/sagernet/tailscale/net/bakedroots"
+	"github.com/sagernet/tailscale/net/tlsdial/blockblame"
 )
 
 var counterFallbackOK int32 // atomic
@@ -68,11 +67,6 @@ var mitmBlockWarnable = health.Register(&health.Warnable{
 //
 // If ht is non-nil, it's used to report health errors.
 func Config(ht *health.Tracker, base *tls.Config) *tls.Config {
-	return ConfigWithLogf(ht, base, nil)
-}
-
-// ConfigWithLogf is like Config, but sends certificate diagnostics to logf.
-func ConfigWithLogf(ht *health.Tracker, base *tls.Config, logf logger.Logf) *tls.Config {
 	var extraRoots *x509.CertPool
 	if base != nil {
 		extraRoots = base.RootCAs
@@ -98,7 +92,7 @@ func ConfigWithLogf(ht *health.Tracker, base *tls.Config, logf logger.Logf) *tls
 		//
 		// See https://developer.mozilla.org/en-US/docs/Mozilla/Projects/NSS/Key_Log_Format
 		if n := os.Getenv("SSLKEYLOGFILE"); n != "" {
-			f, err := os.OpenFile(n, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+			f, err := os.OpenFile(n, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 			if err != nil {
 				log.Fatal(err)
 			}
@@ -144,7 +138,7 @@ func ConfigWithLogf(ht *health.Tracker, base *tls.Config, logf logger.Logf) *tls
 					// Show a dedicated warning.
 					m, ok := blockblame.VerifyCertificate(cert)
 					if ok {
-						tlsLogf(logf, "tlsdial: server cert seen while dialing %q looks like %q equipment (could be blocking Tailscale)", dialedHost, m.Name)
+						log.Printf("tlsdial: server cert seen while dialing %q looks like %q equipment (could be blocking Tailscale)", dialedHost, m.Name)
 						ht.SetUnhealthy(mitmBlockWarnable, health.Args{"manufacturer": m.Name})
 					} else {
 						ht.SetHealthy(mitmBlockWarnable)
@@ -163,7 +157,7 @@ func ConfigWithLogf(ht *health.Tracker, base *tls.Config, logf logger.Logf) *tls
 					ht.SetTLSConnectionError(cs.ServerName, nil)
 					if selfSignedIssuer != "" {
 						// Log the self-signed issuer, but don't treat it as an error.
-						tlsLogf(logf, "tlsdial: warning: server cert for %q passed x509 validation but is self-signed by %q", dialedHost, selfSignedIssuer)
+						log.Printf("tlsdial: warning: server cert for %q passed x509 validation but is self-signed by %q", dialedHost, selfSignedIssuer)
 					}
 				}
 			}()
@@ -180,7 +174,7 @@ func ConfigWithLogf(ht *health.Tracker, base *tls.Config, logf logger.Logf) *tls
 		}
 		_, errSys := cs.PeerCertificates[0].Verify(opts)
 		if debug() {
-			tlsLogf(logf, "tlsdial(sys %q): %v", dialedHost, errSys)
+			log.Printf("tlsdial(sys %q): %v", dialedHost, errSys)
 		}
 		if errSys == nil && !debug() {
 			return nil
@@ -192,7 +186,7 @@ func ConfigWithLogf(ht *health.Tracker, base *tls.Config, logf logger.Logf) *tls
 			opts.Roots = extraRoots
 			_, errExtra := cs.PeerCertificates[0].Verify(opts)
 			if debug() {
-				tlsLogf(logf, "tlsdial(extra %q): %v", dialedHost, errExtra)
+				log.Printf("tlsdial(extra %q): %v", dialedHost, errExtra)
 			}
 			if errExtra == nil {
 				atomic.AddInt32(&counterFallbackOK, 1)
@@ -210,14 +204,14 @@ func ConfigWithLogf(ht *health.Tracker, base *tls.Config, logf logger.Logf) *tls
 		opts.Roots = bakedroots.Get()
 		_, bakedErr := cs.PeerCertificates[0].Verify(opts)
 		if debug() {
-			tlsLogf(logf, "tlsdial(bake %q): %v", dialedHost, bakedErr)
+			log.Printf("tlsdial(bake %q): %v", dialedHost, bakedErr)
 		} else if bakedErr != nil {
 			if _, loaded := tlsdialWarningPrinted.LoadOrStore(dialedHost, true); !loaded {
 				if errSys != nil {
 					if extraRoots != nil {
-						tlsLogf(logf, "tlsdial: error: server cert for %q failed system roots, extra roots & Let's Encrypt root validation", dialedHost)
+						log.Printf("tlsdial: error: server cert for %q failed system roots, extra roots & Let's Encrypt root validation", dialedHost)
 					} else {
-						tlsLogf(logf, "tlsdial: error: server cert for %q failed both system roots & Let's Encrypt root validation", dialedHost)
+						log.Printf("tlsdial: error: server cert for %q failed both system roots & Let's Encrypt root validation", dialedHost)
 					}
 				}
 			}
@@ -232,14 +226,6 @@ func ConfigWithLogf(ht *health.Tracker, base *tls.Config, logf logger.Logf) *tls
 		return errSys
 	}
 	return conf
-}
-
-func tlsLogf(logf logger.Logf, format string, args ...any) {
-	if logf != nil {
-		logf(format, args...)
-		return
-	}
-	log.Printf(format, args...)
 }
 
 func certIsSelfSigned(cert *x509.Certificate) bool {

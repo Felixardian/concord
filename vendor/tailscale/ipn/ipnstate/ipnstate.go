@@ -8,21 +8,22 @@ package ipnstate
 
 import (
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"html"
 	"io"
 	"log"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tka"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/types/views"
-	"github.com/metacubex/tailscale/util/dnsname"
-	"github.com/metacubex/tailscale/version"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tailcfg/nodecap"
+	"github.com/sagernet/tailscale/tka"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/views"
+	"github.com/sagernet/tailscale/util/dnsname"
+	"github.com/sagernet/tailscale/version"
 )
 
 //go:generate go run tailscale.com/cmd/cloner  -clonefunc=false -type=TKAPeer
@@ -92,7 +93,7 @@ type Status struct {
 // TKAKey describes a key trusted by tailnet lock.
 type TKAKey struct {
 	Kind     string
-	Key      key.NLPublic
+	Key      key.TLPublic
 	Metadata map[string]string
 	Votes    uint
 }
@@ -120,7 +121,7 @@ type TailnetLockStatus struct {
 
 	// PublicKey describes the node's tailnet-lock public key.
 	// It may be zero if the node has not logged in.
-	PublicKey key.NLPublic
+	PublicKey key.TLPublic
 
 	// NodeKey describes the node's current node-key. This field is not
 	// populated if the node is not operating (i.e. waiting for a login).
@@ -171,6 +172,10 @@ type NetworkLockUpdate = TailnetLockUpdate
 type TailnetStatus struct {
 	// Name is the name of the network that's currently in use.
 	Name string
+
+	// StableID is the stable, unique identifier of the tailnet, as used to
+	// identify the tailnet in the Tailscale API.
+	StableID tailcfg.StableTailnetID
 
 	// MagicDNSSuffix is the network's MagicDNS suffix for nodes
 	// in the network such as "userfoo.tailscale.net".
@@ -302,7 +307,7 @@ type PeerStatus struct {
 	// Deprecated: use CapMap instead. See https://github.com/tailscale/tailscale/issues/11508
 	// Every value is Capabilities is also a key in CapMap, even if it
 	// has no values in that map.
-	Capabilities []tailcfg.NodeCapability `json:",omitempty"`
+	Capabilities []nodecap.Cap `json:",omitempty"`
 
 	// CapMap is a map of capabilities to their values.
 	CapMap tailcfg.NodeCapMap `json:",omitempty"`
@@ -356,7 +361,7 @@ const (
 )
 
 // HasCap reports whether ps has the given capability.
-func (ps *PeerStatus) HasCap(cap tailcfg.NodeCapability) bool {
+func (ps *PeerStatus) HasCap(cap nodecap.Cap) bool {
 	return ps.CapMap.Contains(cap)
 }
 
@@ -365,25 +370,27 @@ func (ps *PeerStatus) HasCap(cap tailcfg.NodeCapability) bool {
 // Examples: an exit node, a subnet router, an app connector, etc.
 // It is the analogue of [tailcfg.Node.IsRouter].
 func (ps *PeerStatus) IsRouter() bool {
-	// TODO(sfllaw): Keep this aligned with dbx.Node.IsSubnetRouter.
+	// TODO(sfllaw): Keep this aligned with dbx.Node.IsRouter.
 	if ps.AllowedIPs == nil {
 		return false
 	}
 
-	isRouter := false
-	ps.AllowedIPs.All()(func(_ int, r netip.Prefix) bool {
+	for _, r := range ps.AllowedIPs.All() {
 		if !r.IsSingleIP() || !slices.Contains(ps.TailscaleIPs, r.Addr()) {
-			isRouter = true
-			return false
+			return true
 		}
-		return true
-	})
-	return isRouter
+	}
+	return false
 }
 
 // IsTagged reports whether ps is tagged.
 func (ps *PeerStatus) IsTagged() bool {
 	return ps.Tags != nil && ps.Tags.Len() > 0
+}
+
+// IsConn25Connector reports whether ps describes a conn25 connector.
+func (ps *PeerStatus) IsConn25Connector() bool {
+	return ps.HasCap(nodecap.Conn25Connector)
 }
 
 // StatusBuilder is a request to construct a Status. A new StatusBuilder is
@@ -568,8 +575,7 @@ func (sb *StatusBuilder) AddPeer(peer key.NodePublic, st *PeerStatus) {
 		e.Expired = true
 	}
 	if t := st.KeyExpiry; t != nil {
-		keyExpiry := *t
-		e.KeyExpiry = &keyExpiry
+		e.KeyExpiry = new(*t)
 	}
 	if v := st.CapMap; v != nil {
 		e.CapMap = v
@@ -749,7 +755,7 @@ type PingResult struct {
 
 	// DERPRegionID is non-zero DERP region ID if DERP was used.
 	// It is not currently set for TSMP pings.
-	DERPRegionID int
+	DERPRegionID tailcfg.DERPRegionID
 
 	// DERPRegionCode is the three-letter region code
 	// corresponding to DERPRegionID.

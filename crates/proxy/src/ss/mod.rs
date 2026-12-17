@@ -31,6 +31,7 @@ use crate::uot;
 struct Shadowsocks {
     info: OutboundInfo,
     link: Link,
+    probe_key: Option<u64>,
     key: SsKey,
     context: SharedContext,
     uot: Option<u8>,
@@ -51,6 +52,10 @@ impl Shadowsocks {
 
 #[async_trait]
 impl Outbound for Shadowsocks {
+    fn probe_route(&self) -> Option<concord_common::ProbeRoute<'_>> {
+        Some(self.link.probe_route(self.probe_key?))
+    }
+
     fn info(&self) -> &OutboundInfo {
         &self.info
     }
@@ -209,6 +214,13 @@ pub(crate) fn build(
     let version = uot_version(opts)?;
     let uot = opts.udp_over_tcp.then_some(version);
     Ok(Arc::new(Shadowsocks {
+        probe_key: opts.plugin.is_none().then(|| {
+            link.probe_key((
+                std::mem::discriminant(&key.kind),
+                key.key(),
+                key.identity_keys(),
+            ))
+        }),
         info,
         link,
         key,

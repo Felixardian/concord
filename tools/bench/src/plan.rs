@@ -112,7 +112,12 @@ impl Plan {
                     .filter(|case| {
                         !matches!(
                             case.name,
-                            "ss-gost" | "gost-relay" | "openvpn" | "openvpn-tcp" | "tailscale"
+                            "ss-gost"
+                                | "gost-relay"
+                                | "openvpn"
+                                | "openvpn-tcp"
+                                | "tailscale"
+                                | "easytier"
                         ) && !cases::is_mitm(**case)
                     })
                     .copied()

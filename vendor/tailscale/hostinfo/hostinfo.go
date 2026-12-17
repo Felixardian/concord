@@ -13,21 +13,21 @@ import (
 	"os/exec"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/lazy"
-	"github.com/metacubex/tailscale/types/opt"
-	"github.com/metacubex/tailscale/types/result"
-	"github.com/metacubex/tailscale/util/cloudenv"
-	"github.com/metacubex/tailscale/util/dnsname"
-	"github.com/metacubex/tailscale/util/lineiter"
-	"github.com/metacubex/tailscale/version"
-	"github.com/metacubex/tailscale/version/distro"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/types/lazy"
+	"github.com/sagernet/tailscale/types/opt"
+	"github.com/sagernet/tailscale/util/cloudenv"
+	"github.com/sagernet/tailscale/util/dnsname"
+	"github.com/sagernet/tailscale/util/lineiter"
+	"github.com/sagernet/tailscale/version"
+	"github.com/sagernet/tailscale/version/distro"
 	"go4.org/mem"
 )
 
@@ -75,18 +75,15 @@ func New() *tailcfg.Hostinfo {
 
 // non-nil on some platforms
 var (
-	osVersion      func() string
-	packageType    func() string
-	distroName     func() string
-	distroVersion  func() string
-	distroCodeName func() string
-	unameMachine   func() string
-	deviceModel    func() string
+	osVersion            func() string
+	packageType          func() string
+	distroName           func() string
+	distroVersion        func() string
+	distroCodeName       func() string
+	unameMachine         func() string
+	deviceModel          func() string
+	systemdLogindDesktop func() bool
 )
-
-func funcPtr[T any](fn func() T) *func() T {
-	return &fn
-}
 
 func condCall[T any](fn func() T) T {
 	var zero T
@@ -97,8 +94,8 @@ func condCall[T any](fn func() T) T {
 }
 
 var (
-	lazyInContainer = &lazyAtomicValue[opt.Bool]{f: funcPtr(inContainer)}
-	lazyGoArchVar   = &lazyAtomicValue[string]{f: funcPtr(goArchVar)}
+	lazyInContainer = &lazyAtomicValue[opt.Bool]{f: new(inContainer)}
+	lazyGoArchVar   = &lazyAtomicValue[string]{f: new(goArchVar)}
 )
 
 type lazyAtomicValue[T any] struct {
@@ -237,6 +234,12 @@ func FirewallMode() string {
 	return s
 }
 
+// desktop reports whether the system is running a Linux desktop environment.
+// The result is undefined for non-Linux systems.
+// It checks systemd-logind, and then via reading the list of open unix sockets
+// and seeing if any of them matches names of wayland, x11 or mir.
+// The detection runs for a minute after starting tailscaled, after that the
+// value is cached and returned directly from the cache.
 func desktop() (ret opt.Bool) {
 	if runtime.GOOS != "linux" {
 		return opt.Bool("")
@@ -247,12 +250,20 @@ func desktop() (ret opt.Bool) {
 	}
 
 	seenDesktop := false
-	lineiter.File("/proc/net/unix")(func(lr result.Of[[]byte]) bool {
-		line, _ := lr.Value()
-		seenDesktop = seenDesktop || mem.Contains(mem.B(line), mem.S(".X11-unix"))
-		seenDesktop = seenDesktop || mem.Contains(mem.B(line), mem.S("/wayland-1"))
-		return true
-	})
+	if systemdLogindDesktop != nil {
+		seenDesktop = systemdLogindDesktop()
+	}
+	if !seenDesktop {
+		for lr := range lineiter.File("/proc/net/unix") {
+			line, _ := lr.Value()
+			if seenDesktop = mem.Contains(mem.B(line), mem.S(".X11-unix")) ||
+				mem.Contains(mem.B(line), mem.S("/wayland-")) ||
+				mem.Contains(mem.B(line), mem.S("mir_socket")) ||
+				mem.Contains(mem.B(line), mem.S("gamescope-")); seenDesktop {
+				break
+			}
+		}
+	}
 	ret.Set(seenDesktop)
 
 	// Only cache after a minute - compositors might not have started yet.
@@ -321,23 +332,21 @@ func inContainer() opt.Bool {
 		ret.Set(true)
 		return ret
 	}
-	lineiter.File("/proc/1/cgroup")(func(lr result.Of[[]byte]) bool {
+	for lr := range lineiter.File("/proc/1/cgroup") {
 		line, _ := lr.Value()
 		if mem.Contains(mem.B(line), mem.S("/docker/")) ||
 			mem.Contains(mem.B(line), mem.S("/lxc/")) {
 			ret.Set(true)
-			return false
+			break
 		}
-		return true
-	})
-	lineiter.File("/proc/mounts")(func(lr result.Of[[]byte]) bool {
+	}
+	for lr := range lineiter.File("/proc/mounts") {
 		line, _ := lr.Value()
 		if mem.Contains(mem.B(line), mem.S("lxcfs /proc/cpuinfo fuse.lxcfs")) {
 			ret.Set(true)
-			return false
+			break
 		}
-		return true
-	})
+	}
 	return ret
 }
 
@@ -492,8 +501,45 @@ func IsSELinuxEnforcing() bool {
 	if runtime.GOOS != "linux" {
 		return false
 	}
-	out, _ := exec.Command("getenforce").Output()
+	cmd := exec.Command("getenforce")
+	cmd.Env = EnvironWithoutSystemdServiceVars(nil)
+	out, _ := cmd.Output()
 	return string(bytes.TrimSpace(out)) == "Enforcing"
+}
+
+// systemdServiceEnvKeys are the environment variables systemd sets for
+// a service instance. See systemd.exec(5), sd_notify(3),
+// sd_listen_fds(3). They describe the daemon's main process, not a
+// child. With NOTIFY_SOCKET inherited, libsystemd-linked helpers such
+// as loginctl notify the tailscaled unit from a foreign PID. The other
+// variables give children the service's watchdog or listening fds.
+var systemdServiceEnvKeys = []string{
+	"NOTIFY_SOCKET",
+	"WATCHDOG_PID",
+	"WATCHDOG_USEC",
+	"LISTEN_FDS",
+	"LISTEN_PID",
+	"LISTEN_FDNAMES",
+	"INVOCATION_ID",
+	"JOURNAL_STREAM",
+}
+
+// EnvironWithoutSystemdServiceVars returns env, or the current
+// environment when nil, without the systemd service-instance
+// variables. Assign it to cmd.Env when tailscaled execs a helper
+// binary.
+func EnvironWithoutSystemdServiceVars(env []string) []string {
+	if env == nil {
+		env = os.Environ()
+	}
+	ret := make([]string, 0, len(env))
+	for _, kv := range env {
+		if k, _, ok := strings.Cut(kv, "="); ok && slices.Contains(systemdServiceEnvKeys, k) {
+			continue
+		}
+		ret = append(ret, kv)
+	}
+	return ret
 }
 
 // IsNATLabGuestVM reports whether the current host is a NAT Lab guest VM.

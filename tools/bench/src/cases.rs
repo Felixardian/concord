@@ -224,6 +224,11 @@ pub const ALL: &[Spec] = &[
         "OpenVPN over TCP, tls-crypt, AES-256-GCM (needs --openvpn and --link)",
     ),
     spec(
+        "easytier",
+        true,
+        "EasyTier over TCP to an official easytier-core routing the origin (needs --easytier and --link)",
+    ),
+    spec(
         "tailscale",
         true,
         "Tailscale: headscale and a tailscaled peer routing the origin (needs --tailscale and --link)",
@@ -288,6 +293,10 @@ impl Case {
         self.spec.name
     }
 
+    pub fn has_peer_server(&self) -> bool {
+        self.gost.is_some() || self.openvpn.is_some() || self.tailscale || self.name() == "easytier"
+    }
+
     pub fn rule_target(&self) -> &str {
         if self.proxy.is_some() {
             self.spec.name
@@ -310,6 +319,7 @@ pub fn needs_mihomo(spec: Spec) -> bool {
             | "openvpn"
             | "openvpn-tcp"
             | "tailscale"
+            | "easytier"
     ) && !is_mitm(spec)
 }
 
@@ -371,7 +381,7 @@ pub fn build(spec: Spec, host: &str, port: u16, decoy: u16, certs: &Path) -> Cas
     if let Some(case) = singbox::case(spec, host, port, certs) {
         return case;
     }
-    if let Some(case) = crate::tailscale::case(spec, host, port) {
+    if let Some(case) = crate::peers::case(spec, host, port) {
         return case;
     }
     if let Some(case) = crate::openvpn::case(spec, host, port, certs) {

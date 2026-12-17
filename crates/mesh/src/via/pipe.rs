@@ -146,7 +146,6 @@ struct State {
     outbound: Lane,
     /// The stream ended after what `inbound` holds.
     eof: bool,
-    drop_datagrams: bool,
     /// Go's caller waiting to read, and the one waiting to write or for the dial.
     reader: Option<Waker>,
     writer: Option<Waker>,
@@ -184,7 +183,6 @@ impl Pipe {
                 inbound: Lane::new(),
                 outbound: Lane::new(),
                 eof: false,
-                drop_datagrams: false,
                 reader: None,
                 writer: None,
             }),
@@ -219,18 +217,6 @@ impl Pipe {
             }
             BOTH
         });
-    }
-
-    // Like magicsock's blockForeverConn, keep reads parked until close and discard writes.
-    pub(super) async fn serve_derp_only(&self) {
-        self.change(|state| {
-            if state.phase == Phase::Dialing {
-                state.phase = Phase::Open;
-                state.drop_datagrams = true;
-            }
-            BOTH
-        });
-        self.gone.cancelled().await;
     }
 
     pub(super) fn status(&self, waker: Waker) -> Io {
@@ -277,9 +263,6 @@ impl Pipe {
             let Ok(peer) = to.parse() else {
                 return Io::Failed;
             };
-            if state.drop_datagrams {
-                return Io::Done(data.len());
-            }
             Some(peer)
         } else {
             None
@@ -298,21 +281,6 @@ impl Pipe {
         drop(state);
         self.to_send.notify_one();
         Io::Done(taken)
-    }
-
-    /// Marks the UDP pipe as rebuilding its underlying session; drops stale queued outbound
-    /// packets and wakes a waiting writer so Go senders never stall while the association
-    /// rebuilds.
-    pub(super) fn set_reconnecting(&self, reconnecting: bool) {
-        self.change(|state| {
-            state.drop_datagrams = reconnecting;
-            if reconnecting {
-                while state.outbound.filled.front().is_some() {
-                    state.outbound.recycle_front();
-                }
-            }
-            (false, reconnecting)
-        });
     }
 
     pub(super) fn close(&self) {
@@ -411,13 +379,6 @@ fn write_peer(out: &mut [u8], peer: Option<SocketAddr>) -> usize {
 }
 
 #[cfg(test)]
-impl Pipe {
-    pub(super) fn reconnecting(&self) -> bool {
-        lock(&self.state).drop_datagrams
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -425,7 +386,7 @@ mod tests {
 
     use concord_tsnet::{take_wakes, test_waker};
 
-    use super::super::{NEXT_CONN, PACKET_SLOTS, STREAM_SLOTS};
+    use super::super::{NEXT_CONN, STREAM_SLOTS, TAILNET_PACKET_SLOTS};
     use super::*;
 
     fn numbered(datagram: bool, slots: usize) -> (Arc<Pipe>, i64, Waker) {
@@ -480,7 +441,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dialing_pipe_has_no_buffers_and_its_opening_wakes_the_dial() {
-        let (pipe, conn, waker) = numbered(true, PACKET_SLOTS);
+        let (pipe, conn, waker) = numbered(true, TAILNET_PACKET_SLOTS);
         {
             let state = lock(&pipe.state);
             assert!(state.inbound.empty.is_empty() && state.outbound.empty.is_empty());
@@ -535,7 +496,7 @@ mod tests {
 
     #[tokio::test]
     async fn packets_keep_their_peer_an_empty_one_is_sent_and_an_oversized_one_dropped() {
-        let (pipe, conn, waker) = numbered(true, PACKET_SLOTS);
+        let (pipe, conn, waker) = numbered(true, TAILNET_PACKET_SLOTS);
         pipe.opened();
         assert!(matches!(
             pipe.write(b"hello", "192.0.2.1:41641", waker),

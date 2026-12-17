@@ -43,7 +43,7 @@ pub struct Rig {
     pub mihomo: PathBuf,
     pub sing_box: Option<PathBuf>,
     pub openvpn: Option<PathBuf>,
-    pub tailscale: Option<PathBuf>,
+    pub peers: crate::peers::Tools,
     pub core_log: String,
     pub cpus: Option<CpuPlan>,
     pub netns: Option<Netns>,
@@ -238,8 +238,7 @@ impl Rig {
         let openvpn =
             crate::openvpn::start(&built, ip, self.openvpn.as_deref(), &self.dir, &server_side);
         let mut openvpn = openvpn.await.map_err(|error| error.to_string())?;
-        let tools = self.tailscale.as_deref();
-        let peers = crate::tailscale::start(&mut built, ip, tools, &self.dir, &server_side);
+        let peers = crate::peers::start(&mut built, ip, &self.peers, &self.dir, &server_side);
         openvpn.extend(peers.await.map_err(|error| error.to_string())?);
         tokio::time::sleep(Duration::from_millis(800)).await;
         let refused = refused_listeners(&self.dir, &built);
@@ -485,7 +484,7 @@ impl Rig {
             core,
             server: if case.xray_listener.is_some() {
                 far.xray.as_ref().and_then(Child::id)
-            } else if case.gost.is_some() || case.openvpn.is_some() || case.tailscale {
+            } else if case.has_peer_server() {
                 far.gost
                     .iter()
                     .chain(&far.openvpn)

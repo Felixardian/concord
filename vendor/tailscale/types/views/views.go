@@ -7,17 +7,17 @@ package views
 
 import (
 	"bytes"
+	"cmp"
 	jsonv1 "encoding/json"
 	"errors"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/cmp"
-	"github.com/metacubex/tailscale/util/go120/iter"
-	"github.com/metacubex/tailscale/util/go120/maps"
-	"github.com/metacubex/tailscale/util/go120/slices"
+	"iter"
+	"maps"
 	"reflect"
+	"slices"
 
-	jsonv2 "github.com/metacubex/jsonv2"
-	"github.com/metacubex/jsonv2/jsontext"
+	jsonv2 "github.com/go-json-experiment/json"
+	"github.com/go-json-experiment/json/jsontext"
 	"go4.org/mem"
 )
 
@@ -348,7 +348,7 @@ func (v Slice[T]) AsSlice() []T {
 //
 // As it runs in O(n) time, use with care.
 func (v Slice[T]) IndexFunc(f func(T) bool) int {
-	for i := 0; i < v.Len(); i++ {
+	for i := range v.Len() {
 		if f(v.At(i)) {
 			return i
 		}
@@ -486,7 +486,7 @@ func unorderedSliceEqualAnyOrder[T any, V comparable](a, b Slice[T], cmp func(T)
 		return true
 	}
 	m := make(map[V]int)
-	for i := 0; i < a.Len(); i++ {
+	for i := range a.Len() {
 		m[cmp(a.At(i))]++
 		m[cmp(b.At(i))]--
 	}
@@ -515,10 +515,10 @@ func unorderedSliceEqualAnyOrderSmall[T any, V comparable](a, b Slice[T], cmp fu
 	var aMatched, bMatched [shortOOOLen]bool
 
 	// Compare each element in a to each element in b
-	for i := 0; i < a.Len(); i++ {
+	for i := range a.Len() {
 		av := cmp(a.At(i))
 		found := false
-		for j := 0; j < a.Len(); j++ {
+		for j := range a.Len() {
 			// Skip elements in b that have already been
 			// used to match an item in a.
 			if bMatched[j] {
@@ -543,7 +543,7 @@ func unorderedSliceEqualAnyOrderSmall[T any, V comparable](a, b Slice[T], cmp fu
 	}
 
 	// Verify all elements were matched exactly once.
-	for i := 0; i < a.Len(); i++ {
+	for i := range a.Len() {
 		if !aMatched[i] || !bMatched[i] {
 			return false
 		}
@@ -746,16 +746,13 @@ func MapViewsEqual[K, V comparable](a, b Map[K, V]) bool {
 		return true // both nil; can exit early
 	}
 
-	okAll := true
-	a.All()(func(k K, v V) bool {
+	for k, v := range a.All() {
 		bv, ok := b.GetOk(k)
 		if !ok || v != bv {
-			okAll = false
 			return false
 		}
-		return true
-	})
-	return okAll
+	}
+	return true
 }
 
 // MapViewsEqualFunc returns whether the two given [Map]s are equal, using the
@@ -768,16 +765,13 @@ func MapViewsEqualFunc[K comparable, V1, V2 any](a Map[K, V1], b Map[K, V2], eq 
 		return true // both nil; can exit early
 	}
 
-	okAll := true
-	a.All()(func(k K, v V1) bool {
+	for k, v := range a.All() {
 		bv, ok := b.GetOk(k)
 		if !ok || !eq(v, bv) {
-			okAll = false
 			return false
 		}
-		return true
-	})
-	return okAll
+	}
+	return true
 }
 
 // MapRangeFn is the func called from a Map.Range call.
@@ -906,8 +900,7 @@ func (p ValuePointer[T]) Clone() *T {
 	if p.ж == nil {
 		return nil
 	}
-	v := *p.ж
-	return &v
+	return new(*p.ж)
 }
 
 // String implements [fmt.Stringer].
@@ -958,7 +951,7 @@ func (p *ValuePointer[T]) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 // It has special handling for some types that contain pointers
 // that we know are free from memory aliasing/mutation concerns.
 func ContainsPointers[T any]() bool {
-	return containsPointers(reflect.TypeOf((*T)(nil)).Elem())
+	return containsPointers(reflect.TypeFor[T]())
 }
 
 func containsPointers(typ reflect.Type) bool {
@@ -975,8 +968,8 @@ func containsPointers(typ reflect.Type) bool {
 		if isWellKnownImmutableStruct(typ) {
 			return false
 		}
-		for i := 0; i < typ.NumField(); i++ {
-			if containsPointers(typ.Field(i).Type) {
+		for field := range typ.Fields() {
+			if containsPointers(field.Type) {
 				return true
 			}
 		}

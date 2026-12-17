@@ -10,29 +10,30 @@ package portmapper
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/xml"
 	"fmt"
-	"github.com/metacubex/http"
-	rand "github.com/metacubex/randv2"
-	"github.com/metacubex/tailscale/util/go120/cmp"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"io"
+	"math/rand/v2"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/net/netns"
-	"github.com/metacubex/tailscale/tempfork/goupnp"
-	"github.com/metacubex/tailscale/tempfork/goupnp/dcps/internetgateway2"
-	"github.com/metacubex/tailscale/tempfork/goupnp/soap"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/ctxkey"
-	"github.com/metacubex/tailscale/util/mak"
+	"github.com/huin/goupnp"
+	"github.com/huin/goupnp/dcps/internetgateway2"
+	"github.com/huin/goupnp/soap"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/net/netns"
+	"github.com/sagernet/tailscale/net/netx"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/ctxkey"
+	"github.com/sagernet/tailscale/util/mak"
 )
 
 // upnpHTTPClientKey is a context key for storing an HTTP client to use
@@ -40,6 +41,50 @@ import (
 // dialer, timeouts, etc.) while using the upstream goupnp library which only
 // supports a global HTTPClientDefault.
 var upnpHTTPClientKey = ctxkey.New[*http.Client]("portmapper.upnpHTTPClient", nil)
+
+// Concord: upnpGatewayKey is the gateway a UPnP request is made to.
+var upnpGatewayKey = ctxkey.New[netip.Addr]("portmapper.upnpGateway", netip.Addr{})
+
+// Concord: gatewayOnlyTransport refuses a request before it is dialed, resolved or given a
+// pooled connection unless its host is the gateway's IP address: the description a gateway
+// serves, and its redirects, choose the URLs of the requests that follow.
+type gatewayOnlyTransport struct {
+	next http.RoundTripper
+}
+
+func (t gatewayOnlyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	gw := upnpGatewayKey.Value(req.Context())
+	if ip, err := netip.ParseAddr(req.URL.Hostname()); err != nil || !gw.IsValid() || ip.Unmap() != gw.Unmap() {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, fmt.Errorf("UPnP request to %q refused: the gateway is %v", req.URL.Host, gw)
+	}
+	return t.next.RoundTrip(req)
+}
+
+// Concord: soapRoundTripper carries a service client's SOAP requests on the port mapper's own
+// client. goupnp gives each a zero http.Client, which dials with http.DefaultTransport: outside
+// netns, the host's dialer and the gateway-only limit.
+type soapRoundTripper struct{}
+
+func (soapRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	c := upnpHTTPClientKey.Value(req.Context())
+	if c == nil {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, fmt.Errorf("UPnP request to %q without the port mapper's HTTP client", req.URL.Host)
+	}
+	return c.Transport.RoundTrip(req)
+}
+
+func withPortMapperTransport[C interface{ GetServiceClient() *goupnp.ServiceClient }](clients []C) []C {
+	for _, client := range clients {
+		client.GetServiceClient().SOAPClient.HTTPClient.Transport = soapRoundTripper{}
+	}
+	return clients
+}
 
 // delegatingRoundTripper implements http.RoundTripper by delegating to
 // the HTTP client stored in the request's context. This allows us to use
@@ -88,6 +133,7 @@ type upnpMapping struct {
 	// to release an existing mapping; new mappings should be selected from
 	// the rootDev on each attempt.
 	client upnpClient
+	httpc  *http.Client // Concord: see Release
 }
 
 // upnpProtocolUDP represents the protocol name for UDP, to be used in the UPnP
@@ -110,7 +156,16 @@ func (u *upnpMapping) MappingDebug() string {
 		u.renewAfter.Unix(), u.goodUntil.Unix(),
 		u.loc)
 }
+
 func (u *upnpMapping) Release(ctx context.Context) {
+	// Concord: closing the client waits for this request, so a gateway that never answers it
+	// would hold the node open. The budget is createMapping's.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	// Concord: without a client in the context goupnp dials with its own, outside the host's
+	// dialer and the gateway-only limit.
+	ctx = upnpHTTPClientKey.WithValue(ctx, u.httpc)
+	ctx = upnpGatewayKey.WithValue(ctx, u.gw)
 	u.client.DeletePortMappingCtx(ctx, "", u.external.Port(), upnpProtocolUDP)
 }
 
@@ -272,10 +327,11 @@ func getUPnPRootDevice(ctx context.Context, logf logger.Logf, debug DebugKnobs, 
 	}
 
 	// We're fetching a smallish XML document over plain HTTP
-	// across the local LAN, without using DNS.  There should be
-	// very few round trips and low latency, so one second is a
-	// long time.
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	// across the local LAN, without using DNS. There should be
+	// very few round trips and low latency, but some router
+	// firmware (e.g. the NETGEAR RS700) only answers after just
+	// over a second, so allow a few seconds before giving up.
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	// This part does a network fetch.
@@ -287,13 +343,14 @@ func getUPnPRootDevice(ctx context.Context, logf logger.Logf, debug DebugKnobs, 
 }
 
 // selectBestService picks the "best" service from the given UPnP root device
-// to use to create a port mapping. It may return (nil, nil) if no supported
-// service was found in the provided *goupnp.RootDevice.
+// to use to create a port mapping. If selecting the service required querying
+// its external IP, it also returns that address. It may return a nil client if
+// no supported service was found in the provided *goupnp.RootDevice.
 //
 // loc is the parsed location that was used to fetch the given RootDevice.
 //
 // The provided ctx is not retained in the returned upnpClient.
-func selectBestService(ctx context.Context, logf logger.Logf, root *goupnp.RootDevice, loc *url.URL) (client upnpClient, err error) {
+func selectBestService(ctx context.Context, logf logger.Logf, root *goupnp.RootDevice, loc *url.URL) (client upnpClient, externalIP netip.Addr, err error) {
 	method := "none"
 	defer func() {
 		if client == nil {
@@ -313,16 +370,13 @@ func selectBestService(ctx context.Context, logf logger.Logf, root *goupnp.RootD
 	wanPPP, _ := internetgateway2.NewWANPPPConnection1ClientsFromRootDevice(root, loc)
 
 	var clients []upnpClient
-	for _, v := range wanIP2 {
-		setUPnPHTTPClient(ctx, v.SOAPClient)
+	for _, v := range withPortMapperTransport(wanIP2) { // Concord
 		clients = append(clients, v)
 	}
-	for _, v := range wanIP1 {
-		setUPnPHTTPClient(ctx, v.SOAPClient)
+	for _, v := range withPortMapperTransport(wanIP1) { // Concord
 		clients = append(clients, v)
 	}
-	for _, v := range wanPPP {
-		setUPnPHTTPClient(ctx, v.SOAPClient)
+	for _, v := range withPortMapperTransport(wanPPP) { // Concord
 		clients = append(clients, v)
 	}
 
@@ -331,23 +385,25 @@ func selectBestService(ctx context.Context, logf logger.Logf, root *goupnp.RootD
 	legacyClients, _ := goupnp.NewServiceClientsFromRootDevice(root, loc, urn_LegacyWANPPPConnection_1)
 	metricUPnPSelectLegacy.Add(int64(len(legacyClients)))
 	for _, client := range legacyClients {
+		client.SOAPClient.HTTPClient.Transport = soapRoundTripper{} // Concord
 		clients = append(clients, &legacyWANPPPConnection1{client})
 	}
 	legacyClients, _ = goupnp.NewServiceClientsFromRootDevice(root, loc, urn_LegacyWANIPConnection_1)
 	metricUPnPSelectLegacy.Add(int64(len(legacyClients)))
 	for _, client := range legacyClients {
+		client.SOAPClient.HTTPClient.Transport = soapRoundTripper{} // Concord
 		clients = append(clients, &legacyWANIPConnection1{client})
 	}
 
 	// If we have no clients, then return right now; if we only have one,
 	// just select and return it.
 	if len(clients) == 0 {
-		return nil, nil
+		return nil, netip.Addr{}, nil
 	}
 	if len(clients) == 1 {
 		method = "single"
 		metricUPnPSelectSingle.Add(1)
-		return clients[0], nil
+		return clients[0], netip.Addr{}, nil
 	}
 
 	metricUPnPSelectMultiple.Add(1)
@@ -398,7 +454,7 @@ func selectBestService(ctx context.Context, logf logger.Logf, root *goupnp.RootD
 		if !externalIP.IsPrivate() {
 			method = "ext-public"
 			metricUPnPSelectExternalPublic.Add(1)
-			return svc, nil
+			return svc, externalIP, nil
 		}
 	}
 
@@ -418,11 +474,11 @@ func selectBestService(ctx context.Context, logf logger.Logf, root *goupnp.RootD
 			if hasExtIP {
 				method = "ext-private"
 				metricUPnPSelectExternalPrivate.Add(1)
-				return svc, nil
+				return svc, externalIPs[svc], nil
 			} else if try == 1 {
 				method = "up"
 				metricUPnPSelectUp.Add(1)
-				return svc, nil
+				return svc, netip.Addr{}, nil
 			}
 		}
 	}
@@ -430,13 +486,7 @@ func selectBestService(ctx context.Context, logf logger.Logf, root *goupnp.RootD
 	// Nothing is up, but we have something (length of clients checked
 	// above); just return the first one.
 	metricUPnPSelectNone.Add(1)
-	return clients[0], nil
-}
-
-func setUPnPHTTPClient(ctx context.Context, client *soap.SOAPClient) {
-	if httpClient := upnpHTTPClientKey.Value(ctx); httpClient != nil {
-		client.HTTPClient = *httpClient
-	}
+	return clients[0], netip.Addr{}, nil
 }
 
 // serviceIsConnected returns whether a given UPnP service is connected, based
@@ -451,16 +501,22 @@ func serviceIsConnected(ctx context.Context, logf logger.Logf, svc upnpClient) b
 
 func (c *Client) upnpHTTPClientLocked() *http.Client {
 	if c.uPnPHTTPClient == nil {
-		dial := c.dialer
-		if dial == nil {
-			dial = netns.NewDialer(c.logf, c.netMon).DialContext
+		dial := netns.NewDialer(c.logf, c.netMon).DialContext
+		var hostDial netx.DialFunc // Concord: see netmon.Hooks.PortMapDialer
+		if c.netMon != nil {
+			hostDial = c.netMon.Hooks().PortMapDialer
 		}
-		c.uPnPHTTPClient = &http.Client{
-			Transport: &http.Transport{
-				DialContext:     dial,
-				IdleConnTimeout: 2 * time.Second, // LAN is cheap
-			},
+		if hostDial != nil {
+			dial = hostDial
 		}
+		var transport http.RoundTripper = &http.Transport{
+			DialContext:     dial,
+			IdleConnTimeout: 2 * time.Second, // LAN is cheap
+		}
+		if hostDial != nil {
+			transport = gatewayOnlyTransport{transport}
+		}
+		c.uPnPHTTPClient = &http.Client{Transport: transport}
 		if c.debug.LogHTTP {
 			c.uPnPHTTPClient = requestLogger(c.logf, c.uPnPHTTPClient)
 		}
@@ -468,9 +524,7 @@ func (c *Client) upnpHTTPClientLocked() *http.Client {
 	return c.uPnPHTTPClient
 }
 
-var (
-	disableUPnpEnv = envknob.RegisterBool("TS_DISABLE_UPNP")
-)
+var disableUPnpEnv = envknob.RegisterBool("TS_DISABLE_UPNP")
 
 // getUPnPPortMapping attempts to create a port-mapping over the UPnP protocol. On success,
 // it will return the externally exposed IP and port. Otherwise, it will return a zeroed IP and
@@ -501,7 +555,9 @@ func (c *Client) getUPnPPortMapping(
 	c.mu.Lock()
 	oldMapping, ok := c.mapping.(*upnpMapping)
 	metas := c.uPnPMetas
-	ctx = upnpHTTPClientKey.WithValue(ctx, c.upnpHTTPClientLocked())
+	upnp.httpc = c.upnpHTTPClientLocked() // Concord
+	ctx = upnpHTTPClientKey.WithValue(ctx, upnp.httpc)
+	ctx = upnpGatewayKey.WithValue(ctx, gw) // Concord
 	c.mu.Unlock()
 
 	// Wrapper for a uPnPDiscoResponse with an optional existing root
@@ -615,7 +671,7 @@ func (c *Client) tryUPnPPortmapWithDevice(
 	// Select the best mapping service from the given root device. This
 	// makes network requests, and can vary from mapping to mapping if the
 	// upstream device's connection status changes.
-	client, err := selectBestService(ctx, c.logf, rootDev, loc)
+	client, externalIP, err := selectBestService(ctx, c.logf, rootDev, loc)
 	if err != nil {
 		return netip.AddrPort{}, nil, err
 	}
@@ -632,6 +688,35 @@ func (c *Client) tryUPnPPortmapWithDevice(
 		})
 
 		return netip.AddrPort{}, nil, fmt.Errorf("no supported UPnP clients")
+	}
+
+	// Obtain and validate the external IP before creating the mapping. In
+	// particular, MikroTik only supports permanent leases, so forgetting a
+	// successfully-created mapping after a later request fails leaks the rule
+	// forever and each retry creates another one.
+	if !externalIP.IsValid() {
+		extIP, err := client.GetExternalIPAddressCtx(ctx)
+		c.vlogf("client.GetExternalIPAddress: %v, %v", extIP, err)
+		if err != nil {
+			return netip.AddrPort{}, nil, err
+		}
+		externalIP, err = netip.ParseAddr(extIP)
+		if err != nil {
+			return netip.AddrPort{}, nil, err
+		}
+	}
+
+	// Do a bit of validation on the external IP; we've seen cases where
+	// UPnP devices return the public IP 0.0.0.0, which obviously doesn't
+	// work as an endpoint.
+	//
+	// See: https://github.com/tailscale/corp/issues/23538
+	if externalIP.IsUnspecified() {
+		c.logf("UPnP returned unspecified external IP %v", externalIP)
+		return netip.AddrPort{}, nil, fmt.Errorf("UPnP returned unspecified external IP")
+	} else if externalIP.IsLoopback() {
+		c.logf("UPnP returned loopback external IP %v", externalIP)
+		return netip.AddrPort{}, nil, fmt.Errorf("UPnP returned loopback external IP")
 	}
 
 	// Start by trying to make a temporary lease with a duration.
@@ -673,30 +758,6 @@ func (c *Client) tryUPnPPortmapWithDevice(
 	}
 	if err != nil {
 		return netip.AddrPort{}, nil, err
-	}
-
-	// TODO cache this ip somewhere?
-	extIP, err := client.GetExternalIPAddressCtx(ctx)
-	c.vlogf("client.GetExternalIPAddress: %v, %v", extIP, err)
-	if err != nil {
-		return netip.AddrPort{}, nil, err
-	}
-	externalIP, err := netip.ParseAddr(extIP)
-	if err != nil {
-		return netip.AddrPort{}, nil, err
-	}
-
-	// Do a bit of validation on the external IP; we've seen cases where
-	// UPnP devices return the public IP 0.0.0.0, which obviously doesn't
-	// work as an endpoint.
-	//
-	// See: https://github.com/tailscale/corp/issues/23538
-	if externalIP.IsUnspecified() {
-		c.logf("UPnP returned unspecified external IP %v", externalIP)
-		return netip.AddrPort{}, nil, fmt.Errorf("UPnP returned unspecified external IP")
-	} else if externalIP.IsLoopback() {
-		c.logf("UPnP returned loopback external IP %v", externalIP)
-		return netip.AddrPort{}, nil, fmt.Errorf("UPnP returned loopback external IP")
 	}
 
 	return netip.AddrPortFrom(externalIP, newPort), client, nil

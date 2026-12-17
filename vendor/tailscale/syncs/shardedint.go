@@ -41,10 +41,9 @@ type intShard struct {
 // Value returns the current value.
 func (m *ShardedInt) Value() int64 {
 	var v int64
-	m.sv.All(func(s *intShard) bool {
+	for s := range m.sv.All {
 		v += s.Load()
-		return true
-	})
+	}
 	return v
 }
 
@@ -52,10 +51,9 @@ func (m *ShardedInt) Value() int64 {
 // This is intended for observability/debugging only.
 func (m *ShardedInt) GetDistribution() []int64 {
 	v := make([]int64, 0, m.sv.Len())
-	m.sv.All(func(s *intShard) bool {
+	for s := range m.sv.All {
 		v = append(v, s.Load())
-		return true
-	})
+	}
 	return v
 }
 

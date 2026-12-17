@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define CTS_ABI_VERSION 12
+#define CTS_ABI_VERSION 13
 
 #define CTS_CONTROL_OK 0
 #define CTS_CONTROL_FAILED 1
@@ -177,7 +177,7 @@ typedef struct cts_callbacks {
     /* Starts opening a stream to addr, or a UDP session with CTS_CONN_DATAGRAM, and returns its
        id at once, or 0 when it cannot be opened. With CTS_CONN_TAILNET addr is in the tailnet and
        the connection comes from the node's own addresses; without it the dialer-proxy carries
-       it. Opening gives up after timeout_ms (< 0 for Concord's own limit). */
+       it, which takes streams only. Opening gives up after timeout_ms (< 0 for Concord's own limit). */
     int64_t (*conn_open)(void *user, int32_t flags, const char *addr, size_t addr_len,
                          int64_t timeout_ms);
     /* 0 once the conn opened, CTS_IO_AGAIN while it is opening (ready as CTS_IO_WRITE), or why

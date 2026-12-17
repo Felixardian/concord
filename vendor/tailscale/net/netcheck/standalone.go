@@ -8,11 +8,11 @@ import (
 	"errors"
 	"net/netip"
 
-	"github.com/metacubex/tailscale/net/netaddr"
-	"github.com/metacubex/tailscale/net/netns"
-	"github.com/metacubex/tailscale/net/stun"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/nettype"
+	"github.com/sagernet/tailscale/net/netaddr"
+	"github.com/sagernet/tailscale/net/netns"
+	"github.com/sagernet/tailscale/net/stun"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/nettype"
 )
 
 // Standalone creates the necessary UDP sockets on the given bindAddr and starts

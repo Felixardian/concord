@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/metacubex/tailscale/syncs"
+	"github.com/sagernet/tailscale/syncs"
 )
 
 // NetConn converts a *websocket.Conn into a net.Conn.

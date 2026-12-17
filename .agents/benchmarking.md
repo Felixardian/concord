@@ -651,6 +651,15 @@ forward mode, TLS, smux, TCP and destination-bound UDP against upstream gost v3.
 CI's interop job runs both tests against gost v2.12.0 and v3.3.3, the releases they were written against
 (`.github/actions/gost`).
 
+## EasyTier peer
+
+The `easytier` case joins a network served by an official `easytier-core` (`--easytier` or `CONCORD_EASYTIER`, a binary
+for the measurement platform) listening on the case port on every device and announcing the origin's address as its
+proxy network, so every client arm reaches the origin through the same overlay path and the server's kernel TUN. It
+needs Linux, root and `--link`, and is excluded from both tiers. A Concord arm loads `libconcord_easytier.so` from beside its binary, so
+build that arm with `CONCORD_EASYTIER_SHA256` set to the library's hash, or take both files from `xtask dist --easytier`. Use a
+mihomo whose `go.mod` pins the easytier-go of Concord's easytier-core revision.
+
 ## OpenVPN peers
 
 The `openvpn` (UDP) and `openvpn-tcp` cases run a real OpenVPN 2.6 server (`--openvpn` or `CONCORD_OPENVPN`, the `openvpn`

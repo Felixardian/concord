@@ -299,3 +299,20 @@ mod control {
         async fn ping(&self, peer: IpAddr, deadline: tokio::time::Instant) -> io::Result<MeshPing>;
     }
 }
+
+/// The ports of this device's loopback that peers of the joined network may reach at the same
+/// number of the device's own address on that network.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InboundPorts {
+    pub tcp: std::collections::BTreeSet<u16>,
+    pub udp: std::collections::BTreeSet<u16>,
+}
+
+impl InboundPorts {
+    pub fn is_empty(&self) -> bool {
+        self.tcp.is_empty() && self.udp.is_empty()
+    }
+}
+
+/// Where a node serves its PeerAPI, which no port table may take over.
+pub const PEERAPI_PORT: u16 = 1;

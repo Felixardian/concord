@@ -12,7 +12,8 @@
 use super::types::{self, MachineTimer, MachineTimers};
 use futures::FutureExt;
 use maybenot::{Framework, Machine, MachineId, TriggerAction, TriggerEvent};
-use rand::RngCore;
+// Concord: the rand version maybenot takes.
+use rand09::RngCore;
 use tokio::{sync::mpsc, time::Instant};
 
 pub async fn handle_events<M, R>(

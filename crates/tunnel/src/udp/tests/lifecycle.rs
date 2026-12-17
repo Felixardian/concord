@@ -7,6 +7,7 @@ use concord_common::mesh::{MeshClaims, NameClaim, TAILSCALE};
 use concord_common::scripts::ScriptSlot;
 use concord_common::{
     BoxStream, DialCx, DialEnv, IpVersion, OutboundInfo, OutboundKind, SockOpts, Tasks, TunnelMode,
+    Underlay,
 };
 use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
 use concord_group::{
@@ -359,6 +360,423 @@ async fn forwarded_udp_carried_for_direct_stays_on_the_joined_network() {
     assert!(!target.exit);
 }
 
+#[tokio::test]
+async fn udp_carried_for_direct_is_recorded_as_the_node_that_carries_it() {
+    let (tunnel, inner) = inner();
+    let runtime = joined_runtime(&tunnel, &inner, false, "{}");
+    let live = LiveOptions::default();
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let mut state = udp_state(Address::Socket(SocketAddr::new(held_ip(), 53)));
+    state.special_proxy = Some("DIRECT".into());
+    let mut decision = direct_decision(GateOutbound::direct(true));
+    assert!(decision.direct);
+    let (target, via) = datagram_target(&runtime, &state, &mut decision, far_off())
+        .await
+        .unwrap();
+    assert_eq!(via, Via::Tailscale);
+    let spec = SessionSpec {
+        scope: None,
+        state: &state,
+        conn: 0,
+        decision: &decision,
+        live: &live,
+        reply: &reply,
+        target,
+        via,
+        deadline: far_off(),
+        closes: inner.table.closes(),
+    };
+    let recorded = || {
+        let records = inner.table.snapshot();
+        records
+            .iter()
+            .map(|record| record.direct)
+            .collect::<Vec<_>>()
+    };
+    let (created, _) = session_for(&inner, &runtime, &spec).await.unwrap();
+    assert_eq!(recorded(), [false]);
+    let (reused, _) = session_for(&inner, &runtime, &spec).await.unwrap();
+    assert!(Arc::ptr_eq(&reused, &created));
+    assert_eq!(recorded(), [false]);
+}
+
+/// A [Holding] network that counts how often it is asked whether it holds an address.
+#[derive(Default)]
+struct Asked(AtomicUsize);
+
+#[async_trait]
+impl MeshClaims for Asked {
+    fn name(&self, _host: &str) -> NameClaim {
+        NameClaim::No
+    }
+
+    fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Holding { subnet: false }.addr(ip)
+    }
+
+    fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
+        None
+    }
+
+    fn has_subnets(&self) -> bool {
+        false
+    }
+
+    async fn answer(&self, _host: &str, _query: &[u8]) -> io::Result<Vec<u8>> {
+        Err(io::ErrorKind::NotConnected.into())
+    }
+
+    async fn settled(&self) {}
+}
+
+struct Node(OutboundInfo);
+
+#[async_trait]
+impl Outbound for Node {
+    fn info(&self) -> &OutboundInfo {
+        &self.0
+    }
+
+    async fn connect(&self, _: &DialCx<'_>, _: &Address) -> io::Result<BoxStream> {
+        Ok(Box::new(tokio::io::duplex(64).0))
+    }
+
+    async fn associate(&self, _: &DialCx<'_>, _: &Address) -> io::Result<Arc<dyn PacketSession>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn product_direct() -> Arc<dyn Outbound> {
+    concord_proxy::builtin::direct(
+        "DIRECT",
+        Tasks::current(Default::default(), Default::default()),
+    )
+}
+
+/// The product's DIRECT, joined to a network whose node answers every stream and counts as a proxy.
+fn carrying_runtime(
+    tunnel: &Tunnel,
+    inner: &Arc<Inner>,
+    mesh: Arc<Asked>,
+    yaml: &str,
+) -> Arc<Runtime> {
+    let direct = product_direct();
+    test_runtime_built(
+        tunnel,
+        inner,
+        direct,
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(yaml),
+        None,
+        Some((
+            mesh,
+            Arc::new(Node(GateOutbound::node(TAILSCALE, false).info.clone())),
+        )),
+    )
+}
+
+fn held_stream(proxy: &str) -> FlowState {
+    stream_to(Address::Socket(SocketAddr::new(held_ip(), 443)), proxy)
+}
+
+fn stream_to(dst: Address, proxy: &str) -> FlowState {
+    let mut state = udp_state(dst);
+    state.meta.network = Network::Tcp;
+    state.special_proxy = Some(proxy.into());
+    state
+}
+
+#[tokio::test]
+async fn tcp_direct_hands_to_the_node_is_recorded_as_that_node() {
+    let (tunnel, inner) = inner();
+    let mesh = Arc::new(Asked::default());
+    let runtime = carrying_runtime(&tunnel, &inner, mesh.clone(), "{}");
+    let mut state = held_stream("DIRECT");
+    let live = runtime.live();
+    let (remote, decision, _) = crate::tcp::dial_traced(&inner, &runtime, &mut state, &live)
+        .await
+        .map_err(|failed| failed.error)
+        .unwrap();
+    assert_eq!(mesh.0.load(Ordering::SeqCst), 1);
+    assert_eq!(&*decision.leaf.info().name, "DIRECT");
+    assert!(!crate::tcp::record_of(&state, &decision, &remote).direct);
+}
+
+#[tokio::test]
+async fn tcp_direct_asks_once_whether_the_network_holds_its_target() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst = Address::Socket(listener.local_addr().unwrap());
+    let (tunnel, inner) = inner();
+    let mesh = Arc::new(Asked::default());
+    let runtime = carrying_runtime(&tunnel, &inner, mesh.clone(), "{}");
+    let mut state = stream_to(dst, "DIRECT");
+    let live = runtime.live();
+    let (remote, decision, _) = crate::tcp::dial_traced(&inner, &runtime, &mut state, &live)
+        .await
+        .map_err(|failed| failed.error)
+        .unwrap();
+    assert_eq!(mesh.0.load(Ordering::SeqCst), 1);
+    assert!(crate::tcp::record_of(&state, &decision, &remote).direct);
+}
+
+#[tokio::test]
+async fn tcp_retried_onto_direct_is_recorded_as_the_node_it_is_handed_to() {
+    let (tunnel, inner) = inner();
+    let yaml = "
+proxies:
+  - {name: 'carried:hop', type: socks5, server: 127.0.0.1, port: 1}
+proxy-groups:
+  - {name: s, type: smart, proxies: ['carried:hop', DIRECT], url: 'http://probe.test/'}
+";
+    let runtime = carrying_runtime(&tunnel, &inner, Arc::default(), yaml);
+    let mut state = held_stream("s");
+    let live = runtime.live();
+    let first = crate::tcp::route_traced(&runtime, &mut state, &live)
+        .await
+        .unwrap();
+    assert_eq!(&*first.leaf.info().name, "carried:hop");
+    let (remote, decision, _) = crate::tcp::dial_traced(&inner, &runtime, &mut state, &live)
+        .await
+        .map_err(|failed| failed.error)
+        .unwrap();
+    assert_eq!(&*decision.chain[0], "DIRECT");
+    assert!(!crate::tcp::record_of(&state, &decision, &remote).direct);
+}
+
+#[tokio::test]
+async fn the_cores_own_metered_tcp_through_direct_is_recorded_as_the_node_it_is_handed_to() {
+    let (tunnel, inner) = inner();
+    let runtime = carrying_runtime(&tunnel, &inner, Arc::default(), "{}");
+    let dst = Address::Socket(SocketAddr::new(held_ip(), 443));
+    let own = crate::tcp::Own {
+        target: &dst,
+        proxy: Some("DIRECT"),
+        mesh_use: crate::flow::MeshUse::Allowed,
+        live: LiveOptions::default(),
+        lookup: None,
+    };
+    let stream = crate::tcp::dial_inner(&inner, &runtime, own).await.unwrap();
+    let records = inner.table.snapshot();
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].direct);
+    drop(stream);
+}
+
+#[tokio::test]
+async fn an_unmetered_dial_through_direct_is_still_handed_to_the_node() {
+    let (tunnel, inner) = inner();
+    let mesh = Arc::new(Asked::default());
+    let runtime = carrying_runtime(&tunnel, &inner, mesh, "{}");
+    let env = runtime.env_for(&held_stream("DIRECT"));
+    let dst = Address::Socket(SocketAddr::new(held_ip(), 443));
+    let cx = DialCx::new(&env, concord_common::Initiator::Other, None);
+    assert!(env.nodes.dial_via("DIRECT", &cx, &dst).await.is_ok());
+    assert!(inner.table.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn tcp_direct_handed_to_a_node_that_fails_is_recorded_as_that_node() {
+    let (tunnel, inner) = inner();
+    let direct = product_direct();
+    let runtime = test_runtime_joined(
+        &tunnel,
+        &inner,
+        direct,
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of("{}"),
+        Some(Arc::new(Holding { subnet: false })),
+    );
+    let mut state = held_stream("DIRECT");
+    let dst = state.meta.dst.clone();
+    let mut decision = crate::tcp::route_traced(&runtime, &mut state, &runtime.live())
+        .await
+        .unwrap();
+    assert!(decision.direct);
+    let dialed = crate::tcp::dial_once(&runtime, &mut state, &mut decision, &dst, far_off()).await;
+    let error = dialed.err().expect("the gate refuses every stream");
+    assert_eq!(error.to_string(), "udp-only gate TAILSCALE");
+    assert!(!crate::tcp::failed_record(&state, &decision, &error).direct);
+}
+
+#[tokio::test]
+async fn the_cores_own_metered_udp_through_direct_is_recorded_as_the_node_it_is_handed_to() {
+    let (tunnel, inner) = inner();
+    let runtime = test_runtime_joined(
+        &tunnel,
+        &inner,
+        GateOutbound::direct(true),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of("{}"),
+        Some(Arc::new(Holding { subnet: false })),
+    );
+    let dst = Address::Socket(SocketAddr::new(held_ip(), 53));
+    let own = crate::tcp::Own {
+        target: &dst,
+        proxy: Some("DIRECT"),
+        mesh_use: crate::flow::MeshUse::Allowed,
+        live: LiveOptions::default(),
+        lookup: None,
+    };
+    let session = crate::tcp::associate_inner(&inner, &runtime, own)
+        .await
+        .unwrap();
+    let records = inner.table.snapshot();
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].direct);
+    drop(session);
+}
+
+#[tokio::test]
+async fn tcp_retried_off_direct_forgets_the_node_the_first_try_was_handed_to() {
+    let (tunnel, inner) = inner();
+    let yaml = "
+proxies:
+  - {name: 'carried:', type: socks5, server: 127.0.0.1, port: 1}
+proxy-groups:
+  - {name: s, type: smart, proxies: [DIRECT, 'carried:'], url: 'http://probe.test/'}
+";
+    let refusing = Arc::new(Carried {
+        info: GateOutbound::node(TAILSCALE, false).info.clone(),
+        dialer_proxy: Some("hop".into()),
+    });
+    let runtime = test_runtime_built(
+        &tunnel,
+        &inner,
+        product_direct(),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(yaml),
+        None,
+        Some((Arc::new(Holding { subnet: false }), refusing)),
+    );
+    let mut state = held_stream("s");
+    let live = runtime.live();
+    let first = crate::tcp::route_traced(&runtime, &mut state, &live)
+        .await
+        .unwrap();
+    assert_eq!(&*first.leaf.info().name, "DIRECT");
+    let (remote, decision, _) = crate::tcp::dial_traced(&inner, &runtime, &mut state, &live)
+        .await
+        .map_err(|failed| failed.error)
+        .unwrap();
+    assert_eq!(&*decision.leaf.info().name, "carried:");
+    assert!(crate::tcp::record_of(&state, &decision, &remote).direct);
+}
+
+/// The joined network's node with no dialer-proxy, whose stream waits to be let through.
+struct OnDevice {
+    info: OutboundInfo,
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl Outbound for OnDevice {
+    fn info(&self) -> &OutboundInfo {
+        &self.info
+    }
+
+    fn underlay(&self) -> Underlay<'_> {
+        Underlay::Device
+    }
+
+    async fn connect(&self, _: &DialCx<'_>, _: &Address) -> io::Result<BoxStream> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(Box::new(tokio::io::duplex(64).0))
+    }
+
+    async fn associate(&self, _: &DialCx<'_>, _: &Address) -> io::Result<Arc<dyn PacketSession>> {
+        Ok(Arc::new(Wire::default()))
+    }
+}
+
+fn refreshed_runtime(
+    tunnel: &Tunnel,
+    inner: &Arc<Inner>,
+    direct: Arc<dyn Outbound>,
+    file: &str,
+) -> (Arc<Runtime>, Arc<OnDevice>) {
+    let node = Arc::new(OnDevice {
+        info: GateOutbound::node(TAILSCALE, false).info.clone(),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let yaml = format!("proxy-providers:\n  sub: {{type: file, path: {file}}}\n");
+    let runtime = test_runtime_built(
+        tunnel,
+        inner,
+        direct,
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(&yaml),
+        None,
+        Some((Arc::new(Holding { subnet: false }), node.clone())),
+    );
+    (runtime, node)
+}
+
+async fn publish(runtime: &Runtime, name: &str) {
+    let provider = runtime.outbounds.provider("sub").unwrap();
+    let data =
+        format!("proxies:\n  - {{name: {name}, type: socks5, server: 127.0.0.1, port: 1}}\n");
+    provider.side_load(data.into_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn tcp_counts_as_the_node_dialed_when_a_refresh_takes_its_name_meanwhile() {
+    let file = format!("tsflow-refresh-tcp-{}.yaml", std::process::id());
+    let (tunnel, inner) = inner();
+    let (runtime, node) = refreshed_runtime(&tunnel, &inner, product_direct(), &file);
+    let mut state = held_stream("DIRECT");
+    let live = runtime.live();
+    let dial = crate::tcp::dial_traced(&inner, &runtime, &mut state, &live);
+    let (dialed, ()) = tokio::join!(dial, async {
+        node.entered.notified().await;
+        publish(&runtime, TAILSCALE).await;
+        node.release.notify_one();
+    });
+    let _ = std::fs::remove_file(std::env::temp_dir().join(&file));
+    let (remote, decision, _) = dialed.map_err(|failed| failed.error).unwrap();
+    let shadow = runtime.outbounds.node(TAILSCALE).unwrap();
+    assert!(matches!(&shadow, concord_group::Node::Leaf(leaf) if leaf.provider().is_some()));
+    assert!(crate::tcp::record_of(&state, &decision, &remote).direct);
+}
+
+#[tokio::test]
+async fn udp_counts_as_the_node_dialed_when_a_refresh_frees_its_name_first() {
+    let file = format!("tsflow-refresh-udp-{}.yaml", std::process::id());
+    let (tunnel, inner) = inner();
+    let (runtime, _node) = refreshed_runtime(&tunnel, &inner, GateOutbound::direct(true), &file);
+    publish(&runtime, TAILSCALE).await;
+    let live = LiveOptions::default();
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let mut state = udp_state(Address::Socket(SocketAddr::new(held_ip(), 53)));
+    state.special_proxy = Some("DIRECT".into());
+    let mut decision = direct_decision(GateOutbound::direct(true));
+    let (target, via) = datagram_target(&runtime, &state, &mut decision, far_off())
+        .await
+        .unwrap();
+    assert_eq!(via, Via::Tailscale);
+    publish(&runtime, "elsewhere").await;
+    let _ = std::fs::remove_file(std::env::temp_dir().join(&file));
+    let spec = SessionSpec {
+        scope: None,
+        state: &state,
+        conn: 0,
+        decision: &decision,
+        live: &live,
+        reply: &reply,
+        target,
+        via,
+        deadline: far_off(),
+        closes: inner.table.closes(),
+    };
+    session_for(&inner, &runtime, &spec).await.unwrap();
+    let records = inner.table.snapshot();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].direct);
+}
+
 #[tokio::test(start_paused = true)]
 async fn forwarded_udp_name_keeps_its_admission_in_the_initial_queue() {
     forwarded_udp_case(Withdrawal::Queue).await;
@@ -432,7 +850,7 @@ fn waiting_quic_flow(deadline: Instant) -> Arc<Flow> {
 
 pub(crate) struct GateOutbound {
     info: OutboundInfo,
-    pub(super) dials: AtomicUsize,
+    pub(crate) dials: AtomicUsize,
     pub(crate) targets: Mutex<Vec<Address>>,
     entered: Notify,
     pub(super) release: Notify,
@@ -496,6 +914,10 @@ impl Outbound for GateOutbound {
 
     fn dials_here(&self, _network: Network) -> bool {
         self.local
+    }
+
+    async fn exchange_dns(&self, cx: &DialCx<'_>, _query: &[u8]) -> Option<io::Result<Vec<u8>>> {
+        Some(Ok(cx.barred().unwrap_or_default().into()))
     }
 
     /// The network's node takes no name here, so a target left as one shows; a name the route
@@ -579,15 +1001,30 @@ impl NodeFactory for StaticFactory {
         &self,
         def: &concord_config::proxy::ProxyDef,
     ) -> Result<Arc<dyn Outbound>, BuildFailure> {
-        Ok(GateOutbound::node(&def.name, false))
+        let node = GateOutbound::node(&def.name, false);
+        Ok(match def.name.strip_prefix("carried:") {
+            Some(by) => Arc::new(Carried {
+                info: OutboundInfo {
+                    kind: OutboundKind::Tailscale,
+                    ..node.info.clone()
+                },
+                dialer_proxy: (!by.is_empty()).then(|| by.into()),
+            }),
+            None => node,
+        })
     }
 
     fn build_map(
         &self,
         _map: &serde_json::Map<String, serde_json::Value>,
-        _parsed: &mut dyn FnMut(&concord_config::proxy::ProxyDef),
+        _parsed: &mut dyn FnMut(&mut concord_config::proxy::ProxyDef),
     ) -> Result<Built, String> {
-        Ok(Built::Node(self.0.clone()))
+        Ok(Built::Node(
+            match _map.get("name").and_then(|n| n.as_str()) {
+                Some(TAILSCALE) => GateOutbound::node(TAILSCALE, false),
+                _ => self.0.clone(),
+            },
+        ))
     }
 }
 
@@ -629,21 +1066,54 @@ pub(crate) fn test_runtime_with_profile(
     test_runtime_joined(tunnel, inner, outbound, sniffer, profile, None)
 }
 
+pub(crate) fn test_runtime_over(
+    tunnel: &Tunnel,
+    outbound: Arc<dyn Outbound>,
+    sockets: Option<Arc<dyn concord_common::SocketFactory>>,
+    mesh: Option<Arc<dyn MeshClaims>>,
+) -> Arc<Runtime> {
+    test_runtime_built(
+        tunnel,
+        tunnel.inner(),
+        outbound,
+        Dispatcher::new(DispatcherConfig::default()),
+        concord_config::Profile::rejected_empty(),
+        sockets,
+        mesh.map(with_gate_node),
+    )
+}
+
+type Joined = (Arc<dyn MeshClaims>, Arc<dyn Outbound>);
+
+fn with_gate_node(mesh: Arc<dyn MeshClaims>) -> Joined {
+    (mesh, GateOutbound::node(TAILSCALE, false))
+}
+
 fn test_runtime_joined(
     tunnel: &Tunnel,
     inner: &Arc<Inner>,
     outbound: Arc<dyn Outbound>,
     sniffer: Dispatcher,
-    mut profile: concord_config::Profile,
+    profile: concord_config::Profile,
     mesh: Option<Arc<dyn MeshClaims>>,
 ) -> Arc<Runtime> {
-    let extra_builtins: Vec<Arc<dyn Outbound>> = mesh
-        .iter()
-        .map(|_| GateOutbound::node(TAILSCALE, false) as Arc<dyn Outbound>)
-        .collect();
+    let joined = mesh.map(with_gate_node);
+    test_runtime_built(tunnel, inner, outbound, sniffer, profile, None, joined)
+}
+
+fn test_runtime_built(
+    tunnel: &Tunnel,
+    inner: &Arc<Inner>,
+    outbound: Arc<dyn Outbound>,
+    sniffer: Dispatcher,
+    mut profile: concord_config::Profile,
+    sockets: Option<Arc<dyn concord_common::SocketFactory>>,
+    joined: Option<Joined>,
+) -> Arc<Runtime> {
+    let (mesh, node) = joined.unzip();
+    let extra_builtins: Vec<Arc<dyn Outbound>> = node.into_iter().collect();
     let platform: Arc<dyn Platform> = Arc::new(NativePlatform::new());
-    let sockets: Arc<dyn concord_common::SocketFactory> =
-        Arc::new(concord_net::Sockets::new(platform.clone()));
+    let sockets = sockets.unwrap_or_else(|| Arc::new(concord_net::Sockets::new(platform.clone())));
     let trust = concord_tls::TrustStore::new(&[], Vec::new());
     let scripts: Arc<dyn concord_common::scripts::ScriptHooks> = Arc::new(ScriptSlot::default());
     let upstreams = DnsUpstreams::new(inner);
@@ -726,6 +1196,8 @@ fn test_runtime_joined(
 fn direct_decision(leaf: Arc<dyn Outbound>) -> Decision {
     Decision {
         target: "DIRECT".to_string(),
+        direct: leaf.info().kind.is_direct(),
+        carried: Default::default(),
         leaf,
         chain: Box::new([Arc::from("DIRECT")]),
         provider_chain: Box::new([Arc::from("")]),
@@ -3000,6 +3472,115 @@ async fn a_record_of_a_claimed_flow_reports_the_claim_over_the_rules_address() {
     assert_eq!(flow.dst_ip, rules_ip);
 }
 
+struct Carried {
+    info: OutboundInfo,
+    dialer_proxy: Option<String>,
+}
+
+#[async_trait]
+impl Outbound for Carried {
+    fn info(&self) -> &OutboundInfo {
+        &self.info
+    }
+
+    fn underlay(&self) -> Underlay<'_> {
+        self.dialer_proxy
+            .as_deref()
+            .map_or(Underlay::Device, Underlay::Policy)
+    }
+
+    async fn connect(&self, _: &DialCx<'_>, _: &Address) -> io::Result<BoxStream> {
+        match self.dialer_proxy {
+            None => Ok(Box::new(tokio::io::duplex(64).0)),
+            Some(_) => Err(io::ErrorKind::ConnectionRefused.into()),
+        }
+    }
+
+    async fn associate(&self, _: &DialCx<'_>, _: &Address) -> io::Result<Arc<dyn PacketSession>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[tokio::test]
+async fn a_smart_retry_counts_as_where_the_member_it_moved_to_leads() {
+    let (tunnel, inner) = inner();
+    let yaml = "
+proxies:
+  - {name: hop, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: 'carried:hop', type: socks5, server: 127.0.0.1, port: 1}
+  - {name: 'carried:', type: socks5, server: 127.0.0.1, port: 1}
+proxy-groups:
+  - {name: s, type: smart, proxies: ['carried:hop', 'carried:'], url: 'http://probe.test/'}
+";
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        &inner,
+        GateOutbound::direct(true),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(yaml),
+    );
+    let mut flow = crate::tcp::inner_flow(&Address::new("x.test", 443), Network::Tcp, Some("s"));
+    let live = runtime.live();
+    let first = crate::tcp::route_traced(&runtime, &mut flow, &live)
+        .await
+        .unwrap();
+    assert_eq!(&*first.leaf.info().name, "carried:hop");
+    assert!(!first.direct);
+    let (_, decision, _) = crate::tcp::dial_traced(&inner, &runtime, &mut flow, &live)
+        .await
+        .map_err(|failed| failed.error)
+        .unwrap();
+    assert_eq!(&*decision.leaf.info().name, "carried:");
+    assert!(decision.direct);
+}
+
+#[tokio::test]
+async fn a_record_through_a_carried_node_counts_as_where_its_underlay_leads() {
+    let (tunnel, inner) = inner();
+    let cases = [
+        ("", true),
+        ("DIRECT", true),
+        ("device-only", true),
+        ("nested", true),
+        ("mixed", false),
+        ("nested-mixed", false),
+        ("hop", false),
+        ("missing", false),
+    ];
+    let mut yaml = String::from(
+        "proxy-groups:
+  - {name: device-only, type: select, proxies: [DIRECT]}
+  - {name: nested, type: select, proxies: [device-only]}
+  - {name: mixed, type: select, proxies: [DIRECT, hop]}
+  - {name: nested-mixed, type: select, proxies: [device-only, mixed]}
+proxies:
+  - {name: hop, type: socks5, server: 127.0.0.1, port: 1}
+",
+    );
+    for (by, _) in cases {
+        yaml +=
+            &format!("  - {{name: 'carried:{by}', type: socks5, server: 127.0.0.1, port: 1}}\n");
+    }
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        &inner,
+        GateOutbound::direct(true),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(&yaml),
+    );
+    for (by, direct) in cases {
+        let name = format!("carried:{by}");
+        let mut flow =
+            crate::tcp::inner_flow(&Address::new("x.test", 443), Network::Tcp, Some(&name));
+        let decision = crate::tcp::route_traced(&runtime, &mut flow, &runtime.live())
+            .await
+            .unwrap();
+        assert_eq!(decision.leaf.info().kind, OutboundKind::Tailscale, "{by}");
+        let record = crate::tcp::new_record(&flow, &decision, String::new(), None);
+        assert_eq!(record.direct, direct, "{by}");
+    }
+}
+
 #[tokio::test]
 async fn routing_counts_the_sub_rule_it_accepts_a_candidate_from() {
     let (tunnel, inner) = inner();
@@ -3453,4 +4034,172 @@ async fn a_wire_is_closed_when_opening_the_reply_unwinds() {
     assert!(wire.closed.load(Ordering::Relaxed));
     assert!(inner.nat.slots.is_empty());
     assert!(inner.table.is_empty());
+}
+
+/// Fails each association once it is released. A test of the member is noted and never answered.
+struct Unassociable {
+    direct: Arc<GateOutbound>,
+    error: fn() -> io::Error,
+    entered: Notify,
+    release: Notify,
+    tested: Notify,
+}
+
+#[async_trait]
+impl Outbound for Unassociable {
+    fn info(&self) -> &OutboundInfo {
+        self.direct.info()
+    }
+
+    async fn connect(&self, _: &DialCx<'_>, _: &Address) -> io::Result<BoxStream> {
+        self.tested.notify_one();
+        std::future::pending().await
+    }
+
+    async fn associate(&self, _: &DialCx<'_>, _: &Address) -> io::Result<Arc<dyn PacketSession>> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Err((self.error)())
+    }
+}
+
+#[derive(Default)]
+struct Associations {
+    count: usize,
+    options: &'static str,
+    network_changes: bool,
+    awaits_a_test: bool,
+}
+
+async fn choices_as_associations_fail(error: fn() -> io::Error) -> Vec<String> {
+    let five = Associations {
+        count: 5,
+        ..Default::default()
+    };
+    choices_as(error, five).await
+}
+
+async fn choices_as(error: fn() -> io::Error, run: Associations) -> Vec<String> {
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let inner = tunnel.inner().clone();
+    tunnel.set_status(TunnelStatus::Running);
+    let outbound = Arc::new(Unassociable {
+        direct: GateOutbound::direct(false),
+        error,
+        entered: Notify::new(),
+        release: Notify::new(),
+        tested: Notify::new(),
+    });
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        &inner,
+        outbound.clone(),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(&format!(
+            "proxy-groups:
+  - {{name: backup, type: select, proxies: [DIRECT]}}
+  - {{name: s, type: smart, proxies: [DIRECT, backup], url: 'http://probe.test/'{}}}
+rules: ['MATCH,s']",
+            run.options
+        )),
+    );
+    tunnel.set_live(Default::default());
+    let group = runtime.outbounds.group("s").unwrap();
+    let live = runtime.live();
+    let mut state = crate::tcp::inner_flow(&Address::new("203.0.113.8", 53), Network::Udp, None);
+    let mut decision = crate::tcp::route_traced(&runtime, &mut state, &live)
+        .await
+        .unwrap();
+    assert!(
+        runtime.outbounds.has_smart(&decision.chain),
+        "{:?}",
+        decision.chain
+    );
+    let (target, via) = crate::target::datagram_target(&runtime, &state, &mut decision, far_off())
+        .await
+        .unwrap();
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let spec = SessionSpec {
+        state: &state,
+        conn: 0,
+        decision: &decision,
+        live: &live,
+        reply: &reply,
+        scope: None,
+        target,
+        via,
+        closes: inner.table.closes(),
+        deadline: far_off(),
+    };
+    let mut choices = Vec::new();
+    for _ in 0..run.count {
+        let (result, ()) = tokio::join!(
+            super::session::session_for(&inner, &runtime, &spec),
+            async {
+                outbound.entered.notified().await;
+                if run.network_changes {
+                    runtime.outbounds.network_changed();
+                }
+                outbound.release.notify_one();
+            }
+        );
+        assert!(result.is_err());
+        choices.push(group.now(&state.meta));
+    }
+    if run.awaits_a_test {
+        timeout(Duration::from_secs(5), outbound.tested.notified())
+            .await
+            .expect("the failures asked for no test of the member");
+    }
+    choices
+}
+
+#[tokio::test]
+async fn refused_udp_associations_eject_the_smart_member() {
+    assert_eq!(
+        choices_as_associations_fail(|| io::ErrorKind::ConnectionRefused.into()).await,
+        ["DIRECT", "DIRECT", "DIRECT", "DIRECT", "backup"]
+    );
+}
+
+#[tokio::test]
+async fn an_uncorroborated_udp_association_failure_waits_for_a_test() {
+    let five = Associations {
+        count: 5,
+        awaits_a_test: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        choices_as(|| io::ErrorKind::TimedOut.into(), five).await,
+        ["DIRECT"; 5]
+    );
+}
+
+#[tokio::test]
+async fn a_udp_association_refused_after_the_network_changed_is_not_booked() {
+    for (network_changes, expected) in [(false, "backup"), (true, "DIRECT")] {
+        let once = Associations {
+            count: 1,
+            options: ", max-failed-times: 1",
+            network_changes,
+            ..Default::default()
+        };
+        assert_eq!(
+            choices_as(|| io::ErrorKind::ConnectionRefused.into(), once).await,
+            [expected],
+            "{network_changes}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_from_the_udp_target_is_not_the_members_failure() {
+    assert_eq!(
+        choices_as_associations_fail(|| {
+            io::Error::other(concord_common::CoreError::TargetRefused("refused".into()))
+        })
+        .await,
+        ["DIRECT"; 5]
+    );
 }

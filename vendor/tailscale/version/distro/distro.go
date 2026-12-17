@@ -11,9 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/metacubex/tailscale/types/lazy"
-	"github.com/metacubex/tailscale/types/result"
-	"github.com/metacubex/tailscale/util/lineiter"
+	"github.com/sagernet/tailscale/types/lazy"
+	"github.com/sagernet/tailscale/util/lineiter"
 )
 
 type Distro string
@@ -37,8 +36,10 @@ const (
 	JetKVM    = Distro("jetkvm")
 )
 
-var distro lazy.SyncValue[Distro]
-var isWSL lazy.SyncValue[bool]
+var (
+	distro lazy.SyncValue[Distro]
+	isWSL  lazy.SyncValue[bool]
+)
 
 // Get returns the current distro, or the empty string if unknown.
 func Get() Distro {
@@ -157,25 +158,18 @@ func DSMVersion() int {
 			return v
 		}
 		// But when run from the command line, we have to read it from the file:
-		var found int
-		lineiter.File("/etc/VERSION")(func(lr result.Of[[]byte]) bool {
+		for lr := range lineiter.File("/etc/VERSION") {
 			line, err := lr.Value()
 			if err != nil {
-				return false // but otherwise ignore
+				break // but otherwise ignore
 			}
 			line = bytes.TrimSpace(line)
 			if string(line) == `majorversion="7"` {
-				found = 7
-				return false
+				return 7
 			}
 			if string(line) == `majorversion="6"` {
-				found = 6
-				return false
+				return 6
 			}
-			return true
-		})
-		if found != 0 {
-			return found
 		}
 		return 0
 	})

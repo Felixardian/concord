@@ -8,9 +8,11 @@ package filtertype
 import (
 	"net/netip"
 
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/ipproto"
-	"github.com/metacubex/tailscale/types/views"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tailcfg/nodecap"
+	"github.com/sagernet/tailscale/tailcfg/peercap"
+	"github.com/sagernet/tailscale/types/ipproto"
+	"github.com/sagernet/tailscale/types/views"
 )
 
 // Clone makes a deep copy of Match.
@@ -39,7 +41,7 @@ var _MatchCloneNeedsRegeneration = Match(struct {
 	IPProto      views.Slice[ipproto.Proto]
 	Srcs         []netip.Prefix
 	SrcsContains func(netip.Addr) bool
-	SrcCaps      []tailcfg.NodeCapability
+	SrcCaps      []nodecap.Cap
 	Dsts         []NetPortRange
 	Caps         []CapMatch
 }{})
@@ -59,6 +61,6 @@ func (src *CapMatch) Clone() *CapMatch {
 // A compilation failure here means this code must be regenerated, with the command at the top of this file.
 var _CapMatchCloneNeedsRegeneration = CapMatch(struct {
 	Dst    netip.Prefix
-	Cap    tailcfg.PeerCapability
+	Cap    peercap.Cap
 	Values []tailcfg.RawMessage
 }{})

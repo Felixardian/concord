@@ -6,7 +6,7 @@ package feature
 import (
 	"runtime"
 
-	"github.com/metacubex/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
 )
 
 // HookSystemdReady sends a readiness to systemd. This will unblock service

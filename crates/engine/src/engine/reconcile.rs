@@ -132,14 +132,18 @@ impl Engine {
 
     pub(super) async fn plan_mesh_for_setup(
         &self,
-        mesh: Option<concord_mesh::TailscaleSpec>,
+        applied: &Applied,
     ) -> Result<concord_mesh::MeshPlan, concord_mesh::Stale> {
-        let goal = match mesh {
+        let goal = match applied.mesh.clone() {
             None => concord_mesh::ReconcileGoal::Clear,
             Some(spec) if self.is_running() => concord_mesh::ReconcileGoal::EnsureRunning(spec),
             Some(spec) => concord_mesh::ReconcileGoal::ConfigureStopped(spec),
         };
-        self.shared.mesh.prepare(goal).await
+        let plan = self.shared.mesh.prepare(goal).await?;
+        Ok(plan.with_inbound(concord_mesh::Inbound {
+            ports: applied.peer_ports.clone(),
+            handler: self.shared.peer_handler.clone(),
+        }))
     }
 
     pub(super) fn apply_mesh(plan: concord_mesh::MeshPlan) {

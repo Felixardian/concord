@@ -10,7 +10,7 @@ import (
 	"os"
 	"os/exec"
 
-	"github.com/metacubex/tailscale/version/distro"
+	"github.com/sagernet/tailscale/version/distro"
 	"golang.org/x/sys/unix"
 )
 
@@ -21,8 +21,8 @@ func init() {
 }
 
 var (
-	lazyVersionMeta = &lazyAtomicValue[versionMeta]{f: funcPtr(freebsdVersionMeta)}
-	lazyOSVersion   = &lazyAtomicValue[string]{f: funcPtr(osVersionFreeBSD)}
+	lazyVersionMeta = &lazyAtomicValue[versionMeta]{f: new(freebsdVersionMeta)}
+	lazyOSVersion   = &lazyAtomicValue[string]{f: new(osVersionFreeBSD)}
 )
 
 func distroNameFreeBSD() string {

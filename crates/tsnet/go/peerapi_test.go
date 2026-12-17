@@ -12,8 +12,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/metacubex/tailscale/ipn/store/mem"
-	"github.com/metacubex/tailscale/tsnet"
+	"github.com/sagernet/tailscale/ipn/store/mem"
+	"github.com/sagernet/tailscale/tsnet"
 )
 
 func TestAPeersPeerAPIRequestIsServedOnTheConnectionConcordHandsIn(t *testing.T) {

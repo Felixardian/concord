@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	M "github.com/sagernet/sing/common/metadata"
 	"net"
 	"os"
 	"runtime"
@@ -36,7 +37,7 @@ func TestDirectSystemDialUsesLookup(t *testing.T) {
 				target = net.JoinHostPort(host, port)
 				want++
 			}
-			c, err := n.server.SystemDialer(ctx, tc.network, target)
+			c, err := n.server.Dialer.DialContext(ctx, tc.network, M.ParseSocksaddr(target))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -95,7 +96,7 @@ func TestDirectSystemDialWaitsForFirstCandidate(t *testing.T) {
 	defer testStop(h)
 	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
 	defer cancel()
-	c, err := testNode(h).server.SystemDialer(ctx, network, net.JoinHostPort("order.test", port))
+	c, err := testNode(h).server.Dialer.DialContext(ctx, network, M.ParseSocksaddr(net.JoinHostPort("order.test", port)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +123,7 @@ func TestDirectSystemDialAndLookupHookKeepUnspecifiedFamily(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	checkDualHook(t, n)
-	c, err := n.server.SystemDialer(ctx, "tcp", net.JoinHostPort("dual.test", port))
+	c, err := n.server.Dialer.DialContext(ctx, "tcp", M.ParseSocksaddr(net.JoinHostPort("dual.test", port)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +196,7 @@ func TestViaSystemDialPreservesNamesAndRefusals(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	for _, target := range []string{net.JoinHostPort("relay.test", port), ln.Addr().String()} {
-		if _, err := n.server.SystemDialer(ctx, "tcp", target); !errors.Is(err, errViaFailed) {
+		if _, err := n.server.Dialer.DialContext(ctx, "tcp", M.ParseSocksaddr(target)); !errors.Is(err, errViaFailed) {
 			t.Fatalf("via dial = %v", err)
 		}
 		select {

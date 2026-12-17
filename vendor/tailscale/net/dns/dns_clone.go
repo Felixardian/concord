@@ -8,9 +8,9 @@ package dns
 import (
 	"net/netip"
 
-	"github.com/metacubex/tailscale/types/dnstype"
-	"github.com/metacubex/tailscale/util/dnsname"
-	"github.com/metacubex/tailscale/util/set"
+	"github.com/sagernet/tailscale/types/dnstype"
+	"github.com/sagernet/tailscale/util/dnsname"
+	"github.com/sagernet/tailscale/util/set"
 )
 
 // Clone makes a deep copy of Config.

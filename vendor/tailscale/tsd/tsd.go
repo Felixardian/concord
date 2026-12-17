@@ -20,28 +20,27 @@ package tsd
 import (
 	"crypto/x509"
 	"fmt"
-	"github.com/metacubex/http"
+	"net/http"
 	"reflect"
 
-	"github.com/metacubex/tailscale/control/controlknobs"
-	"github.com/metacubex/tailscale/drive"
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/conffile"
-	"github.com/metacubex/tailscale/net/dns"
-	"github.com/metacubex/tailscale/net/dnscache"
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/net/tsdial"
-	"github.com/metacubex/tailscale/net/tstun"
-	"github.com/metacubex/tailscale/proxymap"
-	"github.com/metacubex/tailscale/types/netmap"
-	"github.com/metacubex/tailscale/types/views"
-	"github.com/metacubex/tailscale/util/eventbus"
-	"github.com/metacubex/tailscale/util/syspolicy/policyclient"
-	"github.com/metacubex/tailscale/util/usermetric"
-	"github.com/metacubex/tailscale/wgengine"
-	"github.com/metacubex/tailscale/wgengine/magicsock"
-	"github.com/metacubex/tailscale/wgengine/router"
+	"github.com/sagernet/tailscale/control/controlknobs"
+	"github.com/sagernet/tailscale/drive"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/conffile"
+	"github.com/sagernet/tailscale/net/dns"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/net/tsdial"
+	"github.com/sagernet/tailscale/net/tstun"
+	"github.com/sagernet/tailscale/proxymap"
+	"github.com/sagernet/tailscale/types/netmap"
+	"github.com/sagernet/tailscale/types/views"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/util/syspolicy/policyclient"
+	"github.com/sagernet/tailscale/util/usermetric"
+	"github.com/sagernet/tailscale/wgengine"
+	"github.com/sagernet/tailscale/wgengine/magicsock"
+	"github.com/sagernet/tailscale/wgengine/router"
 )
 
 // System contains all the subsystems of a Tailscale node (tailscaled, etc.)
@@ -75,10 +74,6 @@ type System struct {
 	// CA certificates that Go's crypto/x509 does not see.
 	// It is plumbed through to tlsdial.Config via tls.Config.RootCAs.
 	ExtraRootCAs *x509.CertPool
-
-	// LookupHook, if non-nil, resolves non-Tailscale hostnames through the
-	// embedding application's resolver.
-	LookupHook dnscache.LookupHookFunc
 
 	// InitialConfig is initial server config, if any.
 	// It is nil if the node is not in declarative mode.
@@ -243,7 +238,7 @@ func (p *SubSystem[T]) Set(v T) {
 			return
 		}
 
-		panic(fmt.Sprintf("%v is already set", reflect.TypeOf((*T)(nil)).Elem().String()))
+		panic(fmt.Sprintf("%v is already set", reflect.TypeFor[T]().String()))
 	}
 	p.v = v
 	p.set = true
@@ -252,7 +247,7 @@ func (p *SubSystem[T]) Set(v T) {
 // Get returns the value of p, panicking if it hasn't been set.
 func (p *SubSystem[T]) Get() T {
 	if !p.set {
-		panic(fmt.Sprintf("%v is not set", reflect.TypeOf((*T)(nil)).Elem().String()))
+		panic(fmt.Sprintf("%v is not set", reflect.TypeFor[T]().String()))
 	}
 	return p.v
 }

@@ -10,6 +10,9 @@ pub struct FlowEnd {
     /// The remote side reached EOF or an error first; `None` when unknown.
     pub remote_first: Option<bool>,
     pub cancelled: bool,
+    /// The flow ended on an error from the outbound's stream while the client's side was open, after being
+    /// relayed this long.
+    pub remote_failed: Option<Duration>,
 }
 
 /// One TCP flow through a smart group. After its first call each of `on_upload` and `on_download` is one
@@ -135,6 +138,7 @@ impl Drop for FlowTap {
             download: 0,
             remote_first: None,
             cancelled: true,
+            remote_failed: None,
         });
         self.state.stash(actions);
     }

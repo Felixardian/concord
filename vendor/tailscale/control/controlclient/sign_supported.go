@@ -13,11 +13,11 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/util/syspolicy/pkey"
+	"github.com/sagernet/tailscale/util/syspolicy/policyclient"
 	"github.com/tailscale/certstore"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/util/syspolicy/pkey"
-	"github.com/metacubex/tailscale/util/syspolicy/policyclient"
 )
 
 // getMachineCertificateSubject returns the exact name of a Subject that needs

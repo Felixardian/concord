@@ -20,7 +20,8 @@ use crate::task::Task;
 use crate::udp::UdpSend;
 use crate::{packet::Packet, tun::MtuWatcher};
 use maybenot::TriggerEvent;
-use rand::rngs::{OsRng, ReseedingRng};
+// Concord: the rand version maybenot takes.
+use rand09::rngs::{OsRng, ReseedingRng};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Weak};
 use tokio::sync::Mutex;

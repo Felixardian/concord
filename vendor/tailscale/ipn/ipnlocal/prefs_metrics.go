@@ -6,10 +6,10 @@ package ipnlocal
 import (
 	"errors"
 
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/util/clientmetric"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/util/clientmetric"
 )
 
 // Counter metrics for edit/change events

@@ -1,7 +1,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,7 +14,7 @@ use concord_platform::{
     with_foreign_socket,
 };
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
-use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 
 use crate::fast_open::{self, Start};
 use crate::held::Held;
@@ -24,6 +24,17 @@ const ANY_GLOBAL_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
 const ANY_GLOBAL_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111));
 
 const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
+const LISTEN_BACKLOG: i32 = i32::MAX;
+
+/// A socket with no one peer is routed as for a global address of its family, unless the address
+/// it binds already says otherwise.
+fn route_as(local: SocketAddr) -> IpAddr {
+    match local.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => ANY_GLOBAL_V4,
+        IpAddr::V6(ip) if ip.is_unspecified() => ANY_GLOBAL_V6,
+        ip => ip,
+    }
+}
 
 /// Duplicates the underlying TCP socket handle so a caller can inspect or configure the
 /// live socket independently of `stream`'s ownership.
@@ -38,6 +49,7 @@ pub struct Sockets {
     platform: Arc<dyn Platform>,
     held: Arc<Held>,
     auto_detect_interface: AtomicBool,
+    forced_mark: AtomicU32,
     ip4p: AtomicBool,
 }
 
@@ -62,6 +74,7 @@ impl Sockets {
             platform,
             held: Arc::default(),
             auto_detect_interface: AtomicBool::new(false),
+            forced_mark: AtomicU32::new(0),
             ip4p: AtomicBool::new(false),
         }
     }
@@ -76,6 +89,22 @@ impl Sockets {
 
     pub fn auto_detect_interface(&self) -> bool {
         self.auto_detect_interface.load(Ordering::Relaxed)
+    }
+
+    /// Puts `mark` on every socket to anywhere but loopback, in place of the mark its options
+    /// ask for; zero takes it off again. `auto-redirect` tells the core's own connections
+    /// apart by it.
+    pub fn set_forced_mark(&self, mark: u32) {
+        self.forced_mark.store(mark, Ordering::Relaxed);
+    }
+
+    fn mark_for(&self, opts: &SockOpts, dest: IpAddr) -> Option<u32> {
+        match self.forced_mark.load(Ordering::Relaxed) {
+            0 => opts
+                .routing_mark
+                .filter(|mark| *mark != 0 && is_global_unicast(dest)),
+            mark => (!concord_common::addr::unmap(dest).is_loopback()).then_some(mark),
+        }
     }
 
     pub fn set_ip4p(&self, enabled: bool) {
@@ -176,9 +205,7 @@ impl Sockets {
         if let Some((name, index)) = self.resolve_interface(opts, dest)? {
             bind_to_interface(socket, &name, index, dest.is_ipv6())?;
         }
-        if let Some(mark) = opts.routing_mark.filter(|mark| *mark != 0)
-            && is_global_unicast(dest)
-        {
+        if let Some(mark) = self.mark_for(opts, dest) {
             set_routing_mark(socket, mark)?;
         }
         Ok(())
@@ -212,14 +239,13 @@ impl Sockets {
         Ok(())
     }
 
-    fn open_tcp(&self, target: SocketAddr, opts: &SockOpts) -> io::Result<(Socket, SocketAddr)> {
-        let target = self.ip4p(target);
+    fn open_tcp(&self, endpoint: SocketAddr, opts: &SockOpts) -> io::Result<Socket> {
         self.check_pressure()?;
-        let socket = Self::new_tcp_socket(opts, domain_of(target.ip()))?;
-        self.route(&socket, opts, target.ip())?;
+        let socket = Self::new_tcp_socket(opts, domain_of(endpoint.ip()))?;
+        self.route(&socket, opts, endpoint.ip())?;
         Self::configure_tcp(&socket, opts)?;
         socket.set_nonblocking(true)?;
-        Ok((socket, target))
+        Ok(socket)
     }
 }
 
@@ -258,6 +284,22 @@ impl EchoRequest {
     }
 }
 
+fn unmapped(addr: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(v6) = addr
+        && let Some(ip) = v6.ip().to_ipv4_mapped()
+    {
+        return SocketAddr::new(ip.into(), v6.port());
+    }
+    addr
+}
+
+fn bind_within_family(socket: &Socket, local: SocketAddr) -> io::Result<()> {
+    if local.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.bind(&local.into())
+}
+
 #[async_trait]
 impl SocketFactory for Sockets {
     fn prepare_foreign(
@@ -272,22 +314,31 @@ impl SocketFactory for Sockets {
     }
 
     async fn connect_tcp(&self, target: SocketAddr, opts: &SockOpts) -> io::Result<TcpStream> {
-        let (socket, target) = self.open_tcp(target, opts)?;
+        let endpoint = self.ip4p(target);
+        let socket = self.open_tcp(endpoint, opts)?;
         TcpSocket::from_std_stream(socket.into())
-            .connect(target)
+            .connect(endpoint)
             .await
     }
 
     async fn connect_stream(&self, target: SocketAddr, opts: &SockOpts) -> io::Result<BoxStream> {
-        let (mut socket, addr) = self.open_tcp(target, opts)?;
+        self.connect_endpoint(self.ip4p(target), opts).await
+    }
+
+    async fn connect_endpoint(
+        &self,
+        endpoint: SocketAddr,
+        opts: &SockOpts,
+    ) -> io::Result<BoxStream> {
+        let mut socket = self.open_tcp(endpoint, opts)?;
         if opts.tfo {
-            match fast_open::start(socket, addr, || Ok(self.open_tcp(target, opts)?.0))? {
+            match fast_open::start(socket, endpoint, || self.open_tcp(endpoint, opts))? {
                 Start::FastOpen(stream) => return Ok(Box::new(stream)),
                 Start::Connect(plain) => socket = plain,
             }
         }
         let stream = TcpSocket::from_std_stream(socket.into())
-            .connect(addr)
+            .connect(endpoint)
             .await?;
         Ok(Box::new(stream))
     }
@@ -309,6 +360,48 @@ impl SocketFactory for Sockets {
         UdpSocket::from_std(socket.into())
     }
 
+    fn bind_udp_at(&self, local: SocketAddr, opts: &SockOpts) -> io::Result<UdpSocket> {
+        let local = unmapped(local);
+        self.check_pressure()?;
+        let socket = Socket::new(domain_of(local.ip()), Type::DGRAM, Some(Protocol::UDP))?;
+        self.route(&socket, opts, route_as(local))?;
+        prepare_udp_socket(&socket)?;
+        if opts.tunnel_udp_buffers {
+            grow_udp_buffers(&socket);
+        }
+        bind_within_family(&socket, local)?;
+        socket.set_nonblocking(true)?;
+        UdpSocket::from_std(socket.into())
+    }
+
+    fn listen_tcp(
+        &self,
+        local: SocketAddr,
+        shared: bool,
+        opts: &SockOpts,
+    ) -> io::Result<TcpListener> {
+        let local = unmapped(local);
+        self.check_pressure()?;
+        let socket = Socket::new(domain_of(local.ip()), Type::STREAM, Some(Protocol::TCP))?;
+        self.route(&socket, opts, route_as(local))?;
+        // On Windows SO_REUSEADDR lets another socket take a port that is in use.
+        #[cfg(unix)]
+        {
+            socket.set_reuse_address(true)?;
+            if shared {
+                socket.set_reuse_port(true)?;
+            }
+        }
+        #[cfg(windows)]
+        if shared {
+            socket.set_reuse_address(true)?;
+        }
+        bind_within_family(&socket, local)?;
+        socket.listen(LISTEN_BACKLOG)?;
+        socket.set_nonblocking(true)?;
+        TcpListener::from_std(socket.into())
+    }
+
     fn ip4p(&self, addr: SocketAddr) -> SocketAddr {
         if !self.ip4p.load(Ordering::Relaxed) {
             return addr;
@@ -325,6 +418,58 @@ impl SocketFactory for Sockets {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_forced_mark_replaces_the_requested_one_everywhere_but_loopback() {
+        let sockets = super::Sockets::new(std::sync::Arc::new(
+            crate::test_support::FakePlatform::default(),
+        ));
+        let asked = concord_common::SockOpts {
+            routing_mark: Some(5),
+            ..Default::default()
+        };
+        let mark = |dest: &str| sockets.mark_for(&asked, dest.parse().unwrap());
+        assert_eq!(mark("8.8.8.8"), Some(5));
+        assert_eq!(mark("169.254.3.4"), None);
+        sockets.set_forced_mark(9);
+        for dest in ["8.8.8.8", "169.254.3.4", "224.0.0.9", "fe80::1"] {
+            assert_eq!(mark(dest), Some(9), "{dest}");
+        }
+        for dest in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert_eq!(mark(dest), None, "{dest}");
+        }
+        sockets.set_forced_mark(0);
+        assert_eq!(mark("8.8.8.8"), Some(5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs root in a network namespace of its own, and ip"]
+    async fn outbound_tcp_and_udp_sockets_carry_the_forced_mark() {
+        use concord_common::SocketFactory as _;
+
+        let netns = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/net")).unwrap();
+        assert_ne!(netns("self"), netns("1"), "run under `unshare -n`");
+        for command in ["link set lo up", "addr add 192.0.2.1/32 dev lo"] {
+            let ip = std::process::Command::new("ip")
+                .args(command.split(' '))
+                .status();
+            assert!(ip.unwrap().success(), "ip {command}");
+        }
+        let listener = tokio::net::TcpListener::bind("192.0.2.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let sockets = super::Sockets::new(std::sync::Arc::new(
+            crate::test_support::FakePlatform::default(),
+        ));
+        let opts = concord_common::SockOpts::default();
+        for mark in [0x2024, 0] {
+            sockets.set_forced_mark(mark);
+            let tcp = sockets.connect_tcp(target, &opts).await.unwrap();
+            assert_eq!(socket2::SockRef::from(&tcp).mark().unwrap(), mark);
+            let udp = sockets.bind_udp(target.ip(), &opts).unwrap();
+            assert_eq!(socket2::SockRef::from(&udp).mark().unwrap(), mark);
+        }
+    }
+
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -335,6 +480,82 @@ mod tests {
 
     fn sockets(platform: &Arc<FakePlatform>) -> Sockets {
         Sockets::new(Arc::clone(platform) as Arc<dyn Platform>)
+    }
+
+    #[tokio::test]
+    async fn a_chosen_udp_port_is_bound_and_protected_before_any_packet() {
+        let platform = Arc::new(FakePlatform::default());
+        let socket = sockets(&platform)
+            .bind_udp_at("0.0.0.0:0".parse().unwrap(), &SockOpts::default())
+            .unwrap();
+        assert_ne!(socket.local_addr().unwrap().port(), 0);
+        assert_eq!(lock(&platform.protected).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_node_socket_on_an_ipv6_address_takes_no_ipv4() {
+        let factory = sockets(&Arc::new(FakePlatform::default()));
+        let opts = SockOpts::default();
+        let any: SocketAddr = "[::]:0".parse().unwrap();
+        let udp = factory.bind_udp_at(any, &opts).unwrap();
+        assert!(socket2::SockRef::from(&udp).only_v6().unwrap());
+        for shared in [false, true] {
+            let tcp = factory.listen_tcp(any, shared, &opts).unwrap();
+            assert!(
+                socket2::SockRef::from(&tcp).only_v6().unwrap(),
+                "shared: {shared}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_socket_on_an_ipv4_mapped_address_is_an_ipv4_socket() {
+        let factory = sockets(&Arc::new(FakePlatform::default()));
+        let opts = SockOpts::default();
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:0".parse().unwrap();
+        let udp = factory.bind_udp_at(mapped, &opts).unwrap();
+        assert!(udp.local_addr().unwrap().is_ipv4());
+        for shared in [false, true] {
+            let tcp = factory.listen_tcp(mapped, shared, &opts).unwrap();
+            let addr = tcp.local_addr().unwrap();
+            assert!(addr.is_ipv4(), "shared: {shared}");
+            let (dialed, accepted) = tokio::join!(factory.connect_tcp(addr, &opts), tcp.accept());
+            dialed.unwrap();
+            accepted.unwrap();
+        }
+    }
+
+    #[test]
+    fn a_scoped_link_local_address_is_bound_as_given() {
+        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            11010,
+            7,
+            3,
+        ));
+        assert_eq!(unmapped(scoped), scoped);
+    }
+
+    #[tokio::test]
+    async fn a_node_listener_is_protected_and_shares_its_port_only_when_asked() {
+        let platform = Arc::new(FakePlatform::default());
+        let factory = sockets(&platform);
+        let opts = SockOpts::default();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let alone = factory.listen_tcp(any, false, &opts).unwrap();
+        assert_eq!(lock(&platform.protected).len(), 1);
+        assert!(
+            factory
+                .listen_tcp(alone.local_addr().unwrap(), false, &opts)
+                .is_err()
+        );
+        #[cfg(unix)]
+        {
+            let first = factory.listen_tcp(any, true, &opts).unwrap();
+            factory
+                .listen_tcp(first.local_addr().unwrap(), true, &opts)
+                .unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

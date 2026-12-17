@@ -93,9 +93,12 @@ const (
 	// The message is at least 32 bytes (the public key of the peer that's
 	// connected). If there are at least 18 bytes remaining after that, it's the
 	// 16 byte IP + 2 byte BE uint16 port of the client. If there's another byte
-	// remaining after that, it's a PeerPresentFlags byte.
-	// While current servers send 41 bytes, old servers will send fewer, and newer
-	// servers might send more.
+	// remaining after that, it's a PeerPresentFlags byte. If there's another
+	// byte remaining after that, it's the length of the client's advertised
+	// app name (see ClientInfo.AppName), followed by that many bytes of app
+	// name.
+	// While current servers send at least 42 bytes, old servers will send
+	// fewer, and newer servers might send more.
 	FramePeerPresent = FrameType(0x09)
 
 	// FrameWatchConns is how one DERP node in a regional mesh
@@ -231,7 +234,7 @@ func readFrame(br *bufio.Reader, maxSize uint32, b []byte) (t FrameType, frameLe
 		return 0, 0, fmt.Errorf("frame header size %d exceeds reader limit of %d", frameLen, maxSize)
 	}
 
-	n, err := io.ReadFull(br, b[:minUint32(frameLen, uint32(len(b)))])
+	n, err := io.ReadFull(br, b[:min(frameLen, uint32(len(b)))])
 	if err != nil {
 		return 0, 0, err
 	}
@@ -256,10 +259,7 @@ func WriteFrameHeader(bw *bufio.Writer, t FrameType, frameLen uint32) error {
 	// Fast path: enough space in the buffer to append the header
 	// directly without allocation via AvailableBuffer.
 	if bw.Available() >= FrameHeaderLen {
-		buf := bw.AvailableBuffer()
-		buf = append(buf, byte(t))
-		buf = bin.AppendUint32(buf, frameLen)
-		_, err := bw.Write(buf)
+		_, err := bw.Write(appendFrameHeader(bw.AvailableBuffer(), t, frameLen))
 		return err
 	}
 	// Slow path: buffer nearly full. Write byte-at-a-time to let
@@ -269,6 +269,13 @@ func WriteFrameHeader(bw *bufio.Writer, t FrameType, frameLen uint32) error {
 		return err
 	}
 	return writeUint32(bw, frameLen)
+}
+
+// appendFrameHeader appends the header of a frame of type t with a
+// body of frameLen bytes to b and returns the extended slice.
+func appendFrameHeader(b []byte, t FrameType, frameLen uint32) []byte {
+	b = append(b, byte(t))
+	return bin.AppendUint32(b, frameLen)
 }
 
 // WriteFrame writes a complete frame & flushes it.
@@ -303,11 +310,4 @@ type ServerInfo struct {
 
 	TokenBucketBytesPerSecond int `json:",omitempty"`
 	TokenBucketBytesBurst     int `json:",omitempty"`
-}
-
-func minUint32(a, b uint32) uint32 {
-	if a < b {
-		return a
-	}
-	return b
 }

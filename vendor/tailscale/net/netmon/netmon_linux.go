@@ -12,11 +12,11 @@ import (
 
 	"github.com/jsimonetti/rtnetlink"
 	"github.com/mdlayher/netlink"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/net/tsaddr"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/eventbus"
 	"golang.org/x/sys/unix"
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/net/tsaddr"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/eventbus"
 )
 
 var debugNetlinkMessages = envknob.RegisterBool("TS_DEBUG_NETLINK")

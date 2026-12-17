@@ -221,22 +221,33 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
     let timeout_pool = crate::body_pool::BodyPool::new(1024);
     let jq = crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY);
     let p = timeout_pool.try_acquire(512).unwrap();
-    let held_content = Content::Plain(Bytes::from_static(b"{}"));
+    let (held_content, entered, release) = crate::testing::content_held_at_first_rewrite(b"{}");
     let test_tasks = concord_common::Tasks::current(
         tokio_util::task::TaskTracker::new(),
         tokio_util::sync::CancellationToken::new(),
     );
-    let timed = run_work_off_runtime(
-        held_content,
-        rules(&[SLOW]),
-        1024,
-        BodyLease::from_permit(p),
-        Duration::from_millis(1),
-        jq.clone(),
-        &test_tasks,
+    let timed = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_work_off_runtime(
+            held_content,
+            rules(&[
+                r"http-response-jq ^http:// '.n = 1'",
+                r"http-response-jq ^http:// '.m = 2'",
+            ]),
+            1024,
+            BodyLease::from_permit(p),
+            Duration::from_millis(1),
+            jq.clone(),
+            &test_tasks,
+        ),
     )
-    .await;
+    .await
+    .expect("the caller stops waiting at its budget");
     assert!(timed.is_none());
+    tokio::time::timeout(Duration::from_secs(10), entered)
+        .await
+        .expect("the jq thread reached its work")
+        .unwrap();
     assert!(
         timeout_pool.available_permits() <= 512,
         "body permits must remain held while timed-out jq thread is still running"
@@ -269,6 +280,7 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
         "second jq rewrite must bypass when jq_slots are saturated"
     );
 
+    drop(release);
     tokio::time::timeout(Duration::from_secs(10), async {
         while timeout_pool.available_permits() < 1024 || jq.slots.used() > 0 || jq.memory.used() > 0
         {
@@ -396,12 +408,27 @@ async fn an_overflow_frame_keeps_its_charge_after_eof() {
     assert_eq!(pool.used(), 0);
 }
 
-#[tokio::test]
-async fn a_timeout_frame_keeps_its_charge_after_the_worker_and_body_end() {
-    let tasks = concord_common::Tasks::current(
-        tokio_util::task::TaskTracker::new(),
-        tokio_util::sync::CancellationToken::new(),
-    );
+#[test]
+fn a_timeout_frame_keeps_its_charge_after_the_worker_and_body_end() {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(timeout_frame_keeps_its_charge());
+}
+
+async fn timeout_frame_keeps_its_charge() {
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    });
+    entered.await.unwrap();
+    let tracker = tokio_util::task::TaskTracker::new();
+    let tasks =
+        concord_common::Tasks::current(tracker.clone(), tokio_util::sync::CancellationToken::new());
     let jq = crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY);
     let tpool = crate::body_pool::BodyPool::new(1024);
     let tpermit = tpool.try_acquire(128).unwrap();
@@ -410,29 +437,36 @@ async fn a_timeout_frame_keeps_its_charge_after_the_worker_and_body_end() {
         Some(2),
         BodyLease::from_permit(tpermit),
     );
-    let rewritten = rewrite_body(
-        &mut HeaderMap::new(),
-        &mut tbody,
-        RewriteInput {
-            limit: 1024,
-            rules: rules(&[SLOW]),
-            coding: crate::body::Coding::Identity,
-            jq: jq.clone(),
-        },
-        &tasks,
-        Duration::from_millis(5),
+    let rewritten = tokio::time::timeout(
+        Duration::from_secs(10),
+        rewrite_body(
+            &mut HeaderMap::new(),
+            &mut tbody,
+            RewriteInput {
+                limit: 1024,
+                rules: rules(&[r"http-response ^http:// no-match replacement"]),
+                coding: crate::body::Coding::Identity,
+                jq,
+            },
+            &tasks,
+            Duration::from_millis(5),
+        ),
     )
     .await
+    .expect("the caller stops waiting at its budget")
     .unwrap();
     assert!(!rewritten);
     assert!(matches!(tbody.state, BodyState::Sealed(_)));
+    assert_eq!(tracker.len(), 1, "the timed-out rewrite has yet to run");
+    drop(release);
     tokio::time::timeout(Duration::from_secs(10), async {
-        while jq.slots.used() > 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        blocker.await.unwrap();
+        // Runs on the sole worker only after the rewrite before it has dropped its output.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
     })
     .await
-    .expect("timed-out jq thread exited");
+    .expect("timed-out rewrite exited");
+    assert!(tracker.is_empty());
     assert_eq!(
         tpool.used(),
         128,
@@ -551,6 +585,9 @@ fn run_work_off_runtime_non_jq_registers_blocking_work_in_tasks_tracker() {
             .await
             .expect("tracked blocking rewrite drained cleanly");
         assert_eq!(tracker.len(), 0);
+        // The tracker token is released before tokio drops the abandoned output, which holds
+        // the lease; the sole worker takes the next job only after that drop.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
         assert_eq!(pool.used(), 0);
     });
 }

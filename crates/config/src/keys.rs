@@ -278,6 +278,12 @@ pub const TUN_T1: &[&str] = &[
     "inet6-route-address",
     "inet4-route-exclude-address",
     "inet6-route-exclude-address",
+    "auto-redirect",
+    "auto-redirect-input-mark",
+    "auto-redirect-output-mark",
+    "auto-redirect-iproute2-fallback-rule-index",
+    "route-address-set",
+    "route-exclude-address-set",
 ];
 
 pub const TUN_T2: &[&str] = &[
@@ -285,13 +291,7 @@ pub const TUN_T2: &[&str] = &[
     "inet6-address",
     "iproute2-table-index",
     "iproute2-rule-index",
-    "auto-redirect",
-    "auto-redirect-input-mark",
-    "auto-redirect-output-mark",
-    "auto-redirect-iproute2-fallback-rule-index",
     "loopback-address",
-    "route-address-set",
-    "route-exclude-address-set",
     "include-uid-range",
     "exclude-uid-range",
     "exclude-src-port-range",
@@ -338,6 +338,7 @@ pub const MESH_TAILSCALE_KEYS: &[&str] = &[
     "dialer-proxy",
     "interface-name",
     "routing-mark",
+    "inbound",
 ];
 
 pub const NTP_KEYS: &[&str] = &[

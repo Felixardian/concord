@@ -7,7 +7,7 @@ package netlogfunc
 import (
 	"net/netip"
 
-	"github.com/metacubex/tailscale/types/ipproto"
+	"github.com/sagernet/tailscale/types/ipproto"
 )
 
 // ConnectionCounter is a function for counting packets and bytes

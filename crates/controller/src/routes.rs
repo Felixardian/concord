@@ -5,9 +5,8 @@ use std::time::Duration;
 use concord_api::{Control, ControlService, DelayTarget, Delivery, Origin, Reload};
 use concord_common::Tasks;
 use concord_proto::types::{
-    ConnectionCloseParams, CoreEvent, DelayRunEvent, DnsQueryParams, Empty, EventsWatchParams,
-    GeoUpdateParams, ProviderKind, ProviderNameParams, ProxySelectParams, ProxyStatesParams,
-    ResourceKind, ResourcePhase,
+    ConnectionCloseParams, DelayRunEvent, DnsQueryParams, Empty, ProviderKind, ProxySelectParams,
+    ProxyStatesParams,
 };
 use concord_proto::{ApiError, ErrorData, MAX_MESSAGE};
 use futures_util::StreamExt;
@@ -109,6 +108,12 @@ impl Routes {
             .map(|states| states.proxies)
             .unwrap_or_default();
         Some(Catalog::new(groups, states))
+    }
+
+    /// What mihomo's `default` provider holds, which a provider's namesake does not hide.
+    fn profile_catalog(&self) -> Catalog {
+        let (proxies, states) = self.control.profile_proxies();
+        Catalog::new(proxies, states)
     }
 
     async fn proxies(
@@ -376,9 +381,7 @@ impl Routes {
                     empty(StatusCode::NO_CONTENT)
                 }
                 (&Method::GET, tail) => {
-                    let Some(catalog) = self.catalog().await else {
-                        return not_found();
-                    };
+                    let catalog = self.profile_catalog();
                     let [proxy, rest @ ..] = tail else {
                         return json(&catalog.default_provider());
                     };
@@ -387,29 +390,30 @@ impl Routes {
                     };
                     match rest {
                         [] => json(&catalog.shape(member)),
-                        ["healthcheck"] => self.delay(&request, DelayTarget::Direct, proxy).await,
+                        ["healthcheck"] => match self.control.profile_target(proxy) {
+                            Some(target) => self.delay(&request, target, proxy).await,
+                            None => not_found(),
+                        },
                         _ => not_found_text(),
                     }
                 }
                 _ => method_not_allowed(),
             };
         }
-        let providers: Vec<_> = self
-            .control
-            .provider_list(Empty {})
-            .await
-            .map(|list| list.providers)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|info| info.kind == ProviderKind::Proxy)
-            .collect();
         let [name, tail @ ..] = rest else {
             if method != Method::GET {
                 return method_not_allowed();
             }
-            let Some(catalog) = self.catalog().await else {
-                return not_found();
-            };
+            let providers: Vec<_> = self
+                .control
+                .provider_list(Empty {})
+                .await
+                .map(|list| list.providers)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|info| info.kind == ProviderKind::Proxy)
+                .collect();
+            let catalog = self.profile_catalog();
             let mut map = Map::new();
             for info in &providers {
                 let members = self.control.provider_members(&info.name);
@@ -418,30 +422,28 @@ impl Routes {
             map.insert("default".to_string(), catalog.default_provider());
             return json(&shapes::wrapped("providers", Value::Object(map)));
         };
-        let Some(info) = providers.iter().find(|info| info.name == *name) else {
+        let Some(provider) = self.control.listed_proxy_provider(name) else {
             return not_found();
         };
         match (method, tail) {
             (&Method::GET, []) => json(&shapes::proxy_provider(
-                info,
-                &self.control.provider_members(name),
+                &provider.info(),
+                &provider.members(),
             )),
-            (&Method::PUT, []) => match self.control.proxy_provider_update(name).await {
+            (&Method::PUT, []) => match provider.update().await {
                 Ok(()) => empty(StatusCode::NO_CONTENT),
                 Err(err) => error(StatusCode::SERVICE_UNAVAILABLE, &err.message),
             },
             (&Method::GET, ["healthcheck"]) => {
-                let name = name.to_string();
-                let params = ProviderNameParams { name };
-                let _ = self.control.provider_health_check(params).await;
+                provider.health_check().await;
                 empty(StatusCode::NO_CONTENT)
             }
             (&Method::GET, [proxy, rest @ ..]) => match rest {
-                [] => match self.control.provider_member(name, proxy) {
+                [] => match provider.member(proxy) {
                     Some((member, state)) => json(&shapes::node(&member, Some(&state))),
                     None => not_found(),
                 },
-                ["healthcheck"] => match self.control.provider_target(name, proxy) {
+                ["healthcheck"] => match provider.target(proxy) {
                     Some(target) => self.delay(&request, target, proxy).await,
                     None => not_found(),
                 },
@@ -536,6 +538,7 @@ impl Routes {
                 "the host owns the profile; reload it there",
             );
         }
+        let force = query(request.uri(), "force").is_some_and(|force| force == "true");
         let Some(source): Option<Option<Object<ConfigSource>>> = read_json(request).await else {
             return bad_request();
         };
@@ -549,7 +552,7 @@ impl Routes {
         };
         match self
             .control
-            .reload_profile_as(Origin::Controller, reload)
+            .reload_profile_forcing(Origin::Controller, reload, force)
             .await
         {
             Ok(_) => empty(StatusCode::NO_CONTENT),
@@ -557,27 +560,18 @@ impl Routes {
         }
     }
 
-    /// mihomo updates every database before it answers; `geo.update` starts one
-    /// kind at a time and reports each on `events.watch`. A kind already
-    /// updating is waited for, not refused.
+    /// mihomo updates every database before it answers. A kind already updating is waited
+    /// for, not refused.
     async fn update_geo(&self) -> Response<Body> {
-        let watch = EventsWatchParams::default();
-        let Ok(subscription) = self.control.events_watch(watch).await else {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "events unavailable");
-        };
-        let mut events = subscription.events;
         let mut pending = Vec::new();
         for (index, kind) in GEO_KINDS.into_iter().enumerate() {
-            let params = GeoUpdateParams {
-                kind: kind.to_string(),
-            };
-            match self.control.geo_update(params).await {
-                Ok(_) => pending.push(kind),
-                Err(err) if matches!(err.data, ErrorData::Conflict { .. }) => pending.push(kind),
+            match self.control.geo_update_outcome(kind) {
+                Ok(outcome) => pending.push((kind, outcome)),
                 Err(err) => {
                     let mut message = format!("{kind}: {}", err.message);
                     if !pending.is_empty() {
-                        message.push_str(&format!("; {} still updating", pending.join(", ")));
+                        let started: Vec<_> = pending.iter().map(|(kind, _)| *kind).collect();
+                        message.push_str(&format!("; {} still updating", started.join(", ")));
                     }
                     let skipped = &GEO_KINDS[index + 1..];
                     if !skipped.is_empty() {
@@ -588,30 +582,9 @@ impl Routes {
             }
         }
         let mut failure = None;
-        while !pending.is_empty() {
-            let Some(delivery) = events.next().await else {
-                let message = format!("no outcome for {}: events ended", pending.join(", "));
-                return error(StatusCode::INTERNAL_SERVER_ERROR, &message);
-            };
-            let Delivery::Event {
-                data:
-                    CoreEvent::ResourceUpdate {
-                        kind: ResourceKind::Geo,
-                        name,
-                        phase,
-                        error,
-                    },
-                ..
-            } = delivery
-            else {
-                continue;
-            };
-            if phase == ResourcePhase::Updating {
-                continue;
-            }
-            pending.retain(|kind| *kind != name);
-            if phase == ResourcePhase::Failed {
-                failure = Some(error);
+        for (_, outcome) in pending {
+            if let Err(err) = outcome.await {
+                failure = Some(err.message);
             }
         }
         match failure {

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::health::HealthWatch;
-use crate::node::{Ghost, Node};
+use crate::node::{Ghost, Leaf, Node};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Emptiness {
@@ -70,6 +70,14 @@ impl Members {
             versions,
             emptiness,
             watch,
+        }
+    }
+
+    pub(crate) fn only_direct(&self, empty_fallback: &Leaf) -> bool {
+        match self.emptiness {
+            Emptiness::NotEmpty => self.nodes.iter().all(Node::only_direct),
+            Emptiness::Fallback => empty_fallback.info().kind.is_direct(),
+            Emptiness::Quarantined => false,
         }
     }
 

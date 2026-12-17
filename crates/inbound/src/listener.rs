@@ -4,7 +4,7 @@ use std::sync::Arc;
 use concord_common::serve::{OnUdp, Protocol, UdpEndpointService};
 use concord_common::{Address, Special};
 
-use crate::ListenerKind;
+use crate::{ListenSpec, ListenerKind};
 
 /// What a listener is keyed by across reloads: the fixed ports by their kind, a profile's
 /// listeners by name, its tunnels by everything they are.
@@ -153,6 +153,37 @@ impl Service {
             ListenerKind::TProxy => Service::TProxy { udp: true },
         }
     }
+}
+
+/// A port that a config's listeners bind, with what binds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldPort {
+    pub label: String,
+    pub port: u16,
+    pub tcp: bool,
+    pub udp: bool,
+}
+
+/// The ports `spec` and `named` bind by number. A port left to the system is not among them,
+/// nor the sockets a SOCKS association opens for itself.
+pub fn held_ports(spec: &ListenSpec, named: &[NamedListener]) -> Vec<HeldPort> {
+    let held = |label: &str, port: u16, service: &Service| {
+        let Sockets { tcp, udp } = service.sockets();
+        (port != 0).then(|| HeldPort {
+            label: label.to_owned(),
+            port,
+            tcp: tcp != Tcp::None,
+            udp: udp != Udp::None,
+        })
+    };
+    let global = ListenerKind::ALL
+        .into_iter()
+        .filter_map(|kind| held(kind.label(), spec.port(kind)?, &Service::global(kind)));
+    let named = named.iter().flat_map(|listener| {
+        let binds = listener.binds.iter();
+        binds.filter_map(move |addr| held(&listener.label, addr.port(), &listener.service))
+    });
+    global.chain(named).collect()
 }
 
 fn stream(on: bool) -> Tcp {

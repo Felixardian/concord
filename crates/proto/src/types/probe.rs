@@ -14,7 +14,22 @@ dto! {
         pub timeout: Option<u64>,
     }
 
+    pub struct RouteTargets {
+        pub targets:Vec<RouteTarget>,
+    }
+
+    pub struct RouteTarget {
+        pub proxy:String,
+        pub urls:Vec<String>,
+    }
+
+    pub struct TargetRouteStamps {
+        pub stamps:Vec<String>,
+    }
+
     pub struct OutboundIp {
+        #[serde(default)]
+        pub target_route_stamp:String,
         pub url: String,
         pub body: String,
         pub delay: i64,

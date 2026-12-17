@@ -10,10 +10,10 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"github.com/metacubex/http"
+	"net/http"
 	"time"
 
-	"github.com/metacubex/tailscale/net/dnscache"
+	"github.com/sagernet/tailscale/net/dnscache"
 )
 
 // dohConn is a net.PacketConn suitable for returning from

@@ -7,6 +7,7 @@ use self::tls::{
     ech_opts, jls_auth, jls_opts, jls_plugin, plain_tls, reality_opts, shadow_tls_layer, tls_opts,
     tls_without_reality,
 };
+mod easytier;
 mod masque;
 mod naive;
 mod transport;
@@ -51,8 +52,9 @@ pub const T1_PROXY_TYPES: &[&str] = &[
     "rematch",
     "gost-relay",
     "naive",
+    "easytier",
 ];
-pub const T2_PROXY_TYPES: &[&str] = &["tailscale", "easytier", "zerotier", "sudoku", "trusttunnel"];
+pub const T2_PROXY_TYPES: &[&str] = &["tailscale", "zerotier", "sudoku", "trusttunnel"];
 
 const T0_NETWORKS: &[&str] = &["ws", "grpc", "h2", "http"];
 const T1_NETWORKS: &[&str] = &["xhttp", "httpupgrade"];
@@ -217,6 +219,7 @@ fn parse_typed(
         "ssh" => ProxyKind::Ssh(parse_ssh(f)?),
         "shadowquic" => ProxyKind::ShadowQuic(Box::new(parse_shadowquic(f)?)),
         "naive" => ProxyKind::Naive(Box::new(naive::parse(f, caps)?)),
+        "easytier" => ProxyKind::EasyTier(Box::new(easytier::parse(f)?)),
         _ => return quarantine("'type': unknown proxy type"),
     };
     Ok((kind, common, smux))
@@ -922,7 +925,7 @@ mod tests {
 
     #[test]
     fn unsupported_things_are_quarantined_not_rejected() {
-        for kind in ["easytier", "zerotier", "sudoku", "trusttunnel"] {
+        for kind in ["zerotier", "sudoku", "trusttunnel"] {
             let reason = quarantined(json!({"name": "n", "type": kind}));
             assert!(reason.contains(kind), "{reason}");
         }

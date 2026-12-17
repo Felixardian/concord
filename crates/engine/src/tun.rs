@@ -14,10 +14,13 @@ use concord_platform::Platform;
 #[cfg(unix)]
 use concord_tun::StartError;
 use concord_tun::{
-    Congestion, DeviceSource, HandlerSink, IdRange, Prefix, SelfExclusion, Starting, TunDeps,
-    TunOptions, TunRunner,
+    AddressSets, Congestion, DeviceSource, HandlerSink, IdRange, Prefix, SelfExclusion, Starting,
+    TunDeps, TunOptions, TunRunner,
 };
 use concord_tunnel::Tunnel;
+use tokio::sync::watch;
+
+pub(crate) mod redirect;
 
 use crate::engine::{Engine, TunPatch, UpdateRequest};
 use crate::error::Failure;
@@ -38,11 +41,12 @@ pub(crate) struct KeepOffDevice {
 }
 
 impl SelfExclusion for KeepOffDevice {
-    fn exclude(&self, device: &str) {
+    fn exclude(&self, device: &str, output_mark: Option<u32>) {
         self.platform
             .set_excluded_interfaces(vec![device.to_string()]);
         self.sockets.set_auto_detect_interface(self.auto_detect);
-        if self.auto_detect
+        self.sockets.set_forced_mark(output_mark.unwrap_or(0));
+        if (self.auto_detect || output_mark.is_some())
             && let Some(runtime) = self.tunnel.runtime()
         {
             runtime.outbounds.reset_sessions();
@@ -53,6 +57,7 @@ impl SelfExclusion for KeepOffDevice {
 
     fn release(&self) {
         self.sockets.set_auto_detect_interface(false);
+        self.sockets.set_forced_mark(0);
         self.platform.set_excluded_interfaces(Vec::new());
     }
 }
@@ -225,6 +230,12 @@ pub(crate) fn congestion_of(name: &str) -> Congestion {
     congestion
 }
 
+#[derive(Default)]
+pub(crate) struct Hooks {
+    pub exclusion: Option<Arc<dyn SelfExclusion>>,
+    pub address_sets: Option<watch::Receiver<AddressSets>>,
+}
+
 /// `listener.ReCreateTun` and the Android start share everything but the descriptor.
 pub(crate) fn start_runner(
     tunnel: &Tunnel,
@@ -232,7 +243,7 @@ pub(crate) fn start_runner(
     options: &TunOptions,
     source: DeviceSource,
     congestion: Congestion,
-    exclusion: Option<Arc<dyn SelfExclusion>>,
+    hooks: Hooks,
     tasks: Tasks,
 ) -> Starting {
     let handler: Arc<dyn FlowHandler> = Arc::new(TunFlows {
@@ -258,7 +269,8 @@ pub(crate) fn start_runner(
             )),
             dns: Some(tunnel.live_dns()),
             congestion,
-            exclusion,
+            exclusion: hooks.exclusion,
+            address_sets: hooks.address_sets,
             tasks,
         },
     )

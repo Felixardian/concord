@@ -108,12 +108,18 @@ impl Control {
         members.into_iter().map(member).collect()
     }
 
-    pub fn provider_member(&self, provider: &str, name: &str) -> Option<(NodeInfo, ProxyState)> {
-        self.engine.provider_member(provider, name).map(member)
+    /// The profile's own nodes and groups with their states, including those whose name a
+    /// provider's node takes in `proxy_groups`.
+    pub fn profile_proxies(&self) -> (ProxyGroups, Vec<ProxyState>) {
+        let (proxies, states) = streams::profile_proxies(self.engine.profile_members());
+        (
+            proxies,
+            states.into_iter().map(convert::proxy_state).collect(),
+        )
     }
 
-    pub fn provider_target(&self, provider: &str, name: &str) -> Option<DelayTarget> {
-        self.engine.provider_target(provider, name)
+    pub fn profile_target(&self, name: &str) -> Option<DelayTarget> {
+        self.engine.profile_target(name)
     }
 
     pub fn group_targets(&self, group: &str) -> Vec<(String, DelayTarget)> {
@@ -166,6 +172,19 @@ impl Control {
             timeout,
             concurrency,
         )
+    }
+
+    pub(super) async fn probe_route_stamps(
+        &self,
+        params: RouteTargets,
+    ) -> Result<TargetRouteStamps, ApiError> {
+        Ok(TargetRouteStamps {
+            stamps: params
+                .targets
+                .iter()
+                .map(|t| self.engine.target_route_stamp(&t.proxy, &t.urls))
+                .collect(),
+        })
     }
 
     pub(super) async fn probe_outbound_ip(

@@ -15,24 +15,25 @@ import (
 	"testing"
 	"time"
 
-	"github.com/metacubex/tailscale/control/controlclient"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnauth"
-	"github.com/metacubex/tailscale/ipn/ipnlocal"
-	"github.com/metacubex/tailscale/ipn/ipnstate"
-	"github.com/metacubex/tailscale/ipn/store/mem"
-	"github.com/metacubex/tailscale/net/dns"
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/net/tsdial"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tsd"
-	"github.com/metacubex/tailscale/types/dnstype"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/types/logid"
-	"github.com/metacubex/tailscale/types/netmap"
-	"github.com/metacubex/tailscale/types/persist"
-	"github.com/metacubex/tailscale/util/eventbus"
-	"github.com/metacubex/tailscale/wgengine"
+	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/tailscale/control/controlclient"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnauth"
+	"github.com/sagernet/tailscale/ipn/ipnlocal"
+	"github.com/sagernet/tailscale/ipn/ipnstate"
+	"github.com/sagernet/tailscale/ipn/store/mem"
+	"github.com/sagernet/tailscale/net/dns"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/net/tsdial"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tsd"
+	"github.com/sagernet/tailscale/types/dnstype"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/logid"
+	"github.com/sagernet/tailscale/types/netmap"
+	"github.com/sagernet/tailscale/types/persist"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/wgengine"
 )
 
 func init() {
@@ -90,7 +91,7 @@ func startExitFilterHarness(dropped, kept, exitDNS string) (*exitFilterHarness, 
 	logf := func(string, ...any) {}
 	sys := tsd.NewSystem()
 	bus := sys.Bus.Get()
-	netMon, err := netmon.New(bus, logf)
+	netMon, err := netmon.New(bus, logf, netmon.Hooks{})
 	if err != nil {
 		bus.Close()
 		return nil, err
@@ -115,7 +116,7 @@ func startExitFilterHarness(dropped, kept, exitDNS string) (*exitFilterHarness, 
 		return nil, err
 	}
 	sys.Set(wgengine.Engine(&liveEngine{Engine: eng}))
-	lb, err := ipnlocal.NewLocalBackend(logf, logid.PublicID{}, sys, controlclient.LocalBackendStartKeyOSNeutral)
+	lb, err := ipnlocal.NewLocalBackend(logf, logid.PublicID{}, sys, controlclient.LocalBackendStartKeyOSNeutral, nil, false)
 	if err != nil {
 		eng.Close()
 		_ = netMon.Close()
@@ -316,7 +317,7 @@ func launchNode(n *node) {
 				continue
 			}
 			ctx, cancel := context.WithTimeout(n.ctx, 1500*time.Millisecond)
-			conn, err := n.server.SystemDialer(ctx, network, "relay"+family+".test:"+port)
+			conn, err := n.server.Dialer.DialContext(ctx, network, M.ParseSocksaddr("relay"+family+".test:"+port))
 			cancel()
 			if err != nil {
 				n.emit(C.CTS_EVENT_FAILED, network+": "+err.Error())

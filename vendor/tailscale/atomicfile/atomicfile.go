@@ -5,7 +5,7 @@
 // atomically.
 //
 // This package should be considered internal; its API is not stable.
-package atomicfile // import "github.com/metacubex/tailscale/atomicfile"
+package atomicfile // import "tailscale.com/atomicfile"
 
 import (
 	"fmt"

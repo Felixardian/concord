@@ -5,12 +5,12 @@ package tsweb
 
 import (
 	"context"
-	"github.com/metacubex/http"
+	"net/http"
 	"time"
 
-	"github.com/metacubex/tailscale/tstime"
-	"github.com/metacubex/tailscale/util/ctxkey"
-	"github.com/metacubex/tailscale/util/rands"
+	"github.com/sagernet/tailscale/tstime"
+	"github.com/sagernet/tailscale/util/ctxkey"
+	"github.com/sagernet/tailscale/util/rands"
 )
 
 // RequestID is an opaque identifier for a HTTP request, used to correlate

@@ -7,7 +7,7 @@ import (
 	"errors"
 	"net"
 
-	"github.com/metacubex/tailscale/syncs"
+	"github.com/sagernet/tailscale/syncs"
 )
 
 type ifProps struct {

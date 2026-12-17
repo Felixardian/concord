@@ -302,12 +302,16 @@ impl Outbounds {
             table.insert(name.clone(), Entry::Leaf(Leaf::new(outbound, None)));
             node_order.push(name);
         }
-        for def in std::mem::take(&mut profile.proxies) {
+        let mut state_dirs = crate::state_dirs::StateDirs::default();
+        for mut def in std::mem::take(&mut profile.proxies) {
             if table.contains_key(def.name.as_str()) {
                 return Err(
                     ConfigError::new(format!("proxy {} is the duplicate name", def.name)).into(),
                 );
             }
+            state_dirs
+                .claim(&shared.home, &mut def)
+                .map_err(|err| ConfigError::new(err.to_string()))?;
             let (name, entry) = match factory.build_def(&def) {
                 Ok(outbound) => {
                     let name = outbound.info().name.clone();
@@ -363,8 +367,10 @@ impl Outbounds {
 
         let outbounds = Arc::new_cyclic(|weak: &Weak<Outbounds>| {
             let nodes: Arc<dyn NodeDialer> = Arc::new(WeakNodes(weak.clone()));
+            let env = (deps.env)(nodes);
+            factory.attach(&env);
             Outbounds {
-                env: ArcSwap::from_pointee((deps.env)(nodes)),
+                env: ArcSwap::from_pointee(env),
                 me: weak.clone(),
                 shared,
                 table,
@@ -377,11 +383,7 @@ impl Outbounds {
                 background: AtomicBool::new(false),
             }
         });
-        for group in &outbounds.groups {
-            if let Some(owner) = group.smart() {
-                owner.bind(Arc::downgrade(&outbounds));
-            }
-        }
+        let _ = outbounds.shared.owner.set(Arc::downgrade(&outbounds));
         outbounds.seed_picks();
         Ok(outbounds)
     }

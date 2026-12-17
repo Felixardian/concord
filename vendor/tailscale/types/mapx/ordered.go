@@ -5,8 +5,8 @@
 package mapx
 
 import (
-	"github.com/metacubex/tailscale/util/go120/iter"
-	"github.com/metacubex/tailscale/util/go120/slices"
+	"iter"
+	"slices"
 )
 
 // OrderedMap is a map that maintains the order of its keys.

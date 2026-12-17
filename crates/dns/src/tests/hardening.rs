@@ -1119,16 +1119,26 @@ async fn cache_clear_refreshes_discovered_system_dns() {
     )
     .unwrap();
 
+    assert!(
+        auto_resolver
+            .hash_probe_domain("edge.test", &mut std::hash::DefaultHasher::new())
+            .is_none()
+    );
     assert_eq!(
-        lookup_v4(&auto_resolver, "auto-sys.test").await.unwrap(),
+        lookup_v4(&auto_resolver, "edge.test").await.unwrap(),
         vec![ip("10.0.57.10")]
     );
     assert_eq!(auto_old.hits(), 1);
 
     *dyn_servers.lock().unwrap() = vec![auto_new.addr];
     auto_resolver.clear_cache();
+    assert!(
+        auto_resolver
+            .hash_probe_domain("edge.test", &mut std::hash::DefaultHasher::new())
+            .is_none()
+    );
     assert_eq!(
-        lookup_v4(&auto_resolver, "auto-sys.test").await.unwrap(),
+        lookup_v4(&auto_resolver, "edge.test").await.unwrap(),
         vec![ip("10.0.57.20")]
     );
     assert_eq!(auto_new.hits(), 1);
@@ -1136,8 +1146,13 @@ async fn cache_clear_refreshes_discovered_system_dns() {
 
     *dyn_servers.lock().unwrap() = vec![auto_old.addr];
     auto_resolver.reset_connections_and_clear_cache();
+    assert!(
+        auto_resolver
+            .hash_probe_domain("edge.test", &mut std::hash::DefaultHasher::new())
+            .is_none()
+    );
     assert_eq!(
-        lookup_v4(&auto_resolver, "auto-sys.test").await.unwrap(),
+        lookup_v4(&auto_resolver, "edge.test").await.unwrap(),
         vec![ip("10.0.57.10")]
     );
     assert_eq!(auto_old.hits(), 2);

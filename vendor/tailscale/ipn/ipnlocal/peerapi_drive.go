@@ -6,13 +6,13 @@
 package ipnlocal
 
 import (
-	"github.com/metacubex/http"
+	"net/http"
 	"path/filepath"
 	"strings"
 
-	"github.com/metacubex/tailscale/drive"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/util/httpm"
+	"github.com/sagernet/tailscale/drive"
+	"github.com/sagernet/tailscale/tailcfg/peercap"
+	"github.com/sagernet/tailscale/util/httpm"
 )
 
 const (
@@ -34,7 +34,7 @@ func handleServeDrive(hi PeerAPIHandler, w http.ResponseWriter, r *http.Request)
 	}
 
 	capsMap := h.PeerCaps()
-	driveCaps, ok := capsMap[tailcfg.PeerCapabilityTaildrive]
+	driveCaps, ok := capsMap[peercap.Taildrive]
 	if !ok {
 		h.logf("taildrive: not permitted")
 		http.Error(w, "taildrive not permitted", http.StatusForbidden)

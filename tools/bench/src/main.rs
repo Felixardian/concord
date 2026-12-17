@@ -27,6 +27,7 @@ mod netstat;
 mod openvpn;
 mod origin;
 mod pace;
+mod peers;
 mod plan;
 mod probe;
 mod report;
@@ -129,12 +130,8 @@ struct RunArgs {
         help = "OpenVPN 2.6 `openvpn` binary, serving the openvpn and openvpn-tcp cases."
     )]
     openvpn: Option<PathBuf>,
-    #[arg(
-        long,
-        env = "CONCORD_TAILSCALE",
-        help = "Directory with headscale, tailscale and tailscaled, serving the tailscale case."
-    )]
-    tailscale: Option<PathBuf>,
+    #[command(flatten)]
+    peers: peers::Tools,
     #[arg(
         long,
         default_value = "error",
@@ -746,7 +743,7 @@ fn run(args: RunArgs) -> Result<bool, String> {
         mihomo,
         sing_box: args.sing_box,
         openvpn: args.openvpn,
-        tailscale: args.tailscale,
+        peers: args.peers,
         core_log: args.core_log,
         cpus,
         netns,

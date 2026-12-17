@@ -26,10 +26,11 @@ pub enum InboundKind {
     Mieru,
     ShadowQuic,
     Tunnel,
+    Tailscale,
 }
 
 impl InboundKind {
-    pub const ALL: [InboundKind; 20] = [
+    pub const ALL: [InboundKind; 21] = [
         InboundKind::Http,
         InboundKind::Https,
         InboundKind::Socks4,
@@ -50,6 +51,7 @@ impl InboundKind {
         InboundKind::Mieru,
         InboundKind::ShadowQuic,
         InboundKind::Tunnel,
+        InboundKind::Tailscale,
     ];
 
     /// mihomo's `C.Type.String()` (`constant/metadata.go`).
@@ -75,6 +77,7 @@ impl InboundKind {
             InboundKind::Mieru => "Mieru",
             InboundKind::ShadowQuic => "ShadowQuic",
             InboundKind::Tunnel => "Tunnel",
+            InboundKind::Tailscale => "Tailscale",
         }
     }
 
@@ -101,6 +104,7 @@ impl InboundKind {
             InboundKind::Mieru => "MIERU",
             InboundKind::ShadowQuic => "SHADOWQUIC",
             InboundKind::Tunnel => "TUNNEL",
+            InboundKind::Tailscale => "TAILSCALE",
         }
     }
 }
@@ -219,7 +223,7 @@ impl FlowMeta {
                 Address::Socket(addr) => Some(*addr),
                 Address::Domain(..) => None,
             },
-            InboundKind::Inner => None,
+            InboundKind::Inner | InboundKind::Tailscale => None,
         };
         addr.filter(|addr| !addr.ip().is_unspecified())
     }

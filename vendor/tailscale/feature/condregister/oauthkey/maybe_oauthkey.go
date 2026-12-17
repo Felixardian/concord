@@ -5,4 +5,4 @@
 
 package oauthkey
 
-import _ "github.com/metacubex/tailscale/feature/oauthkey"
+import _ "github.com/sagernet/tailscale/feature/oauthkey"

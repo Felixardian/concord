@@ -8,7 +8,7 @@ package drive
 import (
 	"bytes"
 	"errors"
-	"github.com/metacubex/http"
+	"net/http"
 	"strings"
 )
 

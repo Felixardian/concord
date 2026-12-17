@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build !ts_enable_usermetrics
+//go:build ts_omit_usermetrics
 
 package usermetric
 
@@ -11,7 +11,9 @@ type Registry struct {
 
 func (*Registry) NewGauge(name, help string) *Gauge { return nil }
 
-type MultiLabelMap[T comparable] struct{}
+type MultiLabelMap[T comparable] = noopMap[T]
+
+type noopMap[T comparable] struct{}
 
 type Gauge struct{}
 
@@ -21,7 +23,7 @@ func NewMultiLabelMapWithRegistry[T comparable](m *Registry, name string, promTy
 	return nil
 }
 
-func (*MultiLabelMap[T]) Add(T, int64) {}
-func (*MultiLabelMap[T]) Set(T, any)   {}
+func (*noopMap[T]) Add(T, int64) {}
+func (*noopMap[T]) Set(T, any)   {}
 
 func (r *Registry) Handler(any, any) {} // no-op HTTP handler

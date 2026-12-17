@@ -38,6 +38,17 @@ impl ProbeEnv for TunnelProbes {
         self.route.stamp()
     }
 
+    fn target_hash(&self, proxy: &str, urls: &[String]) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hasher};
+        let runtime = self.tunnel.runtime()?;
+        let mut hash = DefaultHasher::new();
+        for url in urls {
+            let target = crate::probe::probe_address(url)?;
+            runtime.hash_probe_route(&target, proxy, &mut hash)?;
+        }
+        (!urls.is_empty()).then(|| hash.finish())
+    }
+
     fn trust(&self) -> Arc<TrustStore> {
         self.fetcher.identity.load().trust.clone()
     }

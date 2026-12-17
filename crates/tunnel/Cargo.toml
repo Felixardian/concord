@@ -36,6 +36,7 @@ tracing = { workspace = true }
 concord-common = { workspace = true, features = ["io", "fuzzing"] }
 concord-config = { workspace = true }
 concord-download = { workspace = true }
+concord-proxy = { workspace = true }
 concord-test-support = { workspace = true }
 concord-tls = { workspace = true }
 serde_json = { workspace = true }

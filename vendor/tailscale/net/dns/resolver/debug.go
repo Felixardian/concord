@@ -5,15 +5,15 @@ package resolver
 
 import (
 	"fmt"
-	"github.com/metacubex/http"
 	"html"
+	"net/http"
 	"strconv"
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/syncs"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/syncs"
 )
 
 func init() {
@@ -71,7 +71,7 @@ func (fl *fwdLog) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	fmt.Fprintf(w, "<html><h1>DNS forwards</h1>")
 	now := time.Now()
-	for i := 0; i < len(fl.ent); i++ {
+	for i := range len(fl.ent) {
 		ent := fl.ent[(i+fl.pos)%len(fl.ent)]
 		if ent.Domain == "" {
 			continue

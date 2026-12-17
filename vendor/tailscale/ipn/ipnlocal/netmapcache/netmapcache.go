@@ -7,29 +7,23 @@
 package netmapcache
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
+	jsonv1 "encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
-	"path/filepath"
-	"strings"
+	"iter"
+	"slices"
 	"time"
 
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/netmap"
-	"github.com/metacubex/tailscale/types/views"
-	"github.com/metacubex/tailscale/util/go120/cmp"
-	"github.com/metacubex/tailscale/util/go120/iter"
-	"github.com/metacubex/tailscale/util/go120/maps"
-	"github.com/metacubex/tailscale/util/go120/slices"
-	"github.com/metacubex/tailscale/util/jsonv1"
-	"github.com/metacubex/tailscale/util/mak"
-	"github.com/metacubex/tailscale/util/set"
-	"github.com/metacubex/tailscale/wgengine/filter"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tailcfg/nodecap"
+	"github.com/sagernet/tailscale/types/netmap"
+	"github.com/sagernet/tailscale/util/mak"
+	"github.com/sagernet/tailscale/util/set"
+	"github.com/sagernet/tailscale/wgengine/filter"
 )
 
 var (
@@ -108,10 +102,10 @@ func (c *Cache) writeJSON(ctx context.Context, key cacheKey, v any) error {
 
 func (c *Cache) removeUnwantedKeys(ctx context.Context) error {
 	var errs []error
-	c.store.List(ctx, "")(func(key string, err error) bool {
+	for key, err := range c.store.List(ctx, "") {
 		if err != nil {
 			errs = append(errs, err)
-			return false
+			break
 		}
 		ckey := cacheKey(key)
 		if !c.wantKeys.Contains(ckey) {
@@ -120,66 +114,8 @@ func (c *Cache) removeUnwantedKeys(ctx context.Context) error {
 			}
 			delete(c.lastWrote, ckey) // even if removal failed, we don't want it
 		}
-		return true
-	})
+	}
 	return errors.Join(errs...)
-}
-
-// FileStore implements the [Store] interface using a directory of files, in
-// which each key is encoded as a filename in the directory.
-// The caller is responsible to ensure the directory path exists before
-// using the store methods.
-type FileStore string
-
-// List implements part of the [Store] interface.
-func (s FileStore) List(ctx context.Context, prefix string) iter.Seq2[string, error] {
-	return func(yield func(string, error) bool) {
-		des, err := os.ReadDir(string(s))
-		if os.IsNotExist(err) {
-			return // nothing to read
-		} else if err != nil {
-			yield("", err)
-			return
-		}
-
-		// os.ReadDir reports entries already sorted, and the encoding preserves that.
-		for _, de := range des {
-			key, err := hex.DecodeString(de.Name())
-			if err != nil {
-				yield("", err)
-				return
-			}
-			name := string(key)
-			if !strings.HasPrefix(name, prefix) {
-				continue
-			} else if !yield(name, nil) {
-				return
-			}
-		}
-	}
-}
-
-// Load implements part of the [Store] interface.
-func (s FileStore) Load(ctx context.Context, key string) ([]byte, error) {
-	data, err := os.ReadFile(filepath.Join(string(s), hex.EncodeToString([]byte(key))))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("key %q not found: %w", key, ErrKeyNotFound)
-	}
-	return data, err
-}
-
-// Store implements part of the [Store] interface.
-func (s FileStore) Store(ctx context.Context, key string, value []byte) error {
-	return os.WriteFile(filepath.Join(string(s), hex.EncodeToString([]byte(key))), value, 0600)
-}
-
-// Remove implements part of the [Store] interface.
-func (s FileStore) Remove(ctx context.Context, key string) error {
-	err := os.Remove(filepath.Join(string(s), hex.EncodeToString([]byte(key))))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	return err
 }
 
 // cacheKey is a type wrapper for strings used as cache keys.
@@ -226,7 +162,7 @@ func (c *Cache) Store(ctx context.Context, nm *netmap.NetworkMap) error {
 	// keep track of which storage keys we actually touch during the store.
 	// This is used by c.removeUnwantedKeys to clean up keys that are no longer
 	// referenced after peers and/or profiles are removed from nm.
-	maps.Clear(c.wantKeys)
+	clear(c.wantKeys)
 	if err := c.updateSelfOnly(ctx, nm); err != nil {
 		return err
 	}
@@ -279,6 +215,7 @@ func (c *Cache) UpdatePeers(ctx context.Context, update []tailcfg.NodeView, remo
 			errs = append(errs, err)
 		}
 		c.wantKeys.Delete(key)
+		delete(c.lastWrote, key)
 	}
 	return errors.Join(errs...)
 }
@@ -342,15 +279,13 @@ func (c *Cache) Load(ctx context.Context) (*netmap.NetworkMap, error) {
 	// If we successfully recovered a SelfNode, pull out its related fields.
 	if s := nm.SelfNode; s.Valid() {
 		nm.NodeKey = s.Key()
-		nm.AllCaps = make(set.Set[tailcfg.NodeCapability])
-		s.Capabilities().All()(func(_ int, c tailcfg.NodeCapability) bool {
+		nm.AllCaps = make(set.Set[nodecap.Cap])
+		for _, c := range s.Capabilities().All() {
 			nm.AllCaps.Add(c)
-			return true
-		})
-		s.CapMap().All()(func(c tailcfg.NodeCapability, _ views.Slice[tailcfg.RawMessage]) bool {
+		}
+		for c := range s.CapMap().All() {
 			nm.AllCaps.Add(c)
-			return true
-		})
+		}
 	}
 
 	// Unmarshal the contents of each specified cache entry directly into the
@@ -375,39 +310,26 @@ func (c *Cache) Load(ctx context.Context) (*netmap.NetworkMap, error) {
 		return nil, err
 	}
 
-	var listErr error
-	c.store.List(ctx, string(peerKeyPrefix))(func(key string, err error) bool {
+	for key, err := range c.store.List(ctx, string(peerKeyPrefix)) {
 		if err != nil {
-			listErr = err
-			return false
+			return nil, err
 		}
 		var peer tailcfg.NodeView
 		if err := c.readJSON(ctx, cacheKey(key), &netmapNode{Node: &peer}); err != nil {
-			listErr = err
-			return false
+			return nil, err
 		}
 		nm.Peers = append(nm.Peers, peer)
-		return true
-	})
-	if listErr != nil {
-		return nil, listErr
 	}
 	slices.SortFunc(nm.Peers, func(a, b tailcfg.NodeView) int { return cmp.Compare(a.ID(), b.ID()) })
-	c.store.List(ctx, string(userKeyPrefix))(func(key string, err error) bool {
+	for key, err := range c.store.List(ctx, string(userKeyPrefix)) {
 		if err != nil {
-			listErr = err
-			return false
+			return nil, err
 		}
 		var up tailcfg.UserProfileView
 		if err := c.readJSON(ctx, cacheKey(key), &netmapUserProfile{UserProfile: &up}); err != nil {
-			listErr = err
-			return false
+			return nil, err
 		}
 		mak.Set(&nm.UserProfiles, up.ID(), up)
-		return true
-	})
-	if listErr != nil {
-		return nil, listErr
 	}
 	if err := c.readJSON(ctx, sshPolicyKey, &netmapSSH{SSHPolicy: &nm.SSHPolicy}); err != nil {
 		return nil, err
@@ -440,6 +362,14 @@ func (c *Cache) readJSON(ctx context.Context, key cacheKey, value any) error {
 	return nil
 }
 
+func (c *Cache) Clear(ctx context.Context) error {
+	return c.store.Clear(ctx)
+}
+
+func (c *Cache) Close(ctx context.Context) error {
+	return c.store.Close(ctx)
+}
+
 // Store is the interface to persistent key-value storage used by a [Cache].
 type Store interface {
 	// List lists all the stored keys having the specified prefixes, in
@@ -461,6 +391,18 @@ type Store interface {
 	// Remove removes the specified key from the store. If the key does not exist,
 	// Remove reports success (nil).
 	Remove(ctx context.Context, key string) error
+
+	// Clear removes all entries from the store. On success, the store must
+	// contain no keys. In case of error, the implementation should attempt
+	// to remove as much as possible before giving up and reporting an error.
+	Clear(ctx context.Context) error
+
+	// Close closes the Store, releasing any resources held by the
+	// implementation, but retaining all data previously written.
+	// After caling Close, the cache will not apply any further
+	// operations to the receiver. If the implementation does not
+	// require any cleanup, Close must return nil.
+	Close(ctx context.Context) error
 }
 
 // cacheDigest computes a string digest of the specified data, for use in

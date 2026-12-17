@@ -6,11 +6,11 @@
 package dns
 
 import (
-	"github.com/metacubex/tailscale/control/controlknobs"
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/eventbus"
-	"github.com/metacubex/tailscale/util/syspolicy/policyclient"
+	"github.com/sagernet/tailscale/control/controlknobs"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/util/syspolicy/policyclient"
 )
 
 // NewOSConfigurator creates a new OS configurator.

@@ -24,7 +24,8 @@ pub mod rate_limiter;
 mod session;
 mod timers;
 
-use rand::{RngCore, SeedableRng, rngs::StdRng};
+// Concord: rand 0.10 names `RngCore` `Rng`.
+use rand::{Rng as RngCore, rngs::StdRng};
 use zerocopy::IntoBytes;
 
 use crate::noise::errors::WireGuardError;
@@ -105,7 +106,8 @@ impl Tunn<StdRng> {
             persistent_keepalive,
             index_table,
             rate_limiter,
-            StdRng::from_os_rng(),
+            // Concord: rand 0.10 replaces `SeedableRng::from_os_rng`.
+            rand::make_rng(),
         )
     }
 }
@@ -550,10 +552,11 @@ mod tests {
     }
 
     fn create_two_tuns_with_keepalive(persistent_keepalive: Option<u16>) -> (Tunn, Tunn) {
-        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        // Concord: x25519-dalek 3 draws from getrandom itself.
+        let my_secret_key = x25519_dalek::StaticSecret::random();
         let my_public_key = x25519_dalek::PublicKey::from(&my_secret_key);
 
-        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let their_secret_key = x25519_dalek::StaticSecret::random();
         let their_public_key = x25519_dalek::PublicKey::from(&their_secret_key);
 
         let rate_limiter = Arc::new(RateLimiter::new(&my_public_key, HANDSHAKE_RATE_LIMIT));
@@ -1020,25 +1023,30 @@ mod tests {
         // A deterministic RNG that always returns the same value.
         struct FixedRng(u32);
 
-        impl rand::RngCore for FixedRng {
-            fn next_u32(&mut self) -> u32 {
-                self.0
+        // Concord: rand 0.10 derives `Rng` from an infallible `TryRng`.
+        impl rand::TryRng for FixedRng {
+            type Error = std::convert::Infallible;
+
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                Ok(self.0)
             }
 
-            fn next_u64(&mut self) -> u64 {
-                u64::from(self.0)
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                Ok(u64::from(self.0))
             }
 
-            fn fill_bytes(&mut self, dest: &mut [u8]) {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
                 dest.fill(0);
+                Ok(())
             }
         }
 
         MockClock::set_time(Duration::ZERO);
 
-        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        // Concord: x25519-dalek 3 draws from getrandom itself.
+        let my_secret_key = x25519_dalek::StaticSecret::random();
         let my_public_key = x25519_dalek::PublicKey::from(&my_secret_key);
-        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
+        let their_secret_key = x25519_dalek::StaticSecret::random();
         let their_public_key = x25519_dalek::PublicKey::from(&their_secret_key);
 
         let rate_limiter = Arc::new(RateLimiter::new(&my_public_key, HANDSHAKE_RATE_LIMIT));

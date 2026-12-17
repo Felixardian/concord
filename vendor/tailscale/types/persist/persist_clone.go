@@ -6,9 +6,9 @@
 package persist
 
 import (
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/types/structs"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/structs"
 )
 
 // Clone makes a deep copy of Persist.
@@ -33,7 +33,7 @@ var _PersistCloneNeedsRegeneration = Persist(struct {
 	PrivateNodeKey        key.NodePrivate
 	OldPrivateNodeKey     key.NodePrivate
 	UserProfile           tailcfg.UserProfile
-	NetworkLockKey        key.NLPrivate
+	NetworkLockKey        key.TLPrivate
 	NodeID                tailcfg.StableNodeID
 	AttestationKey        key.HardwareAttestationKey
 	DisallowedTKAStateIDs []string

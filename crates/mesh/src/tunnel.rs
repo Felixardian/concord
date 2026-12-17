@@ -128,9 +128,24 @@ impl Bridge {
     }
 
     fn publish_target(&self, next: DesiredStack, update: TunnelUpdate) {
+        self.publish_target_from(|_| true, next, update);
+    }
+
+    /// Takes the node's stack out of service until the node sends its addresses again.
+    pub(super) fn leave_run(&self) {
+        let running = |target: &DesiredStack| matches!(target, DesiredStack::Run(_));
+        self.publish_target_from(running, DesiredStack::Idle, TunnelUpdate::Cleared);
+    }
+
+    fn publish_target_from(
+        &self,
+        from: impl FnOnce(&DesiredStack) -> bool,
+        next: DesiredStack,
+        update: TunnelUpdate,
+    ) {
         let _guard = lock(&self.desired_lock);
         let (cur_ver, cur_target) = self.desired.borrow().clone();
-        if cur_target == next {
+        if cur_target == next || !from(&cur_target) {
             return;
         }
         let next_ver = cur_ver.wrapping_add(1);
@@ -331,6 +346,10 @@ impl Host for Bridge {
             Event::Login(report) => self.login(report),
             Event::State(state) => {
                 tracing::info!("[Tailscale]({}) state: {state}", self.name);
+                // ipn's name for a node that was told not to run.
+                if state == "Stopped" {
+                    self.leave_run();
+                }
             }
             Event::Addrs(json) => {
                 let addrs = parse_addrs(json);

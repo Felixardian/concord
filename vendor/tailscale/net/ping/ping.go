@@ -20,10 +20,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/net/netx"
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/mak"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/mak"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
@@ -44,6 +43,12 @@ type response struct {
 type outstanding struct {
 	ch   chan response
 	data []byte
+}
+
+// PacketListener defines the interface required to listen to packages
+// on an address.
+type ListenPacketer interface {
+	ListenPacket(ctx context.Context, typ string, addr string) (net.PacketConn, error)
 }
 
 // Pinger represents a set of ICMP echo requests to be sent at a single time.
@@ -70,7 +75,7 @@ type Pinger struct {
 	Verbose bool        // verbose logging
 	Logf    logger.Logf // optional logging function; if nil, logs to the standard logger
 
-	lp netx.ListenPacketFunc
+	lp ListenPacketer
 
 	// closed guards against send incrementing the waitgroup concurrently with close.
 	closed atomic.Bool
@@ -90,7 +95,7 @@ type Pinger struct {
 
 // New creates a new Pinger. The Context provided will be used to create
 // network listeners, and to set an absolute deadline (if any) on the net.Conn
-func New(ctx context.Context, logf logger.Logf, lp netx.ListenPacketFunc) *Pinger {
+func New(ctx context.Context, logf logger.Logf, lp ListenPacketer) *Pinger {
 	var id [2]byte
 	if _, err := io.ReadFull(rand.Reader, id[:]); err != nil {
 		panic("net/ping: New:" + err.Error())
@@ -119,7 +124,7 @@ func (p *Pinger) mkconn(ctx context.Context, typ, addr string) (net.PacketConn, 
 		// Darwin/iOS, strips the IPv4 header on read via IP_STRIPHDR.
 		c, err = icmp.ListenPacket(typ, addr)
 	} else {
-		c, err = p.lp(ctx, typ, addr)
+		c, err = p.lp.ListenPacket(ctx, typ, addr)
 	}
 	if err != nil {
 		return nil, err
@@ -149,7 +154,7 @@ func (p *Pinger) getConn(ctx context.Context, typ string) (net.PacketConn, error
 		return c, nil
 	}
 
-	var addr = "0.0.0.0"
+	addr := "0.0.0.0"
 	if typ == v6Type || typ == v6UDPType {
 		addr = "::"
 	}

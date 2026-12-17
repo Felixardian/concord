@@ -9,11 +9,11 @@ import (
 	"runtime"
 	"unsafe"
 
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/safesocket"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/winutil"
 	"golang.org/x/sys/windows"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/safesocket"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/winutil"
 )
 
 // GetConnIdentity extracts the identity information from the connection

@@ -66,6 +66,7 @@ impl Fixture {
             dns: None,
             congestion: Congestion::default(),
             exclusion: None,
+            address_sets: None,
             tasks: Tasks::current(Default::default(), Default::default()),
         };
         let starting = TunRunner::start(&options, DeviceSource::Create, deps);

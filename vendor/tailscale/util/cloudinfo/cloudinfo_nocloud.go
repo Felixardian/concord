@@ -9,15 +9,14 @@ import (
 	"context"
 	"net/netip"
 
-	"github.com/metacubex/tailscale/net/netx"
-	"github.com/metacubex/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/logger"
 )
 
 // CloudInfo is not available in mobile and JS targets.
 type CloudInfo struct{}
 
 // New construct a no-op CloudInfo stub.
-func New(_ logger.Logf, _ netx.DialFunc) *CloudInfo {
+func New(_ logger.Logf) *CloudInfo {
 	return &CloudInfo{}
 }
 

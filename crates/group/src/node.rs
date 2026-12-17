@@ -82,6 +82,13 @@ pub enum Node {
 }
 
 impl Node {
+    pub(crate) fn only_direct(&self) -> bool {
+        match self {
+            Node::Leaf(leaf) => leaf.info().kind.is_direct(),
+            Node::Group(group) => group.only_direct(),
+        }
+    }
+
     pub fn name(&self) -> &Arc<str> {
         match self {
             Node::Leaf(leaf) => leaf.name(),

@@ -46,6 +46,7 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | h3-quinn | `SendStream::poll_acked` over quinn's | None | With the h3 change |
 | h3-quinn | `RecvStream` keeps its quinn stream while a read waits, so `stop_sending` and `recv_id` do not panic | None | Issue and PR to hyperium/h3 with the NaiveProxy stop-while-reading test |
 | gotatun | Deliver already-ready encrypted IP packets to the bounded UDP queue together | None yet | Propose the batch handoff to mullvad/gotatun |
+| gotatun | Build on the RustCrypto and rand releases the workspace uses | None yet | Propose the dependency update to mullvad/gotatun |
 | h2 | The split handshake sends its preface, SETTINGS and WINDOW_UPDATE in one write | None | None planned: only the NaiveProxy outbound's fingerprint uses it |
 | h2 | Ignore DATA and HEADERS on forgotten client streams | None as of 0.4.20 | Issue and PR to hyperium/h2 with the delayed-DATA-after-reset transport test |
 | h2 | Opt-in split-I/O client direct DATA writes | None as of 0.4.20 | Propose internal `CodecRead`/`CodecWrite` split and a flush-coupled backpressure hook to hyperium/h2; full split-transport direct-write API: none planned unless upstream asks |
@@ -100,16 +101,24 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | shadowsocks | AEAD-2022 padding of 1 to 900 bytes under 900-byte payloads | None | PR citing sing-shadowsocks |
 | shadowsocks | `set_clock`; split halves; owned in-place writes | None | Last, as one design discussion: the largest and most Concord-specific |
 | shadowsocks | `ProxyClientStream::from_stream_with_key` | None | Small API PR: `from_stream` reads only the method and the two keys of its `ServerConfig` |
-| tailscale | `Manager.SetConfigHook`, and `QueryTailnet` on `Manager` and `Resolver` | None | Propose an effective-DNS observer hook and a no-default tailnet query path to metacubex/tailscale |
+| tailscale | `Manager.SetConfigHook`, and `QueryTailnet` on `Manager` and `Resolver` | None | Propose an effective-DNS observer hook and a no-default tailnet query path to SagerNet/tailscale |
 | tailscale | `Server.Logout` on the node's own `LocalBackend` | None | None planned: the LocalAPI path suits upstream's own callers |
-| tailscale | Control errors wrap their causes with `%w` | None | Small PR to metacubex/tailscale |
+| tailscale | Control errors wrap their causes with `%w` | None | Small PR to SagerNet/tailscale |
 | tailscale | `ts_omit_netstack` leaves gVisor out of `tsnet` | None | None planned: only a host with its own stack can use it |
-| tailscale | Raw injected packets skip the netstack checksum inversion | tailscale/tailscale `fe0d7d1dc` (v1.104.0), not in metacubex/tailscale as of `ff0ecd8` | None needed: drop with an upgrade to a metacubex/tailscale that includes `fe0d7d1dc` |
-| tailscale | `Server.TailnetDial`, `Server.ServePeerAPI` and a fixed PeerAPI port for a host with its own stack | None | Propose to metacubex/tailscale with the netstack tag |
-| tailscale | At most 256 of peers' DNS queries in flight | None | Bug-fix PR to metacubex/tailscale: `HandlePeerDNSQuery` takes the bound `Manager.query` puts on local queries |
+| tailscale | `Server.TailnetDial`, `Server.ServePeerAPI` and a fixed PeerAPI port for a host with its own stack | None | Propose to SagerNet/tailscale with the netstack tag |
+| tailscale | At most 256 of peers' DNS queries in flight | None | Bug-fix PR to SagerNet/tailscale: `HandlePeerDNSQuery` takes the bound `Manager.query` puts on local queries |
 | tailscale | `Server.HostLogin` | None | None planned: only a host that requests logins itself needs it |
 | tailscale | `Server.WithholdAuthKey` | None | None planned: only a host that lets its user take the login over from a configured key needs it |
-| tailscale | Restore the cached state key on a failed file write | None | Bug-fix PR to metacubex/tailscale so a retry reaches disk |
+| tailscale | Restore the cached state key on a failed file write | None | Bug-fix PR to SagerNet/tailscale so a retry reaches disk |
+| tailscale | `Server.PortMapDialer` | None | Propose to SagerNet/tailscale beside `Dialer` |
+| tailscale | Bound the UPnP mapping release | None | Bug-fix PR to tailscale/tailscale with a gateway that never answers |
+| tailscale | UPnP requests stay on the gateway with `PortMapDialer` | None | Propose to SagerNet/tailscale with `Server.PortMapDialer` |
+| tailscale | UPnP SOAP requests use the port mapper's client | None | Bug-fix PR to SagerNet/tailscale with a gateway whose control URL is on another host |
+| tailscale | DERP is dialed with `Server.Dialer` | None | Bug-fix PR to SagerNet/tailscale: control already dials with it |
+| tailscale | Control transports take their proxy from the `useproxy` hook alone | None | Bug-fix PR to tailscale/tailscale: `ts_omit_useproxy` should leave no environment proxy behind |
+| tailscale | Resolver UDP sockets open with `Server.ListenPacketFunc` | None | Bug-fix PR to SagerNet/tailscale: magicsock already opens with it |
+| tailscale | A user dial without a route table uses the system dialer | None | Bug-fix PR to SagerNet/tailscale: the branch with a route table already does |
+| tailscale | `Server.ExtraRootCAs` | None | Propose to SagerNet/tailscale beside `tsd.System.ExtraRootCAs` |
 | tokio | Notify peer workers only after `transition_from_parked` removes self from `idle.sleepers` | None | Bug-fix PR |
 | tokio | Check pending queues in `transition_worker_from_searching` before waking a parked worker | None | Bug-fix PR |
 | tokio | Notify peer workers on `yield_now` only when `should_notify_others()` is true | None | Bug-fix PR |
@@ -152,6 +161,7 @@ and a row that holds several fixes says which fix each revert or mutation took a
 | h3-quinn | `SendStream::poll_acked` over quinn's | h3's `poll_acked` needs a quinn-backed implementation | As the h3 `poll_acked` row | none | API: `crates/proxy/src/naive/h3_tests.rs::a_wait_for_acknowledgements_ends_when_the_peer_stops_the_stream`, `crates/proxy/src/naive/h3_tests.rs::a_wait_for_acknowledgements_ends_when_the_connection_closes` |
 | h3-quinn | `RecvStream` keeps its quinn stream while a read waits, so `stop_sending` and `recv_id` do not panic | Upstream empties the stream while a read waits, so `stop_sending` on it unwraps `None` | A NaiveProxy HTTP/3 tunnel that ends while its reader waits does not panic its task | none | API: `crates/proxy/src/naive/h3_tests.rs::a_quic_tunnel_ended_while_its_reader_waits_stops_the_stream_cancelled`; reverted as one block it does not compile, and the behaviour was not reverted on its own |
 | gotatun | Deliver already-ready encrypted IP packets to the bounded UDP queue together | Each encrypted packet was queued alone, so the UDP sender fell back to single-packet `sendto` (about 479,000 per GB) instead of `sendmmsg` and GSO | WireGuard bulk transfer: about twice the rate and half the core CPU per GB (Linux arm64 veth to kernel `wg0`), with the receive batching in `crates/proxy`. No phone or WAN run | Batch is the smaller of the channel capacity and the transport's send limit, no free constant; wireguard-go hands batches the same way, metacubex/wireguard-go `a6cecdd7` `device/send.go` (B) | Covered: `vendor/gotatun/src/udp/buffer.rs::ready_groups_keep_family_order_and_packet_backpressure`, run by xtask test-vendor gotatun. Not run reverted: the test calls push_ready and batch_limit, which this change adds, so a plain revert does not compile, and no behaviour mutation (one ready group per packet) was written in this batch |
+| gotatun | Build on the RustCrypto and rand releases the workspace uses | The release takes the previous RustCrypto and rand releases, so a Concord build compiled and linked two generations of `aead`, `blake2`, `hmac`, `chacha20poly1305`, `curve25519-dalek`, `x25519-dalek` and `rand_core`, and `deny.toml` carried RUSTSEC-2026-0620 for curve25519-dalek 4.1.3 | Nothing changes on the wire: WireGuard handshakes and TCP and UDP through wireguard-go work as before. No performance run: the same implementations at newer versions | none | Reverted: `xtask/src/lockfile_generations.rs::the_workspace_lockfile_has_one_generation`, `xtask/src/lockfile_generations.rs::the_fuzz_lockfile_has_one_generation` and `xtask/src/lockfile_generations.rs::the_gotatun_test_lockfile_has_one_generation_outside_daita` fail with the crate and its lockfiles on the old releases. The behaviour tests pass on either side of a revert: `crates/proxy/src/wireguard/tests.rs::tcp_echoes_through_the_tunnel`, `crates/proxy/src/wireguard/tests.rs::udp_echoes_through_the_tunnel`, `crates/proxy/src/wireguard/tests.rs::talks_to_wireguard_go` (run against wireguard-go on the macOS host, with and without a preshared key), `vendor/gotatun/src/noise/index_table.rs::test_reuse_on_drop`, and `vendor/gotatun/src/noise/mod.rs::verify_cookie_reply` for the sealed cookie reply (run by xtask test-vendor gotatun, in its mock_instant suite) |
 | h2 | The split handshake sends its preface, SETTINGS and WINDOW_UPDATE in one write | The split handshake wrote the preface alone, SETTINGS second and the connection window with the first request | NaiveProxy over HTTP/2 sends its first flight in one write, as naiveproxy and Go do. No observer that tells them apart is known | none | Covered: `crates/transport/src/h2io/tests.rs::split_handshake_writes_preface_settings_and_window_update_at_once`. Not run reverted: this batch did not restore the old behaviour, which wrote the preface first and then flushed SETTINGS, to run the test against it |
 | h2 | Ignore DATA and HEADERS on forgotten client streams | The bounded reset history forgets a canceled stream before its in-flight response arrives; the new resets that DATA drew exhausted the local-error budget and the server sent GOAWAY `too_many_internal_resets` | gRPC and other HTTP/2 connections survive many canceled short requests: under a long run of short gRPC connections a few in ten thousand failed before, as commit a604329f5's message records | none: reset-history and local-error limits stay upstream's | Reverted: `crates/transport/src/h2io/tests/cancellation.rs::delayed_headers_and_data_preserve_hpack_credit_and_connection_reuse`, with the row's hunks reverted together, the DATA and the HEADERS arm both |
 | h2 | Opt-in split-I/O client direct DATA writes | Upstream accepts DATA into a 400 KiB in-memory send buffer that only the connection task drains, so a write completes before the socket takes it and upload is not coupled to socket backpressure | gRPC (gun) upload on Windows: full-rate collapse closed; 4.53 against Go's 3.24 Gbit/s afterwards, core CPU per GB 39% under Go at 1 Gbit/s (Windows VM, `vmess-grpc-tls` `tcp-up`). Costs Windows `tcp-down` core CPU per GB +5–11% at 1 Gbit/s, open | DATA frame bound `min(len, peer max frame size, peer window)`: RFC 9113 §6.9 and §4.2 (A) | API: `crates/transport/src/h2io/tests/direct_write.rs::split_direct_write_blocks_on_outbound_backpressure_without_buffering_ahead` |
@@ -210,12 +220,20 @@ and a row that holds several fixes says which fix each revert or mutation took a
 | tailscale | `Server.Logout` on the node's own `LocalBackend` | Logging out through the LocalAPI turned a dial timeout into untyped HTTP 500 text (the F808 family) | Logging out of a Tailscale node whose control server is unreachable reports a timeout | none | API: `crates/tsnet/go/netmap_test.go::TestLogoutWhoseDialTimedOutSaysSo` |
 | tailscale | Control errors wrap their causes with `%w` | When both control ports failed, or the control key fetch or register-response decode failed, the cause was flattened into text, so `errors.Is` could not find a timeout (the F808 family) | Tailnet control timeouts are reported as timeouts | none | none: the tests build these wrapped errors themselves, and reaching the vendored lines needs a control server that fails on both ports |
 | tailscale | `ts_omit_netstack` leaves gVisor out of `tsnet` | Concord carries tailnet traffic on its own stack, yet the library linked gVisor as a second one | The library is 3 to 4 MB smaller on each target: macOS arm64 17,383,184 to 14,389,696 B | none | none: reverted, the tag is ignored and gVisor links again, which only the library's size shows |
-| tailscale | Raw injected packets skip the netstack checksum inversion | Without netstack, the first raw packet the node injected towards WireGuard (a TSMP pong or reject, a TSMP or ICMP ping, a disco key advert) hit `panic("unreachable")` in `invertGSOChecksum` and aborted the host process | A node built without netstack answers TSMP pings, rejects refused SYNs and pings peers instead of crashing | none | Reverted: `crates/tsnet/go/inject_test.go::TestARawPacketTheNodeInjectsReachesWireGuardWithoutNetstack` |
 | tailscale | `Server.TailnetDial`, `Server.ServePeerAPI` and a fixed PeerAPI port for a host with its own stack | Without netstack nothing made the node's own dials into the tailnet or accepted its PeerAPI, which it still advertised | Split DNS resolvers inside the tailnet and peers' PeerAPI requests keep working | PeerAPI port 1: (B) `ipn/ipnlocal/peerapi.go:1031` | Reverted, the fixed port alone: `crates/tsnet/go/peerapi_test.go::TestAPeersPeerAPIRequestIsServedOnTheConnectionConcordHandsIn` saw a kernel port. The two members are interfaces: that test also fails when the glue stops calling ServePeerAPI, and `crates/tsnet/go/tailnet_dial_test.go::TestASplitResolverInTheTailnetIsAskedThroughConcord` over UDP and TCP when TailnetDial is unset |
 | tailscale | At most 256 of peers' DNS queries in flight | A same-user peer's `/dns-query` streams, 250 on each PeerAPI connection, each made the node forward and hold carried connections with their buffers until the query ended: 8800 in flight held 2.28 GB once no thread bounded them | A peer's queries past 256 in flight fail at once, so the forwarding they hold stays bounded; a request whose body has not arrived yet is not counted, as upstream | 256: upstream `net/dns/manager.go:48` `maxActiveQueries`, the bound on the queries `Manager.query` answers at once (B) | Reverted: `crates/tsnet/go/dns_node_test.go::TestAPeerGetsAtMost256QueriesInFlightAndTheRestAreRefusedAtOnce` |
 | tailscale | `Server.HostLogin` | tsnet asked for a login once, at start, while Concord has to ask whenever a node needs one and report a request that fails; both asking at start would send a configured auth key twice | A node that needs a login always ends up with a link or a reason, and asks for it once | none | API: without the member `crates/tsnet/go/main.go` does not compile; no test counts the requests tsnet would add |
 | tailscale | `Server.WithholdAuthKey` | The configured auth key went out again at every start, so a node the user had logged out, or had signed in by hand after the key was refused, was registered with that key when it was rebuilt | A logout and a sign-in by hand last across restarts and reloads until another key is configured | none | API: without the member `crates/tsnet/go/main.go` does not compile. Not asked: `crates/tsnet/go/authkey_test.go::TestAKeyIsNotSentAgainAfterALogout`, `crates/tsnet/go/authkey_test.go::TestARefusedKeyIsNotSentAgainAfterASignInByHand` |
 | tailscale | Restore the cached state key on a failed file write | A failed write left the new value in memory, so a retry skipped the write and a restart lost the change | An auth key can be retired after storage recovers | none | Reverted: `crates/tsnet/go/store_test.go::TestFileStoreRetriesAFailedWrite` |
+| tailscale | `Server.PortMapDialer` | The port mapper dials with `Server.Dialer`, so a host whose `Dialer` goes through a proxy would send UPnP requests for its own gateway to that address on the proxy's network | Port mapping under a `dialer-proxy` asks the device's gateway | none | Reverted: `vendor/tailscale/net/portmapper/concord_test.go::TestAPortMapDialerDialsTheGatewayInPlaceOfTheDialer`; the glue's dialer: `crates/tsnet/go/dialer_proxy_test.go::TestPortMappingUnderADialerProxyDialsTheGatewayFromTheDevice` |
+| tailscale | Bound the UPnP mapping release | `upnpMapping.Release` waits for the gateway's answer with no deadline, under the lock and on the path that closes magicsock | A gateway that never answers `DeletePortMapping` holds a node's stop for five seconds instead of for good | none | Reverted: `vendor/tailscale/net/portmapper/concord_test.go::TestClosingEndsWhileTheGatewayHoldsItsAnswerToADeletion` |
+| tailscale | UPnP requests stay on the gateway with `PortMapDialer` | A UPnP client follows the control URL and the redirects its gateway gives it, to any host, and the port mapper's dialer leaves from the device while the node's other connections go through a proxy | Under a `dialer-proxy` the only TCP that leaves from the device is to the gateway | none | Reverted: `vendor/tailscale/net/portmapper/concord_test.go::TestUPnPWithAPortMapDialerReachesOnlyTheGateway` |
+| tailscale | UPnP SOAP requests use the port mapper's client | goupnp's service clients carry a zero `http.Client`, so every SOAP request dialed with `http.DefaultTransport`: past socket protection on Android, and under a `dialer-proxy` to any host the gateway's description named | UPnP keeps to the host's sockets and, under a `dialer-proxy`, to the gateway | none | Reverted: `vendor/tailscale/net/portmapper/concord_test.go::TestUPnPWithAPortMapDialerReachesOnlyTheGateway` |
+| tailscale | DERP is dialed with `Server.Dialer` | `derphttp` resolves a relay's name locally and dials it directly even when the host supplies the dialer | A node with a `dialer-proxy` holds its DERP session through the proxy, at the DERP map's address for the relay, or by the relay's name when the map gives none | none | Reverted, for the session alone: `crates/tsnet/go/hooks_test.go::TestADialerProxyCarriesTheDERPSession` |
+| tailscale | Control transports take their proxy from the `useproxy` hook alone | Both control transports clone `http.DefaultTransport` and assign `Proxy` only when `useproxy` is linked, so without it the clone keeps `ProxyFromEnvironment` | With `HTTP_PROXY` or `HTTPS_PROXY` set, a node still dials its control server through the host's dialer or its `dialer-proxy` | none | Reverted, each transport alone: `crates/tsnet/go/envproxy_test.go::TestControlRequestsDoNotGoToTheEnvironmentsProxy` |
+| tailscale | Resolver UDP sockets open with `Server.ListenPacketFunc` | The DNS forwarder opened its UDP sockets itself, so queries to a tailnet's public resolvers skipped the host's socket protection and interface binding | A node's DNS queries leave on the device's network like its other traffic, and do not loop into a VPN | none | Reverted: `crates/tsnet/go/hooks_test.go::TestTheTailnetsResolversAreQueriedThroughTheHostsUDPListener` |
+| tailscale | A user dial without a route table uses the system dialer | `tsdial` dials a non-tailnet address with a plain `net.Dialer` while it has no route table, and the DNS forwarder's TCP queries are user dials | A node's TCP queries to its tailnet's resolvers keep to the host's sockets and its `dialer-proxy` | none | Reverted: `crates/tsnet/go/userdial_test.go::TestAUserDialWithoutARouteTableUsesTheHostsDialer` |
+| tailscale | `Server.ExtraRootCAs` | `tsnet` has no way to set the extra roots its control client and DERP take, and Concord passes the certificates the profile trusts | A control server with a certificate from a profile's own CA keeps working | none | API: `crates/tsnet/go/hooks_test.go::TestANodeTrustsTheRootsItIsGivenForItsControlServer` |
 | tokio | Notify peer workers only after `transition_from_parked` removes self from `idle.sleepers` | A worker woken by the driver with two or more tasks was still in `idle.sleepers`, so it could pick itself to notify: a no-op park on its next turn and `is_searching` set wrongly | Fewer spurious wake-ups on multi-thread runtimes; not measured apart from the yield row | none | Reverted: `vendor/tokio/src/runtime/scheduler/multi_thread/worker.rs::driver_batch_wake_does_not_self_notify_or_mark_searching`, `crates/platform/tests/tokio_scheduler.rs::driver_batch_wake_does_not_self_notify_extra_park` |
 | tokio | Check pending queues in `transition_worker_from_searching` before waking a parked worker | A searching worker that found nothing still woke a parked peer, so one remote spawn woke two workers | Fewer wake-ups per remote spawn; not measured apart from the yield row | none: reuses the `SeqCst` read-modify-write order of `transition_to_parked` (C) | Reverted: `vendor/tokio/src/runtime/scheduler/multi_thread/worker.rs::single_remote_task_does_not_wake_second_worker`, `crates/platform/tests/tokio_scheduler.rs::single_remote_task_wakes_only_one_worker`; the vendor/tokio test was not run reverted |
 | tokio | Notify peer workers on `yield_now` only when `should_notify_others()` is true | A lone task's `yield_now` woke a parked driver worker it did not need: 24 `eventfd` writes per MB on Linux TUN UDP | Linux TUN CPU per GB: DIRECT `udp-stream` −12% (ties sing-box), single-queue `tcp-rr` −25% CPU per transaction (Linux VM); Qualcomm Snapdragon 888 phone `tcp-rr` −18% CPU per transaction | none: upstream's own `should_notify_others()` predicate | Reverted: `vendor/tokio/src/runtime/scheduler/multi_thread/worker.rs::single_self_notified_task_does_not_wake_parked_worker`, `crates/platform/tests/tokio_scheduler.rs::single_self_notified_task_does_not_wake_parked_worker`; the vendor/tokio test was not run reverted |
@@ -257,6 +275,13 @@ The package archive checksum is `5e37c2134d46523ed5b3c4bbdb578225e2e7379d03aea65
   An isolated IP packet, a transport that sends one packet at a time, and packets from timers or the receive task use
   the usual single enqueue. This follows wireguard-go's batch handoff between the device reader, encryption and sender
   (`device/send.go` in metacubex/wireguard-go `a6cecdd7`). Upstream gotatun queues each packet as it encrypts it.
+- `Cargo.toml`, `src/device/daita/events.rs`, `src/device/daita/hooks.rs`, `src/device/integration_tests/mod.rs`, `src/noise/handshake.rs`, `src/noise/index_table.rs`, `src/noise/mod.rs`, `src/noise/rate_limiter.rs`, `src/noise/timers.rs`:
+  built on `aead` 0.6, `blake2` 0.11, `chacha20poly1305` 0.11, `hmac` 0.13, `x25519-dalek` 3 and
+  `rand` 0.10, the releases the rest of the workspace uses, with the call sites moved to their APIs and no direct
+  `rand_core` dependency. `IndexTable` implements `Clone` by hand, because rand 0.10's `StdRng` is not `Clone`. The
+  public API changes with them: `gotatun::x25519` re-exports x25519-dalek 3, and the generator bounds of `IndexTable`
+  and `Tunn` are rand 0.10's. `daita` keeps `rand` 0.9 as `rand09`, the version `maybenot` 2.2.2 takes. Upstream
+  gotatun 0.10.2 is on the previous releases, which put a second copy of each of these crates in the binary.
 - `Cargo.toml`, `benches/`, `tests/`: the `[[test]]` and `[[bench]]` targets are removed with their sources.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 
@@ -1116,11 +1141,13 @@ The package archive checksum is `8b2e732c8d91a74731663ac8479ab505042fbf547b9a207
   peer's STOP_SENDING becoming `StreamTerminated` and a lost connection its connection error. Withdraw with the h3
   change.
 
-## tailscale v0.0.0-20260821153257-ff0ecd818181
+## tailscale v1.106.3-sing-box-1.15-mod.1
 
-Go module `github.com/metacubex/tailscale@v0.0.0-20260821153257-ff0ecd818181`, wired into `crates/tsnet/go/go.mod` via
-`replace` and audited by `xtask`'s `vendor_patches` test against `vendor/UPSTREAM.sha256` (regenerated from
-`$(go env GOMODCACHE)/github.com/metacubex/tailscale@v0.0.0-20260821153257-ff0ecd818181`).
+Go module `github.com/sagernet/tailscale@v1.106.3-sing-box-1.15-mod.1`, the release sing-box 1.15.0-beta.1 builds with,
+wired into `crates/tsnet/go/go.mod` via `replace` and audited by `xtask`'s `vendor_patches` test against
+`vendor/UPSTREAM.sha256` (regenerated from
+`$(go env GOMODCACHE)/github.com/sagernet/tailscale@v1.106.3-sing-box-1.15-mod.1`). Its own `go.mod` names `sing` and
+`sing-tun` revisions that are no longer published, so `crates/tsnet/go/go.mod` selects the ones it builds with.
 
 - `*_test.go`: Go test sources, omitted.
 - `ipn/store/stores.go`: upstream changes the cache before writing the file and skips writes of equal values.
@@ -1135,21 +1162,42 @@ Go module `github.com/metacubex/tailscale@v0.0.0-20260821153257-ff0ecd818181`, w
   for the login itself, and a second request could spend a single-use auth key twice.
   `Server.WithholdAuthKey`, when set, is asked at `Start`, once the state store is open, whether to leave the auth key
   out: `crates/tsnet/go/authkey.go` keeps there which key the user has taken the login over from.
+  `Server.ExtraRootCAs` sets the roots upstream's `tsd.System` already hands to the control client and DERP, which
+  `tsnet` gives no way to set. `Server.PortMapDialer` is handed on as a `netmon` hook.
+- `net/netmon/export.go`, `net/portmapper/upnp.go`: `Hooks.PortMapDialer`, when set, dials the port mapper's UPnP
+  requests in place of `Hooks.Dialer`, and they are refused before they are dialed unless their host is the gateway's
+  IP address, legacy services' included. `crates/tsnet/go` gives a node with a `dialer-proxy` a `Dialer` that goes
+  through the proxy, while the port mapper's UPnP requests are for this network's gateway; their URLs come from the
+  gateway's description and its redirects.
+- `net/portmapper/upnp.go`: goupnp gives each service client a zero `http.Client`, so SOAP requests would dial with
+  `http.DefaultTransport`, outside `netns`, the host's dialer and the limit above. They go through the port mapper's
+  own client. `upnpMapping.Release` bounds its `DeletePortMapping` request, response included, to the five seconds
+  `createMapping` has: closing the client waits for the release, so a gateway that accepts the request and never
+  answers would otherwise keep a node from stopping.
+- `net/portmapper/concord_test.go`: tests of the port mapper patches against a gateway on loopback, which
+  `cargo xtask check-go` runs.
+- `derp/derphttp/derphttp_client.go`: with `Server.Dialer` set, DERP connections are dialed with it, as control
+  connections are: at the address the DERP map gives for the node, or by the node's name, unresolved, when the map
+  gives none. Upstream resolves the name locally and dials DERP directly, past a `dialer-proxy`.
+- `net/tsdial/tsdial.go`: a user dial to an address outside the tailnet goes through `SystemDial` when there is no
+  route table, as it does with one. Upstream uses a plain `net.Dialer` there, past `Server.Dialer`, and the DNS
+  forwarder's TCP queries are user dials.
 - `ipn/ipnlocal/local.go`: `LocalBackend.ServePeerAPIConn` exports `handlePeerAPIConn`, which upstream reaches
   only from netstack.
 - `ipn/ipnlocal/peerapi.go`: with netstack left out the PeerAPI listens on the fake listener, as on Android, so the
   advertised port is always 1: a kernel socket would never see the node's packets, and the host has to know the port.
-- `net/tstun/wrap.go`: `injectedRead` inverts the GSO checksum only of packets netstack hands it, as upstream
-  `fe0d7d1dc` does: `invertGSOChecksum` panics without netstack, and TSMP replies, pings and disco key adverts are raw
-  packets with a complete checksum. Drop this patch with an upgrade that includes `fe0d7d1dc`.
-- `wgengine/netstack/`: `ts_omit_netstack` leaves gVisor out. The package's upstream files are excluded by it, and
-  the added netstack_omit.go keeps the surface `tsnet` uses: nothing is intercepted, and every dial and listen of it
-  fails. Needs `ts_omit_gro` too, `Server.TailnetDial` for the dials and `Server.ServePeerAPI` for inbound
-  PeerAPI.
+- `wgengine/netstack/`, `tsnet/tsnet_netstack.go`, `tsnet/tsnet_netstack_omit.go`, `tsnet/tsnet.go`:
+  `ts_omit_netstack` leaves gVisor and sing-tun out. The netstack package's upstream files are excluded by it, the
+  added netstack_omit.go keeps the surface `tsnet` uses (nothing is intercepted, and every dial and listen of it
+  fails), and the two sing-tun types in `Server`'s fields are aliases with a stand-in under the tag. Needs
+  `ts_omit_gro` too, `Server.TailnetDial` for the dials and `Server.ServePeerAPI` for inbound PeerAPI.
 - `control/controlhttp/client.go`: the error for both ports failing wraps both causes (`%w`, upstream `%v`), so a
   timeout stays recognisable.
 - `control/controlclient/direct.go`: the control key fetch and the register response decode wrap their cause
   (`%w`, upstream `%v`), for the same reason.
+- `control/controlclient/direct.go`, `control/controlhttp/client.go`: the transports for the control key and the Noise
+  upgrade assign `Proxy` from the `useproxy` hook whether or not the feature is linked. They clone
+  `http.DefaultTransport`, so with the feature omitted upstream leaves them on the environment's proxy.
 - `net/dns/manager.go`: `Manager.SetConfigHook` hands every `Config` the resolver takes to a hook under `m.mu`
   (never a retry config kept in `m.config` after `compileConfig` fails), so `crates/tsnet/go` builds its digest from
   the installed DNS config instead of re-deriving `dnsConfigForNetmap` from `tailcfg.DNSConfig`. The hook must not
@@ -1161,4 +1209,5 @@ Go module `github.com/metacubex/tailscale@v0.0.0-20260821153257-ff0ecd818181`, w
   without netstack each holds connections Concord carries, and their buffers, until it ends.
 - `net/dns/resolver/forwarder.go`: `setRoutes` passes what the cloud host offers to `setRoutesFrom`, which marks the
   route it adds for such a host; `resolversFor` with `splitOnly` passes over that route, the default route and
-  `cloudHostFallback`.
+  `cloudHostFallback`. UDP sockets to resolvers are opened with `Server.ListenPacketFunc` when it is set, as
+  magicsock's are: that is where `crates/tsnet/go` protects a socket and binds it to the device's network.

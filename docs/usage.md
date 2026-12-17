@@ -23,6 +23,11 @@ and `cargo xtask dist` puts it beside the core. It needs the Go release named by
 line of `crates/tsnet/go/go.mod` and a C compiler for cgo (clang on macOS, MinGW on Windows). Without them the build
 warns and Concord runs without Tailscale.
 
+The EasyTier node is a Rust library with a workspace of its own in `plugins/easytier/`, which needs `protoc` to build.
+`cargo xtask dist --easytier` builds it and puts it beside the core, and without that flag the core runs without
+EasyTier; a debug build of Concord loads the file named by `CONCORD_EASYTIER_LIB`. Releases are built without it; the
+release workflow builds it only when run by hand with its `easytier` input.
+
 Android's `libconcord.so` is built by the embedding application with the Android NDK.
 
 ## Running
@@ -116,7 +121,8 @@ proxy-groups:
 ```
 
 The dashboard's `now` shows the first choice for a new site. Lower scores win. The group starts with the median
-successful probe delay, applies the priority factor and adds a penalty for failures. It keeps the previous choice
+successful probe delay, applies the priority factor and adds a penalty for failures. Failed dials, failed UDP
+associations and proxy errors before the first response count as failures. It keeps the previous choice
 while it is within `tolerance` milliseconds of the best. Selecting a member manually pins it until you clear the
 selection or the member is ejected. The dashboard shows the pin as `fixed`.
 
@@ -125,6 +131,12 @@ selection or the member is ejected. The dashboard shows the pin as `fixed`.
   succeed, take more than three times the probe delay and exceed it by more than `tolerance`. A normal dial clears
   the correction. It also expires after one `interval` without fresh confirmation (300 seconds without a schedule).
   This affects both new TCP sites and UDP.
+- **Intermittently slow members.** A member can be slow too often to trust while usual dials keep clearing the
+  correction above. A TCP dial or TLS first response is slow for the member when it exceeds both thresholds against
+  the probe delay and against the site's best time on that member. Slow dials to two sites among the member's last
+  ten dials, or slow first responses from three sites among its last ten, raise its delay to at least the shortest
+  of them for one `interval`. URL tests count too: when at least three of the last ten are slow against the
+  member's usual test, the third slowest replaces the median, unless the member's last ten dials were all usual.
 - **One slow site.** TCP remembers a member for an hour after each use, by registrable domain or destination IP.
   Faster probes elsewhere alone leave it there. If two dials in a row or two TLS first responses in a row exceed
   both thresholds above against the site's best time on that member, the next connection can try the default or

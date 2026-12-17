@@ -15,43 +15,49 @@ package acme
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
-	"github.com/metacubex/http"
-	"github.com/metacubex/tls"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnext"
-	"github.com/metacubex/tailscale/ipn/ipnlocal"
-	"github.com/metacubex/tailscale/net/netutil"
-	"github.com/metacubex/tailscale/net/netx"
-	"github.com/metacubex/tailscale/syncs"
-	xacme "github.com/metacubex/tailscale/tempfork/acme"
-	"github.com/metacubex/tailscale/tsconst"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/clientmetric"
-	"github.com/metacubex/tailscale/util/mak"
-	"github.com/metacubex/tailscale/util/set"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnext"
+	"github.com/sagernet/tailscale/ipn/ipnlocal"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/tailcfg"
+	xacme "github.com/sagernet/tailscale/tempfork/acme"
+	"github.com/sagernet/tailscale/tsconst"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/clientmetric"
+	"github.com/sagernet/tailscale/util/mak"
+	"github.com/sagernet/tailscale/util/set"
 )
 
 // featureName is the name of the feature implemented by this package.
 const featureName = "acme"
 
 func init() {
-	feature.Register(featureName)
+	if !feature.Register(featureName) {
+		return
+	}
 	ipnext.RegisterExtension(featureName, newExtension)
 
 	ipnlocal.HookGetCertPEM.Set(getCertPEMHook)
 	ipnlocal.HookGetACMETLSALPNCert.Set(getACMETLSALPNCertHook)
 	ipnlocal.HookGetACMETLSALPNProto.Set(getACMETLSALPNProtoHook)
-	ipnlocal.HookUpdateCertRefreshLoop.Set(updateCertRefreshLoopHook)
+	if buildfeatures.HasServe {
+		// The refresh loop only renews certs for Serve's hostnames.
+		ipnlocal.HookUpdateCertRefreshLoop.Set(updateCertRefreshLoopHook)
+	}
 	ipnlocal.HookShutdownCertRefreshLoop.Set(shutdownCertRefreshLoopHook)
 	ipnlocal.HookConfigureCertsForTest.Set(configureCertsForTestHook)
 	ipnlocal.HookHandleC2NTLSCertStatus.Set(handleC2NTLSCertStatus)
+	ipnlocal.HookCertStatus.Set(certStatusHook)
 }
 
 // errNoExt is returned when a hook is invoked on a [*ipnlocal.LocalBackend]
@@ -69,8 +75,7 @@ var errNoExt = errors.New("acme extension not registered on this LocalBackend")
 // the extension, which keeps the extension's lifecycle independent of
 // any specific backend reference.
 type extension struct {
-	logf       logger.Logf
-	httpClient *http.Client
+	logf logger.Logf
 
 	// domainsMu guards domainLocks.
 	domainsMu syncs.Mutex
@@ -156,15 +161,9 @@ func (e *extension) Go(f func()) {
 
 // newExtension is the [ipnext.NewExtensionFn] registered for this
 // feature. It is called once per [*ipnlocal.LocalBackend].
-func newExtension(logf logger.Logf, sb ipnext.SafeBackend) (ipnext.Extension, error) {
-	sys := sb.Sys()
-	var dial netx.DialFunc
-	if systemDialer, ok := sys.Dialer.GetOK(); ok && systemDialer != nil {
-		dial = systemDialer.SystemDial
-	}
+func newExtension(logf logger.Logf, _ ipnext.SafeBackend) (ipnext.Extension, error) {
 	return &extension{
-		logf:       logger.WithPrefix(logf, featureName+": "),
-		httpClient: netutil.NewSystemHTTPClient(dial, sys.ExtraRootCAs),
+		logf: logger.WithPrefix(logf, featureName+": "),
 	}, nil
 }
 
@@ -209,8 +208,7 @@ func getCertPEMHook(ctx context.Context, b *ipnlocal.LocalBackend, domain string
 	}
 	pair, err := e.getCertPEMWithValidity(ctx, b, domain, minValidity)
 	if err != nil {
-		var ae *xacme.Error
-		if errors.As(err, &ae) {
+		if ae, ok := errors.AsType[*xacme.Error](err); ok {
 			if d, ok := xacme.RateLimit(ae); ok {
 				return nil, certRateLimitedError{retryAfter: d, underlying: err}
 			}
@@ -269,6 +267,14 @@ func handleC2NTLSCertStatus(b *ipnlocal.LocalBackend, w http.ResponseWriter, r *
 		return
 	}
 	e.handleC2NTLSCertStatus(b, w, r)
+}
+
+func certStatusHook(b *ipnlocal.LocalBackend, domain string) (*tailcfg.C2NTLSCertInfo, error) {
+	e, err := extFor(b)
+	if err != nil {
+		return nil, err
+	}
+	return e.certStatus(b, domain)
 }
 
 // ACME / cert metrics. These are package-level (process-wide) because

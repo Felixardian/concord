@@ -243,6 +243,10 @@ impl Launch {
         let _ = self.node.with(NodeOps::link_changed);
     }
 
+    pub(super) fn leave_run(&self) {
+        self.bridge.leave_run();
+    }
+
     pub(super) async fn control(
         self: &Arc<Self>,
         tasks: &Tasks,
@@ -250,6 +254,31 @@ impl Launch {
     ) -> io::Result<String> {
         let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
         self.control_until(tasks, deadline, move |_| request).await
+    }
+
+    /// Ends with the node's answer or with the attempt, and with no wait of ours: a node that
+    /// has taken a logout goes on with it, so the node is what bounds it.
+    pub(super) async fn logout(self: &Arc<Self>, tasks: &Tasks) -> io::Result<()> {
+        let (id, rx) = self.bridge.next_control();
+        let _cancel = CancelControl(self.bridge.clone(), id);
+        let launch = self.clone();
+        let answered = async move {
+            let request = crate::control::logout(CONTROL_TIMEOUT);
+            let submit = move || launch.node.with(|node| node.control(id, &request));
+            if !matches!(tasks.spawn_blocking(submit).await, Ok(Ok(true))) {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            match rx.await {
+                Ok(reply) => reply.map(drop),
+                Err(_) => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+            }
+        };
+        tokio::select! {
+            res = answered => res,
+            () = self.bridge.attempt().stop.cancelled() => {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+        }
     }
 
     /// The request stays registered only as long as this future. The node gate and the FFI submit

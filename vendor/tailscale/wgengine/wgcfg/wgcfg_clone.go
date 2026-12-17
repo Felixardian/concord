@@ -8,7 +8,7 @@ package wgcfg
 import (
 	"net/netip"
 
-	"github.com/metacubex/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/key"
 )
 
 // Clone makes a deep copy of Config.

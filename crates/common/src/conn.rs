@@ -51,7 +51,8 @@ pub struct ConnRecord {
     /// The deciding rule's position in the main rule list of the config it was routed by;
     /// `None` when no rule decided or matching started in a sub-rule list.
     pub rule_index: Option<u32>,
-    /// Decided by the exit's kind, not its name.
+    /// Decided by the kind of the exit, or for a node with an underlay by whether that can
+    /// only lead to DIRECT, not by a name.
     pub direct: bool,
     pub timing: ConnTiming,
     /// The DNS records that gave out the destination's address; none for a fake-ip address,

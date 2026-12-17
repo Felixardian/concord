@@ -719,41 +719,53 @@ async fn prepared_ca_does_not_revert_concurrent_certificate_rotation() {
 
 #[tokio::test]
 async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit() {
-    use bytes::Bytes;
-
     let (_server, rig) = rig_knowing(Vec::new()).await;
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
 
-    // 1. Production install gen 1 with script-concurrency = 2 and a slow jq rule.
-    let errors = rig.config_on(json!({
-        "enable": true,
-        "hostname": ["example.test"],
-        "skip-server-cert-verify": true,
-        "limits": {
-            "script-concurrency": 2,
-            "script-memory": 33554432,
-            "capture-bytes": 1048576,
-        },
-        "body-rewrite": [r"http-response-jq ^http:// '.n = (reduce range(3000000) as $i (0; . + $i))'"],
-    }), tasks.clone()).await;
+    // 1. Production install gen 1 with script-concurrency = 2 and a jq rule.
+    let errors = rig
+        .config_on(
+            json!({
+                "enable": true,
+                "hostname": ["example.test"],
+                "skip-server-cert-verify": true,
+                "limits": {
+                    "script-concurrency": 2,
+                    "script-memory": 33554432,
+                    "capture-bytes": 1048576,
+                },
+                "body-rewrite": [r"http-response-jq ^http:// '.n = 1'"],
+            }),
+            tasks.clone(),
+        )
+        .await;
     assert!(errors.is_empty(), "{errors:?}");
     let engine1 = rig.mitm.engine().unwrap();
     assert_eq!(engine1.core.shared.jq.slots.used(), 0);
 
-    // Launch a slow timed-out jq job on gen 1's shared jq_slots (stays active until it exits).
-    let slow_rules = engine1.core.config.rules.body_rewrites.clone();
+    // Launch a held, timed-out jq job on gen 1's shared jq_slots (stays active until it exits).
+    let gen1_rules = engine1.core.config.rules.body_rewrites.clone();
     let pool = crate::body_pool::BodyPool::new(2048);
-    let timed = crate::rewrite::run_work_off_runtime(
-        crate::body::Content::Plain(Bytes::from_static(b"{}")),
-        slow_rules,
-        1024,
-        crate::body_pool::BodyLease::empty(pool.clone()),
-        Duration::from_millis(1),
-        engine1.core.shared.jq.clone(),
-        &tasks,
+    let (content, entered, release) = crate::testing::content_held_at_first_rewrite(b"{}");
+    let timed = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::rewrite::run_work_off_runtime(
+            content,
+            gen1_rules,
+            1024,
+            crate::body_pool::BodyLease::empty(pool),
+            Duration::from_millis(1),
+            engine1.core.shared.jq.clone(),
+            &tasks,
+        ),
     )
-    .await;
+    .await
+    .expect("the caller stops waiting at its budget");
     assert!(timed.is_none());
+    tokio::time::timeout(Duration::from_secs(10), entered)
+        .await
+        .expect("gen 1's jq thread reached its work")
+        .unwrap();
     assert_eq!(engine1.core.shared.jq.slots.used(), 1);
 
     // 2. Production reload gen 2 tightening script-concurrency = 1 while gen 1's jq thread is active.
@@ -783,24 +795,14 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
         "gen 1 timed-out jq thread must stay counted after gen 2 reload"
     );
 
-    // While gen 1's jq thread occupies the sole slot (limit 1), gen 2 MUST bypass.
-    let fast_rules = engine2.core.config.rules.body_rewrites.clone();
-    let bypassed = crate::rewrite::run_work_off_runtime(
-        crate::body::Content::Plain(Bytes::from_static(br#"{"a":"1","b":"2"}"#)),
-        fast_rules,
-        1024,
-        crate::body_pool::BodyLease::empty(pool),
-        Duration::from_millis(20),
-        engine2.core.shared.jq.clone(),
-        &engine2.core.tasks,
-    )
-    .await;
+    let slots = &engine2.core.shared.jq.slots;
+    assert_eq!(slots.limit(), 1);
     assert!(
-        bypassed.is_none(),
-        "gen 2 must bypass jq while gen 1 timed-out thread still holds the tightened limit=1 slot"
+        slots.try_acquire(1).is_none(),
+        "gen 1's running jq thread holds the only slot of the tightened limit"
     );
 
-    // Once gen 1's jq thread exits, gen 2's real HTTP request runs jq normally.
+    drop(release);
     tokio::time::timeout(Duration::from_secs(10), async {
         while engine2.core.shared.jq.slots.used() > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;

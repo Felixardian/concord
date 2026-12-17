@@ -7,11 +7,12 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/metacubex/tailscale/net/packet"
-	"github.com/metacubex/tailscale/net/tstun"
-	"github.com/metacubex/tailscale/types/ipproto"
-	"github.com/metacubex/tailscale/util/eventbus"
-	"github.com/metacubex/tailscale/util/usermetric"
+	"github.com/sagernet/tailscale/net/packet"
+	"github.com/sagernet/tailscale/net/tstun"
+	"github.com/sagernet/tailscale/types/ipproto"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/util/usermetric"
+	"github.com/sagernet/wireguard-go/tun"
 )
 
 func TestARawPacketTheNodeInjectsReachesWireGuardWithoutNetstack(t *testing.T) {
@@ -45,13 +46,12 @@ func TestARawPacketTheNodeInjectsReachesWireGuardWithoutNetstack(t *testing.T) {
 			if err := w.InjectOutbound(pkt); err != nil {
 				t.Fatalf("InjectOutbound: %v", err)
 			}
-			buf := make([]byte, tstun.PacketStartOffset+tunMTU)
-			sizes := make([]int, 1)
-			n, err := w.Read([][]byte{buf}, sizes, tstun.PacketStartOffset)
-			if err != nil || n != 1 || sizes[0] != len(want) {
-				t.Fatalf("Read: n=%d, size=%d (want %d), err=%v", n, sizes[0], len(want), err)
+			slab, packets := make([]byte, 2*65535), make([]tun.ReadPacket, 1)
+			n, err := w.InjectionQueue().Read(slab, packets)
+			if err != nil || n != 1 || packets[0].Size != len(want) {
+				t.Fatalf("Read: n=%d, packet=%+v (want size %d), err=%v", n, packets[0], len(want), err)
 			}
-			if got := buf[tstun.PacketStartOffset : tstun.PacketStartOffset+sizes[0]]; !bytes.Equal(got, want) {
+			if got := slab[packets[0].Offset : packets[0].Offset+packets[0].Size]; !bytes.Equal(got, want) {
 				t.Fatalf("WireGuard read % x, want % x", got, want)
 			}
 		})

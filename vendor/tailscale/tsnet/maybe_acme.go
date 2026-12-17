@@ -10,11 +10,16 @@ package tsnet
 // Build with the ts_omit_acme tag to omit it.
 
 import (
-	"github.com/metacubex/tailscale/client/local"
-	_ "github.com/metacubex/tailscale/feature/acme"
-	"github.com/metacubex/tls"
+	"crypto/tls"
+
+	_ "github.com/sagernet/tailscale/feature/acme"
 )
 
-func getLocalClientCertificate(lc *local.Client, hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+// getCert is the GetCertificate function used by ListenTLS and ListenFunnel.
+func (s *Server) getCert(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	lc, err := s.LocalClient()
+	if err != nil {
+		return nil, err
+	}
 	return lc.GetCertificate(hi)
 }

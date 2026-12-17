@@ -1,4 +1,4 @@
-use concord_engine::ops;
+use concord_engine::{DelayTarget, NodeStateView, NodeView, ops};
 use concord_proto::ApiError;
 use concord_proto::types::*;
 
@@ -65,10 +65,11 @@ impl Control {
         Ok(Empty {})
     }
 
-    /// `provider_update` takes a name a rule provider shares as the rule provider's.
-    pub async fn proxy_provider_update(&self, name: &str) -> Result<(), ApiError> {
-        let updated = self.engine.providers().update_proxy(name).await;
-        updated.map_err(core_error)
+    /// The listed proxy provider of the name. Unlike `provider_update`, it never takes a name
+    /// a rule provider shares as the rule provider's.
+    pub fn listed_proxy_provider(&self, name: &str) -> Option<ListedProxyProvider<'_>> {
+        let listed = self.engine.providers().listed_proxy(name)?;
+        Some(ListedProxyProvider { listed })
     }
 
     pub async fn rule_provider_update(&self, name: &str) -> Result<(), ApiError> {
@@ -141,8 +142,55 @@ impl Control {
         })
     }
 
+    /// Starts an update of `kind`, or joins the one already running, and resolves with how it
+    /// ended.
+    pub fn geo_update_outcome(
+        &self,
+        kind: &str,
+    ) -> Result<impl Future<Output = Result<(), ApiError>> + Send + 'static, ApiError> {
+        let outcome = self.engine.geo_update_outcome(kind).map_err(core_error)?;
+        Ok(async move { outcome.await.map_err(core_error) })
+    }
+
     pub(super) async fn geo_update(&self, params: GeoUpdateParams) -> Result<Empty, ApiError> {
         self.engine.geo_update(&params.kind).map_err(core_error)?;
         Ok(Empty {})
     }
+}
+
+/// A proxy provider as a controller request found it; everything asked of it reaches that
+/// provider, whatever a reload has since put under its name.
+pub struct ListedProxyProvider<'a> {
+    listed: concord_engine::ListedProxyProvider<'a>,
+}
+
+impl ListedProxyProvider<'_> {
+    pub fn info(&self) -> ProviderInfo {
+        convert::provider_info(self.listed.view())
+    }
+
+    pub fn members(&self) -> Vec<(NodeInfo, ProxyState)> {
+        let members = self.listed.members();
+        members.into_iter().map(member).collect()
+    }
+
+    pub fn member(&self, name: &str) -> Option<(NodeInfo, ProxyState)> {
+        self.listed.member(name).map(member)
+    }
+
+    pub fn target(&self, name: &str) -> Option<DelayTarget> {
+        self.listed.target(name)
+    }
+
+    pub async fn update(&self) -> Result<(), ApiError> {
+        self.listed.update().await.map_err(core_error)
+    }
+
+    pub async fn health_check(&self) {
+        self.listed.health_check().await;
+    }
+}
+
+fn member((node, state): (NodeView, NodeStateView)) -> (NodeInfo, ProxyState) {
+    (convert::node_info(&node), convert::proxy_state(state))
 }

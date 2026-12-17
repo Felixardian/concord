@@ -4,6 +4,11 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      easytier:
+        description: Also build the EasyTier library
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -35,6 +40,7 @@ jobs:
             target: aarch64-pc-windows-msvc
     env:
       TARGET: ${{ matrix.target }}
+      EASYTIER: ${{ inputs.easytier && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,6 +53,21 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: choco install nasm --no-progress -y
+
+      - name: Install protoc on Linux
+        if: runner.os == 'Linux' && env.EASYTIER == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Install protoc on macOS
+        if: runner.os == 'macOS' && env.EASYTIER == 'true'
+        run: command -v protoc || brew install protobuf
+
+      - name: Install protoc on Windows
+        if: runner.os == 'Windows' && env.EASYTIER == 'true'
+        shell: pwsh
+        run: choco install protoc --no-progress -y
 
       - name: Install LLVM-MinGW for cgo
         if: matrix.os == 'windows-11-arm'
@@ -84,7 +105,8 @@ jobs:
           $link = (Get-Command link.exe).Source
           if ((Split-Path $link) -ne (Split-Path (Get-Command cl.exe).Source)) { throw "Unexpected linker: $link" }
           Get-Command ($tools + 'link.exe' + 'cl.exe' + 'cargo' + 'rustc' + 'go') | Select-Object -ExpandProperty Source
-          cargo run --locked -p xtask -- dist --target "$env:TARGET" --out dist
+          $flags = @(if ($env:EASYTIER -eq 'true') { '--easytier' })
+          cargo run --locked -p xtask -- dist --target "$env:TARGET" --out dist @flags
 
       - name: Build release on Unix
         if: runner.os != 'Windows'
@@ -93,7 +115,9 @@ jobs:
           RUST_HOST: ${{ matrix.host || matrix.target }}
         run: |
           rustc -vV | tr -d '\r' | grep -Fx "host: $RUST_HOST"
-          cargo run --locked -p xtask -- dist --target "$TARGET" --out dist
+          flags=()
+          if [[ "$EASYTIER" == true ]]; then flags+=(--easytier); fi
+          cargo run --locked -p xtask -- dist --target "$TARGET" --out dist "${flags[@]}"
 
       - name: Package
         shell: bash
@@ -108,15 +132,22 @@ jobs:
             version+=".$rebuild"
           fi
           core=$(jq -er '.core.file' dist/dist.json | tr -d '\r')
+          tsnet=$(jq -er '.tsnet.file' dist/dist.json | tr -d '\r')
+          members=("$core" "$tsnet" dist.json LICENSE THIRD_PARTY_NOTICES.md)
+          if [[ "$EASYTIER" == true ]]; then
+            easytier=$(jq -er '.easytier.file' dist/dist.json | tr -d '\r')
+            members+=("$easytier")
+          fi
           cp LICENSE THIRD_PARTY_NOTICES.md dist/
+          diff <(printf '%s\n' "${members[@]}" | LC_ALL=C sort) <(find dist -mindepth 1 -maxdepth 1 | sed 's|^dist/||' | LC_ALL=C sort)
           mkdir archives
           cd dist
           asset="../archives/concord-v$version-$TARGET"
           if [[ "$RUNNER_OS" == Windows ]]; then
-            python -m zipfile -c "$asset.zip" ./*
+            python -m zipfile -c "$asset.zip" "${members[@]}"
             cp "$core" "$asset.exe"
           else
-            COPYFILE_DISABLE=1 tar -czf "$asset.tar.gz" ./*
+            COPYFILE_DISABLE=1 tar -czf "$asset.tar.gz" "${members[@]}"
             cp "$core" "$asset"
           fi
 

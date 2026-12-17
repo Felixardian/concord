@@ -14,15 +14,15 @@ import (
 	"runtime"
 	"strconv"
 
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/safesocket"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/clientmetric"
-	"github.com/metacubex/tailscale/util/groupmember"
-	"github.com/metacubex/tailscale/util/winutil"
-	"github.com/metacubex/tailscale/version/distro"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/safesocket"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/clientmetric"
+	"github.com/sagernet/tailscale/util/groupmember"
+	"github.com/sagernet/tailscale/util/winutil"
+	"github.com/sagernet/tailscale/version/distro"
 )
 
 // ErrNotImplemented is returned by ConnIdentity.WindowsToken when it is not

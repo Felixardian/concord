@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/metacubex/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/logger"
 )
 
 func newPollingMon(logf logger.Logf, m *Monitor) (osMon, error) {

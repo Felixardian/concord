@@ -22,7 +22,7 @@ const RULES: std::ops::RangeInclusive<u32> = 9000..=9010;
 struct Exclusions(Mutex<Vec<&'static str>>);
 
 impl SelfExclusion for Exclusions {
-    fn exclude(&self, device: &str) {
+    fn exclude(&self, device: &str, _output_mark: Option<u32>) {
         assert_eq!(device, NAME);
         lock(&self.0).push("exclude");
     }
@@ -50,6 +50,7 @@ fn start(options: &TunOptions) -> (Starting, Arc<Exclusions>) {
         dns: None,
         congestion: Congestion::Cubic,
         exclusion: Some(Arc::clone(&exclusions) as Arc<dyn SelfExclusion>),
+        address_sets: None,
         tasks: Tasks::current(Default::default(), Default::default()),
     };
     (

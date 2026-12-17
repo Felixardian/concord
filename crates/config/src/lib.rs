@@ -27,6 +27,7 @@ pub mod raw;
 pub mod report;
 pub mod rule;
 pub mod schema;
+mod shape;
 pub mod share_link;
 pub mod sniffer;
 pub mod tls;

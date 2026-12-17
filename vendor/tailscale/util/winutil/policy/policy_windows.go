@@ -7,7 +7,7 @@ package policy
 import (
 	"time"
 
-	"github.com/metacubex/tailscale/util/winutil"
+	"github.com/sagernet/tailscale/util/winutil"
 )
 
 // PreferenceOptionPolicy is a policy that governs whether a boolean variable

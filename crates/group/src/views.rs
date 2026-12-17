@@ -85,6 +85,39 @@ impl Outbounds {
         }
     }
 
+    fn own_leaves(&self) -> impl Iterator<Item = &Arc<Leaf>> {
+        let names = self.node_order().iter();
+        names.filter_map(|name| match self.table().get(name) {
+            Some(Entry::Leaf(leaf)) => Some(leaf),
+            _ => None,
+        })
+    }
+
+    /// The profile's own nodes and groups, including those whose name a provider's node
+    /// takes in `views`.
+    pub fn profile_members(&self) -> Vec<(ProxyView, NodeStateView)> {
+        let leaves = self.own_leaves().map(|leaf| {
+            let state = self.state_of(&Node::Leaf(leaf.clone()));
+            (ProxyView::Node(node_view(leaf)), state)
+        });
+        let groups = self.groups().iter().map(|group| {
+            let state = self.state_of(&Node::Group(group.clone()));
+            (ProxyView::Group(self.group_view(group)), state)
+        });
+        leaves.chain(groups).collect()
+    }
+
+    /// The profile's own node or group of the name, whatever a rule reaches by it.
+    pub fn profile_node(&self, name: &str) -> Option<Node> {
+        if let Some(group) = self.groups().iter().find(|g| g.name().as_ref() == name) {
+            return Some(Node::Group(group.clone()));
+        }
+        let leaf = self
+            .own_leaves()
+            .find(|leaf| leaf.name().as_ref() == name)?;
+        Some(Node::Leaf(leaf.clone()))
+    }
+
     fn visit_routable(&self, mut visit: impl FnMut(Node)) {
         let mut shadowed = std::collections::HashMap::new();
         let mut from_providers = Vec::new();

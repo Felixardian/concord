@@ -10,7 +10,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 
-	"github.com/metacubex/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn"
 )
 
 // retiredAuthKey holds, with the node's identity, the hash of an auth key the user has taken the

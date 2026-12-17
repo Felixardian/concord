@@ -10,14 +10,13 @@ import (
 	"net/netip"
 	"runtime"
 
-	"github.com/metacubex/tailscale-wireguard-go/tun"
+	"github.com/sagernet/sing-tun/gtcpip/checksum"
+	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/tailscale/control/controlknobs"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/net/tsaddr"
+	"github.com/sagernet/wireguard-go/tun"
 	"golang.org/x/sys/unix"
-	"github.com/metacubex/gvisor/pkg/tcpip"
-	"github.com/metacubex/gvisor/pkg/tcpip/checksum"
-	"github.com/metacubex/gvisor/pkg/tcpip/header"
-	"github.com/metacubex/tailscale/control/controlknobs"
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/net/tsaddr"
 )
 
 // SetLinkFeaturesPostUp configures link features on t based on select TS_TUN_
@@ -78,21 +77,20 @@ func probeTCPGRO(dev tun.GRODevice) error {
 	iphLen := 20
 	tcphLen := 20
 	totalLen := iphLen + tcphLen + segmentSize
-	ipAs4 := ipPort.Addr().As4()
 	bufs := make([][]byte, 2)
 	for i := range bufs {
-		bufs[i] = make([]byte, PacketStartOffset+totalLen, PacketStartOffset+(totalLen*2))
-		ipv4H := header.IPv4(bufs[i][PacketStartOffset:])
+		bufs[i] = make([]byte, WritePacketStartOffset+totalLen, WritePacketStartOffset+(totalLen*2))
+		ipv4H := header.IPv4(bufs[i][WritePacketStartOffset:])
 		ipv4H.Encode(&header.IPv4Fields{
-			SrcAddr:  tcpip.AddrFromSlice(ipAs4[:]),
-			DstAddr:  tcpip.AddrFromSlice(ipAs4[:]),
+			SrcAddr:  ipPort.Addr(),
+			DstAddr:  ipPort.Addr(),
 			Protocol: unix.IPPROTO_TCP,
 			// Use a zero value TTL as best effort means to reduce chance of
 			// probe packet leaking further than it needs to.
 			TTL:         0,
 			TotalLength: uint16(totalLen),
 		})
-		tcpH := header.TCP(bufs[i][PacketStartOffset+iphLen:])
+		tcpH := header.TCP(bufs[i][WritePacketStartOffset+iphLen:])
 		tcpH.Encode(&header.TCPFields{
 			SrcPort:    ipPort.Port(),
 			DstPort:    ipPort.Port(),
@@ -102,12 +100,12 @@ func probeTCPGRO(dev tun.GRODevice) error {
 			Flags:      header.TCPFlagAck,
 			WindowSize: 3000,
 		})
-		copy(bufs[i][PacketStartOffset+iphLen+tcphLen:], fingerprint)
+		copy(bufs[i][WritePacketStartOffset+iphLen+tcphLen:], fingerprint)
 		ipv4H.SetChecksum(^ipv4H.CalculateChecksum())
-		pseudoCsum := header.PseudoHeaderChecksum(unix.IPPROTO_TCP, ipv4H.SourceAddress(), ipv4H.DestinationAddress(), uint16(tcphLen+segmentSize))
-		pseudoCsum = checksum.Checksum(bufs[i][PacketStartOffset+iphLen+tcphLen:], pseudoCsum)
+		pseudoCsum := header.PseudoHeaderChecksum(unix.IPPROTO_TCP, ipv4H.SourceAddressSlice(), ipv4H.DestinationAddressSlice(), uint16(tcphLen+segmentSize))
+		pseudoCsum = checksum.Checksum(bufs[i][WritePacketStartOffset+iphLen+tcphLen:], pseudoCsum)
 		tcpH.SetChecksum(^tcpH.CalculateChecksum(pseudoCsum))
 	}
-	_, err := dev.Write(bufs, PacketStartOffset)
+	_, err := dev.Write(bufs, WritePacketStartOffset)
 	return err
 }

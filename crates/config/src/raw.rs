@@ -6,16 +6,16 @@ use serde_json::Value;
 use crate::Map;
 use crate::crypt;
 use crate::error::{ConfigError, Result};
-use crate::general::General;
 use crate::keys::{self, Tier, Tiers};
 use crate::lenient::scalar_text;
 use crate::report::{IGNORED, Kind, LoadReport, Notice};
 use crate::rule::RuleLines;
+use crate::shape::Shapes;
 use crate::yaml::{self, ParsedDocument, SourceLines};
 
 #[derive(Clone, Debug)]
 pub struct RawConfig {
-    pub general: Map,
+    general: Map,
     pub proxies: Vec<Map>,
     pub proxy_groups: Vec<Map>,
     pub proxy_providers: IndexMap<String, Map>,
@@ -23,10 +23,10 @@ pub struct RawConfig {
     pub rules: RuleLines,
     pub sub_rules: IndexMap<String, Vec<String>>,
     pub hosts: Map,
-    pub dns: Map,
-    pub tun: Map,
-    pub sniffer: Map,
-    pub ntp: Map,
+    dns: Map,
+    tun: Map,
+    sniffer: Map,
+    ntp: Map,
     /// As written, with no defaults: a network is joined only when its section is there.
     pub mesh: Map,
     pub geox_url: Map,
@@ -37,6 +37,9 @@ pub struct RawConfig {
     pub extra: Map,
     pub lines: SourceLines,
     pub report: LoadReport,
+    /// Empty until the sections are decoded, and again once one of them is edited.
+    shapes: Option<Shapes>,
+    tagged: bool,
 }
 
 impl Default for RawConfig {
@@ -242,6 +245,64 @@ impl RawConfig {
             extra: Map::new(),
             lines: SourceLines::default(),
             report: LoadReport::default(),
+            shapes: None,
+            tagged: false,
+        }
+    }
+
+    pub(crate) fn tagged(&self) -> bool {
+        self.tagged
+    }
+
+    pub fn general(&self) -> &Map {
+        &self.general
+    }
+
+    pub fn dns(&self) -> &Map {
+        &self.dns
+    }
+
+    pub fn tun(&self) -> &Map {
+        &self.tun
+    }
+
+    pub fn sniffer(&self) -> &Map {
+        &self.sniffer
+    }
+
+    pub fn ntp(&self) -> &Map {
+        &self.ntp
+    }
+
+    pub fn general_mut(&mut self) -> &mut Map {
+        self.shapes = None;
+        &mut self.general
+    }
+
+    pub fn dns_mut(&mut self) -> &mut Map {
+        self.shapes = None;
+        &mut self.dns
+    }
+
+    pub fn tun_mut(&mut self) -> &mut Map {
+        self.shapes = None;
+        &mut self.tun
+    }
+
+    pub fn sniffer_mut(&mut self) -> &mut Map {
+        self.shapes = None;
+        &mut self.sniffer
+    }
+
+    pub fn ntp_mut(&mut self) -> &mut Map {
+        self.shapes = None;
+        &mut self.ntp
+    }
+
+    pub(crate) fn take_shapes(&mut self) -> Result<Shapes> {
+        match self.shapes.take() {
+            Some(shapes) => Ok(shapes),
+            None => Shapes::decode(self),
         }
     }
 
@@ -250,6 +311,7 @@ impl RawConfig {
         let mut raw = RawConfig::bare();
         let mut scalars = Map::new();
         raw.lines = doc.lines;
+        raw.tagged = doc.tagged;
         raw.rules = doc.rules.unwrap_or_default();
         for (key, value) in doc.root {
             match key.as_str() {
@@ -313,7 +375,7 @@ impl RawConfig {
             }
         }
         raw.general = keys::overlay(&keys::general_defaults(), scalars);
-        General::from_map(&raw.general).map_err(|err| err.prefixed("yaml: unmarshal errors: "))?;
+        raw.shapes = Some(Shapes::decode(&raw)?);
         Ok(raw)
     }
 

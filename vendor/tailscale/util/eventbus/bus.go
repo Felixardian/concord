@@ -5,13 +5,13 @@ package eventbus
 
 import (
 	"context"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"log"
 	"reflect"
+	"slices"
 
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/set"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/set"
 )
 
 type PublishedEvent struct {
@@ -154,7 +154,7 @@ func (b *Bus) pump(ctx context.Context) {
 
 			if b.routeDebug.active() {
 				clients := make([]*Client, len(dests))
-				for i := 0; i < len(dests); i++ {
+				for i := range len(dests) {
 					clients[i] = dests[i].client
 				}
 				b.routeDebug.run(RoutedEvent{

@@ -18,7 +18,7 @@ not ship, notably HTTPS interception (MITM) with Surge, Loon, Quantumult X and S
   of Surge `.sgmodule`, Loon plugins, Quantumult X snippets and Stash `.stoverride`.
 - **Broad protocol coverage and server inbounds.** Outbounds: Shadowsocks, ShadowsocksR, VMess, VLESS with REALITY,
   Trojan, AnyTLS, Snell (up to v6), Hysteria, Hysteria2, TUIC, ShadowQUIC, mieru, WireGuard (with AmneziaWG options),
-  OpenVPN, MASQUE, Tailscale, NaiveProxy *(not in mihomo)*, Gost relay, SSH, SOCKS5 and HTTP; over WebSocket, gRPC,
+  OpenVPN, MASQUE, Tailscale, EasyTier, NaiveProxy *(not in mihomo)*, Gost relay, SSH, SOCKS5 and HTTP; over WebSocket, gRPC,
   HTTP/2, HTTPUpgrade, xhttp, ShadowTLS, JLS, gost-plugin and sing-mux; with ECH and browser TLS fingerprints. The same
   executable also runs protocol server inbounds (`listeners` for Shadowsocks, VMess, VLESS with Vision, Trojan, AnyTLS,
   TUIC, Hysteria2 with masquerade, ShadowTLS v1–v3, sing-mux and Mux.Cool).
@@ -62,9 +62,9 @@ phone's link-bound rates are left out. Figures, method and
 
 From [Releases](https://github.com/concord-net/concord/releases), download `SHA256SUMS` and the build for your system
 and CPU (x86_64 or aarch64). Each build comes as the executable on its own, which is all a profile needs unless it
-turns on `mesh.tailscale`, and as an archive that adds the Tailscale library. Linux builds require glibc, and macOS
-builds macOS 13 or later. The binaries are unsigned and macOS builds are not notarized. A rebuild number in the release
-tag uses a dot in the file names: for `v0.1.0+1`, the Linux x86_64 executable is
+turns on `mesh.tailscale`, and as an archive that adds the Tailscale library. EasyTier is not in the releases; see
+[Usage](docs/usage.md) to build it. Linux builds require glibc, and macOS builds macOS 13 or later. The binaries are
+unsigned and macOS builds are not notarized. A rebuild number in the release tag uses a dot in the file names: for `v0.1.0+1`, the Linux x86_64 executable is
 `concord-v0.1.0.1-x86_64-unknown-linux-gnu` and its archive `concord-v0.1.0.1-x86_64-unknown-linux-gnu.tar.gz`. The
 Windows executable ends in `.exe` and its archive in `.zip`. [CHANGELOG.md](CHANGELOG.md) lists what each release
 changes.

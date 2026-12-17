@@ -17,20 +17,19 @@
 package routemanager
 
 import (
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 
-	"github.com/metacubex/bart"
-	"github.com/metacubex/tailscale/net/tsaddr"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/views"
-	"github.com/metacubex/tailscale/util/go120/maps"
-	"github.com/metacubex/tailscale/util/mak"
-	"github.com/metacubex/tailscale/util/set"
+	"github.com/gaissmai/bart"
+	"github.com/sagernet/tailscale/net/tsaddr"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/views"
+	"github.com/sagernet/tailscale/util/mak"
+	"github.com/sagernet/tailscale/util/set"
 )
 
 // peerView is the subset of a peer's netmap state that affects
@@ -420,7 +419,7 @@ func peerViewOf(n tailcfg.NodeView) peerView {
 	if n.DiscoKey().IsZero() && n.HomeDERP() == 0 && !n.IsWireGuardOnly() {
 		return pv
 	}
-	n.AllowedIPs().All()(func(_ int, aip netip.Prefix) bool {
+	for _, aip := range n.AllowedIPs().All() {
 		isSelf := aip.IsSingleIP() && tsaddr.IsTailscaleIP(aip.Addr()) ||
 			views.SliceContains(n.Addresses(), aip)
 		if isSelf {
@@ -428,8 +427,7 @@ func peerViewOf(n tailcfg.NodeView) peerView {
 		} else {
 			pv.Routes = append(pv.Routes, aip)
 		}
-		return true
-	})
+	}
 	return pv
 }
 
@@ -747,8 +745,7 @@ func (rm *RouteManager) applyUpsert(p peerView, dirty set.Set[netip.Prefix]) {
 	if !had || attrsChanged {
 		// Intern a fresh PeerRoute rather than mutating the old
 		// one, which published snapshots may still reference.
-		attrs := p.routeAttrs()
-		rm.routes[p.ID] = &attrs
+		rm.routes[p.ID] = new(p.routeAttrs())
 	}
 	if had && old.hasDataPlaneAttrs() {
 		rm.attrPeers.Add(-1)
@@ -949,6 +946,13 @@ func (rm *RouteManager) applyDirty(dirty set.Set[netip.Prefix], res *Result) {
 			}
 			cgnatDirty = append(cgnatDirty, pfx)
 		case osPlain:
+			if pfx == tsaddr.CGNATRange() || pfx == tsaddr.TailscaleULARange() {
+				// A peer can advertise the CGNAT /10 or the ULA /48
+				// as a subnet route. Those prefixes double as the
+				// coarse routes, so they are set below from both
+				// inputs rather than from the advertised route alone.
+				continue
+			}
 			var ch bool
 			osr, ch = tableSet(osr, pfx, wantOS)
 			osChanged = osChanged || ch
@@ -956,7 +960,8 @@ func (rm *RouteManager) applyDirty(dirty set.Set[netip.Prefix], res *Result) {
 	}
 
 	var ch bool
-	osr, ch = tableSet(osr, tsaddr.TailscaleULARange(), len(rm.ulaPfxs) > 0)
+	_, advULA := rm.desiredFor(tsaddr.TailscaleULARange())
+	osr, ch = tableSet(osr, tsaddr.TailscaleULARange(), advULA || len(rm.ulaPfxs) > 0)
 	osChanged = osChanged || ch
 
 	wantCoarse := len(rm.cgnatPfxs) > rm.cgnatThreshold()
@@ -966,9 +971,10 @@ func (rm *RouteManager) applyDirty(dirty set.Set[netip.Prefix], res *Result) {
 			osr, ch = tableSet(osr, pfx, !wantCoarse)
 			osChanged = osChanged || ch
 		}
-		osr, ch = tableSet(osr, tsaddr.CGNATRange(), wantCoarse)
-		osChanged = osChanged || ch
 	}
+	_, advCGNAT := rm.desiredFor(tsaddr.CGNATRange())
+	osr, ch = tableSet(osr, tsaddr.CGNATRange(), advCGNAT || rm.coarseCGNAT)
+	osChanged = osChanged || ch
 	for _, pfx := range cgnatDirty {
 		osr, ch = tableSet(osr, pfx, !rm.coarseCGNAT && rm.cgnatPfxs.Contains(pfx))
 		osChanged = osChanged || ch
@@ -983,8 +989,8 @@ func (rm *RouteManager) applyDirty(dirty set.Set[netip.Prefix], res *Result) {
 func (rm *RouteManager) rebuildAll(res *Result) {
 	out := &bart.Table[*PeerRoute]{}
 	osr := &bart.Lite{}
-	maps.Clear(rm.cgnatPfxs)
-	maps.Clear(rm.ulaPfxs)
+	clear(rm.cgnatPfxs)
+	clear(rm.ulaPfxs)
 
 	var plain []netip.Prefix
 	for pfx := range rm.byPrefix {
@@ -1034,7 +1040,8 @@ func (rm *RouteManager) rebuildAll(res *Result) {
 
 // publish stores the changed snapshots and records them in res.
 func (rm *RouteManager) publish(out *bart.Table[*PeerRoute], outChanged bool,
-	osr *bart.Lite, osChanged bool, res *Result) {
+	osr *bart.Lite, osChanged bool, res *Result,
+) {
 	if outChanged {
 		rm.outbound.Store(out)
 		res.OutboundChanged = true

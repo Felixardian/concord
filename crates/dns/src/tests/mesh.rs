@@ -235,6 +235,28 @@ fn with_listener(
 }
 
 #[tokio::test]
+async fn target_stamp_loopback_checks_the_main_nameservers() {
+    let mut cfg = fake_ip_config("system://".into());
+    cfg.use_system_hosts = false;
+    cfg.listen = "127.0.0.1:5353".into();
+    cfg.proxy_server_nameserver = vec![up(&cfg.listen)];
+    cfg.direct_nameserver = vec![up("192.0.2.53")];
+    let resolver = with_listener(
+        &cfg,
+        wired(&Tailnet::running(), &UdpDialer::new(&[])),
+        &HostsConfig::default(),
+    );
+    let own = resolver.own.as_ref().unwrap();
+    let precise = || {
+        own.hash_probe_domain("edge.test", &mut std::hash::DefaultHasher::new())
+            .is_some()
+    };
+    assert!(!precise());
+    resolver.set_system_servers(vec!["192.0.2.54:53".parse().unwrap()]);
+    assert!(precise());
+}
+
+#[tokio::test]
 async fn mesh_self_dns_direct_can_follow_the_main_policy() {
     let listener = serve_tcp(answer_with(Ipv4Addr::new(192, 0, 2, 5))).await;
     let mut cfg = fake_ip_config("rcode://refused".into());

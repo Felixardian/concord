@@ -9,11 +9,11 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/sagernet/tailscale/net/netaddr"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/eventbus"
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
-	"github.com/metacubex/tailscale/net/netaddr"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/eventbus"
 )
 
 func init() {

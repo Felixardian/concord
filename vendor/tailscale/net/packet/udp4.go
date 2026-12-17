@@ -6,7 +6,7 @@ package packet
 import (
 	"encoding/binary"
 
-	"github.com/metacubex/tailscale/types/ipproto"
+	"github.com/sagernet/tailscale/types/ipproto"
 )
 
 // udpHeaderLength is the size of the UDP packet header, not including

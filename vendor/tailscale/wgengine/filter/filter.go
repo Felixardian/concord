@@ -6,25 +6,25 @@ package filter
 
 import (
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/net/flowtrack"
-	"github.com/metacubex/tailscale/net/ipset"
-	"github.com/metacubex/tailscale/net/netaddr"
-	"github.com/metacubex/tailscale/net/packet"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tstime/rate"
-	"github.com/metacubex/tailscale/types/ipproto"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/views"
-	"github.com/metacubex/tailscale/util/mak"
-	"github.com/metacubex/tailscale/util/slicesx"
-	"github.com/metacubex/tailscale/util/usermetric"
-	"github.com/metacubex/tailscale/wgengine/filter/filtertype"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/net/flowtrack"
+	"github.com/sagernet/tailscale/net/ipset"
+	"github.com/sagernet/tailscale/net/netaddr"
+	"github.com/sagernet/tailscale/net/packet"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tstime/rate"
+	"github.com/sagernet/tailscale/types/ipproto"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/views"
+	"github.com/sagernet/tailscale/util/mak"
+	"github.com/sagernet/tailscale/util/slicesx"
+	"github.com/sagernet/tailscale/util/usermetric"
+	"github.com/sagernet/tailscale/wgengine/filter/filtertype"
 	"go4.org/netipx"
 )
 
@@ -323,8 +323,10 @@ func maybeHexdump(flag RunFlags, b []byte) string {
 // we have to be cautious about flooding the logs vs letting people use
 // flood protection to hide their traffic. We could use a rate limiter in
 // the actual *filter* for SYN accepts, perhaps.
-var acceptBucket = rate.NewLimiter(rate.Every(10*time.Second), 3)
-var dropBucket = rate.NewLimiter(rate.Every(5*time.Second), 10)
+var (
+	acceptBucket = rate.NewLimiter(rate.Every(10*time.Second), 3)
+	dropBucket   = rate.NewLimiter(rate.Every(5*time.Second), 10)
+)
 
 // NOTE(Xe): This func init is used to detect
 // TS_DEBUG_FILTER_RATE_LIMIT_LOGS=all, and if it matches, to

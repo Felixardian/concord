@@ -9,10 +9,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"github.com/metacubex/http"
+	"net/http"
 	"os"
 
-	"github.com/metacubex/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tailcfg"
 )
 
 func main() {
@@ -39,7 +39,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := os.WriteFile("dns-fallback-servers.json", out, 0644); err != nil {
+	if err := os.WriteFile("dns-fallback-servers.json", out, 0o644); err != nil {
 		log.Fatal(err)
 	}
 }

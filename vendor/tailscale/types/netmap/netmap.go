@@ -5,21 +5,22 @@
 package netmap
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/cmp"
 	"net/netip"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/metacubex/tailscale/net/tsaddr"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tka"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/types/views"
-	"github.com/metacubex/tailscale/util/set"
-	"github.com/metacubex/tailscale/wgengine/filter/filtertype"
+	"github.com/sagernet/tailscale/net/tsaddr"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tailcfg/nodecap"
+	"github.com/sagernet/tailscale/tka"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/views"
+	"github.com/sagernet/tailscale/util/set"
+	"github.com/sagernet/tailscale/wgengine/filter/filtertype"
 )
 
 // NetworkMap is the current state of the world.
@@ -30,7 +31,7 @@ type NetworkMap struct {
 	Cached bool // whether this NetworkMap was loaded from disk cache (as opposed to live from network)
 
 	SelfNode tailcfg.NodeView
-	AllCaps  set.Set[tailcfg.NodeCapability] // set version of SelfNode.Capabilities + SelfNode.CapMap
+	AllCaps  set.Set[nodecap.Cap] // set version of SelfNode.Capabilities + SelfNode.CapMap
 	NodeKey  key.NodePublic
 
 	MachineKey key.MachinePublic
@@ -112,7 +113,7 @@ func (nm *NetworkMap) GetVIPServiceIPMap() tailcfg.ServiceIPMappings {
 		return nil
 	}
 
-	ipMaps, err := tailcfg.UnmarshalNodeCapViewJSON[tailcfg.ServiceIPMappings](nm.SelfNode.CapMap(), tailcfg.NodeAttrServiceHost)
+	ipMaps, err := tailcfg.UnmarshalNodeCapViewJSON[tailcfg.ServiceIPMappings](nm.SelfNode.CapMap(), nodecap.ServiceHost)
 	if len(ipMaps) != 1 || err != nil {
 		return nil
 	}
@@ -159,19 +160,18 @@ func (nm *NetworkMap) Services() map[tailcfg.ServiceName]tailcfg.ServiceDetails 
 		return nil
 	}
 	result := make(map[tailcfg.ServiceName]tailcfg.ServiceDetails)
-	nm.SelfNode.CapMap().All()(func(cap tailcfg.NodeCapability, _ views.Slice[tailcfg.RawMessage]) bool {
-		if !strings.HasPrefix(string(cap), string(tailcfg.NodeAttrPrefixServices)) {
-			return true
+	for cap := range nm.SelfNode.CapMap().All() {
+		if !strings.HasPrefix(string(cap), string(nodecap.ServicesPrefix)) {
+			continue
 		}
 		svcs, err := tailcfg.UnmarshalNodeCapViewJSON[tailcfg.ServiceDetails](nm.SelfNode.CapMap(), cap)
 		if err != nil || len(svcs) < 1 {
-			return true
+			continue
 		}
 		// NOTE(adrianosela): the NodeCapMap key suffix is opaque and MUST not
 		// be parsed or relied upon (so we extract name from the inner field).
 		result[svcs[0].Name] = svcs[0]
-		return true
-	})
+	}
 	return result
 }
 
@@ -187,16 +187,10 @@ func (nm *NetworkMap) SelfNodeOrZero() tailcfg.NodeView {
 func (nm *NetworkMap) AnyPeersAdvertiseRoutes() bool {
 	for _, p := range nm.Peers {
 		// NOTE: (ChaosInTheCRD) if the peer being advertised is a tailscale ip, we ignore it in this check
-		found := false
-		p.PrimaryRoutes().All()(func(_ int, r netip.Prefix) bool {
+		for _, r := range p.PrimaryRoutes().All() {
 			if !tsaddr.IsTailscaleIP(r.Addr()) || !r.IsSingleIP() {
-				found = true
-				return false
+				return true
 			}
-			return true
-		})
-		if found {
-			return true
 		}
 	}
 	return false
@@ -214,7 +208,7 @@ func (nm *NetworkMap) GetMachineStatus() tailcfg.MachineStatus {
 }
 
 // HasCap reports whether nm is non-nil and nm.AllCaps contains c.
-func (nm *NetworkMap) HasCap(c tailcfg.NodeCapability) bool {
+func (nm *NetworkMap) HasCap(c nodecap.Cap) bool {
 	return nm != nil && nm.AllCaps.Contains(c)
 }
 
@@ -228,7 +222,7 @@ func (nm *NetworkMap) PeerByTailscaleIP(ip netip.Addr) (peer tailcfg.NodeView, o
 	}
 	for _, n := range nm.Peers {
 		ad := n.Addresses()
-		for i := 0; i < ad.Len(); i++ {
+		for i := range ad.Len() {
 			a := ad.At(i)
 			if a.Addr() == ip {
 				return n, true
@@ -303,6 +297,16 @@ func (nm *NetworkMap) DomainName() string {
 	return nm.Domain
 }
 
+// StableTailnetID returns the stable ID of the tailnet the current node is a
+// member of, as sent by control on the self node. It returns the empty string
+// if nm is nil or nm.SelfNode is invalid.
+func (nm *NetworkMap) StableTailnetID() tailcfg.StableTailnetID {
+	if nm == nil || !nm.SelfNode.Valid() {
+		return ""
+	}
+	return nm.SelfNode.StableTailnetID()
+}
+
 // TailnetDisplayName returns the admin-editable name contained in
 // NodeAttrTailnetDisplayName. If the capability is not present it
 // returns an empty string.
@@ -311,7 +315,7 @@ func (nm *NetworkMap) TailnetDisplayName() string {
 		return ""
 	}
 
-	tailnetDisplayNames, err := tailcfg.UnmarshalNodeCapViewJSON[string](nm.SelfNode.CapMap(), tailcfg.NodeAttrTailnetDisplayName)
+	tailnetDisplayNames, err := tailcfg.UnmarshalNodeCapViewJSON[string](nm.SelfNode.CapMap(), nodecap.TailnetDisplayName)
 	if err != nil || len(tailnetDisplayNames) == 0 {
 		return ""
 	}
@@ -389,14 +393,13 @@ func (a *NetworkMap) equalConciseHeader(b *NetworkMap) bool {
 // in nodeConciseEqual in sync.
 func printPeerConcise(buf *strings.Builder, p tailcfg.NodeView) {
 	aip := make([]string, p.AllowedIPs().Len())
-	p.AllowedIPs().All()(func(i int, a netip.Prefix) bool {
+	for i, a := range p.AllowedIPs().All() {
 		s := strings.TrimSuffix(a.String(), "/32")
 		aip[i] = s
-		return true
-	})
+	}
 
 	epStrs := make([]string, p.Endpoints().Len())
-	p.Endpoints().All()(func(i int, ep netip.AddrPort) bool {
+	for i, ep := range p.Endpoints().All() {
 		e := ep.String()
 		// Align vertically on the ':' between IP and port
 		colon := strings.IndexByte(e, ':')
@@ -406,8 +409,7 @@ func printPeerConcise(buf *strings.Builder, p tailcfg.NodeView) {
 			colon--
 		}
 		epStrs[i] = fmt.Sprintf("%21v", e+strings.Repeat(" ", spaces))
-		return true
-	})
+	}
 
 	derp := fmt.Sprintf("D%d", p.HomeDERP())
 

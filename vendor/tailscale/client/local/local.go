@@ -13,17 +13,18 @@ package local
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/metacubex/http"
-	"github.com/metacubex/http/httptrace"
-	"github.com/metacubex/tailscale/util/go120/cmp"
-	"github.com/metacubex/tailscale/util/go120/iter"
 	"io"
+	"io/fs"
+	"iter"
 	"net"
+	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"os/exec"
@@ -33,24 +34,24 @@ import (
 	"sync"
 	"time"
 
-	"github.com/metacubex/tailscale/client/tailscale/apitype"
-	"github.com/metacubex/tailscale/drive"
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnstate"
-	"github.com/metacubex/tailscale/net/netutil"
-	"github.com/metacubex/tailscale/net/udprelay/status"
-	"github.com/metacubex/tailscale/paths"
-	"github.com/metacubex/tailscale/safesocket"
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/appctype"
-	"github.com/metacubex/tailscale/types/dnstype"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/util/clientmetric"
-	"github.com/metacubex/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/client/tailscale/apitype"
+	"github.com/sagernet/tailscale/drive"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnstate"
+	"github.com/sagernet/tailscale/net/netutil"
+	"github.com/sagernet/tailscale/net/udprelay/status"
+	"github.com/sagernet/tailscale/paths"
+	"github.com/sagernet/tailscale/safesocket"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/types/appctype"
+	"github.com/sagernet/tailscale/types/dnstype"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/util/clientmetric"
+	"github.com/sagernet/tailscale/util/eventbus"
 )
 
 // defaultClient is the default Client when using the legacy
@@ -129,7 +130,28 @@ func (lc *Client) defaultDialer(ctx context.Context, network, addr string) (net.
 			return d.DialContext(ctx, "tcp", "127.0.0.1:"+strconv.Itoa(port))
 		}
 	}
-	return safesocket.ConnectContext(ctx, lc.socket())
+	sock := lc.socket()
+	c, err := safesocket.ConnectContext(ctx, sock)
+	if runtime.GOOS == "windows" && err != nil && sock == paths.DefaultTailscaledSocket() && errors.Is(err, fs.ErrNotExist) {
+		// Nothing is listening on the default pipe. A tailscaled the
+		// current user started with --windows-mode=dev listens on a
+		// per-user pipe instead; try that before giving up. That pipe
+		// is not under the administrators-only prefix, so insist that
+		// it is owned by the current user and not some other user's
+		// process squatting on the name.
+		if dev := paths.WindowsDevTailscaledSocket(); dev != "" {
+			c, err2 := safesocket.ConnectCurrentUserContext(ctx, dev)
+			if err2 == nil {
+				return c, nil
+			}
+			if !errors.Is(err2, fs.ErrNotExist) {
+				// Something is listening there but we won't use it,
+				// which is worth more than the default pipe's absence.
+				return nil, fmt.Errorf("connecting to %s: %w", dev, err2)
+			}
+		}
+	}
+	return c, err
 }
 
 // DoLocalRequest makes an HTTP request to the local machine's Tailscale daemon.
@@ -201,8 +223,7 @@ func (e *AccessDeniedError) Unwrap() error { return e.err }
 
 // IsAccessDeniedError reports whether err is or wraps an AccessDeniedError.
 func IsAccessDeniedError(err error) bool {
-	var accessDeniedErr *AccessDeniedError
-	ok := errors.As(err, &accessDeniedErr)
+	_, ok := errors.AsType[*AccessDeniedError](err)
 	return ok
 }
 
@@ -220,8 +241,7 @@ func (e *PreconditionsFailedError) Unwrap() error { return e.err }
 
 // IsPreconditionsFailedError reports whether err is or wraps an PreconditionsFailedError.
 func IsPreconditionsFailedError(err error) bool {
-	var preconditionsFailedErr *PreconditionsFailedError
-	ok := errors.As(err, &preconditionsFailedErr)
+	_, ok := errors.AsType[*PreconditionsFailedError](err)
 	return ok
 }
 
@@ -1291,7 +1311,7 @@ func tailscaledConnectHint() string {
 	// ActiveState=inactive
 	// SubState=dead
 	st := map[string]string{}
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			st[k] = strings.TrimSpace(v)
 		}
@@ -1518,6 +1538,17 @@ func (lc *Client) WatchIPNBus(ctx context.Context, mask ipn.NotifyWatchOpt) (*IP
 		httpRes: res,
 		dec:     dec,
 	}, nil
+}
+
+// ResumeIPNBus resumes a watch session that tailscaled suspended because the
+// client fell behind. sessionID is the [ipn.Notify.SessionID] of that watch.
+// See [ipn.NotifySuspendWhenBehind].
+//
+// API maturity: this method is not considered a stable API and is
+// subject to change between releases.
+func (lc *Client) ResumeIPNBus(ctx context.Context, sessionID string) error {
+	_, err := lc.send(ctx, "POST", "/localapi/v0/resume-ipn-bus?session="+url.QueryEscape(sessionID), 204, nil)
+	return err
 }
 
 // CheckUpdate returns a [*tailcfg.ClientVersion] indicating whether or not an update is available

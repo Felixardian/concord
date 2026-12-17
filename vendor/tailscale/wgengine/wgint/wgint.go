@@ -11,7 +11,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/metacubex/tailscale-wireguard-go/device"
+	"github.com/sagernet/wireguard-go/device"
 )
 
 var (
@@ -23,7 +23,7 @@ var (
 )
 
 func getPeerStatsOffset(name string) uintptr {
-	peerType := reflect.TypeOf((*device.Peer)(nil)).Elem()
+	peerType := reflect.TypeFor[device.Peer]()
 	field, ok := peerType.FieldByName(name)
 	if !ok {
 		panic("no " + name + " field in device.Peer")
@@ -35,7 +35,7 @@ func getPeerStatsOffset(name string) uintptr {
 }
 
 func getPeerHandshakeAttemptsOffset() uintptr {
-	peerType := reflect.TypeOf((*device.Peer)(nil)).Elem()
+	peerType := reflect.TypeFor[device.Peer]()
 	field, ok := peerType.FieldByName("timers")
 	if !ok {
 		panic("no timers field in device.Peer")

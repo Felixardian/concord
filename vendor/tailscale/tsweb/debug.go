@@ -4,19 +4,18 @@
 package tsweb
 
 import (
-	"encoding/json"
 	"expvar"
 	"fmt"
-	"github.com/metacubex/http"
 	"html"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"runtime"
 
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/tsweb/varz"
-	"github.com/metacubex/tailscale/version"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/tsweb/varz"
+	"github.com/sagernet/tailscale/version"
 )
 
 // DebugHandler is an http.Handler that serves a debugging "homepage",
@@ -42,6 +41,11 @@ type DebugHandler struct {
 // tailscale.com/tsweb/promvarz package to enable this feature.
 var PrometheusHandler feature.Hook[func(*DebugHandler)]
 
+// hookRuntimeMetrics registers the Go runtime/metrics debug page on a
+// DebugHandler. It is set by runtimemetrics.go, which is excluded from
+// js/wasm builds to keep them small.
+var hookRuntimeMetrics feature.Hook[func(*DebugHandler)]
+
 // Debugger returns the DebugHandler registered on mux at /debug/,
 // creating it if necessary.
 func Debugger(mux *http.ServeMux) *DebugHandler {
@@ -57,11 +61,9 @@ func Debugger(mux *http.ServeMux) *DebugHandler {
 
 	ret.KVFunc("Uptime", func() any { return varz.Uptime() })
 	ret.KV("Version", version.Long())
-	ret.Handle("vars", "Metrics (Go)", http.HandlerFunc(expvarHandler))
-	if PrometheusHandler.IsSet() {
-		PrometheusHandler.Get()(ret)
-	} else {
-		ret.Handle("varz", "Metrics (Prometheus)", http.HandlerFunc(varz.Handler))
+	ret.Handle("vars", "Metrics (Go)", expvar.Handler())
+	if f, ok := hookRuntimeMetrics.GetOk(); ok {
+		f(ret)
 	}
 
 	addProfilingHandlers(ret)
@@ -71,21 +73,6 @@ func Debugger(mux *http.ServeMux) *DebugHandler {
 		ret.KV("Machine", hostname)
 	}
 	return ret
-}
-
-func expvarHandler(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	io.WriteString(w, "{\n")
-	first := true
-	expvar.Do(func(kv expvar.KeyValue) {
-		if !first {
-			io.WriteString(w, ",\n")
-		}
-		first = false
-		name, _ := json.Marshal(kv.Key)
-		fmt.Fprintf(w, "%s: %s", name, kv.Value)
-	})
-	io.WriteString(w, "\n}\n")
 }
 
 // ServeHTTP implements http.Handler.

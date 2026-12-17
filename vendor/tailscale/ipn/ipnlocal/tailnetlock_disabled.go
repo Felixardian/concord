@@ -6,10 +6,10 @@
 package ipnlocal
 
 import (
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnstate"
-	"github.com/metacubex/tailscale/tka"
-	"github.com/metacubex/tailscale/types/netmap"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnstate"
+	"github.com/sagernet/tailscale/tka"
+	"github.com/sagernet/tailscale/types/netmap"
 )
 
 type tkaState struct {

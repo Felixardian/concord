@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/metacubex/tailscale/util/nocasemaps"
-	"github.com/metacubex/tailscale/util/vizerror"
+	"github.com/sagernet/tailscale/util/nocasemaps"
+	"github.com/sagernet/tailscale/util/vizerror"
 )
 
 // Version describes the IP address version.
@@ -109,7 +109,7 @@ func (p Proto) String() string {
 // https://www.iana.org/assignments/protocol-numbers/protocol-numbers.xhtml
 // unless otherwise noted.
 var (
-	// preferredNames is the set of protocol names that re produced by
+	// preferredNames is the set of protocol names that are produced by
 	// MarshalText, and are the preferred representation.
 	preferredNames = map[Proto]string{
 		51:     "ah",

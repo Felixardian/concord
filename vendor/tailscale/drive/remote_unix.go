@@ -5,7 +5,7 @@
 
 package drive
 
-import "github.com/metacubex/tailscale/version"
+import "github.com/sagernet/tailscale/version"
 
 func doAllowShareAs() bool {
 	// All UNIX platforms use user servers (sub-processes) to access the OS

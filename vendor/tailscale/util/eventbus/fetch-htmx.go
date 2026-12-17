@@ -15,7 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"github.com/metacubex/http"
+	"net/http"
 	"os"
 )
 

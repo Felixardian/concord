@@ -14,9 +14,9 @@ import (
 	"sort"
 
 	"github.com/fxamacker/cbor/v2"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/types/tkatype"
-	"github.com/metacubex/tailscale/util/set"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/tkatype"
+	"github.com/sagernet/tailscale/util/set"
 )
 
 // Strict settings for the CBOR decoder.
@@ -212,7 +212,7 @@ func fastForwardWithAdvancer(
 
 	curs := nextAUM
 	state := startState
-	for i := 0; i < maxIter; i++ {
+	for range maxIter {
 		if done != nil && done(curs, state) {
 			return curs, state, nil
 		}

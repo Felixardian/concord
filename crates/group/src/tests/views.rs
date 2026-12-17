@@ -9,7 +9,7 @@ proxy-providers:
     type: inline
     payload:
       - {name: n1, type: direct}
-      - {name: ts, type: easytier}
+      - {name: ts, type: zerotier}
       - {name: a, type: direct}
 proxy-groups:
   - {name: sel, type: select, proxies: [a, b], use: [p]}
@@ -129,7 +129,7 @@ async fn an_emptied_group_lists_its_fallback_and_one_of_ghosts_lists_nothing() {
   p:
     type: inline
     payload:
-      - {name: ts, type: easytier}
+      - {name: ts, type: zerotier}
       - {name: ok, type: direct}
 proxy-groups:
   - {name: none, type: select, use: [p], filter: zzz}
@@ -161,8 +161,8 @@ proxy-providers:
   first:
     type: inline
     payload:
-      - {name: shadow_live, type: easytier}
-      - {name: shadow_group, type: easytier}
+      - {name: shadow_live, type: zerotier}
+      - {name: shadow_group, type: zerotier}
       - {name: p_clash, type: direct}
   second:
     type: inline
@@ -249,7 +249,7 @@ proxy-providers:
   first:
     type: inline
     payload:
-      - {name: shadow_fb, type: easytier}
+      - {name: shadow_fb, type: zerotier}
 proxy-groups:
   - {name: fb, type: fallback, proxies: [a, b], url: 'http://probe.test/generate_204'}
   - {name: shadow_fb, type: fallback, proxies: [a, b], url: 'http://probe.test/generate_204'}
@@ -298,7 +298,7 @@ async fn provider_winners_keep_the_live_items_position_after_renaming() {
     type: inline
     override: {proxy-name: [{pattern: '^n-.+$', target: same}]}
     payload:
-      - {name: n-a, type: easytier}
+      - {name: n-a, type: zerotier}
       - {name: between, type: direct}
       - {name: n-b, type: direct}
       - {name: n-c, type: direct}

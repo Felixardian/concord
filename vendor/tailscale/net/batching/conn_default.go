@@ -6,19 +6,11 @@
 package batching
 
 import (
-	"github.com/metacubex/tailscale/control/controlknobs"
-	"github.com/metacubex/tailscale/types/nettype"
+	"github.com/sagernet/tailscale/control/controlknobs"
+	"github.com/sagernet/tailscale/types/nettype"
 )
 
 // TryUpgradeToConn is no-op on all platforms except linux.
-func TryUpgradeToConn(pconn nettype.PacketConn, _ string, _ int, _ string, _ *controlknobs.Knobs) nettype.PacketConn {
+func TryUpgradeToConn(pconn nettype.PacketConn, _ string, _ string, _ *controlknobs.Knobs) nettype.PacketConn {
 	return pconn
 }
-
-var controlMessageSize = 0
-
-func MinControlMessageSize() int {
-	return controlMessageSize
-}
-
-const IdealBatchSize = 1

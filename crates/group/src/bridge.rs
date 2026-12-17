@@ -36,6 +36,10 @@ impl NodeFactory for ProxyFactory {
         }
     }
 
+    fn attach(&self, env: &concord_common::DialEnv) {
+        self.ctx.underlay.bind(env);
+    }
+
     fn build_def(&self, def: &ProxyDef) -> Result<Arc<dyn Outbound>, BuildFailure> {
         build_outbound(def, &self.ctx).map_err(|err| BuildFailure {
             message: err.to_string(),
@@ -45,14 +49,14 @@ impl NodeFactory for ProxyFactory {
     fn build_map(
         &self,
         map: &Map<String, Value>,
-        parsed: &mut dyn FnMut(&ProxyDef),
+        parsed: &mut dyn FnMut(&mut ProxyDef),
     ) -> Result<Built, String> {
         match parse_proxy(map, &self.capabilities).map_err(|err| err.to_string())? {
             ProxyParse::Quarantined { name, kind, reason } => {
                 Ok(Built::Quarantined { name, kind, reason })
             }
-            ProxyParse::Ok(def) => {
-                parsed(&def);
+            ProxyParse::Ok(mut def) => {
+                parsed(&mut def);
                 match build_outbound(&def, &self.ctx) {
                     Ok(outbound) => Ok(Built::Node(outbound)),
                     Err(err) => Ok(Built::Quarantined {

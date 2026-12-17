@@ -9,8 +9,8 @@ import (
 	"errors"
 	"net"
 
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/net/netns"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/net/netns"
 )
 
 func init() {

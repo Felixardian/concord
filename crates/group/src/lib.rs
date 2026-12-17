@@ -17,6 +17,7 @@ mod public_suffix;
 mod selection;
 mod shared;
 mod smart;
+mod state_dirs;
 mod strategy;
 mod urltest;
 mod views;

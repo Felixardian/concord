@@ -286,6 +286,17 @@ impl Resolver {
         }
     }
 
+    pub fn hash_probe_domain(&self, host: &str, hash: &mut std::hash::DefaultHasher) -> Option<()> {
+        if !self.hosts.excludes(host) {
+            return None;
+        }
+        if self.dial.listener.get().is_some() {
+            self.main.hash_probe_dns(hash)?;
+        }
+        self.group_for(Initiator::Direct).hash_probe_dns(hash)?;
+        self.group_for(Initiator::Proxy).hash_probe_dns(hash)
+    }
+
     pub fn set_system_servers(&self, servers: Vec<SocketAddr>) {
         self.system.set(servers);
         self.reset_connections_and_clear_cache();

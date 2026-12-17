@@ -61,6 +61,7 @@ async fn reply(rig: &Rig, site: &str, ms: u64) -> String {
         download: 1,
         remote_first: None,
         cancelled: false,
+        remote_failed: None,
     });
     chain[0].to_string()
 }
@@ -241,6 +242,7 @@ async fn no_third_choice_or_unscored_trial_and_a_hard_failure_can_end_a_trial() 
     assert_eq!(rig.leaf_at("s", "x.org"), "a");
     let refused = io::Error::from(concord_common::CoreError::TargetRefused("refused".into()));
     rig.out.smart_dial_failed(
+        rig.out.network_epoch(),
         &[Arc::from("b"), Arc::from("s")],
         Some("x.org"),
         &refused,
@@ -256,6 +258,7 @@ async fn no_third_choice_or_unscored_trial_and_a_hard_failure_can_end_a_trial() 
     let chain = route(&rig, "y.org");
     assert_eq!(&*chain[0], "b");
     rig.out.smart_dial_failed(
+        rig.out.network_epoch(),
         &chain,
         Some("y.org"),
         &refused,
@@ -326,6 +329,7 @@ async fn only_a_measured_tls_first_byte_counts_regardless_of_transfer_size() {
                 download: bytes,
                 remote_first: None,
                 cancelled: bytes == 0,
+                remote_failed: None,
             });
             assert_eq!(rig.leaf_at("s", "x.org"), "a");
         }

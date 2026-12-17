@@ -2108,3 +2108,277 @@ async fn a_dashboard_reload_beside_a_profile_load_leaves_the_controller_to_the_l
     rig.stop.cancel();
     rig.served.await.unwrap();
 }
+
+/// Holds every request until `release` is cancelled, then answers it with what no database is.
+async fn held_server() -> (
+    SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    CancellationToken,
+) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (asked, requests) = tokio::sync::mpsc::unbounded_channel();
+    let release = CancellationToken::new();
+    let held = release.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let asked = asked.clone();
+            let held = held.clone();
+            tokio::spawn(async move {
+                if !read_http_head(&mut stream).await {
+                    return;
+                }
+                let _ = asked.send(());
+                held.cancelled().await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (addr, requests, release)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_geo_update_is_answered_with_its_own_outcome() {
+    use concord_common::EventSink as _;
+
+    let (server, mut asked, release) = held_server().await;
+    let rig = Rig::with_profile(
+        false,
+        &format!(
+            "mixed-port: 0
+geox-url: {{mmdb: 'http://{server}/m', asn: 'http://{server}/a', geosite: 'http://{server}/g'}}
+rules:
+  - MATCH,DIRECT
+"
+        ),
+    )
+    .await;
+    let auth = format!("Bearer {}", rig.secret);
+    let port = rig.port;
+    let mut post = tokio::spawn(async move {
+        raw(
+            port,
+            "POST",
+            "/configs/geo",
+            &[("Authorization", &auth)],
+            None,
+        )
+        .await
+    });
+    for _ in 0..3 {
+        timeout(PATIENCE, asked.recv()).await.unwrap().unwrap();
+    }
+
+    for kind in ["MMDB", "ASN", "GEOSITE"] {
+        rig.bus.publish(concord_common::CoreEvent::Resource(
+            concord_common::ResourceUpdate {
+                kind: concord_common::ResourceKind::Geo,
+                name: kind.into(),
+                phase: concord_common::ResourcePhase::Updated,
+            },
+        ));
+    }
+    assert!(
+        timeout(Duration::from_millis(500), &mut post)
+            .await
+            .is_err(),
+        "another update's outcome answered for downloads that have not finished"
+    );
+
+    release.cancel();
+    let reply = timeout(PATIENCE, post).await.unwrap().unwrap();
+    assert_eq!(reply.status, 500, "{}", reply.body);
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_provider_keeps_a_profile_node_that_a_provider_node_hides() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let node = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serve_http_connect_204(stream));
+        }
+    });
+    let rig = Rig::with_profile(
+        false,
+        &format!(
+            "mixed-port: 0
+proxies:
+  - {{name: shared, type: http, server: 127.0.0.1, port: {node}}}
+proxy-providers:
+  sub:
+    type: inline
+    payload:
+      - {{name: shared, type: socks5, server: 127.0.0.1, port: 1}}
+proxy-groups:
+  - {{name: G, type: select, use: [sub]}}
+rules:
+  - MATCH,DIRECT
+"
+        ),
+    )
+    .await;
+
+    let own = |provider: &Value| {
+        let members = provider["proxies"].as_array().unwrap();
+        let found = members.iter().find(|member| member["name"] == "shared");
+        found.map(|member| member["type"].clone())
+    };
+    let provider = rig.call("GET", "/providers/proxies/default", None).await;
+    assert_eq!(
+        own(&provider.json()),
+        Some(json!("Http")),
+        "{}",
+        provider.body
+    );
+    let all = rig.call("GET", "/providers/proxies", None).await.json();
+    assert_eq!(own(&all["providers"]["default"]), Some(json!("Http")));
+    let member = rig
+        .call("GET", "/providers/proxies/default/shared", None)
+        .await;
+    assert_eq!(member.status, 200, "{}", member.body);
+    assert_eq!(member.json()["type"], "Http");
+    let delay = rig
+        .call(
+            "GET",
+            "/providers/proxies/default/shared/healthcheck?url=http://probe.test/&timeout=3000",
+            None,
+        )
+        .await;
+    assert_eq!(delay.status, 200, "{}", delay.body);
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_patch_with_a_value_the_core_cannot_take_changes_nothing() {
+    let rig = Rig::new(false).await;
+    let patches = [
+        ("negative interval", json!({ "geoUpdateInterval": -1 })),
+        (
+            "unknown geo key",
+            json!({ "geoxUrl": { "nope": "http://127.0.0.1:1/" } }),
+        ),
+        (
+            "auth without a separator",
+            json!({ "authentication": ["a:b", "nope"] }),
+        ),
+    ];
+    for (what, patch) in patches {
+        let mut params: ConfigPatchParams = serde_json::from_value(patch).unwrap();
+        assert_ne!(params, ConfigPatchParams::default(), "{what}");
+        params.mode = Some(TunnelMode::Global);
+        assert!(rig.control.config_patch(params).await.is_err(), "{what}");
+        let configs = rig.call("GET", "/configs", None).await.json();
+        assert_eq!(configs["mode"], "rule", "{what}");
+    }
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_moves_the_global_listener_settings_only_when_forced() {
+    let (first, second) = (port_to_bind_later(), port_to_bind_later());
+    let profile = |head: String| PROFILE.replace("mixed-port: 0", &head);
+    let rig = Rig::with_profile(true, &profile(format!("mixed-port: {first}"))).await;
+    let next = with_controller(
+        &profile(format!(
+            "mixed-port: {second}\nallow-lan: true\nmode: global"
+        )),
+        rig.port,
+        rig.secret,
+    );
+
+    let body = Some(json!({ "payload": next }));
+    let reply = rig.call("PUT", "/configs", body.clone()).await;
+    assert_eq!(reply.status, 204, "{}", reply.body);
+    let configs = rig.call("GET", "/configs", None).await.json();
+    assert_eq!(configs["mode"], "global");
+    assert_eq!(configs["mixed-port"], first);
+    assert_eq!(configs["allow-lan"], false);
+
+    let reply = rig.call("PUT", "/configs?force=true", body).await;
+    assert_eq!(reply.status, 204, "{}", reply.body);
+    let configs = rig.call("GET", "/configs", None).await.json();
+    assert_eq!(configs["mixed-port"], second);
+    assert_eq!(configs["allow-lan"], true);
+    rig.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_request_stays_with_the_provider_it_found_across_a_reload() {
+    let body = Arc::new(Mutex::new(
+        "proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1}\n".to_string(),
+    ));
+    let server = subscription(body.clone()).await;
+    let rig = Rig::with_profile(
+        false,
+        &format!(
+            "mixed-port: 0
+proxy-providers:
+  sub: {{type: http, url: 'http://{server}/p', path: providers/p.yaml, interval: 0}}
+proxy-groups:
+  - {{name: G, type: select, use: [sub]}}
+rules:
+  - MATCH,DIRECT
+"
+        ),
+    )
+    .await;
+    for _ in 0..200 {
+        let groups = rig.control.proxy_groups(Empty {}).await.unwrap();
+        if provider_nodes(&groups) == ["one"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let found = rig.control.listed_proxy_provider("sub").unwrap();
+    std::fs::write(
+        rig._dir.path().join("config.yaml"),
+        "mixed-port: 0
+proxy-providers:
+  sub:
+    type: inline
+    payload:
+      - {name: other, type: socks5, server: 127.0.0.1, port: 1}
+proxy-groups:
+  - {name: G, type: select, use: [sub]}
+rules:
+  - MATCH,DIRECT
+",
+    )
+    .unwrap();
+    rig.control
+        .config_apply(ConfigApplyParams::default())
+        .await
+        .unwrap();
+
+    assert!(rig.control.listed_proxy_provider("sub").is_none());
+    assert_eq!(found.info().vehicle_type, "HTTP");
+    let names: Vec<_> = found
+        .members()
+        .into_iter()
+        .map(|(node, _)| node.name)
+        .collect();
+    assert_eq!(names, ["one"]);
+    assert!(found.member("other").is_none());
+    assert!(found.target("other").is_none());
+    *lock(&body) =
+        "proxies:\n  - {name: two, type: socks5, server: 127.0.0.1, port: 1}\n".to_string();
+    let updated = found.update().await;
+    let names: Vec<_> = found
+        .members()
+        .into_iter()
+        .map(|(node, _)| node.name)
+        .collect();
+    assert_eq!(names, ["two"], "{updated:?}");
+    let inline = rig.control.provider_members("sub");
+    assert_eq!(inline.len(), 1, "{updated:?}");
+    assert_eq!(inline[0].0.name, "other");
+    rig.control.shutdown().await;
+}

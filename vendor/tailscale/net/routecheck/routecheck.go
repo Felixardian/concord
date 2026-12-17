@@ -12,14 +12,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/ipn/ipnstate"
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/netmap"
-	"github.com/metacubex/tailscale/util/clientmetric"
-	"github.com/metacubex/tailscale/util/mak"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/ipn/ipnstate"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tailcfg/nodecap"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/netmap"
+	"github.com/sagernet/tailscale/util/clientmetric"
+	"github.com/sagernet/tailscale/util/mak"
 )
 
 var (
@@ -43,8 +44,8 @@ func IsEnabled(self tailcfg.NodeView) bool {
 		return false
 	}
 	// TODO(sfllaw): We intend to eventually enable this behaviour by default.
-	return self.HasCap(tailcfg.NodeAttrClientSideReachability) &&
-		self.HasCap(tailcfg.NodeAttrClientSideReachabilityRouteCheck)
+	return self.HasCap(nodecap.ClientSideReachability) &&
+		self.HasCap(nodecap.ClientSideReachabilityRouteCheck)
 }
 
 // Client generates Reports describing the result of both passive and active
@@ -151,8 +152,7 @@ func NewClient(ctx context.Context, logf logger.Logf, nb NodeBackender, nm NetMa
 
 		needsRefresh: make(chan struct{}, 1), // debounce using buffer of 1
 	}
-	firstNetMap := make(chan struct{})
-	c.hasNetMap.Store(&firstNetMap)
+	c.hasNetMap.Store(new(make(chan struct{})))
 	return c, nil
 }
 
@@ -170,8 +170,7 @@ func (c *Client) NotifyNetMapAvailable() {
 		}
 
 		if nextCh == nil {
-			next := make(chan struct{}) // prepare for next non-nil netmap
-			nextCh = &next
+			nextCh = new(make(chan struct{})) // prepare for next non-nil netmap
 		}
 		if c.hasNetMap.CompareAndSwap(ch, nextCh) {
 			close(*ch)

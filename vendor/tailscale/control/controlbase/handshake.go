@@ -13,14 +13,15 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/tailscale/types/key"
 	"go4.org/mem"
 	"golang.org/x/crypto/blake2s"
 	chp "golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/hkdf"
-	"github.com/metacubex/tailscale/types/key"
 )
 
 const (
@@ -125,12 +126,24 @@ func continueClientHandshake(ctx context.Context, conn net.Conn, s *symmetricSta
 	}()
 
 	if deadline, ok := ctx.Deadline(); ok {
-		if err := conn.SetDeadline(deadline); err != nil {
-			return nil, fmt.Errorf("setting conn deadline: %w", err)
+		err := conn.SetDeadline(deadline)
+		if err != nil {
+			var handshakeDone atomic.Bool
+			stopClose := context.AfterFunc(ctx, func() {
+				if handshakeDone.CompareAndSwap(false, true) {
+					conn.Close()
+				}
+			})
+			defer func() {
+				if handshakeDone.CompareAndSwap(false, true) {
+					stopClose()
+				}
+			}()
+		} else {
+			defer func() {
+				conn.SetDeadline(time.Time{})
+			}()
 		}
-		defer func() {
-			conn.SetDeadline(time.Time{})
-		}()
 	}
 
 	// Read in the payload and look for errors/protocol violations from the server.

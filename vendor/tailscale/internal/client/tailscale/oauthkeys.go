@@ -6,8 +6,7 @@ package tailscale
 import (
 	"context"
 
-	"github.com/metacubex/http"
-	"github.com/metacubex/tailscale/feature"
+	"github.com/sagernet/tailscale/feature"
 )
 
 type ResolveAuthKeyArgs struct {
@@ -17,9 +16,9 @@ type ResolveAuthKeyArgs struct {
 	// OAuth secret case, and required to be the same as the list of tags for which the OAuth
 	// secret is allowed to issue auth keys).
 	Tags []string
-	// HTTPClient optionally specifies the client used for both the OAuth token
-	// exchange and the subsequent auth key request.
-	HTTPClient *http.Client
+	// AuthExchangeAttempts is the maximum number of token acquisition attempts on
+	// transient errors, using exponential backoff. Values <= 1 make one attempt.
+	AuthExchangeAttempts int
 }
 
 // HookResolveAuthKey resolves to [oauthkey.ResolveAuthKey] when the

@@ -1,28 +1,28 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Package monitor provides facilities for monitoring network
-// interface and route changes. It primarily exists to know when
-// portable devices move between different networks.
+// Package netmon provides facilities for monitoring network interface and
+// route changes. It primarily exists to know when portable devices move
+// between different networks.
 package netmon
 
 import (
 	"errors"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"log"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/clientmetric"
-	"github.com/metacubex/tailscale/util/eventbus"
-	"github.com/metacubex/tailscale/util/set"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/clientmetric"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/util/set"
 )
 
 // pollWallTimeInterval is how often we check the time to check
@@ -31,11 +31,6 @@ import (
 // Usually there are also minor network change events on wake that let
 // us check the wall time sooner than this.
 const pollWallTimeInterval = 15 * time.Second
-
-// Network change notifications are hints, not a reliable source of truth.
-// Reconcile while offline so a recovered network becomes usable promptly,
-// even when an OS notification is lost.
-const networkDownReconcileInterval = pollWallTimeInterval
 
 // majorTimeJumpThreshold is the minimum sleep duration that warrants
 // treating a time jump as a major event requiring socket rebinding,
@@ -54,6 +49,10 @@ type message interface {
 
 // osMon is the interface that each operating system-specific
 // implementation of the link monitor must implement.
+//
+// Lock order: Monitor.mu is acquired after any osMon lock. An osMon
+// may acquire Monitor.mu (e.g. winMon calls Monitor.isActive from OS
+// callbacks); Monitor must not call osMon methods while holding it.
 type osMon interface {
 	Close() error
 
@@ -77,7 +76,7 @@ type Monitor struct {
 	b       *eventbus.Client
 	changed *eventbus.Publisher[ChangeDelta]
 
-	om     osMon         // nil means not supported on this platform
+	om     osMon         // nil means not supported on this platform; its methods must not be called with mu held
 	change chan bool     // send false to wake poller, true to also force ChangeDeltas be sent
 	stop   chan struct{} // closed on Stop
 	static bool          // static Monitor that doesn't actually monitor
@@ -94,8 +93,7 @@ type Monitor struct {
 	wallTimer    *time.Timer // nil until Started; re-armed AfterFunc per tick
 	lastWall     time.Time
 	jumpDuration time.Duration // wall-clock time elapsed during detected time jump; 0 if no time jump observed since reset
-
-	lastReconcile time.Time
+	hooks        Hooks
 }
 
 // ChangeFunc is a callback function registered with Monitor that's called when the
@@ -377,7 +375,7 @@ func filterRoutableIPs(addrs []netip.Prefix) []netip.Prefix {
 // New instantiates and starts a monitoring instance.
 // The returned monitor is inactive until it's started by the Start method.
 // Use RegisterChangeCallback to get notified of network changes.
-func New(bus *eventbus.Bus, logf logger.Logf) (*Monitor, error) {
+func New(bus *eventbus.Bus, logf logger.Logf, hooks Hooks) (*Monitor, error) {
 	logf = logger.WithPrefix(logf, "monitor: ")
 	m := &Monitor{
 		logf:     logf,
@@ -385,15 +383,13 @@ func New(bus *eventbus.Bus, logf logger.Logf) (*Monitor, error) {
 		change:   make(chan bool, 1),
 		stop:     make(chan struct{}),
 		lastWall: wallTime(),
+		hooks:    hooks,
 	}
 	m.changed = eventbus.Publish[ChangeDelta](m.b)
-	st, err := m.interfaceStateUncached()
-	if err != nil {
-		return nil, err
-	}
-	m.ifState = st
-	m.lastReconcile = time.Now()
 
+	// Subscribe to OS change notifications before taking the initial
+	// snapshot, so a change between the two is queued rather than lost.
+	var err error
 	m.om, err = newOSMon(bus, logf, m)
 	if err != nil {
 		return nil, err
@@ -402,14 +398,25 @@ func New(bus *eventbus.Bus, logf logger.Logf) (*Monitor, error) {
 		return nil, errors.New("newOSMon returned nil, nil")
 	}
 
+	st, err := m.interfaceStateUncached()
+	if err != nil {
+		m.om.Close()
+		return nil, err
+	}
+	m.ifState = st
+
 	return m, nil
 }
 
 // NewStatic returns a Monitor that's a one-time snapshot of the network state
-// but doesn't actually monitor for changes. It should only be used in tests
-// and situations like cleanups or short-lived CLI programs.
+// but doesn't actually monitor for changes. It should only be used in tests,
+// situations like cleanups or short-lived CLI programs, and userspace-only
+// programs that don't need to react to network changes.
+//
+// It doesn't fail if the network state can't be read, such as in sandboxes
+// without netlink access. The snapshot is then empty.
 func NewStatic() *Monitor {
-	m := &Monitor{static: true}
+	m := &Monitor{static: true, ifState: &State{}} // callers expect non-nil
 	if st, err := m.interfaceStateUncached(); err == nil {
 		m.ifState = st
 	}
@@ -433,7 +440,7 @@ func (m *Monitor) ProbeLocks() {
 }
 
 func (m *Monitor) interfaceStateUncached() (*State, error) {
-	return getState(tsIfProps.tsIfName())
+	return getState(tsIfProps.tsIfName(), m.hooks.DefaultRoute)
 }
 
 // GatewayAndSelfIP returns the current network's default gateway, and
@@ -525,14 +532,14 @@ func (m *Monitor) Close() error {
 	if m.wallTimer != nil {
 		m.wallTimer.Stop()
 	}
+	started := m.started
+	m.mu.Unlock()
 
+	// Close the OS monitor without holding m.mu; see the osMon lock order.
 	var err error
 	if m.om != nil {
 		err = m.om.Close()
 	}
-
-	started := m.started
-	m.mu.Unlock()
 
 	if started {
 		m.goroutines.Wait()
@@ -646,7 +653,6 @@ var (
 func (m *Monitor) handlePotentialChange(newState *State, forceCallbacks bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.lastReconcile = time.Now()
 	oldState := m.ifState
 	timeJumped := shouldMonitorTimeJump && m.checkWallTimeAdvanceLocked()
 	if !timeJumped && !forceCallbacks && oldState.Equal(newState) {
@@ -718,9 +724,6 @@ func (m *Monitor) pollWallTime() {
 	}
 	if m.checkWallTimeAdvanceLocked() {
 		m.InjectEvent()
-	} else if (m.ifState == nil || !m.ifState.AnyInterfaceUp()) &&
-		time.Since(m.lastReconcile) >= networkDownReconcileInterval {
-		m.Poll()
 	}
 	m.wallTimer.Reset(pollWallTimeInterval)
 }

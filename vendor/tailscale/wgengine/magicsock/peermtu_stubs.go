@@ -5,7 +5,7 @@
 
 package magicsock
 
-import "github.com/metacubex/tailscale/disco"
+import "github.com/sagernet/tailscale/disco"
 
 func (c *Conn) DontFragSetting() (bool, error) {
 	return false, nil

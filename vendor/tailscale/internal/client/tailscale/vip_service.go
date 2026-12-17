@@ -8,10 +8,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/metacubex/http"
+	"net/http"
 
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/util/httpm"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/util/httpm"
 )
 
 // VIPService is a Tailscale VIPService with Tailscale API JSON representation.

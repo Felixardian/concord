@@ -6,11 +6,11 @@ package syncs
 
 import (
 	"context"
-	"github.com/metacubex/tailscale/util/go120/iter"
+	"iter"
 	"sync"
 	"sync/atomic"
 
-	"github.com/metacubex/tailscale/util/mak"
+	"github.com/sagernet/tailscale/util/mak"
 )
 
 // ClosedChan returns a channel that's already closed.
@@ -396,9 +396,7 @@ func (m *Map[K, V]) Len() int {
 func (m *Map[K, V]) Clear() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for k := range m.m {
-		delete(m.m, k)
-	}
+	clear(m.m)
 }
 
 // Swap stores the value for the provided key, and returns the previous value

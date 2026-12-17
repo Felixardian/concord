@@ -10,8 +10,8 @@ package portmapper
 import (
 	"context"
 
-	"github.com/metacubex/tailscale/tempfork/goupnp"
-	"github.com/metacubex/tailscale/tempfork/goupnp/soap"
+	"github.com/huin/goupnp"
+	"github.com/huin/goupnp/soap"
 )
 
 const (

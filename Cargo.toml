@@ -5,6 +5,9 @@ members = [
     "crates/config",
     "crates/rules",
     "crates/platform",
+    "crates/dylib",
+    "crates/easytier-abi",
+    "crates/easytier-host",
     "crates/tsnet",
     "crates/net",
     "crates/tls",
@@ -48,6 +51,9 @@ repository = "https://github.com/concord-net/concord"
 concord-common = { path = "crates/common", default-features = false }
 concord-config = { path = "crates/config" }
 concord-rules = { path = "crates/rules" }
+concord-dylib = { path = "crates/dylib" }
+concord-easytier-abi = { path = "crates/easytier-abi" }
+concord-easytier-host = { path = "crates/easytier-host" }
 concord-tsnet = { path = "crates/tsnet" }
 concord-platform = { path = "crates/platform" }
 concord-net = { path = "crates/net" }

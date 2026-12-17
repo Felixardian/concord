@@ -71,6 +71,9 @@ struct StoreState {
     /// `None` before the first apply and once the store is closed.
     profile: Option<Profile>,
     next_refresh_id: u64,
+    next_request: u64,
+    /// By URL, the newest request whose answer the index holds.
+    published: HashMap<String, u64>,
 }
 
 pub(crate) struct ResourceStore {
@@ -127,6 +130,8 @@ impl ResourceStore {
                 index,
                 profile: None,
                 next_refresh_id: 0,
+                next_request: 0,
+                published: HashMap::new(),
             }),
             downloads: tokio::sync::Semaphore::new(DOWNLOAD_CONCURRENCY),
         })

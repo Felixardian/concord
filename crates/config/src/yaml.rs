@@ -41,6 +41,9 @@ pub struct ParsedDocument {
     /// Keys whose value defines an anchor or carries one an alias or merge copied in, by their
     /// path segments; a list item's segment is its index.
     pub anchored: HashSet<Vec<String>>,
+    /// Whether a scalar carries a tag other than `!!str`, under which mihomo's decoder may read a
+    /// key or value that is not the text here.
+    pub tagged: bool,
 }
 
 pub fn parse_document(text: &str) -> Result<ParsedDocument> {
@@ -83,6 +86,12 @@ fn set_rules(slot: &mut Option<RootRules>, value: RootRules, line: usize) -> Res
         return Err(error_at("mapping key \"rules\" already defined", line));
     }
     Ok(())
+}
+
+fn is_merge_tag(tag: &Tag) -> bool {
+    let (handle, suffix) = tag.parts();
+    "!!merge".strip_prefix(handle) == Some(suffix)
+        || tag.suffix_in_namespace("tag:yaml.org,2002:").as_deref() == Some("merge")
 }
 
 enum Key {
@@ -136,6 +145,7 @@ struct Builder {
     rules: Option<RuleLines>,
     lines: SourceLines,
     mode: ParseMode,
+    tagged: bool,
 }
 
 fn error_at(message: impl Into<String>, line: usize) -> ConfigError {
@@ -146,17 +156,7 @@ fn error_at(message: impl Into<String>, line: usize) -> ConfigError {
 fn build_with(text: &str, mode: ParseMode) -> Result<ParsedDocument> {
     let mut options = Options::default();
     options.emit_comments = false;
-    let mut builder = Builder {
-        frames: Vec::new(),
-        anchors: HashMap::new(),
-        anchored: HashSet::new(),
-        decoded: 0,
-        aliased: 0,
-        root: None,
-        rules: None,
-        lines: SourceLines::default(),
-        mode,
-    };
+    let mut builder = Builder::new(mode);
     for event in Parser::new_from_str_with_options(text, options) {
         let (event, span) = event.map_err(|err| error_at(err.info(), err.marker().line()))?;
         let line = span.start.line();
@@ -261,6 +261,7 @@ fn build_with(text: &str, mode: ParseMode) -> Result<ParsedDocument> {
     parsed.rules = builder.rules;
     parsed.lines = builder.lines;
     parsed.anchored = builder.anchored;
+    parsed.tagged = builder.tagged;
     Ok(parsed)
 }
 
@@ -345,6 +346,21 @@ fn charge_alias(decoded: &mut usize, aliased: &mut usize, nodes: usize, line: us
 }
 
 impl Builder {
+    fn new(mode: ParseMode) -> Builder {
+        Builder {
+            frames: Vec::new(),
+            anchors: HashMap::new(),
+            anchored: HashSet::new(),
+            decoded: 0,
+            aliased: 0,
+            root: None,
+            rules: None,
+            lines: SourceLines::default(),
+            mode,
+            tagged: false,
+        }
+    }
+
     fn child_text(&self) -> bool {
         match self.frames.last() {
             Some(Frame::Seq { text, .. }) => *text,
@@ -468,6 +484,9 @@ impl Builder {
         line: usize,
     ) -> Result<()> {
         let is_key = self.expects_key();
+        self.tagged |= tag.is_some_and(|tag| {
+            !tag.is_yaml_core_schema_tag("str") && !(is_key && text == "<<" && is_merge_tag(tag))
+        });
         if !is_key {
             self.record_line(line);
             if anchor == 0
@@ -499,13 +518,7 @@ impl Builder {
         }
         let key = match text {
             "<<" if style == ScalarStyle::Plain && tag.is_none() => Key::Merge,
-            "<<" if self.mode != ParseMode::Plain
-                && tag.is_some_and(|tag| {
-                    let (handle, suffix) = tag.parts();
-                    "!!merge".strip_prefix(handle) == Some(suffix)
-                        || tag.suffix_in_namespace("tag:yaml.org,2002:").as_deref() == Some("merge")
-                }) =>
-            {
+            "<<" if self.mode != ParseMode::Plain && tag.is_some_and(is_merge_tag) => {
                 Key::TaggedMerge
             }
             _ => Key::Scalar(text.to_string()),

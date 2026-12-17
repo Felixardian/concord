@@ -489,7 +489,7 @@ async fn running_without_self_keeps_remembered_names_off_profile_dns() {
     assert!(slot.view().is_controllable());
 }
 
-fn stub_tunnel(tasks: &Tasks, stop: &CancellationToken) -> Arc<Tunnel> {
+pub(super) fn stub_tunnel(tasks: &Tasks, stop: &CancellationToken) -> Arc<Tunnel> {
     let detached = TailnetSlot::for_test(
         Tailnet::ephemeral(),
         PathBuf::new(),

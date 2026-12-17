@@ -12,21 +12,22 @@ package appc
 import (
 	"context"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/maps"
-	"github.com/metacubex/tailscale/util/go120/slices"
+	"maps"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/types/appctype"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/views"
-	"github.com/metacubex/tailscale/util/clientmetric"
-	"github.com/metacubex/tailscale/util/dnsname"
-	"github.com/metacubex/tailscale/util/eventbus"
-	"github.com/metacubex/tailscale/util/execqueue"
-	"github.com/metacubex/tailscale/util/slicesx"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/types/appctype"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/views"
+	"github.com/sagernet/tailscale/util/clientmetric"
+	"github.com/sagernet/tailscale/util/dnsname"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/util/execqueue"
+	"github.com/sagernet/tailscale/util/set"
+	"github.com/sagernet/tailscale/util/slicesx"
 )
 
 // rateLogger responds to calls to update by adding a count for the current period and
@@ -42,7 +43,7 @@ type rateLogger struct {
 
 func (rl *rateLogger) currentIntervalStart(now time.Time) time.Time {
 	millisSince := now.Sub(rl.start).Milliseconds() % rl.interval.Milliseconds()
-	return now.Add(-(time.Duration(millisSince)) * time.Millisecond)
+	return now.Add(-time.Duration(millisSince) * time.Millisecond)
 }
 
 func (rl *rateLogger) update(numRoutes int64) {
@@ -364,17 +365,19 @@ func (e *AppConnector) updateRoutes(routes []netip.Prefix) {
 		toRemove = routesWithout(e.controlRoutes, routes)
 	}
 
-nextRoute:
+	obsoleted := set.Set[netip.Addr]{}
 	for _, r := range routes {
 		for _, addr := range e.domains {
 			for _, a := range addr {
 				if r.Contains(a) && netip.PrefixFrom(a, a.BitLen()) != r {
-					pfx := netip.PrefixFrom(a, a.BitLen())
-					toRemove = append(toRemove, pfx)
-					continue nextRoute
+					obsoleted.Add(a)
 				}
 			}
 		}
+	}
+	for a := range obsoleted.All() {
+		pfx := netip.PrefixFrom(a, a.BitLen())
+		toRemove = append(toRemove, pfx)
 	}
 
 	if e.routeAdvertiser != nil {
@@ -425,6 +428,7 @@ func (e *AppConnector) DomainRoutes() map[string][]netip.Addr {
 // e.mu must be held.
 func (e *AppConnector) findRoutedDomainLocked(domain string, cnameChain map[string]string) (string, bool) {
 	var isRouted bool
+	var seen set.Set[string]
 	for {
 		_, isRouted = e.domains[domain]
 		if isRouted {
@@ -444,7 +448,12 @@ func (e *AppConnector) findRoutedDomainLocked(domain string, cnameChain map[stri
 		if !ok {
 			break
 		}
+		if seen.Contains(next) {
+			break
+		}
 		domain = next
+		seen.Make()
+		seen.Add(domain)
 	}
 	return domain, isRouted
 }

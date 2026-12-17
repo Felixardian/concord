@@ -164,6 +164,11 @@ pub struct TunOptions {
     /// host per network namespace: every rule there is removed.
     pub iproute2_table_index: u32,
     pub iproute2_rule_index: u32,
+    /// Desktop Linux, on a device this crate creates.
+    pub auto_redirect: Option<crate::RedirectOptions>,
+    /// The mark the owner's own sockets ask for, zero for none. A generation that tells
+    /// connections apart by mark refuses to start beside a different one.
+    pub routing_mark: u32,
     pub max_tcp_flows: usize,
     /// Absolute path of `wintun.dll`; the default is the copy compiled into the core.
     pub wintun_path: Option<PathBuf>,
@@ -194,6 +199,8 @@ impl Default for TunOptions {
             inbound_name: "DEFAULT-TUN".to_owned(),
             iproute2_table_index: 2022,
             iproute2_rule_index: 9000,
+            auto_redirect: None,
+            routing_mark: 0,
             max_tcp_flows: concord_netstack::StackConfig::default().max_connections,
             wintun_path: None,
         }

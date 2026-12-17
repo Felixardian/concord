@@ -286,20 +286,20 @@
       "inet4-route-address",
       "inet6-route-address",
       "inet4-route-exclude-address",
-      "inet6-route-exclude-address"
+      "inet6-route-exclude-address",
+      "auto-redirect",
+      "auto-redirect-input-mark",
+      "auto-redirect-output-mark",
+      "auto-redirect-iproute2-fallback-rule-index",
+      "route-address-set",
+      "route-exclude-address-set"
     ],
     "t2": [
       "dns-mode",
       "inet6-address",
       "iproute2-table-index",
       "iproute2-rule-index",
-      "auto-redirect",
-      "auto-redirect-input-mark",
-      "auto-redirect-output-mark",
-      "auto-redirect-iproute2-fallback-rule-index",
       "loopback-address",
-      "route-address-set",
-      "route-exclude-address-set",
       "include-uid-range",
       "exclude-uid-range",
       "exclude-src-port-range",
@@ -414,7 +414,8 @@
       "exit-node-allow-lan-access",
       "dialer-proxy",
       "interface-name",
-      "routing-mark"
+      "routing-mark",
+      "inbound"
     ],
     "t2": [],
     "inert": [],
@@ -537,11 +538,11 @@
       "dns",
       "rematch",
       "gost-relay",
-      "naive"
+      "naive",
+      "easytier"
     ],
     "t2": [
       "tailscale",
-      "easytier",
       "zerotier",
       "sudoku",
       "trusttunnel"

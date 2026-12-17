@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"github.com/metacubex/tailscale/version/distro"
+	"github.com/sagernet/tailscale/version/distro"
 	"golang.org/x/sys/unix"
 )
 
@@ -48,7 +48,7 @@ func stateFileUnix() string {
 	}
 
 	try := path
-	for i := 0; i < 3; i++ { // check writability of the file, /var/lib/tailscale, and /var/lib
+	for range 3 { // check writability of the file, /var/lib/tailscale, and /var/lib
 		err := unix.Access(try, unix.O_RDWR)
 		if err == nil {
 			return path
@@ -82,7 +82,7 @@ func ensureStateDirPermsUnix(dir string) error {
 	if !fi.IsDir() {
 		return fmt.Errorf("expected %q to be a directory; is %v", dir, fi.Mode())
 	}
-	const perm = 0700
+	const perm = 0o700
 	if fi.Mode().Perm() == perm {
 		// Already correct.
 		return nil

@@ -8,7 +8,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/metacubex/tailscale/syncs"
+	"github.com/sagernet/tailscale/syncs"
 )
 
 type ExecQueue struct {

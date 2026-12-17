@@ -84,6 +84,10 @@ impl ProbeEnv for FakeEnv {
         lock(&self.known).iter().any(|known| known == proxy)
     }
 
+    fn target_hash(&self, _proxy: &str, urls: &[String]) -> Option<u64> {
+        (!urls.is_empty()).then_some(1)
+    }
+
     fn stamp(&self) -> RouteStamp {
         *lock(&self.stamp)
     }

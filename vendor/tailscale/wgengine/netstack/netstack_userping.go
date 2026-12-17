@@ -3,7 +3,7 @@
 
 // Concord: netstack can be left out.
 //
-//go:build !darwin && !ios && !ts_omit_netstack
+//go:build (!darwin && !ios) && !ts_omit_netstack
 
 package netstack
 
@@ -15,8 +15,8 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/version/distro"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/version/distro"
 )
 
 // setAmbientCapsRaw is non-nil on Linux for Synology, to run ping with

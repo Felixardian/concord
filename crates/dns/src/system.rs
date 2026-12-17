@@ -145,6 +145,16 @@ impl SystemClient {
 
 #[async_trait]
 impl Client for SystemClient {
+    fn hash_probe_dns(&self, hash: &mut std::hash::DefaultHasher) -> Option<()> {
+        use std::hash::Hash;
+        let handed = lock(&self.servers.handed_over);
+        handed
+            .as_ref()
+            .filter(|servers| !servers.is_empty())?
+            .hash(hash);
+        Some(())
+    }
+
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         let (clients, _) = self.current();
         if clients.is_empty() {

@@ -111,6 +111,7 @@ async fn drops_the_losers_once_the_race_is_won() {
     let answer = lookup(&env.prober(), "node-a", &sources, 5000).await;
 
     assert_eq!(answer.body, "ip=203.0.113.9");
+    assert!(answer.target_route_stamp.starts_with('v'));
     tokio::time::timeout(Duration::from_secs(2), async {
         while !closed.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -209,7 +210,9 @@ async fn an_empty_source_list_is_a_failure_with_the_stamp() {
         error,
         core_epoch,
         route_version,
+        target_route_stamp,
     } = answer;
+    assert_eq!(target_route_stamp, "v7-42");
     assert_eq!((url, body, delay), (String::new(), String::new(), 0));
     assert!(chains.is_empty());
     assert_eq!(error, Some("failed"));
@@ -248,4 +251,60 @@ async fn the_chains_name_the_node_under_a_group() {
     let answer = lookup(&env.prober(), "group-x", &urls(&[&server]), 4000).await;
 
     assert_eq!(answer.chains, ["node-of-group-x", "group-x"]);
+}
+
+#[tokio::test]
+async fn redirected_answer_uses_the_global_version() {
+    let server = serve_fn(|req| {
+        if req.path == "/" {
+            Resp::status(302).header("Location", "/ip")
+        } else {
+            Resp::ok("203.0.113.7")
+        }
+    })
+    .await;
+    let env = FakeEnv::new(&[]);
+    env.set_stamp(7, 42);
+    let prober = env.prober();
+    let urls = urls(&[&server]);
+    let answer = lookup(&prober, "", &urls, 1000).await;
+    assert_eq!(answer.error, None);
+    assert_ne!(
+        answer.target_route_stamp,
+        prober.target_route_stamp("", &urls)
+    );
+    assert_eq!(answer.target_route_stamp, "v7-42");
+}
+
+#[tokio::test]
+async fn version_move_during_lookup_uses_starting_version() {
+    let env = FakeEnv::new(&["node-a"]);
+    env.set_stamp(7, 42);
+    let prober = env.prober();
+    let server = serve_fn(move |_| {
+        env.set_stamp(7, 43);
+        Resp::ok("203.0.113.7")
+    })
+    .await;
+    let answer = lookup(&prober, "node-a", &urls(&[&server]), 1000).await;
+    assert_eq!(answer.error, None);
+    assert_eq!(answer.target_route_stamp, "v7-42");
+}
+
+#[tokio::test]
+async fn a_failed_redirect_makes_the_whole_race_uncertain() {
+    let env = FakeEnv::new(&[]);
+    env.set_stamp(7, 42);
+    let first = serve_fn(|req| {
+        if req.path == "/" {
+            Resp::status(302).header("Location", "/error")
+        } else {
+            Resp::status(503)
+        }
+    })
+    .await;
+    let second = serve_fn(|_| Resp::ok("203.0.113.9")).await;
+    let answer = lookup(&env.prober(), "", &urls(&[&first, &second]), 3000).await;
+    assert_eq!(answer.url, second.url(""));
+    assert_eq!(answer.target_route_stamp, "v7-42");
 }

@@ -8,8 +8,8 @@ package ipnauth
 import (
 	"net"
 
+	"github.com/sagernet/tailscale/types/logger"
 	"github.com/tailscale/peercred"
-	"github.com/metacubex/tailscale/types/logger"
 )
 
 // GetConnIdentity extracts the identity information from the connection

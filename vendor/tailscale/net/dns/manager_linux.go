@@ -14,16 +14,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/metacubex/tailscale/control/controlknobs"
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/net/netaddr"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/clientmetric"
-	"github.com/metacubex/tailscale/util/eventbus"
-	"github.com/metacubex/tailscale/util/syspolicy/policyclient"
-	"github.com/metacubex/tailscale/version/distro"
+	"github.com/sagernet/tailscale/control/controlknobs"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/net/netaddr"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/clientmetric"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/util/syspolicy/policyclient"
+	"github.com/sagernet/tailscale/version/distro"
 )
 
 type kv struct {
@@ -43,19 +43,19 @@ var publishOnce sync.Once
 // Such operations should be wrapped in a timeout context.
 const reconfigTimeout = time.Second
 
-// Set when ts_enable_networkmanager.
+// Set unless ts_omit_networkmanager
 var (
 	optNewNMManager      feature.Hook[func(ifName string) (OSConfigurator, error)]
 	optNMIsUsingResolved feature.Hook[func() error]
 	optNMVersionBetween  feature.Hook[func(v1, v2 string) (bool, error)]
 )
 
-// Set when ts_enable_resolved.
+// Set unless ts_omit_resolved
 var (
 	optNewResolvedManager feature.Hook[func(logf logger.Logf, health *health.Tracker, interfaceName string) (OSConfigurator, error)]
 )
 
-// Set when ts_enable_dbus.
+// Set unless ts_omit_dbus
 var (
 	optDBusPing       feature.Hook[func(name, objectPath string) error]
 	optDBusReadString feature.Hook[func(name, objectPath, iface, member string) (string, error)]
@@ -76,17 +76,17 @@ func NewOSConfigurator(logf logger.Logf, health *health.Tracker, bus *eventbus.B
 	if f, ok := optDBusPing.GetOk(); ok {
 		env.dbusPing = f
 	} else {
-		env.dbusPing = func(_, _ string) error { return ErrUnsupported }
+		env.dbusPing = func(_, _ string) error { return errors.ErrUnsupported }
 	}
 	if f, ok := optDBusReadString.GetOk(); ok {
 		env.dbusReadString = f
 	} else {
-		env.dbusReadString = func(_, _, _, _ string) (string, error) { return "", ErrUnsupported }
+		env.dbusReadString = func(_, _, _, _ string) (string, error) { return "", errors.ErrUnsupported }
 	}
 	if f, ok := optNMIsUsingResolved.GetOk(); ok {
 		env.nmIsUsingResolved = f
 	} else {
-		env.nmIsUsingResolved = func() error { return ErrUnsupported }
+		env.nmIsUsingResolved = func() error { return errors.ErrUnsupported }
 	}
 	env.nmVersionBetween, _ = optNMVersionBetween.GetOk() // GetOk to not panic if nil; unused if optNMIsUsingResolved returns an error
 	mode, err := dnsMode(logf, health, env)
@@ -380,7 +380,7 @@ func isLibnssResolveUsed(env newOSConfigEnv) error {
 	if err != nil {
 		return fmt.Errorf("reading /etc/resolv.conf: %w", err)
 	}
-	for _, line := range strings.Split(string(bs), "\n") {
+	for line := range strings.SplitSeq(string(bs), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 || fields[0] != "hosts:" {
 			continue

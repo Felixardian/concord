@@ -217,6 +217,70 @@ jobs:
       - name: Check that no tracked file changed
         run: git diff --exit-code -- . ':!assets/ca-certificates.crt'
 
+  easytier:
+    name: EasyTier library
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: ./.github/actions/go
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            .
+            plugins/easytier
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+        with:
+          tool: cargo-deny@0.20.2
+
+      # EasyTier is loaded from its own library, which is what keeps it out of the core's size.
+      - name: Check that the core does not link EasyTier
+        run: |
+          tree=$(cargo tree --locked -p concord-desktop -p concord-android -e normal,build --prefix none)
+          if grep -E '^easytier-(core|proto) ' <<<"$tree"; then
+            exit 1
+          fi
+
+      - name: Check format
+        working-directory: plugins/easytier
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: plugins/easytier
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Check dependencies
+        working-directory: plugins/easytier
+        run: cargo deny check
+
+      - name: Run the library's tests
+        working-directory: plugins/easytier
+        run: cargo test --locked
+
+      - name: Run nodes through the built library
+        run: |
+          cargo build --locked --lib --manifest-path plugins/easytier/Cargo.toml
+          CONCORD_EASYTIER_LIB="$PWD/plugins/easytier/target/debug/libconcord_easytier.so" \
+            cargo test --locked -p concord-proxy --lib \
+            easytier::tests:: -- --ignored --test-threads=1
+
+      - name: Check that no tracked file changed
+        run: git diff --exit-code
+
   interop:
     name: Interop
     if: github.event_name == 'workflow_dispatch' || !github.event.repository.private

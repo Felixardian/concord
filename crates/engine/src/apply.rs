@@ -259,6 +259,8 @@ pub(crate) struct Applied {
     pub inbounds: crate::inbounds::Inbounds,
     pub inbound_tls: Option<Arc<dyn concord_inbound::TlsDialer>>,
     pub mesh: Option<concord_mesh::TailscaleSpec>,
+    /// The ports of the node's addresses that lead to the device's loopback.
+    pub peer_ports: concord_common::mesh::InboundPorts,
     pub stop: CancellationToken,
     /// What the listeners' servers keep across reloads; the next config builds from it.
     pub carried: crate::inbounds::Carried,
@@ -327,6 +329,8 @@ pub(crate) struct Shared {
     pub sockets: Arc<Sockets>,
     pub loopback: Option<Arc<LoopbackGuard>>,
     pub tunnel: Tunnel,
+    /// Takes what a node's peer ports admit. A mesh slot holds it weakly.
+    pub peer_handler: Arc<dyn concord_common::FlowHandler>,
     pub route: Arc<RouteCounters>,
     pub options: Arc<Options>,
     pub trust: TrustCache,
@@ -335,7 +339,7 @@ pub(crate) struct Shared {
     pub geo: Arc<GeoUpdater>,
     pub fetcher: Arc<TunnelFetcher>,
     /// Those of the config in force; the next config starts its rule sets from them.
-    pub rule_providers: ArcSwapOption<RuleProviders>,
+    pub rule_providers: Arc<ArcSwapOption<RuleProviders>>,
     pub dns_endpoint: Arc<ArcSwapOption<std::net::SocketAddr>>,
     pub fake_ip_store: Arc<FakeIpStore>,
     pub android: bool,
@@ -360,6 +364,10 @@ pub(crate) enum ApplyError {
     Parse(Failure),
     #[error(transparent)]
     Providers(#[from] RuleLoadError),
+    #[error(transparent)]
+    RouteSets(#[from] crate::tun::redirect::UnknownProvider),
+    #[error(transparent)]
+    Redirect(#[from] concord_tun::Refusal),
     #[error(transparent)]
     Rules(#[from] CompileError),
     #[error(transparent)]
@@ -439,6 +447,29 @@ pub(crate) fn capabilities() -> Capabilities {
     capabilities
 }
 
+fn rule_providers_of(
+    shared: &Shared,
+    home: &Arc<HomeDir>,
+    profile: &mut Profile,
+    store: &Arc<RuleSetStore>,
+) -> Result<Arc<RuleProviders>, ApplyError> {
+    let rule_providers = Arc::new(RuleProviders::new(
+        std::mem::take(&mut profile.rule_providers),
+        store,
+        &shared.geo,
+        home.clone(),
+        shared.fetcher.clone(),
+        shared.events.clone(),
+        shared.route.clone(),
+    )?);
+    crate::tun::redirect::RouteSets::of(&profile.tun, Some(&rule_providers))?;
+    crate::tun::redirect::admit(&profile.tun, profile.general.routing_mark)?;
+    if let Some(previous) = shared.rule_providers.load().as_deref() {
+        rule_providers.carry_from(previous);
+    }
+    Ok(rule_providers)
+}
+
 /// Builds without touching anything in force, so a failure leaves the running
 /// config as it is until the caller decides what replaces it. The listeners carry on from
 /// `previous`, the config in force, only read.
@@ -457,18 +488,7 @@ pub(crate) async fn build(
     let globals = Globals::of(&profile, options, &trust, mesh_claims);
 
     let store = Arc::new(RuleSetStore::new());
-    let rule_providers = Arc::new(RuleProviders::new(
-        std::mem::take(&mut profile.rule_providers),
-        &store,
-        &shared.geo,
-        home.clone(),
-        shared.fetcher.clone(),
-        shared.events.clone(),
-        shared.route.clone(),
-    )?);
-    if let Some(previous) = shared.rule_providers.load().as_deref() {
-        rule_providers.carry_from(previous);
-    }
+    let rule_providers = rule_providers_of(shared, home, &mut profile, &store)?;
     let env = Arc::new(CompileEnv::new(shared.geo.store.clone(), store.clone()));
     let program = compile_program(shared, &globals, &mut profile, &env).await?;
 
@@ -489,6 +509,7 @@ pub(crate) async fn build(
         profile,
         selections.clone(),
         env,
+        dns.outside_mesh(),
         &trust,
         mesh_outbound,
         options.default_test_url(),
@@ -536,6 +557,7 @@ pub(crate) async fn build(
         ntp: profile.ntp,
         general: profile.general,
         mesh: mesh_spec,
+        peer_ports: Default::default(),
         stop: CancellationToken::new(),
         carried,
     };
@@ -657,6 +679,7 @@ async fn build_outbounds(
     mut profile: Profile,
     selections: Arc<SelectionStore>,
     env_factory: EnvFactory,
+    outside_mesh: Arc<dyn concord_common::HostResolver>,
     trust: &Arc<TrustStore>,
     mesh_outbound: Option<Arc<dyn concord_common::Outbound>>,
     default_url: concord_common::TestUrl,
@@ -664,6 +687,7 @@ async fn build_outbounds(
     let clock = shared.clock.clone();
     let mut ctx = BuildCtx::new(trust.clone(), shared.proxy_tasks.tasks())
         .with_home(home.clone())
+        .with_outside_mesh(outside_mesh)
         .with_clock(Arc::new(move || clock.now()));
     ctx.loopback = shared.loopback.clone();
     let extra_builtins: Vec<_> = mesh_outbound.into_iter().collect();

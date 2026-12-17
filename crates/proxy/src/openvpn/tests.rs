@@ -18,6 +18,7 @@ use super::tunnel::{Opened, keepalive_timers, lzo_prefix, open_data};
 use super::wire::{ACK, CONTROL, ControlPacket, PING, SessionId, next_key_id};
 use super::wrap::{Replay, Wrap};
 
+mod client_cert;
 mod vectors;
 
 const CLIENT: SessionId = *b"client01";

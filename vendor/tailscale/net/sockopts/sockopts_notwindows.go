@@ -6,7 +6,7 @@
 package sockopts
 
 import (
-	"github.com/metacubex/tailscale/types/nettype"
+	"github.com/sagernet/tailscale/types/nettype"
 )
 
 // SetICMPErrImmunity is no-op on non-Windows.

@@ -10,7 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/metacubex/http"
+	"net/http"
 	"net/netip"
 	"net/url"
 )

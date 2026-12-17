@@ -9,8 +9,8 @@ import (
 	"net"
 	"strings"
 
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/eventbus"
 )
 
 // unspecifiedMessage is a minimal message implementation that should not

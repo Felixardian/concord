@@ -12,18 +12,16 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
-	"github.com/metacubex/tailscale/util/osdiag/internal/wsc"
-	"github.com/metacubex/tailscale/util/wingoes/com"
-	"github.com/metacubex/tailscale/util/wingoes/pe"
-	"github.com/metacubex/tailscale/util/winutil"
-	"github.com/metacubex/tailscale/util/winutil/authenticode"
+	"github.com/dblohm7/wingoes/com"
+	"github.com/dblohm7/wingoes/pe"
+	"github.com/sagernet/tailscale/util/osdiag/internal/wsc"
+	"github.com/sagernet/tailscale/util/winutil"
+	"github.com/sagernet/tailscale/util/winutil/authenticode"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
-var (
-	errUnexpectedResult = errors.New("API call returned an unexpected value")
-)
+var errUnexpectedResult = errors.New("API call returned an unexpected value")
 
 const (
 	maxBinaryValueLen  = 128   // we'll truncate any binary values longer than this
@@ -489,15 +487,15 @@ type providerKey struct {
 }
 
 var providerKeys = []providerKey{
-	providerKey{
+	{
 		wsc.WSC_SECURITY_PROVIDER_ANTIVIRUS,
 		"av",
 	},
-	providerKey{
+	{
 		wsc.WSC_SECURITY_PROVIDER_ANTISPYWARE,
 		"antispy",
 	},
-	providerKey{
+	{
 		wsc.WSC_SECURITY_PROVIDER_FIREWALL,
 		"firewall",
 	},
@@ -541,7 +539,7 @@ func getSecurityInfo() map[string]any {
 			continue
 		}
 
-		n = minInt32(n, maxProvCount)
+		n = min(n, maxProvCount)
 		values := make([]any, 0, n)
 
 		for i := int32(0); i < n; i++ {
@@ -583,13 +581,6 @@ func getSecurityInfo() map[string]any {
 	}
 
 	return result
-}
-
-func minInt32(a, b int32) int32 {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 type _MEMORYSTATUSEX struct {

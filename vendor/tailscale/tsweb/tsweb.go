@@ -7,16 +7,16 @@ package tsweb
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"expvar"
 	"fmt"
-	"github.com/metacubex/http"
-	"github.com/metacubex/tailscale/util/go120/cmp"
-	"github.com/metacubex/tailscale/util/go120/maps"
 	"io"
 	"log"
+	"maps"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -28,14 +28,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/metrics"
-	"github.com/metacubex/tailscale/net/tsaddr"
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/tsweb/varz"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/ctxkey"
-	"github.com/metacubex/tailscale/util/vizerror"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/metrics"
+	"github.com/sagernet/tailscale/net/tsaddr"
+	"github.com/sagernet/tailscale/tsweb/varz"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/ctxkey"
+	"github.com/sagernet/tailscale/util/vizerror"
 	"go4.org/mem"
 )
 
@@ -64,7 +63,7 @@ func IsProd443(addr string) bool {
 var debugTrustedCIDRs = envknob.RegisterString("TS_DEBUG_TRUSTED_CIDRS")
 
 // trustedCIDRs returns the parsed CIDR prefixes from TS_DEBUG_TRUSTED_CIDRS.
-var trustedCIDRs = syncs.OnceValue(func() []netip.Prefix {
+var trustedCIDRs = sync.OnceValue(func() []netip.Prefix {
 	return parseTrustedCIDRs(debugTrustedCIDRs())
 })
 
@@ -75,7 +74,7 @@ func parseTrustedCIDRs(raw string) []netip.Prefix {
 		return nil
 	}
 	var prefixes []netip.Prefix
-	for _, s := range strings.Split(raw, ",") {
+	for s := range strings.SplitSeq(raw, ",") {
 		s = strings.TrimSpace(s)
 		if s == "" {
 			continue
@@ -486,7 +485,7 @@ func ErrorHandler(h ReturnHandler, opts ErrorOptions) http.Handler {
 
 // errCallback is added to logHandler's request context so that errorHandler can
 // pass errors back up the stack to logHandler.
-var errCallback = ctxkey.New[func(HTTPError)]("github.com/metacubex/tailscale/tsweb.errCallback", nil)
+var errCallback = ctxkey.New[func(HTTPError)]("tailscale.com/tsweb.errCallback", nil)
 
 // logHandler is a http.Handler which logs the HTTP request.
 // It injects an errCallback for errorHandler to augment the log message with
@@ -737,6 +736,13 @@ func (lg loggingResponseWriter) Flush() {
 	f.Flush()
 }
 
+// FlushError is the error-returning form of Flush that
+// [http.ResponseController.Flush] prefers, so handlers can see write
+// errors (such as an expired write deadline) that Flush would swallow.
+func (lg *loggingResponseWriter) FlushError() error {
+	return http.NewResponseController(lg.ResponseWriter).Flush()
+}
+
 func (lg *loggingResponseWriter) Unwrap() http.ResponseWriter {
 	return lg.ResponseWriter
 }
@@ -784,11 +790,9 @@ func (h errorHandler) handleError(w http.ResponseWriter, r *http.Request, lw *lo
 
 	// Extract a presentable, loggable error.
 	var hOK bool
-	var hErr HTTPError
-	hAsOK := errors.As(err, &hErr)
+	hErr, hAsOK := errors.AsType[HTTPError](err)
 	if !hAsOK {
-		var hs HTTPStatuser
-		if ok := errors.As(err, &hs); ok {
+		if hs, ok := errors.AsType[HTTPStatuser](err); ok {
 			hErr = hs.HTTPStatus()
 			hAsOK = true
 		}

@@ -74,6 +74,10 @@ pub(crate) async fn exchange_datagram(link: &UdpLink, req: &Message) -> io::Resu
 
 #[async_trait]
 impl Client for PlainClient {
+    fn hash_probe_dns(&self, _hash: &mut std::hash::DefaultHasher) -> Option<()> {
+        (self.connector.direct() && self.host.parse::<std::net::IpAddr>().is_ok()).then_some(())
+    }
+
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         let original = req.metadata.id;
         let req = with_random_id(req);

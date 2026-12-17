@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use concord_download::FetchErrorKind;
-use concord_group::{Outbounds, ProviderError, ProxyProvider};
+use concord_group::{
+    DelayTarget, NodeStateView, NodeView, Outbounds, ProviderError, ProxyProvider,
+};
 use concord_rules::{Behavior, Format};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -17,7 +19,7 @@ pub struct Providers<'a> {
     pub(super) engine: &'a Engine,
 }
 
-impl Providers<'_> {
+impl<'a> Providers<'a> {
     fn rule_providers(&self) -> Option<Arc<RuleProviders>> {
         self.engine.shared.rule_providers.load_full()
     }
@@ -56,6 +58,18 @@ impl Providers<'_> {
         provider
             .is_external()
             .then(|| proxy_provider_view(&provider))
+    }
+
+    pub fn listed_proxy(&self, name: &str) -> Option<ListedProxyProvider<'a>> {
+        let outbounds = self.outbounds()?;
+        let provider = outbounds.provider(name)?;
+        provider.is_external().then(|| ListedProxyProvider {
+            providers: Providers {
+                engine: self.engine,
+            },
+            outbounds,
+            provider,
+        })
     }
 
     /// The rule provider of the name, else the proxy provider.
@@ -153,6 +167,43 @@ impl Providers<'_> {
         if let Some(outbounds) = self.outbounds() {
             outbounds.refresh_picks();
         }
+    }
+}
+
+/// A listed proxy provider, held with the config that listed it: what is asked of it reaches
+/// this provider, whatever a reload has since put under its name.
+pub struct ListedProxyProvider<'a> {
+    providers: Providers<'a>,
+    outbounds: Arc<Outbounds>,
+    provider: Arc<ProxyProvider>,
+}
+
+impl ListedProxyProvider<'_> {
+    pub fn view(&self) -> ProviderView {
+        proxy_provider_view(&self.provider)
+    }
+
+    pub fn members(&self) -> Vec<(NodeView, NodeStateView)> {
+        self.outbounds.provider_members(self.provider.name())
+    }
+
+    pub fn member(&self, name: &str) -> Option<(NodeView, NodeStateView)> {
+        self.outbounds.provider_member(self.provider.name(), name)
+    }
+
+    pub fn target(&self, name: &str) -> Option<DelayTarget> {
+        self.outbounds.provider_target(self.provider.name(), name)
+    }
+
+    pub async fn update(&self) -> Result<(), Failure> {
+        let updated = self.provider.update().await;
+        updated.map_err(|err| proxy_update_failure(self.provider.name(), err))?;
+        self.providers.refresh_route();
+        Ok(())
+    }
+
+    pub async fn health_check(&self) {
+        self.provider.health_check(&self.outbounds).await;
     }
 }
 

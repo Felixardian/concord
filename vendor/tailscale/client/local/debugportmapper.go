@@ -6,17 +6,17 @@
 package local
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"github.com/metacubex/http"
-	"github.com/metacubex/tailscale/util/go120/cmp"
 	"io"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"strconv"
 	"time"
 
-	"github.com/metacubex/tailscale/client/tailscale/apitype"
+	"github.com/sagernet/tailscale/client/tailscale/apitype"
 )
 
 // DebugPortmapOpts contains options for the [Client.DebugPortmap] command.

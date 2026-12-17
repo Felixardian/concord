@@ -234,6 +234,10 @@ impl Engine {
         self.faults.tun()
     }
 
+    pub fn target_route_stamp(&self, proxy: &str, urls: &[String]) -> String {
+        self.prober.target_route_stamp(proxy, urls)
+    }
+
     pub async fn probe_outbound_ip(
         &self,
         proxy: String,

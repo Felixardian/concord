@@ -65,6 +65,7 @@ impl ProbeRequest {
 
 #[derive(Default)]
 pub struct ProbeResult {
+    pub(super) redirected: bool,
     pub status: u16,
     pub delay: i64,
     pub body: String,
@@ -138,6 +139,10 @@ pub(super) async fn acquire(slots: &Arc<Semaphore>, ctx: &Ctx) -> Option<OwnedSe
     }
 }
 
+pub(crate) fn probe_address(raw: &str) -> Option<Address> {
+    Some(HopTarget::parse(raw).ok()?.target.address())
+}
+
 struct HopTarget {
     url: Url,
     target: Target,
@@ -155,6 +160,7 @@ impl HopTarget {
 }
 
 struct Head {
+    redirected: bool,
     status: StatusCode,
     headers: HeaderMap,
     url: Url,
@@ -190,6 +196,7 @@ impl Prober {
         ctx.cancel();
         Some(match fetched {
             Ok(fetched) => ProbeResult {
+                redirected: fetched.redirected,
                 status: fetched.status,
                 delay: fetched.delay,
                 body: fetched.body,
@@ -226,6 +233,7 @@ impl Prober {
             head.url.to_string()
         };
         Ok(Fetched {
+            redirected: head.redirected,
             status: head.status.as_u16(),
             delay,
             body: String::from_utf8_lossy(&body).into_owned(),
@@ -253,6 +261,7 @@ impl Prober {
             };
             let Some(next) = next else {
                 return Ok(Head {
+                    redirected: hops > 0,
                     status: parts.status,
                     headers: parts.headers,
                     url: hop.url,
@@ -361,6 +370,7 @@ impl Prober {
 }
 
 struct Fetched {
+    redirected: bool,
     status: u16,
     delay: i64,
     body: String,

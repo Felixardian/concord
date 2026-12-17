@@ -24,6 +24,7 @@ mod mitm;
 mod network;
 mod profile;
 mod provider;
+pub use provider::ListedProxyProvider;
 mod proxy;
 #[cfg(test)]
 mod tests;

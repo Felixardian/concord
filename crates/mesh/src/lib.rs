@@ -33,5 +33,5 @@ pub use service::{
     Committed, Mesh, MeshPlan, ReconcileGoal, ReconcileOutcome, Staged, StagedToken, Stale,
     TailscaleSpec,
 };
-pub use slot::{StagedGuard, TailnetSlot};
+pub use slot::{Inbound, StagedGuard, TailnetSlot};
 pub use tailnet::Snapshot;

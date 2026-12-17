@@ -6,31 +6,32 @@
 package portmapper
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
-	"github.com/metacubex/http"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/net/netaddr"
-	"github.com/metacubex/tailscale/net/neterror"
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/net/netns"
-	"github.com/metacubex/tailscale/net/netx"
-	"github.com/metacubex/tailscale/net/portmapper/portmappertype"
-	"github.com/metacubex/tailscale/net/sockstats"
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/nettype"
-	"github.com/metacubex/tailscale/util/clientmetric"
-	"github.com/metacubex/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/net/netaddr"
+	"github.com/sagernet/tailscale/net/neterror"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/net/netns"
+	"github.com/sagernet/tailscale/net/portmapper/portmappertype"
+	"github.com/sagernet/tailscale/net/sockstats"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/nettype"
+	"github.com/sagernet/tailscale/util/clientmetric"
+	"github.com/sagernet/tailscale/util/eventbus"
 	"go4.org/mem"
 )
 
@@ -117,8 +118,6 @@ type Client struct {
 
 	logf         logger.Logf
 	netMon       *netmon.Monitor // optional; nil means interfaces will be looked up on-demand
-	dialer       netx.DialFunc
-	packetListen netx.ListenPacketFunc
 	ipAndGateway func() (gw, ip netip.Addr, ok bool)
 	onChange     func() // or nil
 	debug        DebugKnobs
@@ -246,12 +245,6 @@ type Config struct {
 	// NetMon is the network monitor used by the client. It must be non-nil.
 	NetMon *netmon.Monitor
 
-	// Dialer optionally specifies how UPnP HTTP connections are dialed.
-	Dialer netx.DialFunc
-
-	// PacketListener optionally specifies how port mapping UDP sockets are opened.
-	PacketListener netx.ListenPacketFunc
-
 	// DebugKnobs, if non-nil, configure the behaviour of the portmapper for
 	// debugging.  If nil, a sensible set of defaults will be used.
 	DebugKnobs *DebugKnobs
@@ -271,11 +264,9 @@ func NewClient(c Config) *Client {
 		panic("nil EventBus")
 	}
 	ret := &Client{
-		logf:         c.Logf,
-		netMon:       c.NetMon,
-		dialer:       c.Dialer,
-		packetListen: c.PacketListener,
-		onChange:     c.OnChange,
+		logf:     c.Logf,
+		netMon:   c.NetMon,
+		onChange: c.OnChange,
 	}
 	if buildfeatures.HasPortMapper {
 		// TODO(bradfitz): move this to method on netMon
@@ -374,13 +365,6 @@ func (c *Client) upnpPort() uint16 {
 
 func (c *Client) listenPacket(ctx context.Context, network, addr string) (nettype.PacketConn, error) {
 	ctx = sockstats.WithSockStats(ctx, sockstats.LabelPortmapperClient, c.logf)
-	if c.packetListen != nil {
-		pc, err := c.packetListen(ctx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-		return nettype.MakePacketConn(pc), nil
-	}
 
 	// When running under testing conditions, we bind the IGD server
 	// to localhost, and may be running in an environment where our
@@ -412,6 +396,7 @@ func (c *Client) listenPacket(ctx context.Context, network, addr string) (nettyp
 func (c *Client) invalidateMappingsLocked(releaseOld bool) {
 	if c.mapping != nil {
 		if releaseOld {
+			c.vlogf("releasing %s mapping", c.mapping.MappingType())
 			c.mapping.Release(context.Background())
 		}
 		c.mapping = nil
@@ -686,6 +671,16 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 		c.vlogf("fallback to UPnP due to no PCP and PMP failed")
 		return nil, netip.AddrPort{}, NoMappingError{ErrNoPortMappingServices}
 	}
+
+	var pcpNonce pcpNonce
+	if m, ok := c.mapping.(*pcpMapping); ok {
+		// Reuse the existing mapping's nonce so renewals target the same mapping.
+		pcpNonce = m.nonce
+	} else {
+		// New mappings need a random nonce.
+		rand.Read(pcpNonce[:])
+	}
+
 	c.mu.Unlock()
 
 	uc, err := c.listenPacket(ctx, "udp4", ":0")
@@ -705,7 +700,7 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 	if preferPCP {
 		// TODO replace wildcardIP here with previous external if known.
 		// Only do PCP mapping in the case when PMP did not appear to be available recently.
-		pkt := buildPCPRequestMappingPacket(myIP, localPort, prevPort, pcpMapLifetimeSec, wildcardIP)
+		pkt := buildPCPRequestMappingPacket(myIP, localPort, prevPort, pcpMapLifetimeSec, wildcardIP, pcpNonce)
 		if _, err := uc.WriteToUDPAddrPort(pkt, pxpAddr); err != nil {
 			if neterror.TreatAsLostUDP(err) {
 				err = NoMappingError{ErrNoPortMappingServices}
@@ -773,6 +768,14 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 					m.epoch = pres.SecondsSinceEpoch
 				}
 			case pcpVersion:
+				// Ignore responses related to another client.
+				// A response packet is a 24-byte header followed by an operation
+				// specific payload. For a MAP operation, the first 12 bytes of
+				// the payload are the client-generated nonce.
+				if n < 36 || !bytes.Equal(res[24:36], pcpNonce[:]) {
+					c.logf("ignoring PCP response with missing or mismatched nonce")
+					continue
+				}
 				pcpMapping, err := parsePCPMapResponse(res[:n])
 				if err != nil {
 					c.logf("failed to get PCP mapping: %v", err)

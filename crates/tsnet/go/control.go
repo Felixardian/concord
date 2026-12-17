@@ -17,8 +17,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/tailcfg"
 )
 
 // controlRequest is one thing Concord asks of a running node. Op is "set_exit_node" (ExitNode:

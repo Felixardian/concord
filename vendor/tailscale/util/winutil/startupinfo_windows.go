@@ -6,11 +6,11 @@ package winutil
 import (
 	"errors"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"os"
+	"slices"
 	"unsafe"
 
-	"github.com/metacubex/tailscale/util/wingoes"
+	"github.com/dblohm7/wingoes"
 	"golang.org/x/sys/windows"
 )
 

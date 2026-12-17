@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"github.com/metacubex/http"
+	"net/http"
 	"strings"
 
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/omit"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/omit"
 )
 
 func getEC2MetadataToken() (string, error) {

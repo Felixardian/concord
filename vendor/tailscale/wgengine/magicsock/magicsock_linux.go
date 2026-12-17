@@ -18,12 +18,12 @@ import (
 	"time"
 
 	"github.com/mdlayher/socket"
-	"github.com/metacubex/tailscale/disco"
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/net/netns"
-	"github.com/metacubex/tailscale/types/ipproto"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/types/logger"
+	"github.com/sagernet/tailscale/disco"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/net/netns"
+	"github.com/sagernet/tailscale/types/ipproto"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/logger"
 	"golang.org/x/net/bpf"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
@@ -38,11 +38,9 @@ const (
 	discoMinHeaderSize = len(disco.Magic) + 32 /* key length */ + disco.NonceLen
 )
 
-var (
-	// Opt-in for using raw sockets to receive disco traffic; added for
-	// #13140 and replaces the older "TS_DEBUG_DISABLE_RAW_DISCO".
-	envknobEnableRawDisco = envknob.RegisterBool("TS_ENABLE_RAW_DISCO")
-)
+// Opt-in for using raw sockets to receive disco traffic; added for
+// #13140 and replaces the older "TS_DEBUG_DISABLE_RAW_DISCO".
+var envknobEnableRawDisco = envknob.RegisterBool("TS_ENABLE_RAW_DISCO")
 
 // debugRawDiscoReads enables logging of raw disco reads.
 var debugRawDiscoReads = envknob.RegisterBool("TS_DEBUG_RAW_DISCO")
@@ -170,11 +168,11 @@ var (
 // https://github.com/tailscale/tailscale/issues/3824
 func (c *Conn) listenRawDisco(family string) (io.Closer, error) {
 	if !envknobEnableRawDisco() {
-		// Return ErrUnsupported to prevent the callee from
+		// Return an 'errors.ErrUnsupported' to prevent the callee from
 		// logging; when we switch this to an opt-out (vs. an opt-in),
 		// drop the ErrUnsupported so that the callee logs that it was
 		// disabled.
-		return nil, fmt.Errorf("raw disco not enabled: %w", ErrUnsupported)
+		return nil, fmt.Errorf("raw disco not enabled: %w", errors.ErrUnsupported)
 	}
 
 	// https://github.com/tailscale/tailscale/issues/5607

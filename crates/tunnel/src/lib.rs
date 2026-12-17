@@ -2,6 +2,7 @@
 //! dial, track, relay.
 
 mod dns_upstream;
+mod fixed;
 mod flow;
 mod route;
 mod runtime;

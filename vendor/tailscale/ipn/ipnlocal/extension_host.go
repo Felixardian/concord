@@ -7,22 +7,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/control/controlclient"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnauth"
-	"github.com/metacubex/tailscale/ipn/ipnext"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/execqueue"
-	"github.com/metacubex/tailscale/util/mak"
-	"github.com/metacubex/tailscale/util/testenv"
+	"github.com/sagernet/tailscale/control/controlclient"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnauth"
+	"github.com/sagernet/tailscale/ipn/ipnext"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/execqueue"
+	"github.com/sagernet/tailscale/util/mak"
+	"github.com/sagernet/tailscale/util/testenv"
 )
 
 // ExtensionHost is a bridge between the [LocalBackend] and the registered [ipnext.Extension]s.
@@ -182,26 +182,23 @@ func newExtensionHost(logf logger.Logf, b Backend, overrideExts ...*ipnext.Defin
 		extDef = slices.Values(overrideExts)
 	}
 
-	extDef(func(d *ipnext.Definition) bool {
-		ext, makeErr := d.MakeExtension(logf, b)
-		if errors.Is(makeErr, ipnext.SkipExtension) {
+	for d := range extDef {
+		ext, err := d.MakeExtension(logf, b)
+		if errors.Is(err, ipnext.SkipExtension) {
 			// The extension wants to be skipped.
-			host.logf("%q: %v", d.Name(), makeErr)
-			return true
-		} else if makeErr != nil {
-			err = fmt.Errorf("failed to create %q extension: %v", d.Name(), makeErr)
-			return false
+			host.logf("%q: %v", d.Name(), err)
+			continue
+		} else if err != nil {
+			return nil, fmt.Errorf("failed to create %q extension: %v", d.Name(), err)
 		}
 		host.allExtensions = append(host.allExtensions, ext)
 
 		if d.Name() != ext.Name() {
-			err = fmt.Errorf("extension name %q does not match the registered name %q", ext.Name(), d.Name())
-			return false
+			return nil, fmt.Errorf("extension name %q does not match the registered name %q", ext.Name(), d.Name())
 		}
 
 		if _, ok := host.extensionsByName[ext.Name()]; ok {
-			err = fmt.Errorf("duplicate extension name %q", ext.Name())
-			return false
+			return nil, fmt.Errorf("duplicate extension name %q", ext.Name())
 		} else {
 			mak.Set(&host.extensionsByName, ext.Name(), ext)
 		}
@@ -209,15 +206,10 @@ func newExtensionHost(logf logger.Logf, b Backend, overrideExts ...*ipnext.Defin
 		typ := reflect.TypeOf(ext)
 		if _, ok := host.extByType.Load(typ); ok {
 			if _, ok := ext.(interface{ PermitDoubleRegister() }); !ok {
-				err = fmt.Errorf("duplicate extension type %T", ext)
-				return false
+				return nil, fmt.Errorf("duplicate extension type %T", ext)
 			}
 		}
 		host.extByType.Store(typ, ext)
-		return true
-	})
-	if err != nil {
-		return nil, err
 	}
 	return host, nil
 }
@@ -318,7 +310,7 @@ func (h *ExtensionHost) FindExtensionByName(name string) any {
 }
 
 // extensionIfaceType is the runtime type of the [ipnext.Extension] interface.
-var extensionIfaceType = reflect.TypeOf((*ipnext.Extension)(nil)).Elem()
+var extensionIfaceType = reflect.TypeFor[ipnext.Extension]()
 
 // GetExt returns the extension of type T registered with lb.
 // If lb is nil or the extension is not found, it returns zero, false.
@@ -327,7 +319,7 @@ func GetExt[T ipnext.Extension](lb *LocalBackend) (_ T, ok bool) {
 	if lb == nil {
 		return zero, false
 	}
-	if ext, ok := lb.extHost.extensionOfType(reflect.TypeOf((*T)(nil)).Elem()); ok {
+	if ext, ok := lb.extHost.extensionOfType(reflect.TypeFor[T]()); ok {
 		return ext.(T), true
 	}
 	return zero, false
@@ -616,13 +608,12 @@ func (h *ExtensionHost) shutdownExtensions() {
 	// a deadlock if the h.mu is already held.
 	//
 	// Shutdown is called in the reverse order of Init.
-	slices.Backward(extensions)(func(_ int, ext ipnext.Extension) bool {
+	for _, ext := range slices.Backward(extensions) {
 		if err := ext.Shutdown(); err != nil {
 			// Extension shutdown errors are never fatal, but we log them for debugging purposes.
 			h.logf("%q: shutdown callback failed: %v", ext.Name(), err)
 		}
-		return true
-	})
+	}
 }
 
 // enqueueBackendOperation enqueues a function to perform an operation on the [Backend].

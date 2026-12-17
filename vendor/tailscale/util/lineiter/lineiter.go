@@ -7,11 +7,11 @@ package lineiter
 import (
 	"bufio"
 	"bytes"
-	"github.com/metacubex/tailscale/util/go120/iter"
 	"io"
+	"iter"
 	"os"
 
-	"github.com/metacubex/tailscale/types/result"
+	"github.com/sagernet/tailscale/types/result"
 )
 
 // File returns an iterator that reads lines from the named file.

@@ -54,9 +54,10 @@ pub(super) struct Book {
     pending: IndexMap<Failure, Held>,
     running: Option<Running>,
     tokens: u64,
+    /// Flows below this id started on an earlier network.
+    first_flow: u64,
     /// Witnesses that failed alongside their suspect, passed over until a test of theirs passes.
     failed_witnesses: Vec<Arc<str>>,
-    pub epoch: u64,
     outbox: Actions,
 }
 
@@ -170,7 +171,8 @@ impl Book {
         }
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, first_flow: u64) {
+        self.first_flow = first_flow;
         self.nodes.clear();
         self.synced_members = None;
         self.cached = None;
@@ -178,7 +180,6 @@ impl Book {
         self.pending.clear();
         self.running = None;
         self.failed_witnesses.clear();
-        self.epoch += 1;
         self.outbox = Actions::default();
     }
 
@@ -402,12 +403,19 @@ impl Book {
     ) -> bool {
         let mut refresh = false;
         let state = if let Some(state) = self.nodes.get_mut(node) {
-            if let Some((site, id)) = site
-                && !state.ejected(now)
-                && let Some(entry) = self.sites.live_mut(site, now)
-                && let Some(latency) = entry.learning(node, self.synced_members, id, now)
-            {
-                refresh = latency.dial(now, site, elapsed, &mut state.slow_dials, settings);
+            if site.is_none_or(|(_, id)| id >= self.first_flow) {
+                let members = self.synced_members;
+                let learning = site.filter(|_| !state.ejected(now)).and_then(|(site, id)| {
+                    let entry = self.sites.live_mut(site, now)?;
+                    Some((site, entry.learning(node, members, id, now)?))
+                });
+                let sample = learning.map(|(site, latency)| {
+                    let (evidence, floor_changed) =
+                        latency.dial(now, site, elapsed, &mut state.slow_dials, settings);
+                    refresh = floor_changed;
+                    (site, evidence)
+                });
+                refresh |= state.tails.dialed(members, now, sample);
             }
             state
         } else {
@@ -446,9 +454,10 @@ impl Book {
         elapsed: Option<Duration>,
     ) -> Actions {
         let node = self.node_mut(flow.node, now);
-        let refresh = node.penalized();
+        let mut refresh = node.penalized();
         node.success(now, settings.half_life, true);
         let ejected = node.ejected(now);
+        let mut sample = None;
         if let Some(entry) = self.sites.live_mut(flow.site, now) {
             let judged = entry.unregister(flow.id);
             if let Some(elapsed) = elapsed {
@@ -459,9 +468,18 @@ impl Book {
                     && let Some(latency) =
                         entry.learning(flow.node, self.synced_members, flow.id, now)
                 {
-                    latency.reply(elapsed, settings.tolerance_ms);
+                    sample = Some((flow.site, latency.reply(elapsed, settings.tolerance_ms)));
                 }
             }
+        }
+        if elapsed.is_some()
+            && flow.tls
+            && flow.id >= self.first_flow
+            && let Some(state) = self.nodes.get_mut(flow.node)
+            && state.tails.replied(self.synced_members, now, sample)
+        {
+            self.cached = None;
+            refresh = true;
         }
         Actions {
             refresh,
@@ -487,18 +505,40 @@ impl Book {
             .sites
             .live_mut(flow.site, now)
             .and_then(|entry| entry.unregister(flow.id));
-        let (true, Some(false), Some(upload)) = (flow.tls, judged, flow.upload_at) else {
+        let Some(waited) = self.unanswered_for(flow, now, judged, end) else {
             return Actions::default();
         };
-        let waited = now.since(&upload);
-        if waited < NO_RESPONSE && !(end.remote_first == Some(true) && !end.cancelled) {
-            return Actions::default();
-        }
         let failure = Failure {
             node: flow.node.clone(),
             site: Some(flow.site.clone()),
             site_level: true,
         };
         self.report(now, failure, waited, false, settings)
+    }
+
+    /// How long a flow that ended without a reply waited, when its end speaks against its member. `judged`
+    /// is `Some` while the flow is registered as an unanswered TLS request.
+    fn unanswered_for(
+        &self,
+        flow: &FlowRef<'_>,
+        now: Stamp,
+        judged: Option<bool>,
+        end: &FlowEnd,
+    ) -> Option<Duration> {
+        if judged == Some(true) || flow.id < self.first_flow {
+            return None;
+        }
+        let failed = end.remote_failed;
+        let waited = match flow.upload_at {
+            Some(upload) => now.since(&upload),
+            None => failed?,
+        };
+        let registered = flow.tls && judged.is_some();
+        if waited < NO_RESPONSE {
+            (failed.is_some() || registered && end.remote_first == Some(true) && !end.cancelled)
+                .then_some(waited)
+        } else {
+            registered.then_some(waited)
+        }
     }
 }

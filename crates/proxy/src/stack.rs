@@ -4,12 +4,14 @@
 mod direct;
 pub mod dns;
 mod egress;
+mod inbound;
 mod session;
 mod stream;
 use direct::{Direct, RxSource};
 pub use direct::{DirectRx, RxReturn};
 use egress::TxState;
 pub use egress::{GSO_MAX_SEGMENTS, OUTBOUND_QUEUE, Outbound, StackRecv, TAILSCALE_MTU};
+pub use inbound::Retired;
 pub use session::{SessionTunnel, StackSession};
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -23,10 +25,7 @@ pub use stream::IpStream;
 
 use concord_common::{Stream, Tasks};
 use concord_netstack::frag::Reassembler;
-use concord_netstack::wire::{
-    BuildError, IpView, L4Checksum, L4Kind, Parsed, build_echo_reply, build_udp, parse_packet,
-    parse_udp,
-};
+use concord_netstack::wire::{IpView, L4Kind, Parsed, build_echo_reply, parse_packet, parse_udp};
 use concord_netstack::{Admit, Egress, Gather, NetReadHalf, NetWriteHalf, TcpConfig, TcpStack};
 use gotatun::packet::{Ip, Packet};
 use gotatun::tun::{IpSend, MtuWatcher};
@@ -70,6 +69,7 @@ struct Inner {
     tcp: TcpStack,
     udp: HashMap<u16, UdpSlot>,
     listeners: HashMap<u16, mpsc::UnboundedSender<NetStream>>,
+    inbound: inbound::Admitted,
     fragments: Reassembler,
     v4: Option<IpAddr>,
     v6: Option<IpAddr>,
@@ -148,29 +148,37 @@ impl Inner {
     fn dispatch<'a>(&mut self, view: &IpView<'a>, gather: &mut Gather<'a>) {
         match view.kind {
             L4Kind::Tcp => {
-                let listeners = &self.listeners;
+                let (listeners, inbound) = (&self.listeners, &self.inbound);
+                let own = [self.v4, self.v6];
                 let mut out = self.tx.out();
                 self.tcp.input_gathered(
                     view.src,
                     view.dst,
                     view.l4,
                     &mut out,
-                    |_, local| {
+                    |remote, local| {
                         if listeners.contains_key(&local.port()) {
                             Admit::Accept(u32::from(local.port()))
                         } else {
-                            Admit::Reject
+                            let admitted = inbound.syn(local, remote.ip(), own);
+                            admitted.unwrap_or(Admit::Reject)
                         }
                     },
                     gather,
                 );
             }
             L4Kind::Udp => {
-                if let Ok(udp) = parse_udp(view)
-                    && let Some(slot) = self.udp.get_mut(&udp.dst_port)
-                    && slot.queued_bytes < UDP_RECEIVE_CAPACITY
-                {
-                    let from = SocketAddr::new(view.src, udp.src_port);
+                let Ok(udp) = parse_udp(view) else {
+                    return;
+                };
+                let from = SocketAddr::new(view.src, udp.src_port);
+                let Some(slot) = self.udp.get_mut(&udp.dst_port) else {
+                    let to = SocketAddr::new(view.dst, udp.dst_port);
+                    let own = [self.v4, self.v6];
+                    self.inbound.datagram(from, to, udp.payload, own);
+                    return;
+                };
+                if slot.queued_bytes < UDP_RECEIVE_CAPACITY {
                     slot.queued_bytes += datagram_cost(udp.payload);
                     slot.queue.push_back((from, udp.payload.to_vec()));
                     if let Some(waker) = slot.waker.take() {
@@ -194,6 +202,13 @@ impl Inner {
         let mut out = self.tx.out();
         let next = self.tcp.poll(&mut out);
         while let Some(accepted) = self.tcp.take_accepted() {
+            if inbound::is_tag(accepted.tag) {
+                let (local, remote) = (accepted.local, accepted.remote);
+                if !self.inbound.established(accepted) {
+                    self.tcp.abort(local, remote, &mut out);
+                }
+                continue;
+            }
             let port = u16::try_from(accepted.tag).unwrap_or_default();
             if let Some(listener) = self.listeners.get(&port) {
                 let _ = listener.send(accepted.stream);
@@ -373,6 +388,7 @@ impl Stack {
                 tcp,
                 udp: HashMap::new(),
                 listeners: HashMap::new(),
+                inbound: inbound::Admitted::default(),
                 fragments: Reassembler::default(),
                 v4: config.addrs.iter().copied().find(IpAddr::is_ipv4),
                 v6: config.addrs.iter().copied().find(IpAddr::is_ipv6),
@@ -413,6 +429,12 @@ impl Stack {
             },
             rx_return,
         }
+    }
+
+    /// Moves the stack's IPv4 address, for a tunnel that is assigned one after it starts, as
+    /// EasyTier's DHCP does.
+    pub(crate) fn set_v4(&self, addr: Option<std::net::Ipv4Addr>) {
+        lock(&self.inner).v4 = addr.map(IpAddr::V4);
     }
 
     pub(crate) fn active(&self) -> usize {
@@ -471,14 +493,30 @@ impl Stack {
 
     pub fn bind_udp(self: &Arc<Self>) -> io::Result<UdpPort> {
         let mut inner = lock(&self.inner);
-        let mut port = inner.port();
-        while inner.udp.contains_key(&port) {
-            port = inner.port();
+        for _ in EPHEMERAL_START..=EPHEMERAL_END {
+            let port = inner.port();
+            if inner.udp.contains_key(&port) || inner.inbound.holds_udp(port) {
+                continue;
+            }
+            inner.udp.insert(port, UdpSlot::default());
+            drop(inner);
+            return Ok(self.udp_port(port));
         }
-        drop(inner);
-        self.bind_udp_at(port)
+        Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "every UDP port of the tunnel is taken",
+        ))
     }
 
+    fn udp_port(self: &Arc<Self>, port: u16) -> UdpPort {
+        self.active.fetch_add(1, Ordering::Relaxed);
+        UdpPort {
+            stack: self.clone(),
+            port,
+        }
+    }
+
+    #[cfg(test)]
     fn bind_udp_at(self: &Arc<Self>, port: u16) -> io::Result<UdpPort> {
         let mut inner = lock(&self.inner);
         if inner.udp.contains_key(&port) {
@@ -486,11 +524,7 @@ impl Stack {
         }
         inner.udp.insert(port, UdpSlot::default());
         drop(inner);
-        self.active.fetch_add(1, Ordering::Relaxed);
-        Ok(UdpPort {
-            stack: self.clone(),
-            port,
-        })
+        Ok(self.udp_port(port))
     }
 }
 
@@ -513,8 +547,10 @@ struct Stopped {
 
 impl Drop for Stopped {
     fn drop(&mut self) {
+        let admitted;
         {
             let mut inner = lock(&self.stack.inner);
+            admitted = inner.inbound.stop();
             if let Some(direct) = inner.direct.take() {
                 direct.close_and_return();
             }
@@ -526,6 +562,7 @@ impl Drop for Stopped {
                 }
             }
         }
+        drop(admitted);
         let _ = self.done.send(true);
     }
 }
@@ -550,14 +587,14 @@ async fn drive(
 }
 
 async fn drive_loop(
-    stack: &Stack,
+    stack: &Arc<Stack>,
     out: &mpsc::Sender<Outbound>,
     rx_source: &mut RxSource,
     stop: &CancellationToken,
 ) {
     let waker = Waker::from(Arc::new(NotifyWake(stack.wake.clone())));
     loop {
-        let (deadline, backlog, blocked, need_drain) = {
+        let (deadline, backlog, blocked, need_drain, arrivals) = {
             let mut inner = lock(&stack.inner);
             if let Some(direct) = &mut inner.direct {
                 direct.source.unpark();
@@ -576,8 +613,10 @@ async fn drive_loop(
                     .direct
                     .as_mut()
                     .is_some_and(|direct| direct.source.prepare_park());
-            (deadline, backlog, blocked, need_drain)
+            let arrivals = inner.inbound.take_arrivals();
+            (deadline, backlog, blocked, need_drain, arrivals)
         };
+        inbound::deliver(stack, arrivals);
         if blocked || need_drain {
             tokio::task::coop::consume_budget().await;
             continue;
@@ -692,29 +731,9 @@ impl UdpPort {
         data: &[u8],
         dst: SocketAddr,
     ) -> Poll<io::Result<()>> {
-        let mut guard = lock(&self.stack.inner);
-        let inner = &mut *guard;
-        let src = SocketAddr::new(inner.local_for(dst.ip())?, self.port);
-        if !inner.tx.has_room() {
-            inner.send_wakers.push(cx.waker().clone());
-            return Poll::Pending;
-        }
-        let mut result = Ok(());
-        inner.tx.out().send(
-            &mut |buf| match build_udp(buf, src, dst, data, L4Checksum::Full) {
-                Ok(len) => Some(len),
-                Err(BuildError::TooLarge | BuildError::Family) => {
-                    result = Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "datagram larger than the tunnel MTU",
-                    ));
-                    None
-                }
-            },
-        );
-        drop(guard);
-        self.stack.poke();
-        Poll::Ready(result)
+        let port = self.port;
+        let src = |inner: &Inner| Ok(SocketAddr::new(inner.local_for(dst.ip())?, port));
+        self.stack.poll_send_udp(cx, data, src, dst)
     }
 
     pub(crate) fn poll_recv_from(

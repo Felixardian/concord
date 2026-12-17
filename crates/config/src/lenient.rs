@@ -106,6 +106,89 @@ impl fmt::Display for Ignored {
     }
 }
 
+/// The type a key has in mihomo's `RawConfig`, as far as it decides which values that decoder
+/// refuses.
+#[derive(Clone, Copy)]
+pub(crate) enum MihomoType {
+    /// A bool, string, string list or map, for which mihomo refuses whatever [`Fields`] refuses.
+    Plain,
+    Int(i128, i128),
+    Ints(i128, i128),
+    /// A list of `netip.Prefix`.
+    Prefixes,
+    /// A name from a fixed set, in any case; the function says whether it is one.
+    Name(fn(&str) -> bool),
+    /// Not a key of mihomo's.
+    Absent,
+}
+
+impl MihomoType {
+    pub const INT: Self = Self::Int(i64::MIN as i128, i64::MAX as i128);
+    pub const UINT: Self = Self::Int(0, u64::MAX as i128);
+    pub const UINT32: Self = Self::Int(0, u32::MAX as i128);
+}
+
+/// Whether mihomo may read `value` into an integer field holding `min..=max`. go-yaml takes a
+/// number as a signed integer, else as an unsigned one, else as a decimal float, and checks a float
+/// against the field only as it converts it. A quoted scalar is no longer told from a plain one
+/// here, so every text that is a number when plain counts.
+fn may_read_as_int(value: &Value, min: i128, max: i128) -> bool {
+    let whole = |number: i128| (min..=max).contains(&number);
+    let float = |number: f64| match min {
+        // Go compares with `MaxInt64`, which rounds up to 2^63, and saturates what is below.
+        ..0 => number <= max as f64,
+        // Go converts a negative float, and 2^64, differently on each architecture.
+        _ => number < max as f64 + 1.0 || number == u64::MAX as f64,
+    };
+    match value {
+        Value::Null => true,
+        Value::Number(n) if n.is_f64() => n.as_f64().is_some_and(float),
+        Value::Number(_) => to_i128(value).is_some_and(whole),
+        Value::String(text) => {
+            let plain = text.replace('_', "");
+            let signed = i128::from(i64::MIN)..=i128::from(i64::MAX);
+            match parse_int_base0(&plain) {
+                Some(number) if signed.contains(&number) => whole(number),
+                Some(number) if !plain.starts_with(['+', '-']) && u64::try_from(number).is_ok() => {
+                    whole(number)
+                }
+                _ => go_float(&plain).is_some_and(float),
+            }
+        }
+        _ => false,
+    }
+}
+
+fn go_float(text: &str) -> Option<f64> {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    match unsigned {
+        ".inf" | ".Inf" | ".INF" if text.starts_with('-') => Some(f64::NEG_INFINITY),
+        ".inf" | ".Inf" | ".INF" => Some(f64::INFINITY),
+        ".nan" | ".NaN" | ".NAN" => Some(f64::NAN),
+        _ if unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.') => {
+            text.parse().ok().filter(|number: &f64| number.is_finite())
+        }
+        _ => None,
+    }
+}
+
+/// Go lowercases a character to one character, where `str::to_lowercase` makes two of `İ`.
+fn go_lowercase(text: &str) -> String {
+    text.chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect()
+}
+
+/// `netip.Prefix` reads empty text as its zero value, and so does any map: it is a struct with no
+/// exported field.
+fn reads_as_prefix(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Object(_) => true,
+        Value::String(text) => text.is_empty() || crate::net::IpCidr::parse(text).is_some(),
+        _ => false,
+    }
+}
+
 struct Field<'a> {
     original: &'a str,
     value: &'a Value,
@@ -205,6 +288,35 @@ impl<'a> Fields<'a> {
                 field.read.set(true);
                 field.value
             }),
+        }
+    }
+
+    /// Whether mihomo's YAML decoder refuses the profile for what `key` holds. It matches a key
+    /// only as spelled and skips a null list element.
+    pub(crate) fn mihomo_refuses(&self, key: &str, expected: MihomoType) -> bool {
+        let value = match &self.folded {
+            None => self.map.get(key),
+            Some(folded) => folded
+                .get(key)
+                .filter(|field| field.original == key)
+                .map(|field| field.value),
+        };
+        let Some(value) = value.filter(|value| !value.is_null()) else {
+            return false;
+        };
+        let list = |element: &dyn Fn(&Value) -> bool| match value {
+            Value::Array(items) => !items.iter().all(element),
+            _ => true,
+        };
+        match expected {
+            MihomoType::Plain => true,
+            MihomoType::Absent => false,
+            MihomoType::Int(min, max) => !may_read_as_int(value, min, max),
+            MihomoType::Ints(min, max) => list(&|item| may_read_as_int(item, min, max)),
+            MihomoType::Prefixes => list(&reads_as_prefix),
+            MihomoType::Name(known) => {
+                scalar_text(value).is_none_or(|text| !known(&go_lowercase(&text)))
+            }
         }
     }
 

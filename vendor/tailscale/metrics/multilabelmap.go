@@ -64,9 +64,7 @@ func LabelString(k any) string {
 	sb.WriteString("{")
 
 	first := true
-	for i := 0; i < rv.NumField(); i++ {
-		ft := t.Field(i)
-		fv := rv.Field(i)
+	for ft, fv := range rv.Fields() {
 		if !first {
 			sb.WriteString(",")
 		}

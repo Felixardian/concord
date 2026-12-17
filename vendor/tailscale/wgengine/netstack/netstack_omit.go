@@ -14,16 +14,13 @@ import (
 	"net"
 	"net/netip"
 
-	"github.com/metacubex/tailscale/net/dns"
-	"github.com/metacubex/tailscale/net/tsdial"
-	"github.com/metacubex/tailscale/net/tstun"
-	"github.com/metacubex/tailscale/proxymap"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/netmap"
-	"github.com/metacubex/tailscale/types/nettype"
-	"github.com/metacubex/tailscale/types/views"
-	"github.com/metacubex/tailscale/wgengine"
-	"github.com/metacubex/tailscale/wgengine/magicsock"
+	"github.com/sagernet/tailscale/net/dns"
+	"github.com/sagernet/tailscale/net/tstun"
+	"github.com/sagernet/tailscale/proxymap"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/netmap"
+	"github.com/sagernet/tailscale/types/nettype"
+	"github.com/sagernet/tailscale/types/views"
 )
 
 var errOmitted = errors.New("netstack is left out of this build")
@@ -32,11 +29,13 @@ type Impl struct {
 	ProcessLocalIPs              bool
 	ProcessSubnets               bool
 	CheckLocalTransportEndpoints bool
+	Handler                      any
+	HasListenerForDestination    func(protocol uint8, destination netip.AddrPort) bool
 	GetTCPHandlerForFlow         func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool)
 	GetUDPHandlerForFlow         func(src, dst netip.AddrPort) (handler func(nettype.ConnPacketConn), intercept bool)
 }
 
-func Create(logger.Logf, *tstun.Wrapper, wgengine.Engine, *magicsock.Conn, *tsdial.Dialer, *dns.Manager, *proxymap.Mapper) (*Impl, error) {
+func Create(logger.Logf, *tstun.Wrapper, *dns.Manager, *proxymap.Mapper, func() struct{}) (*Impl, error) {
 	return &Impl{}, nil
 }
 
@@ -45,14 +44,6 @@ func (*Impl) Close() error                                     { return nil }
 func (*Impl) UpdateNetstackIPs(*netmap.NetworkMap)             {}
 func (*Impl) UpdateIPServiceMappings(netmap.IPServiceMappings) {}
 func (*Impl) UpdateActiveVIPServices(views.Slice[string])      {}
-
-func (*Impl) DialContextTCP(context.Context, netip.AddrPort) (net.Conn, error) {
-	return nil, errOmitted
-}
-
-func (*Impl) DialContextUDP(context.Context, netip.AddrPort) (net.Conn, error) {
-	return nil, errOmitted
-}
 
 func (*Impl) DialContextTCPWithBind(context.Context, netip.Addr, netip.AddrPort) (net.Conn, error) {
 	return nil, errOmitted

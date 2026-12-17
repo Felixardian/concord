@@ -43,27 +43,35 @@ fn assert_warns_on(text: &str, code: &str, path: &str, platforms: &[Platform]) {
     }
 }
 
+fn notices(text: &str) -> Vec<String> {
+    loaded(text, Linux)
+        .warnings()
+        .iter()
+        .map(|warning| warning.path().to_owned())
+        .collect()
+}
+
 fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
     match cause {
         Cause::ProxyQuarantined => (
-            "proxies:\n  - {name: ts, type: easytier}\n",
+            "proxies:\n  - {name: ts, type: zerotier}\n",
             "proxies.ts",
             EVERYWHERE,
         ),
         Cause::GroupMembersDropped => (
-            "proxies:\n  - {name: ts, type: easytier}\n\
+            "proxies:\n  - {name: ts, type: zerotier}\n\
              proxy-groups:\n  - {name: g, type: select, proxies: [DIRECT, ts]}\n",
             "proxy-groups.g",
             EVERYWHERE,
         ),
         Cause::GroupRefused => (
-            "proxies:\n  - {name: ts, type: easytier}\n\
+            "proxies:\n  - {name: ts, type: zerotier}\n\
              proxy-groups:\n  - {name: g, type: select, proxies: [ts]}\n",
             "proxy-groups.g",
             EVERYWHERE,
         ),
         Cause::GroupDefaultIgnored => (
-            "proxies:\n  - {name: ts, type: easytier}\n\
+            "proxies:\n  - {name: ts, type: zerotier}\n\
              proxy-groups:\n  - {name: g, type: select, proxies: [DIRECT, ts], default-selected: ts}\n",
             "proxy-groups.g",
             EVERYWHERE,
@@ -84,12 +92,12 @@ fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
             EVERYWHERE,
         ),
         Cause::DnsUpstreamSkipped => (
-            "dns:\n  nameserver: ['et://node', 8.8.8.8]\n",
+            "dns:\n  nameserver: ['ts://node', 8.8.8.8]\n",
             "dns.nameserver[0]",
             EVERYWHERE,
         ),
         Cause::DnsFallbackDropped => (
-            "dns:\n  nameserver: ['et://node']\n  fallback: [8.8.8.8]\n",
+            "dns:\n  nameserver: ['ts://node']\n  fallback: [8.8.8.8]\n",
             "dns.fallback",
             EVERYWHERE,
         ),
@@ -137,11 +145,9 @@ fn each_tun_key_warns_where_mihomo_reads_it() {
         (
             NOWHERE,
             &[
-                "auto-redirect",
                 "include-package",
                 "exclude-package",
                 "include-android-user",
-                "auto-redirect-input-mark",
                 "iproute2-table-index",
             ],
         ),
@@ -291,15 +297,17 @@ fn linux_warns_for_capture_lists_even_when_the_filter_is_inactive() {
 }
 
 fn check_route_set(key: &str) {
-    for (redirect, platforms) in [
-        ("", NOWHERE),
-        ("auto-redirect: false,", NOWHERE),
-        ("auto-redirect: true,", LINUX),
-        ("auto-route: false, auto-redirect: true,", NOWHERE),
+    for flags in [
+        "",
+        "auto-redirect: false,",
+        "auto-route: false, auto-redirect: true,",
     ] {
-        let text = format!("tun: {{{redirect} {key}: [routes]}}\n");
-        assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), platforms);
+        let text = format!("tun: {{{flags} {key}: [routes]}}\n");
+        assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), NOWHERE);
     }
+    let text = format!("tun: {{auto-redirect: true, {key}: [routes]}}\n");
+    let path = format!("tun.{key}");
+    assert!(!notices(&text).contains(&path), "{text}");
 }
 
 #[test]
@@ -350,13 +358,28 @@ fn tun_invalid_excluded_route_set_warns_even_without_redirect() {
 }
 
 #[test]
-fn tun_redirect_off_is_info() {
-    assert_warns_on(
+fn an_unusable_redirect_number_is_reported_and_loads_while_redirect_is_off() {
+    for key in [
+        "auto-redirect-input-mark",
+        "auto-redirect-output-mark",
+        "auto-redirect-iproute2-fallback-rule-index",
+    ] {
+        for flags in ["enable: false", "enable: true, auto-redirect: false"] {
+            let text = format!("tun: {{{flags}, {key}: -1}}\n");
+            assert_warns_on(&text, "unsupported_key", &format!("tun.{key}"), EVERYWHERE);
+        }
+    }
+}
+
+#[test]
+fn a_boolean_redirect_and_its_marks_are_not_reported() {
+    for text in [
         "tun: {auto-redirect: false}\n",
-        "unsupported_key",
-        "tun.auto-redirect",
-        NOWHERE,
-    );
+        "tun: {auto-redirect: true}\n",
+        "tun: {auto-redirect: true, auto-redirect-input-mark: 1, auto-redirect-output-mark: 2, auto-redirect-iproute2-fallback-rule-index: 3}\n",
+    ] {
+        assert!(notices(text).is_empty(), "{text}");
+    }
 }
 
 #[test]
@@ -474,7 +497,7 @@ fn a_note_on_the_default_tuic_listener_is_about_it() {
 #[test]
 fn a_node_set_aside_for_its_dialer_is_named() {
     let found = notice(
-        "proxies:\n  - {name: ts, type: easytier}\n  \
+        "proxies:\n  - {name: ts, type: zerotier}\n  \
          - {name: b, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: ts}\n",
         "proxy_quarantined",
         "proxies.b",

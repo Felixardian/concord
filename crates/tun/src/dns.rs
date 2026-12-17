@@ -21,6 +21,8 @@ pub struct DnsRuleError {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DnsMatcher {
     rules: Vec<SocketAddr>,
+    /// How many of `rules`, from the front, `dns-hijack` itself names.
+    listed: usize,
 }
 
 impl DnsMatcher {
@@ -34,7 +36,10 @@ impl DnsMatcher {
             })?;
             rules.push(addr);
         }
-        Ok(DnsMatcher { rules })
+        Ok(DnsMatcher {
+            listed: rules.len(),
+            rules,
+        })
     }
 
     /// Adds the address after each interface address, where the Go listener also answers.
@@ -55,6 +60,11 @@ impl DnsMatcher {
 
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn listed(&self) -> &[SocketAddr] {
+        self.rules.get(..self.listed).unwrap_or_default()
     }
 
     pub fn matches(&self, dst: SocketAddr) -> bool {
@@ -118,6 +128,15 @@ mod tests {
         assert!(m.matches("8.8.8.8:53".parse().unwrap()));
         assert!(m.matches("[2001:db8::1]:53".parse().unwrap()));
         assert!(!m.matches("8.8.8.8:5353".parse().unwrap()));
+    }
+
+    #[test]
+    fn only_the_entries_of_the_list_are_listed() {
+        let m = matcher(&["1.1.1.1:53"])
+            .with_interface_addresses(&[Prefix::parse("198.18.0.1/30").unwrap()])
+            .with_servers(&["9.9.9.9".parse().unwrap()]);
+        assert_eq!(m.listed(), ["1.1.1.1:53".parse().unwrap()]);
+        assert!(m.matches("198.18.0.2:53".parse().unwrap()));
     }
 
     #[test]

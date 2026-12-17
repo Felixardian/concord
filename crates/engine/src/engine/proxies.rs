@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use concord_common::{Change, Origin};
 use concord_group::{
-    DelayTarget, DelayTest, NodeStateView, NodeView, ProxyViews, SelectError, SelectionStore,
-    StatusRanges, TestUrl,
+    DelayTarget, DelayTest, NodeStateView, NodeView, ProxyView, ProxyViews, SelectError,
+    SelectionStore, StatusRanges, TestUrl,
 };
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -93,12 +93,14 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    pub fn provider_member(&self, provider: &str, name: &str) -> Option<(NodeView, NodeStateView)> {
-        self.outbounds()?.provider_member(provider, name)
+    pub fn profile_members(&self) -> Vec<(ProxyView, NodeStateView)> {
+        self.outbounds()
+            .map(|outbounds| outbounds.profile_members())
+            .unwrap_or_default()
     }
 
-    pub fn provider_target(&self, provider: &str, name: &str) -> Option<DelayTarget> {
-        self.outbounds()?.provider_target(provider, name)
+    pub fn profile_target(&self, name: &str) -> Option<DelayTarget> {
+        self.outbounds()?.profile_target(name)
     }
 
     pub fn group_targets(&self, group: &str) -> Vec<(String, DelayTarget)> {

@@ -12,13 +12,22 @@
 package ipnlocal
 
 import (
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/tailcfg"
 )
 
 const serveEnabled = false
 
 type localListener = struct{}
+
+func (b *LocalBackend) ServeConfigETag() (ipn.ServeConfigView, string, error) {
+	return ipn.ServeConfigView{}, "", feature.ErrUnavailable
+}
+
+func (b *LocalBackend) SetServeConfig(config *ipn.ServeConfig, etag string) error {
+	return feature.ErrUnavailable
+}
 
 func (b *LocalBackend) DeleteForegroundSession(sessionID string) error {
 	return nil

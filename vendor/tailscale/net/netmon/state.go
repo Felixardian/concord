@@ -6,21 +6,21 @@ package netmon
 import (
 	"bytes"
 	"fmt"
-	"github.com/metacubex/http"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"net"
+	"net/http"
 	"net/netip"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/hostinfo"
-	"github.com/metacubex/tailscale/net/netaddr"
-	"github.com/metacubex/tailscale/net/tsaddr"
-	"github.com/metacubex/tailscale/util/mak"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/hostinfo"
+	"github.com/sagernet/tailscale/net/netaddr"
+	"github.com/sagernet/tailscale/net/tsaddr"
+	"github.com/sagernet/tailscale/util/mak"
 )
 
 // forceAllIPv6Endpoints is a debug knob that when set forces the client to
@@ -418,7 +418,7 @@ func (s *State) HasIP(ip netip.Addr) bool {
 	}
 	for _, pv := range s.InterfaceIPs {
 		for _, p := range pv {
-			if p.Contains(ip) {
+			if p.Addr() == ip {
 				return true
 			}
 		}
@@ -588,7 +588,7 @@ var getPAC func() string
 // It does not set the returned State.IsExpensive. The caller can populate that.
 //
 // optTSInterfaceName is the name of the Tailscale interface, if known.
-func getState(optTSInterfaceName string) (*State, error) {
+func getState(optTSInterfaceName string, getDefaultRoute func() (DefaultRouteDetails, error)) (*State, error) {
 	s := &State{
 		InterfaceIPs: make(map[string][]netip.Prefix),
 		Interface:    make(map[string]Interface),
@@ -619,7 +619,10 @@ func getState(optTSInterfaceName string) (*State, error) {
 		return nil, err
 	}
 
-	dr, _ := DefaultRoute()
+	if getDefaultRoute == nil {
+		getDefaultRoute = DefaultRoute
+	}
+	dr, _ := getDefaultRoute()
 	s.DefaultRouteInterface = dr.InterfaceName
 
 	// Populate description (for Windows, primarily) if present.
@@ -676,7 +679,6 @@ func HTTPOfListener(ln net.Listener) string {
 		return fmt.Sprintf("http://%v/", net.JoinHostPort(goodIP, fmt.Sprint(ta.Port)))
 	}
 	return fmt.Sprintf("http://localhost:%v/", fmt.Sprint(ta.Port))
-
 }
 
 // likelyHomeRouterIP, if present, is a platform-specific function that is used
@@ -791,9 +793,7 @@ func isUsableV6(ip netip.Addr) bool {
 		(ip.Is6() && ip.IsPrivate() && !tsaddr.TailscaleULARange().Contains(ip))
 }
 
-var (
-	v6Global1 = netip.MustParsePrefix("2000::/3")
-)
+var v6Global1 = netip.MustParsePrefix("2000::/3")
 
 // keepInterfaceInStringSummary reports whether the named interface should be included
 // in the String method's summary string.
@@ -826,6 +826,14 @@ func RegisterInterfaceGetter(getInterfaces func() ([]Interface, error)) {
 	altNetInterfaces = getInterfaces
 }
 
+// HookInterfacesFallback is a hook for the androidbin feature to
+// provide a last-resort interface list when the OS denies
+// net.Interfaces to the process, as Android does to app UIDs. It is
+// consulted only when no getter was registered with
+// RegisterInterfaceGetter and net.Interfaces failed; if it returns an
+// error, the net.Interfaces error is returned instead.
+var HookInterfacesFallback feature.Hook[func() ([]Interface, error)]
+
 // InterfaceList is a list of interfaces on the machine.
 type InterfaceList []Interface
 
@@ -845,6 +853,11 @@ func netInterfaces() ([]Interface, error) {
 	}
 	ifs, err := net.Interfaces()
 	if err != nil {
+		if f, ok := HookInterfacesFallback.GetOk(); ok {
+			if ret, err := f(); err == nil {
+				return ret, nil
+			}
+		}
 		return nil, err
 	}
 	ret := make([]Interface, len(ifs))

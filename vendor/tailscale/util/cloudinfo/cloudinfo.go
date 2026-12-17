@@ -10,18 +10,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/metacubex/http"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/net/netx"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/cloudenv"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/cloudenv"
 )
 
 const maxCloudInfoWait = 2 * time.Second
@@ -38,22 +37,21 @@ type CloudInfo struct {
 }
 
 // New constructs a new [*CloudInfo] that will log to the provided logger instance.
-func New(logf logger.Logf, dialer netx.DialFunc) *CloudInfo {
+func New(logf logger.Logf) *CloudInfo {
 	if !buildfeatures.HasCloud {
 		return nil
 	}
-	if dialer == nil {
-		dialer = (&net.Dialer{Timeout: maxCloudInfoWait}).DialContext
-	}
 	tr := &http.Transport{
 		DisableKeepAlives: true,
-		DialContext:       dialer,
+		Dial: (&net.Dialer{
+			Timeout: maxCloudInfoWait,
+		}).Dial,
 	}
 
 	return &CloudInfo{
 		client:   http.Client{Transport: tr},
 		logf:     logf,
-		cloud:    cloudenv.GetWithDialer(dialer),
+		cloud:    cloudenv.Get(),
 		endpoint: "http://" + cloudenv.CommonNonRoutableMetadataIP,
 	}
 }

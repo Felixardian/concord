@@ -8,9 +8,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/metacubex/tailscale/net/dns"
-	"github.com/metacubex/tailscale/types/dnstype"
-	"github.com/metacubex/tailscale/util/dnsname"
+	"github.com/sagernet/tailscale/net/dns"
+	"github.com/sagernet/tailscale/types/dnstype"
+	"github.com/sagernet/tailscale/util/dnsname"
 	"golang.org/x/net/dns/dnsmessage"
 )
 

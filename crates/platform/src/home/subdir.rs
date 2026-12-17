@@ -18,6 +18,15 @@ impl HomeDir {
         Ok(self.join(relative))
     }
 
+    /// [`Self::confine_profile_subdir`], with a key two names share when a volume may read them
+    /// as one directory. Case is ignored on every platform: APFS and NTFS ignore it by default,
+    /// and so can a volume mounted anywhere else.
+    pub fn profile_subdir_identity(&self, path: impl AsRef<Path>) -> io::Result<(PathBuf, String)> {
+        let dir = self.confine_profile_subdir(path)?;
+        let key = dir.to_string_lossy().to_lowercase();
+        Ok((dir, key))
+    }
+
     fn profile_relative(&self, path: &Path) -> io::Result<PathBuf> {
         let relative = self.confined_relative(path)?;
         if let Some(first) = relative.components().next() {

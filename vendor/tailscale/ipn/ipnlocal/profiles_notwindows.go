@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"runtime"
 
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/version"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/version"
 )
 
 func (pm *profileManager) loadLegacyPrefs(ipn.WindowsUserID) (string, ipn.PrefsView, error) {

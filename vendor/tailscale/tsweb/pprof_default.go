@@ -6,8 +6,8 @@
 package tsweb
 
 import (
-	"github.com/metacubex/http"
-	"github.com/metacubex/http/pprof"
+	"net/http"
+	"net/http/pprof"
 )
 
 func addProfilingHandlers(d *DebugHandler) {

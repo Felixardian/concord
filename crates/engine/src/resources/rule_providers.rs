@@ -231,6 +231,11 @@ impl RuleProviders {
         }
     }
 
+    fn publish(&self, provider: &RuleProvider, parsed: ParsedRuleSet) {
+        provider.publish(parsed);
+        self.route.rule_sets_changed();
+    }
+
     async fn fetch_geo_faults(&self, faults: &[GeoFault]) {
         let urls = self.geo.urls.load_full();
         for fault in faults {
@@ -374,7 +379,7 @@ impl RuleProviders {
                 Refresh::Unchanged
             }
             Some(parsed) => {
-                provider.publish(parsed);
+                self.publish(provider, parsed);
                 self.keep_compiled(provider, compiled);
                 provider.set_updated_at(updated_at.unwrap_or_else(SystemTime::now));
                 self.route.moved();
@@ -410,7 +415,7 @@ impl RuleProviders {
             return Ok(false);
         }
         if let Some(parsed) = fallback {
-            provider.publish(parsed);
+            self.publish(provider, parsed);
         }
         let (body, modified) = self.read_local(provider, path).await?;
         let refresh = self.load(provider, gate, body, modified).await?;
@@ -422,7 +427,7 @@ impl RuleProviders {
     pub(crate) async fn initial(&self, provider: &RuleProvider) -> Result<bool, RuleLoadError> {
         if let RuleSource::Inline { payload } = &provider.def.source {
             let parsed = self.parse_entries(provider, payload).await;
-            provider.publish(parsed);
+            self.publish(provider, parsed);
             provider.set_updated_at(SystemTime::now());
             return Ok(false);
         }

@@ -4,9 +4,9 @@
 package set
 
 import (
-	"github.com/metacubex/tailscale/util/go120/slices"
+	"slices"
 
-	"github.com/metacubex/tailscale/types/views"
+	"github.com/sagernet/tailscale/types/views"
 )
 
 // Slice is a set of elements tracked in a slice of unique elements.
@@ -67,8 +67,7 @@ func (ss *Slice[T]) Add(vs ...T) {
 
 // AddSlice adds all elements in vs to the set.
 func (ss *Slice[T]) AddSlice(vs views.Slice[T]) {
-	vs.All()(func(_ int, v T) bool {
+	for _, v := range vs.All() {
 		ss.Add(v)
-		return true
-	})
+	}
 }

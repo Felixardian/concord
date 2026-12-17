@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::*;
+use crate::node::Node;
 use crate::{GroupError, Policy, SelectError};
 
 const NODES: &str = "proxies:
@@ -146,6 +147,132 @@ async fn a_pinned_fallback_member_is_dropped_once_it_dies() {
     assert_eq!(rig.leaf("f"), "a");
     assert_eq!(rig.store.get("f"), None);
     assert!(rig.moved.count() > before);
+}
+
+struct Carried(concord_common::OutboundInfo, &'static str);
+
+#[async_trait::async_trait]
+impl Outbound for Carried {
+    fn info(&self) -> &OutboundInfo {
+        &self.0
+    }
+
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        concord_common::Underlay::Policy(self.1)
+    }
+
+    async fn connect(&self, _: &DialCx<'_>, _: &Address) -> std::io::Result<BoxStream> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    async fn associate(
+        &self,
+        _: &DialCx<'_>,
+        _: &Address,
+    ) -> std::io::Result<Arc<dyn PacketSession>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn counts_direct(rig: &Rig, policy: &'static str) -> bool {
+    let Some(Node::Leaf(leaf)) = rig.out.node("DIRECT") else {
+        panic!("DIRECT is a node");
+    };
+    rig.out.counts_direct(&Carried(leaf.info().clone(), policy))
+}
+
+#[tokio::test]
+async fn an_underlay_group_is_direct_only_when_no_member_can_lead_elsewhere() {
+    let yaml = "proxies:
+  - {name: p, type: socks5, server: p.test, port: 1080}
+proxy-providers:
+  sub:
+    type: inline
+    payload:
+      - {name: HK-01, type: direct}
+proxy-groups:
+  - {name: device, type: select, proxies: [DIRECT, COMPATIBLE]}
+  - {name: nested, type: url-test, proxies: [device, DIRECT]}
+  - {name: mixed, type: select, proxies: [DIRECT, p]}
+  - {name: nested-mixed, type: select, proxies: [device, mixed]}
+  - {name: fallback, type: fallback, proxies: [DIRECT, p]}
+  - {name: fastest, type: url-test, proxies: [DIRECT, p]}
+  - {name: smart, type: smart, proxies: [DIRECT, p]}
+  - {name: rotating, type: load-balance, strategy: round-robin, proxies: [DIRECT, p]}
+  - {name: hashed, type: load-balance, strategy: consistent-hashing, proxies: [DIRECT, p]}
+  - {name: sticky, type: load-balance, strategy: sticky-sessions, proxies: [DIRECT, p]}
+  - {name: provided, type: select, proxies: [DIRECT], use: [sub]}
+  - {name: unused-fallback, type: select, proxies: [DIRECT], empty-fallback: p}
+  - {name: filtered, type: select, proxies: [DIRECT, p], exclude-filter: '^p$'}
+  - {name: by-type, type: select, proxies: [DIRECT, REJECT], exclude-type: Reject}
+  - {name: emptied, type: select, proxies: [p], exclude-filter: '^p$'}
+  - {name: emptied-to-device, type: select, proxies: [p], exclude-filter: '^p$', empty-fallback: DIRECT}
+  - {name: emptied-to-refusal, type: select, proxies: [DIRECT], exclude-filter: DIRECT, empty-fallback: REJECT}
+  - {name: over-filtered, type: select, proxies: [filtered, emptied]}
+  - {name: refusing, type: select, proxies: [DIRECT, REJECT]}
+";
+    let rig = Rig::new(yaml);
+    for (policy, leaf) in [
+        ("DIRECT", "DIRECT"),
+        ("device", "DIRECT"),
+        ("nested", "DIRECT"),
+        ("unused-fallback", "DIRECT"),
+        ("filtered", "DIRECT"),
+        ("by-type", "DIRECT"),
+        ("emptied", "COMPATIBLE"),
+        ("emptied-to-device", "DIRECT"),
+        ("over-filtered", "DIRECT"),
+    ] {
+        assert_eq!(rig.leaf(policy), leaf, "{policy}");
+        assert!(counts_direct(&rig, policy), "{policy}");
+    }
+    for policy in [
+        "p",
+        "missing",
+        "REJECT",
+        "mixed",
+        "nested-mixed",
+        "fallback",
+        "fastest",
+        "smart",
+        "rotating",
+        "hashed",
+        "sticky",
+        "provided",
+        "emptied-to-refusal",
+        "refusing",
+    ] {
+        assert!(!counts_direct(&rig, policy), "{policy}");
+    }
+}
+
+#[tokio::test]
+async fn counting_leaves_a_fallback_pick_alone() {
+    let rig = Rig::new(&config(&format!(
+        "  - {{name: f, type: fallback, proxies: [a, b], url: '{TEST_URL}'}}\n"
+    )));
+    rig.out.select("f", "b").await.unwrap();
+    rig.book.get("b").fail.store(true, Ordering::SeqCst);
+    rig.test("b").await;
+    let before = rig.moved.count();
+    counts_direct(&rig, "f");
+    assert_eq!(rig.store.get("f").as_deref(), Some("b"));
+    assert_eq!(rig.moved.count(), before);
+}
+
+#[tokio::test]
+async fn counting_leaves_a_sticky_cache_alone() {
+    let rig = Rig::new(&config(
+        "  - {name: s, type: load-balance, strategy: sticky-sessions, proxies: [a, b]}\n",
+    ));
+    let group = rig.out.group("s").unwrap();
+    let Policy::LoadBalance(crate::strategy::Strategy::StickySessions { cache, .. }) =
+        group.policy()
+    else {
+        panic!("s keeps sticky sessions");
+    };
+    counts_direct(&rig, "s");
+    assert!(lock(cache).entries.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -336,7 +463,7 @@ async fn a_quarantined_provider_node_is_rejected_when_selected() {
     type: inline
     payload:
       - {name: good, type: direct}
-      - {name: ts, type: easytier}
+      - {name: ts, type: zerotier}
 proxy-groups:
   - {name: g, type: select, use: [p]}
 ",
@@ -352,7 +479,7 @@ async fn a_selector_pinned_on_a_node_the_config_dropped_is_rejected() {
     let rig = Rig::new(
         "proxies:
   - {name: a, type: direct}
-  - {name: ts, type: easytier}
+  - {name: ts, type: zerotier}
 proxy-groups:
   - {name: g, type: select, proxies: [a, ts]}
 ",
@@ -368,7 +495,7 @@ async fn a_group_whose_only_members_are_quarantined_is_rejected_unless_it_says_o
   p:
     type: inline
     payload:
-      - {name: ts, type: easytier}
+      - {name: ts, type: zerotier}
 ";
     let rig = Rig::new(&format!(
         "{payload}proxy-groups:\n  - {{name: g, type: select, use: [p]}}\n  - {{name: kept, type: select, use: [p], empty-fallback: DIRECT}}\n"
@@ -491,7 +618,7 @@ proxy-groups:
     };
     let member = rig.out.smart_member(&chain).unwrap();
     let provider = rig.out.provider("p").unwrap();
-    for kind in ["direct", "easytier"] {
+    for kind in ["direct", "zerotier"] {
         let body = format!("proxies: [{{name: lb, type: {kind}}}]");
         provider.side_load(body.into_bytes()).await.unwrap();
         assert!(rig.out.group("lb").is_none());

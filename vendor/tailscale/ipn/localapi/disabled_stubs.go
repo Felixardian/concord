@@ -6,7 +6,7 @@
 package localapi
 
 import (
-	"github.com/metacubex/http"
+	"net/http"
 	"runtime"
 )
 

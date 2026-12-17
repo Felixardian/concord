@@ -6,7 +6,7 @@ package tailscale
 import (
 	"context"
 
-	"github.com/metacubex/tailscale/feature"
+	"github.com/sagernet/tailscale/feature"
 )
 
 type ResolveAuthKeyWIFArgs struct {
@@ -20,6 +20,9 @@ type ResolveAuthKeyWIFArgs struct {
 	Audience string
 	// Tags is the list of tags to be associated with the auth key.
 	Tags []string
+	// AuthExchangeAttempts is the maximum number of token exchange attempts on
+	// transient errors, using exponential backoff. Values <= 1 make one attempt.
+	AuthExchangeAttempts int
 }
 
 type ExchangeJWTForTokenWIFArgs struct {

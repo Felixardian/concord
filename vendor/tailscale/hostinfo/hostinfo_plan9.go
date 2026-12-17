@@ -8,8 +8,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/lazy"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/types/lazy"
 )
 
 func init() {

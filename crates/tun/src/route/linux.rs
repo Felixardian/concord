@@ -6,6 +6,7 @@ use super::{
     RuleSpec, Step,
 };
 use crate::options::{Prefix, TunOptions};
+use crate::redirect::Marks;
 
 const REDIRECT_RULE_PRIORITY: u32 = 1;
 
@@ -50,11 +51,11 @@ pub fn plan_linux(options: &TunOptions, iface: &IfaceInfo) -> io::Result<Plan> {
         return Ok(plan);
     };
     plan.rule_clearing = RuleClearing::Range(range);
-    plan.steps.extend(
-        build_rules(options, &iface.name, table, range)
-            .into_iter()
-            .map(Step::Rule),
-    );
+    let rules = match &options.auto_redirect {
+        Some(crate::RedirectOptions::Mark(marks)) => mark_rules(options, table, range, marks),
+        _ => build_rules(options, &iface.name, table, range),
+    };
+    plan.steps.extend(rules.into_iter().map(Step::Rule));
     let servers: Vec<_> = [&options.inet4_address, &options.inet6_address]
         .into_iter()
         .filter_map(|addresses| gateway(addresses))
@@ -73,6 +74,54 @@ pub fn plan_linux(options: &TunOptions, iface: &IfaceInfo) -> io::Result<Plan> {
         );
     }
     Ok(plan)
+}
+
+/// sing-tun's chain when connections are told apart by mark (`tun_linux.go:805-882`): the filters
+/// are nftables' then, and a rule after the main table's takes what that has no route for.
+fn mark_rules(opt: &TunOptions, table: u32, range: RuleRange, marks: &Marks) -> Vec<RuleSpec> {
+    let carried = [
+        (Family::V4, !opt.inet4_address.is_empty()),
+        (Family::V6, !opt.inet6_address.is_empty()),
+    ];
+    if !carried.iter().any(|(_, carried)| *carried) {
+        return Vec::new();
+    }
+    let mask = marks.mask();
+    let [(_, p4), (_, p6)] = carried;
+    let mut cur = Cursor {
+        p4,
+        p6,
+        v4: range.start,
+        v6: range.start,
+        rules: Vec::new(),
+    };
+    cur.both(RuleAction::Goto(range.end), |rule| {
+        rule.fwmark = Some((marks.output(), mask));
+    });
+    cur.next();
+    for (family, carried) in carried {
+        if carried {
+            cur.push(family, RuleAction::Table(table), |rule| {
+                rule.fwmark = Some((marks.input(), mask));
+            });
+        } else if opt.strict_route {
+            cur.push(family, RuleAction::Unreachable, |_| {});
+        }
+    }
+    let mut rules = cur.finish(range);
+    for (family, carried) in carried {
+        if carried {
+            let mut rule = RuleSpec::new(
+                family,
+                RulePriority::Fixed(marks.fallback_rule_index()),
+                RuleAction::Table(table),
+            );
+            rule.invert = true;
+            rule.fwmark = Some((marks.output(), mask));
+            rules.push(rule);
+        }
+    }
+    rules
 }
 
 /// sing-tun's one rule without `auto_route` (`tun_linux.go:769-779`).
@@ -392,6 +441,10 @@ mod netlink {
         if let Some((start, end)) = rule.uid_range {
             attributes.push(RuleAttribute::UidRange(RuleUidRange { start, end }));
         }
+        if let Some((mark, mask)) = rule.fwmark {
+            attributes.push(RuleAttribute::FwMark(mark));
+            attributes.push(RuleAttribute::FwMask(mask));
+        }
         message
     }
 
@@ -689,6 +742,7 @@ mod netlink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RedirectOptions;
     use crate::options::IdRange;
 
     fn p(text: &str) -> Prefix {
@@ -1094,6 +1148,105 @@ mod tests {
         };
         assert_eq!(rules.iter().filter_map(fixed).min(), Some(500));
         assert_eq!(rules.iter().filter_map(fixed).max(), Some(510));
+    }
+
+    fn marked(strict: bool, v6: bool) -> TunOptions {
+        let mut o = options();
+        o.strict_route = strict;
+        if !v6 {
+            o.inet6_address.clear();
+        }
+        o.exclude_uid = vec![IdRange::single(1000)];
+        o.auto_redirect = Some(RedirectOptions::Mark(Marks::default()));
+        o
+    }
+
+    fn summary(rules: &[RuleSpec], family: Family) -> Vec<String> {
+        of(rules, family)
+            .into_iter()
+            .map(|rule| {
+                let RulePriority::Fixed(priority) = rule.priority else {
+                    panic!("every auto rule has a priority");
+                };
+                let not = if rule.invert { "not " } else { "" };
+                let mark = rule
+                    .fwmark
+                    .map(|(mark, mask)| format!("fwmark {mark:#x}/{mask:#x} "))
+                    .unwrap_or_default();
+                format!("{priority} {not}{mark}{:?}", rule.action)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn with_route_sets_the_rules_select_by_mark_and_a_fallback_follows_main() {
+        let rules = rules(&marked(false, true));
+        let expected = [
+            "9000 fwmark 0x2024/0x2027 Goto(9010)",
+            "9001 fwmark 0x2023/0x2027 Table(2022)",
+            "9010 Nop",
+            "32768 not fwmark 0x2024/0x2027 Table(2022)",
+        ];
+        assert_eq!(summary(&rules, Family::V4), expected);
+        assert_eq!(summary(&rules, Family::V6), expected);
+    }
+
+    #[test]
+    fn with_route_sets_a_family_without_an_address_gets_rules_only_under_strict_route() {
+        assert!(of(&rules(&marked(false, false)), Family::V6).is_empty());
+        assert_eq!(
+            summary(&rules(&marked(true, false)), Family::V6),
+            ["9000 Unreachable"]
+        );
+        let mut o = marked(true, true);
+        o.inet4_address.clear();
+        assert_eq!(summary(&rules(&o), Family::V4), ["9000 Unreachable"]);
+    }
+
+    #[test]
+    fn redirect_without_route_sets_keeps_the_plain_rules() {
+        let mut o = options();
+        o.auto_redirect = Some(RedirectOptions::Device);
+        assert_eq!(rules(&o), rules(&options()));
+    }
+
+    #[tokio::test]
+    async fn the_fallback_rule_is_cleared_before_the_rules_go_in_and_on_teardown() {
+        use crate::route::fake::Recorder;
+        use crate::route::{Op, RouteSession};
+        use concord_common::sync::lock;
+
+        let recorder = Recorder::default();
+        let plan = plan_linux(&marked(false, false), &iface()).unwrap();
+        let mut session = RouteSession::new(recorder.clone(), plan);
+        session.install().await.unwrap();
+        let fallback = "rule 32768 V4 Table(2022)".to_owned();
+        let at = |op: Op| {
+            let log = lock(&recorder.log);
+            log.iter()
+                .position(|entry| *entry == (op, fallback.clone()))
+        };
+        let (deleted, added) = (at(Op::Delete), at(Op::Add));
+        assert!(deleted.is_some() && deleted < added);
+        let before = lock(&recorder.log).len();
+        session.teardown().await;
+        let log = lock(&recorder.log);
+        assert!(log[before..].contains(&(Op::Delete, fallback.clone())));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mark_selector_carries_its_mask() {
+        use rtnetlink::packet_route::rule::RuleAttribute;
+        let mut rule = RuleSpec::new(
+            Family::V4,
+            RulePriority::Fixed(9001),
+            RuleAction::Table(2022),
+        );
+        rule.fwmark = Some((0x2023, 0x2027));
+        let message = super::netlink::rule_selector(&rule);
+        assert!(message.attributes.contains(&RuleAttribute::FwMark(0x2023)));
+        assert!(message.attributes.contains(&RuleAttribute::FwMask(0x2027)));
     }
 
     #[cfg(target_os = "linux")]

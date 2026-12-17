@@ -11,6 +11,9 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+test-support = []
+
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
 concord-config = { workspace = true }

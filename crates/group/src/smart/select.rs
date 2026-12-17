@@ -2,6 +2,7 @@ use indexmap::IndexMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::latency::{Tails, higher};
 use super::node::NodeState;
 use super::site::Site;
 use super::{CandidateView, Settings, Stamp};
@@ -44,10 +45,19 @@ fn base_score(
     now: Stamp,
     interval: Duration,
 ) -> Option<(f64, Option<Duration>)> {
-    let base = candidates.base_score(index)?;
-    let floor = state
-        .and_then(|s| s.slow_dials.as_deref())
-        .and_then(|s| s.floor(candidates.learning_id(index), now, interval));
+    let tails = state.map(|s| &s.tails);
+    let members = candidates.learning_id(index);
+    let base = if tails.is_some_and(|t: &Tails| t.outweighs_tests(members)) {
+        candidates.median_score(index)?
+    } else {
+        candidates.base_score(index)?
+    };
+    let floor = higher(
+        state
+            .and_then(|s| s.slow_dials.as_deref())
+            .and_then(|s| s.floor(members, now, interval)),
+        tails.and_then(|t| t.floor(members, now, interval)),
+    );
     if let Some((ms, left)) = floor {
         let adjusted = ms / candidates.factor(index);
         if adjusted > base {

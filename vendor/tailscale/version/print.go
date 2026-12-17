@@ -7,11 +7,10 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
-
-	"github.com/metacubex/tailscale/syncs"
+	"sync"
 )
 
-var stringLazy = syncs.OnceValue(func() string {
+var stringLazy = sync.OnceValue(func() string {
 	var ret strings.Builder
 	ret.WriteString(Short())
 	ret.WriteByte('\n')

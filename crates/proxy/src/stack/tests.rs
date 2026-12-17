@@ -6,8 +6,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use concord_netstack::wire::{
-    FLAG_ACK, FLAG_SYN, PROTO_ICMP, PROTO_ICMPV6, TcpHeader, TcpOptions, emit_ip, emit_tcp, finish,
-    parse_ip, parse_tcp, pseudo_header, sum_bytes,
+    FLAG_ACK, FLAG_SYN, L4Checksum, PROTO_ICMP, PROTO_ICMPV6, TcpHeader, TcpOptions, emit_ip,
+    emit_tcp, finish, parse_ip, parse_tcp, pseudo_header, sum_bytes,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

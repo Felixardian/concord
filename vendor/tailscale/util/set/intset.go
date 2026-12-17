@@ -4,12 +4,12 @@
 package set
 
 import (
-	rand "github.com/metacubex/randv2"
-	"github.com/metacubex/tailscale/util/go120/iter"
-	"github.com/metacubex/tailscale/util/go120/maps"
+	"iter"
+	"maps"
 	"math/bits"
+	"math/rand/v2"
 
-	"github.com/metacubex/tailscale/util/mak"
+	"github.com/sagernet/tailscale/util/mak"
 	"golang.org/x/exp/constraints"
 )
 
@@ -42,24 +42,18 @@ func IntsOf[T constraints.Integer](slice ...T) IntSet[T] {
 func (s IntSet[T]) Values() iter.Seq[T] {
 	return func(yield func(T) bool) {
 		if s.bits != 0 {
-			keepGoing := true
-			s.bits.values()(func(i uint64) bool {
-				keepGoing = yield(decodeZigZag[T](i))
-				return keepGoing
-			})
-			if !keepGoing {
-				return
+			for i := range s.bits.values() {
+				if !yield(decodeZigZag[T](i)) {
+					return
+				}
 			}
 		}
 		if s.extra != nil {
 			for hi, bs := range s.extra {
-				keepGoing := true
-				bs.values()(func(lo uint64) bool {
-					keepGoing = yield(decodeZigZag[T](hi*bits.UintSize + lo))
-					return keepGoing
-				})
-				if !keepGoing {
-					return
+				for lo := range bs.values() {
+					if !yield(decodeZigZag[T](hi*bits.UintSize + lo)) {
+						return
+					}
 				}
 			}
 		}
@@ -97,10 +91,9 @@ func (s *IntSet[T]) Add(e T) {
 
 // AddSeq adds the values from seq to the set.
 func (s *IntSet[T]) AddSeq(seq iter.Seq[T]) {
-	seq(func(e T) bool {
+	for e := range seq {
 		s.Add(e)
-		return true
-	})
+	}
 }
 
 // Len reports the number of elements in the set.
@@ -129,10 +122,9 @@ func (s *IntSet[T]) Delete(e T) {
 
 // DeleteSeq deletes the values in seq from the set.
 func (s *IntSet[T]) DeleteSeq(seq iter.Seq[T]) {
-	seq(func(e T) bool {
+	for e := range seq {
 		s.Delete(e)
-		return true
-	})
+	}
 }
 
 // Equal reports whether s is equal to other.
@@ -160,13 +152,13 @@ func (s bitSet) values() iter.Seq[uint64] {
 	return func(yield func(uint64) bool) {
 		// Hyrum-proofing: randomly iterate in forwards or reverse.
 		if rand.Uint64()%2 == 0 {
-			for i := 0; i < bits.UintSize; i++ {
+			for i := range bits.UintSize {
 				if s.contains(uint64(i)) && !yield(uint64(i)) {
 					return
 				}
 			}
 		} else {
-			for i := bits.UintSize - 1; i >= 0; i-- {
+			for i := bits.UintSize; i >= 0; i-- {
 				if s.contains(uint64(i)) && !yield(uint64(i)) {
 					return
 				}

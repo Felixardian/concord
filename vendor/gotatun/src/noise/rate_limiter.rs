@@ -18,7 +18,8 @@ use crate::packet::{Packet, WgCookieReply, WgHandshakeBase, WgKind};
 use constant_time_eq::constant_time_eq;
 #[cfg(feature = "mock_instant")]
 use mock_instant::thread_local::Instant;
-use rand::TryRngCore;
+// Concord: rand 0.10 names `OsRng` `SysRng`.
+use rand::TryRng;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,11 +28,11 @@ use std::time::Duration;
 #[cfg(not(feature = "mock_instant"))]
 use crate::sleepyinstant::Instant;
 
-use aead::generic_array::GenericArray;
-use aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{Key, XChaCha20Poly1305};
+// Concord: aead 0.6 replaces `AeadInPlace` and generic-array.
+use aead::{AeadInOut, KeyInit};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use parking_lot::Mutex;
-use rand::rngs::OsRng;
+use rand::rngs::SysRng;
 
 const COOKIE_REFRESH: u64 = 128; // Use 128 and not 120 so the compiler can optimize out the division
 const COOKIE_SIZE: usize = 16;
@@ -80,7 +81,7 @@ impl RateLimiter {
     /// * `limit` - Maximum number of packets allowed per rate limiting period
     pub fn new(public_key: &crate::x25519::PublicKey, limit: u64) -> Self {
         let mut secret_key = [0u8; 16];
-        OsRng.try_fill_bytes(&mut secret_key).unwrap();
+        SysRng.try_fill_bytes(&mut secret_key).unwrap();
         RateLimiter {
             nonce_key: Self::rand_bytes(),
             secret_key,
@@ -98,7 +99,7 @@ impl RateLimiter {
 
     fn rand_bytes() -> [u8; 32] {
         let mut key = [0u8; 32];
-        OsRng.try_fill_bytes(&mut key).unwrap();
+        SysRng.try_fill_bytes(&mut key).unwrap();
         key
     }
 
@@ -164,11 +165,16 @@ impl RateLimiter {
 
         let cipher = XChaCha20Poly1305::new(&self.cookie_key);
 
-        let iv = GenericArray::from_slice(&wg_cookie_reply.nonce);
+        // Concord: hybrid-array nonce.
+        let iv = XNonce::from(wg_cookie_reply.nonce);
 
         wg_cookie_reply.encrypted_cookie.encrypted = cookie;
         let tag = cipher
-            .encrypt_in_place_detached(iv, mac1, &mut wg_cookie_reply.encrypted_cookie.encrypted)
+            .encrypt_inout_detached(
+                &iv,
+                mac1,
+                wg_cookie_reply.encrypted_cookie.encrypted.as_mut_slice().into(),
+            )
             .expect("wg_cookie_reply is large enough");
 
         wg_cookie_reply.encrypted_cookie.tag = tag.into();

@@ -31,6 +31,14 @@ impl Reject {
 
 #[async_trait]
 impl Outbound for Reject {
+    fn probe_route(&self) -> Option<concord_common::ProbeRoute<'_>> {
+        Some(concord_common::ProbeRoute {
+            config: 0,
+            server: None,
+            dialer: None,
+        })
+    }
+
     fn info(&self) -> &OutboundInfo {
         &self.info
     }

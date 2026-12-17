@@ -9,7 +9,7 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/metacubex/tailscale/util/slicesx"
+	"github.com/sagernet/tailscale/util/slicesx"
 )
 
 // RaceDial races TCP connect attempts across addrs using a
@@ -44,7 +44,6 @@ func RaceDial(ctx context.Context, addrs []netip.AddrPort, dial DialFunc, fallba
 
 	go func() {
 		for i, addr := range ordered {
-			addr := addr
 			if i > 0 {
 				t := time.NewTimer(fallbackDelay)
 				select {

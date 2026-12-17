@@ -5,7 +5,7 @@ import (
 	"net"
 	"net/netip"
 
-	"github.com/metacubex/tailscale/net/dnscache"
+	"github.com/sagernet/tailscale/net/dnscache"
 )
 
 func (n *node) dial(ctx context.Context, network, address string) (net.Conn, error) {

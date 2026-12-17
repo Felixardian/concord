@@ -780,6 +780,36 @@ fn geosite_reads_the_dat() {
 }
 
 #[test]
+fn a_hyphen_after_a_class_escape_is_a_literal_inline_and_in_a_rule_set() {
+    let kit = Kit::new();
+    let entries = [r"DOMAIN-REGEX,^int[\w-\.]+iqiyi\.com$"].map(String::from);
+    let parsed = RuleSet::from_entries(Behavior::Classical, &entries, &kit.env(8));
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    kit.sets
+        .declare("iq", Behavior::Classical)
+        .store(parsed.set);
+    let program = kit.compile(
+        &[
+            r"DOMAIN-REGEX,^https?:\/\/int[\w-\.]+iqiyi\.com,DIRECT",
+            "RULE-SET,iq,SET",
+            r"DOMAIN-REGEX,^[\w-\.]+\.test$,INLINE",
+        ],
+        8,
+    );
+    for (host, want) in [
+        ("int-a.b.iqiyi.com", pick(1, "SET")),
+        ("a-b.c.test", pick(2, "INLINE")),
+        ("a_b.example", None),
+    ] {
+        assert_eq!(
+            accepted(&kit, &program, &Flow::domain(host)),
+            want,
+            "{host}"
+        );
+    }
+}
+
+#[test]
 fn compile_errors_read_like_mihomo() {
     let kit = Kit::new();
     let err = compile_err(&kit, &["RULE-SET,nope,X"], &[]);
@@ -990,9 +1020,9 @@ fn in_type_matches_every_inbound_kind_by_its_rule_name() {
     use concord_common::InboundKind;
     let kit = Kit::new();
     for kind in InboundKind::ALL {
-        // `hysteria2-realm` is an HTTP rendezvous API that emits no proxy flows, and
-        // mihomo's `constant.ParseType` does not define a rule name for it.
-        if kind == InboundKind::Hysteria2Realm {
+        // mihomo's `constant.ParseType` names neither: `hysteria2-realm` emits no proxy flows, and
+        // flows from tailscale peer ports are fixed to loopback without consulting rules.
+        if matches!(kind, InboundKind::Hysteria2Realm | InboundKind::Tailscale) {
             continue;
         }
         let rule = format!("IN-TYPE,{},HIT", kind.rule_name().to_lowercase());

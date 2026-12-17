@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/tsnet"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/tsnet"
 )
 
 type keyedNode struct {

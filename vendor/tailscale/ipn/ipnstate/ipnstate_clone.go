@@ -8,9 +8,9 @@ package ipnstate
 import (
 	"net/netip"
 
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tka"
-	"github.com/metacubex/tailscale/types/key"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tka"
+	"github.com/sagernet/tailscale/types/key"
 )
 
 // Clone makes a deep copy of TKAPeer.

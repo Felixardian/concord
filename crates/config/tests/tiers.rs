@@ -200,6 +200,27 @@ const SAMPLES: &[(&str, &str)] = &[
     ("tun.exclude-uid", "tun: {exclude-uid: [1000]}"),
     ("tun.exclude-src-port", "tun: {exclude-src-port: [5000]}"),
     ("tun.exclude-dst-port", "tun: {exclude-dst-port: [5000]}"),
+    ("tun.auto-redirect", "tun: {auto-redirect: true}"),
+    (
+        "tun.auto-redirect-input-mark",
+        "tun: {auto-redirect-input-mark: 4097}",
+    ),
+    (
+        "tun.auto-redirect-output-mark",
+        "tun: {auto-redirect-output-mark: 4098}",
+    ),
+    (
+        "tun.auto-redirect-iproute2-fallback-rule-index",
+        "tun: {auto-redirect-iproute2-fallback-rule-index: 40000}",
+    ),
+    (
+        "tun.route-address-set",
+        "tun: {auto-redirect: true, route-address-set: [cn]}",
+    ),
+    (
+        "tun.route-exclude-address-set",
+        "tun: {auto-redirect: true, route-exclude-address-set: [cn]}",
+    ),
     (
         "tun.inet4-route-address",
         "tun: {inet4-route-address: [10.0.0.0/8]}",
@@ -303,6 +324,10 @@ const SAMPLES: &[(&str, &str)] = &[
     (
         "mesh.tailscale.interface-name",
         "mesh: {tailscale: {enable: true, interface-name: en9}}",
+    ),
+    (
+        "mesh.tailscale.inbound",
+        "mesh: {tailscale: {enable: true, inbound: {tcp: [22]}}}",
     ),
     (
         "mesh.tailscale.routing-mark",

@@ -13,8 +13,8 @@ import (
 	"fmt"
 
 	"github.com/fxamacker/cbor/v2"
-	"github.com/metacubex/tailscale/types/tkatype"
-	"github.com/metacubex/tailscale/util/set"
+	"github.com/sagernet/tailscale/types/tkatype"
+	"github.com/sagernet/tailscale/util/set"
 	"golang.org/x/crypto/blake2s"
 )
 
@@ -42,11 +42,7 @@ func (h *AUMHash) UnmarshalText(text []byte) error {
 
 // AppendText implements encoding.TextAppender.
 func (h AUMHash) AppendText(b []byte) ([]byte, error) {
-	n := base32StdNoPad.EncodedLen(len(h))
-	off := len(b)
-	b = append(b, make([]byte, n)...)
-	base32StdNoPad.Encode(b[off:], h[:])
-	return b, nil
+	return base32StdNoPad.AppendEncode(b, h[:]), nil
 }
 
 // MarshalText implements encoding.TextMarshaler.

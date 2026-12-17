@@ -6,14 +6,14 @@ package ipnlocal
 import (
 	"time"
 
-	"github.com/metacubex/tailscale/control/controlclient"
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tstime"
-	"github.com/metacubex/tailscale/types/key"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/netmap"
-	"github.com/metacubex/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/control/controlclient"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tstime"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/netmap"
+	"github.com/sagernet/tailscale/util/eventbus"
 )
 
 // For extra defense-in-depth, when we're testing expired nodes we check

@@ -40,7 +40,8 @@ fn fail(rig: &Rig, node: &str, times: usize, elapsed: Duration) {
     let chain: Vec<Arc<str>> = vec![Arc::from(node), Arc::from("s")];
     let err = io::Error::new(io::ErrorKind::TimedOut, "i/o timeout");
     for _ in 0..times {
-        rig.out.smart_dial_failed(&chain, None, &err, elapsed, true);
+        rig.out
+            .smart_dial_failed(rig.out.network_epoch(), &chain, None, &err, elapsed, true);
     }
 }
 

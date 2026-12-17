@@ -9,11 +9,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/metacubex/tailscale-wireguard-go/device"
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/util/go120/maps"
-	"github.com/metacubex/tailscale/util/mak"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/mak"
+	"github.com/sagernet/wireguard-go/device"
 )
 
 // A Logger is a wireguard-go log wrapper that cleans up and rewrites log lines.
@@ -155,6 +154,6 @@ func (x *Logger) peerStringFor(wgString string) (tsString string, ok bool) {
 // logging.
 func (x *Logger) Invalidate() {
 	x.mu.Lock()
-	maps.Clear(x.cache)
+	clear(x.cache)
 	x.mu.Unlock()
 }

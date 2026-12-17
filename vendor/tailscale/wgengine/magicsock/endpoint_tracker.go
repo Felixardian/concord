@@ -4,15 +4,15 @@
 package magicsock
 
 import (
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"net/netip"
+	"slices"
 	"time"
 
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tempfork/heap"
-	"github.com/metacubex/tailscale/util/mak"
-	"github.com/metacubex/tailscale/util/set"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tempfork/heap"
+	"github.com/sagernet/tailscale/util/mak"
+	"github.com/sagernet/tailscale/util/set"
 )
 
 const (
@@ -184,7 +184,7 @@ func (et *endpointTracker) extendLocked(ep tailcfg.Endpoint, until time.Time) {
 	for i, entry := range *epHeap {
 		if entry.endpoint == ep {
 			entry.until = until
-			heap.Fix[*endpointTrackerEntry](epHeap, i)
+			heap.Fix(epHeap, i)
 			return
 		}
 	}
@@ -213,14 +213,14 @@ func (et *endpointTracker) addLocked(now time.Time, ep tailcfg.Endpoint, until t
 	if !found {
 		// Add address to heap; either the endpoint is new, or the heap
 		// was newly-created and thus empty.
-		heap.Push[*endpointTrackerEntry](epHeap, &endpointTrackerEntry{endpoint: ep, until: until})
+		heap.Push(epHeap, &endpointTrackerEntry{endpoint: ep, until: until})
 	}
 
 	// Now that we've added everything, pop from our heap until we're below
 	// the limit. This is a min-heap, so popping removes the lowest (and
 	// thus oldest) endpoint.
 	for epHeap.Len() > endpointTrackerMaxPerAddr {
-		heap.Pop[*endpointTrackerEntry](epHeap)
+		heap.Pop(epHeap)
 	}
 }
 
@@ -234,7 +234,7 @@ func (et *endpointTracker) removeExpiredLocked(now time.Time) {
 		for epHeap.Len() > 0 {
 			minElem := epHeap.Min()
 			if now.After(minElem.until) {
-				heap.Pop[*endpointTrackerEntry](epHeap)
+				heap.Pop(epHeap)
 			} else {
 				break
 			}

@@ -6,16 +6,16 @@ package wgengine
 import (
 	"net/netip"
 
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/net/tstun"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/logid"
-	"github.com/metacubex/tailscale/util/eventbus"
-	"github.com/metacubex/tailscale/wgengine/magicsock"
-	"github.com/metacubex/tailscale/wgengine/router"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/net/tstun"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/logid"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/wgengine/magicsock"
+	"github.com/sagernet/tailscale/wgengine/router"
 )
 
 // NetLogSource provides the network flow logging feature what it needs
@@ -35,6 +35,12 @@ type NetLogSource interface {
 	// along with whether exit node flows should be logged.
 	// ok is false if network flow logging should not run.
 	NetLogIDs() (nodeID, domainID logid.PrivateID, logExitFlows bool, ok bool)
+
+	// LogUploadAuth returns the opaque auth ID and a token function for
+	// authenticated log uploads (see logtail.Logger.SetAuthID and
+	// RegisterAuthToken). authID is empty when there is no self node;
+	// authToken may be nil.
+	LogUploadAuth() (authID string, authToken func() string)
 }
 
 // NetLogger is the engine's handle on the network flow logger

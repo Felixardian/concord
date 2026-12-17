@@ -5,14 +5,16 @@ package acme
 
 import (
 	"context"
+	"iter"
 	"net"
+	"strconv"
 	"time"
 
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/ipn/ipnlocal"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/util/set"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/ipn/ipnlocal"
+	"github.com/sagernet/tailscale/types/views"
+	"github.com/sagernet/tailscale/util/set"
 )
 
 // certRefreshInterval is how often the background loop iterates the set
@@ -98,25 +100,17 @@ func (e *extension) refreshApplicableCerts(ctx context.Context, b *ipnlocal.Loca
 		}
 		want.Add(host)
 	}
-	sc.Webs()(func(hp ipn.HostPort, _ ipn.WebServerConfigView) bool {
-		host, _, err := net.SplitHostPort(string(hp))
-		if err != nil {
-			return true
-		}
+	for host := range httpsWebHosts(sc) {
 		consider(host)
-		return true
-	})
-	sc.TCPs()(func(_ uint16, tcp ipn.TCPPortHandlerView) bool {
+	}
+	for _, tcp := range sc.TCPs() {
 		consider(tcp.TerminateTLS())
-		return true
-	})
-	sc.Services().All()(func(_ tailcfg.ServiceName, svc ipn.ServiceConfigView) bool {
-		svc.TCP().All()(func(_ uint16, tcp ipn.TCPPortHandlerView) bool {
+	}
+	for _, svc := range sc.Services().All() {
+		for _, tcp := range svc.TCP().All() {
 			consider(tcp.TerminateTLS())
-			return true
-		})
-		return true
-	})
+		}
+	}
 	if want.Len() == 0 {
 		return
 	}
@@ -140,33 +134,73 @@ func serveConfigUsesACMECerts(sc ipn.ServeConfigView) bool {
 	if !sc.Valid() {
 		return false
 	}
-	usesCerts := false
-	sc.Webs()(func(ipn.HostPort, ipn.WebServerConfigView) bool {
-		usesCerts = true
-		return false
-	})
-	if usesCerts {
+	for range httpsWebHosts(sc) {
 		return true
 	}
-	sc.TCPs()(func(_ uint16, tcp ipn.TCPPortHandlerView) bool {
+	for _, tcp := range sc.TCPs() {
 		if tcp.TerminateTLS() != "" {
-			usesCerts = true
-			return false
+			return true
 		}
-		return true
-	})
-	if usesCerts {
-		return true
 	}
-	sc.Services().All()(func(_ tailcfg.ServiceName, svc ipn.ServiceConfigView) bool {
-		svc.TCP().All()(func(_ uint16, tcp ipn.TCPPortHandlerView) bool {
+	for _, svc := range sc.Services().All() {
+		for _, tcp := range svc.TCP().All() {
 			if tcp.TerminateTLS() != "" {
-				usesCerts = true
-				return false
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// httpsWebHosts returns an iterator over the hostnames of the Web
+// entries in sc that are served over HTTPS. It covers background,
+// foreground, and Service Web entries.
+//
+// A Web entry does not record whether it is HTTP or HTTPS. That lives
+// on the TCP handler for the entry's port in the same config: the
+// node's handlers for background and foreground entries, and the
+// Service's handlers for Service entries. Entries whose handler does
+// not have HTTPS set, such as those from `tailscale serve --http=80`,
+// are skipped because they never need a cert.
+func httpsWebHosts(sc ipn.ServeConfigView) iter.Seq[string] {
+	type webMap = views.MapFn[ipn.HostPort, *ipn.WebServerConfig, ipn.WebServerConfigView]
+	type tcpMap = views.MapFn[uint16, *ipn.TCPPortHandler, ipn.TCPPortHandlerView]
+	return func(yield func(string) bool) {
+		// walk yields the HTTPS hosts of one Web map, resolving each
+		// entry's port against the TCP handlers in tcp. It reports
+		// whether iteration should continue.
+		walk := func(web webMap, tcp tcpMap) bool {
+			for hp := range web.All() {
+				host, portStr, err := net.SplitHostPort(string(hp))
+				if err != nil {
+					continue
+				}
+				port, err := strconv.ParseUint(portStr, 10, 16)
+				if err != nil {
+					continue
+				}
+				th, ok := tcp.GetOk(uint16(port))
+				if !ok || !th.HTTPS() {
+					continue
+				}
+				if !yield(host) {
+					return false
+				}
 			}
 			return true
-		})
-		return !usesCerts
-	})
-	return usesCerts
+		}
+		if !walk(sc.Web(), sc.TCP()) {
+			return
+		}
+		for _, conf := range sc.Foreground().All() {
+			if !walk(conf.Web(), conf.TCP()) {
+				return
+			}
+		}
+		for _, svc := range sc.Services().All() {
+			if !walk(svc.Web(), svc.TCP()) {
+				return
+			}
+		}
+	}
 }

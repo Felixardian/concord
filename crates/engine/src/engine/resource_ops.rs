@@ -79,6 +79,17 @@ impl Engine {
         Ok((home, source, from))
     }
 
+    /// Starts an update of `kind`, or joins the one already running, and resolves with how it
+    /// ended.
+    pub fn geo_update_outcome(
+        &self,
+        kind: &str,
+    ) -> Result<impl Future<Output = Result<(), Failure>> + Send + 'static, Failure> {
+        let file = GeoFile::from_kind(kind).ok_or_else(|| Failure::UnknownGeo(kind.to_string()))?;
+        let fetcher = self.shared.fetcher.clone();
+        Ok(self.shared.geo.update_or_join(file, fetcher))
+    }
+
     pub fn geo_update(self: &Arc<Self>, kind: &str) -> Result<(), Failure> {
         let file = GeoFile::from_kind(kind).ok_or_else(|| Failure::UnknownGeo(kind.to_string()))?;
         let claim = self

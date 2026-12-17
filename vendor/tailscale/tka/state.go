@@ -11,9 +11,9 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/sagernet/tailscale/types/tkatype"
+	"github.com/sagernet/tailscale/util/testenv"
 	"golang.org/x/crypto/argon2"
-	"github.com/metacubex/tailscale/types/tkatype"
-	"github.com/metacubex/tailscale/util/testenv"
 )
 
 // ErrNoSuchKey is returned if the key referenced by a KeyID does not exist.
@@ -34,7 +34,7 @@ type State struct {
 	// possesses a valid DisablementSecret. These values are used during the
 	// Tailnet Lock deactivation process.
 	//
-	// These are  safe to share publicly or store in the clear. They cannot be
+	// These are safe to share publicly or store in the clear. They cannot be
 	// used to derive the original DisablementSecret.
 	DisablementValues [][]byte `cbor:"2,keyasint"`
 

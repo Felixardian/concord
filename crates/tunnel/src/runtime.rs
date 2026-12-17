@@ -22,6 +22,7 @@ use concord_platform::Platform;
 use concord_rules::RouteProgram;
 use concord_rules::geo::GeoStore;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use crate::dns_upstream::DnsUpstreams;
 use crate::flow::{FlowState, MeshUse};
@@ -537,7 +538,12 @@ impl FlowHandler for Tunnel {
     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream) {
         self.inner
             .tasks
-            .spawn_to_end(tcp::handle(self.inner.clone(), meta, stream));
+            .spawn_to_end(tcp::handle(self.inner.clone(), meta, stream, None));
+    }
+
+    fn handle_tcp_scoped(&self, meta: FlowMeta, stream: BoxStream, scope: CancellationToken) {
+        let task = tcp::handle(self.inner.clone(), meta, stream, Some(scope));
+        self.inner.tasks.spawn_to_end(task);
     }
 
     fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
@@ -551,6 +557,15 @@ impl FlowHandler for Tunnel {
 
     fn open_udp_assoc(&self) -> Option<Arc<dyn concord_common::UdpAssoc>> {
         Some(crate::udp::open_assoc(&self.inner))
+    }
+
+    fn handle_tcp_fixed(&self, meta: FlowMeta, stream: BoxStream, scope: CancellationToken) {
+        let task = crate::fixed::tcp(self.inner.clone(), meta, stream, scope);
+        self.inner.tasks.spawn_to_end(task);
+    }
+
+    fn open_udp_assoc_fixed(&self) -> Option<Arc<dyn concord_common::UdpAssoc>> {
+        Some(crate::fixed::open_udp(&self.inner))
     }
 }
 

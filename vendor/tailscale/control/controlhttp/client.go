@@ -20,37 +20,36 @@
 package controlhttp
 
 import (
+	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"github.com/metacubex/http"
-	"github.com/metacubex/http/httptrace"
-	"github.com/metacubex/tailscale/util/go120/cmp"
-	"github.com/metacubex/tls"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"runtime"
 	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/tailscale/control/controlbase"
-	"github.com/metacubex/tailscale/control/controlhttp/controlhttpcommon"
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/net/dnscache"
-	"github.com/metacubex/tailscale/net/dnsfallback"
-	"github.com/metacubex/tailscale/net/netutil"
-	"github.com/metacubex/tailscale/net/netx"
-	"github.com/metacubex/tailscale/net/sockstats"
-	"github.com/metacubex/tailscale/net/tlsdial"
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/tstime"
+	"github.com/sagernet/tailscale/control/controlbase"
+	"github.com/sagernet/tailscale/control/controlhttp/controlhttpcommon"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/net/dnscache"
+	"github.com/sagernet/tailscale/net/netutil"
+	"github.com/sagernet/tailscale/net/netx"
+	"github.com/sagernet/tailscale/net/sockstats"
+	"github.com/sagernet/tailscale/net/tlsdial"
+	"github.com/sagernet/tailscale/syncs"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tstime"
 )
 
 var stdDialer net.Dialer
@@ -96,7 +95,6 @@ func (a *Dialer) httpsFallbackDelay() time.Duration {
 var _ = envknob.RegisterBool("TS_USE_CONTROL_DIAL_PLAN") // to record at init time whether it's in use
 
 func (a *Dialer) dial(ctx context.Context) (*ClientConn, error) {
-
 	a.logPort80Failure.Store(true)
 
 	// If we don't have a dial plan, just fall back to dialing the single
@@ -369,15 +367,11 @@ func (a *Dialer) resolver() *dnscache.Resolver {
 		return a.DNSCache
 	}
 
-	dialer := a.Dialer
-	if dialer == nil {
-		dialer = stdDialer.DialContext
-	}
 	return &dnscache.Resolver{
-		Forward:          dnscache.Get().Forward,
-		LookupIPFallback: dnsfallback.MakeLookupFunc(a.logf, dialer),
-		UseLastGood:      true,
-		Logf:             a.Logf, // not a.logf method; we want to propagate nil-ness
+		Forward: dnscache.Get().Forward,
+		// LookupIPFallback: dnsfallback.MakeLookupFunc(a.logf, a.NetMon),
+		UseLastGood: true,
+		Logf:        a.Logf, // not a.logf method; we want to propagate nil-ness
 	}
 }
 
@@ -472,8 +466,8 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 		tr.Proxy = nil
 		tr.DialContext = dialer
 	} else {
+		tr.Proxy = a.getProxyFunc() // Concord: the clone has net/http's own
 		if buildfeatures.HasUseProxy {
-			tr.Proxy = a.getProxyFunc()
 			if set, ok := feature.HookProxySetTransportGetProxyConnectHeader.GetOk(); ok {
 				set(tr)
 			}
@@ -482,11 +476,11 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 	}
 	// Disable HTTP2, since h2 can't do protocol switching.
 	tr.TLSClientConfig.NextProtos = []string{}
-	tr.TLSNextProto = map[string]func(string, http.TLSConn) http.RoundTripper{}
+	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	if a.ExtraRootCAs != nil {
 		tr.TLSClientConfig.RootCAs = a.ExtraRootCAs
 	}
-	tr.TLSClientConfig = tlsdial.ConfigWithLogf(a.HealthTracker, tr.TLSClientConfig, a.Logf)
+	tr.TLSClientConfig = tlsdial.Config(a.HealthTracker, tr.TLSClientConfig)
 	if !tr.TLSClientConfig.InsecureSkipVerify {
 		panic("unexpected") // should be set by tlsdial.Config
 	}

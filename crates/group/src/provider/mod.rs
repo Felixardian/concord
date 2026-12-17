@@ -32,6 +32,9 @@ use crate::health::StatusRanges;
 use crate::node::{Ghost, Item, Leaf, Node};
 use crate::outbounds::Outbounds;
 use crate::shared::Shared;
+use concord_platform::HomeDir;
+
+use crate::state_dirs::StateDirs;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const INFO_SUFFIX: &str = ".subscription-info";
@@ -117,18 +120,23 @@ async fn blocking<T: Send + 'static>(
 pub(crate) fn items_from_maps(
     def: &ProxyProviderDef,
     factory: &dyn NodeFactory,
+    home: &HomeDir,
     provider: &Arc<str>,
     maps: Vec<Map<String, Value>>,
 ) -> Result<Content, String> {
+    let mut state_dirs = StateDirs::default();
     let selected = def.select_proxies(maps).map_err(|err| err.to_string())?;
     let mut items = Vec::with_capacity(selected.len());
     let mut report = LoadReport::default();
     for (index, map) in selected.iter().enumerate() {
+        let mut claimed = Ok(());
         let built = factory
             .build_map(map, &mut |def| {
                 report.provider_node_options(provider, index, def);
+                claimed = state_dirs.claim(home, def);
             })
             .map_err(|err| format!("proxy {index} error: {err}"))?;
+        claimed.map_err(|err| format!("proxy {index} error: {err}"))?;
         match built {
             Built::Node(outbound) => items.push(Item::Live(Node::Leaf(Leaf::new(
                 outbound,
@@ -151,6 +159,7 @@ pub(crate) fn items_from_maps(
 fn items_from_bytes(
     def: &ProxyProviderDef,
     factory: &dyn NodeFactory,
+    home: &HomeDir,
     provider: &Arc<str>,
     bytes: &[u8],
     decrypt_limit: u64,
@@ -158,19 +167,20 @@ fn items_from_bytes(
     let key = Some(def.age_secret_key.as_str()).filter(|key| !key.is_empty());
     let maps =
         parse_provider_content_bounded(bytes, key, decrypt_limit).map_err(ProviderError::Config)?;
-    items_from_maps(def, factory, provider, maps).map_err(ProviderError::Content)
+    items_from_maps(def, factory, home, provider, maps).map_err(ProviderError::Content)
 }
 
 fn parse_provider_source(
     source: &Payload,
     def: &ProxyProviderDef,
     factory: &dyn NodeFactory,
+    home: &HomeDir,
     name: &Arc<str>,
     limit: u64,
 ) -> Result<Content, ProviderError> {
     source
         .with_bytes(limit, |bytes| {
-            items_from_bytes(def, factory, name, bytes, limit)
+            items_from_bytes(def, factory, home, name, bytes, limit)
         })
         .map_err(ProviderError::from_io)?
 }
@@ -229,7 +239,14 @@ impl ProxyProvider {
             // Loading emptied an inline one with a warning: its nodes must not run without the expressions.
             Content::default()
         } else {
-            items_from_maps(def, shared.factory.as_ref(), &name, payload.to_vec()).map_err(fail)?
+            items_from_maps(
+                def,
+                shared.factory.as_ref(),
+                &shared.home,
+                &name,
+                payload.to_vec(),
+            )
+            .map_err(fail)?
         };
         let health = &def.health_check;
         let params = CheckParams {
@@ -404,20 +421,28 @@ impl ProxyProvider {
     }
 
     async fn parse_source(&self, source: Arc<Payload>) -> Result<Content, ProviderError> {
-        let (def, factory, name, limit) = (
+        let (def, factory, home, name, limit) = (
             self.def.clone(),
             self.shared.factory.clone(),
+            self.shared.home.clone(),
             self.name.clone(),
             self.limit(),
         );
-        blocking(move || parse_provider_source(&source, &def, factory.as_ref(), &name, limit))
-            .await?
+        blocking(move || {
+            parse_provider_source(&source, &def, factory.as_ref(), &home, &name, limit)
+        })
+        .await?
     }
 
     fn apply(&self, content: Content) {
         let version = self.nodes.load().version().wrapping_add(1);
         self.nodes
             .store(Arc::new(ProviderNodes::new(version, content)));
+        if let Some(owner) = self.shared.outbounds() {
+            for group in owner.groups() {
+                group.refresh_provider(self);
+            }
+        }
         if self.check.period().is_some() {
             self.check.kick();
         }

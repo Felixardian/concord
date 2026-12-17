@@ -1,14 +1,36 @@
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
-use concord_common::Tasks;
 use concord_common::budget::{DEFAULT_RESOURCE_LIMIT, read_to_vec_bounded};
+use concord_common::{DialEnv, HostResolver, Tasks};
 use concord_net::LoopbackGuard;
 use concord_platform::HomeDir;
 use concord_tls::{TlsError, TrustStore};
 
 pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
+/// How a node that keeps connections of its own between dials reaches the network. The
+/// environment exists only once the outbounds that own the nodes do, so it is bound then.
+#[derive(Clone, Default)]
+pub struct Underlay {
+    env: Arc<OnceLock<DialEnv>>,
+    outside_mesh: Option<Arc<dyn HostResolver>>,
+}
+
+impl Underlay {
+    pub fn bind(&self, env: &DialEnv) {
+        let _ = self.env.set(env.clone());
+    }
+
+    pub(crate) fn env(&self) -> Option<&DialEnv> {
+        self.env.get()
+    }
+
+    pub(crate) fn outside_mesh(&self) -> Option<&Arc<dyn HostResolver>> {
+        self.outside_mesh.as_ref()
+    }
+}
 
 #[derive(Clone)]
 pub struct BuildCtx {
@@ -19,6 +41,7 @@ pub struct BuildCtx {
     pub home: Option<Arc<HomeDir>>,
     /// Every task a built node or its sessions start; the engine stops them on shutdown.
     pub tasks: Tasks,
+    pub underlay: Underlay,
 }
 
 impl BuildCtx {
@@ -29,7 +52,14 @@ impl BuildCtx {
             clock: Arc::new(SystemTime::now),
             home: None,
             tasks,
+            underlay: Underlay::default(),
         }
+    }
+
+    /// The resolver for names that must not be looked up through the joined network.
+    pub fn with_outside_mesh(mut self, resolver: Arc<dyn HostResolver>) -> Self {
+        self.underlay.outside_mesh = Some(resolver);
+        self
     }
 
     pub fn with_loopback(mut self, guard: Option<Arc<LoopbackGuard>>) -> Self {

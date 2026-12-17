@@ -74,6 +74,7 @@ func (c *connHalf) RemoteAddr() net.Addr {
 func (c *connHalf) Read(b []byte) (n int, err error) {
 	return c.r.Read(b)
 }
+
 func (c *connHalf) Write(b []byte) (n int, err error) {
 	return c.w.Write(b)
 }
@@ -85,6 +86,19 @@ func (c *connHalf) Close() error {
 	return c.r.Close()
 }
 
+// CloseWrite closes the write side of the connection. The peer can read
+// buffered data, then gets io.EOF. It matches net.TCPConn.CloseWrite, which
+// proxies such as tcpproxy rely on to propagate a backend's close.
+func (c *connHalf) CloseWrite() error {
+	return c.w.Close()
+}
+
+// CloseRead closes the read side of the connection. Subsequent reads return
+// io.EOF and the peer's writes fail.
+func (c *connHalf) CloseRead() error {
+	return c.r.Close()
+}
+
 func (c *connHalf) SetDeadline(t time.Time) error {
 	err1 := c.SetReadDeadline(t)
 	err2 := c.SetWriteDeadline(t)
@@ -93,9 +107,11 @@ func (c *connHalf) SetDeadline(t time.Time) error {
 	}
 	return err2
 }
+
 func (c *connHalf) SetReadDeadline(t time.Time) error {
 	return c.r.SetReadDeadline(t)
 }
+
 func (c *connHalf) SetWriteDeadline(t time.Time) error {
 	return c.w.SetWriteDeadline(t)
 }
@@ -106,6 +122,7 @@ func (c *connHalf) SetReadBlock(b bool) error {
 	}
 	return c.r.Unblock()
 }
+
 func (c *connHalf) SetWriteBlock(b bool) error {
 	if b {
 		return c.w.Block()

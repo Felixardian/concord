@@ -54,7 +54,8 @@ package, with a file outside the workspace (`go`, `clang`, a path dependency kep
 listed by its absolute name; a directory outside it, such
 as a Go `replace` pointing elsewhere, fails the run, since its listing is not dist's to walk. `<dir>`
 belongs to one run at a time, and a run whose old manifest was removed leaves no `dist.json` unless it completes (the manifest is renamed into
-place last). A file already in `<dir>` is kept, with its modification time, only if it is a regular file with the staged file's bytes and, on Unix, its permissions; otherwise it is replaced. It remaps the home, workspace, cargo, target
+place last). `--easytier` also builds the EasyTier library (which needs `protoc`), pins the core to it and lists it in
+`dist.json` under the same checks; without it the core loads no EasyTier library. A file already in `<dir>` is kept, with its modification time, only if it is a regular file with the staged file's bytes and, on Unix, its permissions; otherwise it is replaced. It remaps the home, workspace, cargo, target
 (`cargo metadata`'s target and build directories, as `/target`) and toolchain paths out of the binaries (`--remap <dir>=<name>` adds the host's own), defines `NDEBUG` for the C
 dependencies, and links the file `--macos-info-plist` names into the macOS executable. It tells the two build
 scripts what it asks for through one variable, `CONCORD_DIST_RELEASE`: set (to the plist's absolute path, or empty for

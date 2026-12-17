@@ -25,7 +25,7 @@ pub use accept::accept_loop;
 pub use bind::LISTEN_BACKLOG;
 pub use concord_common::serve::Protocol;
 pub use ctx::{TlsDialer, TlsFuture};
-pub use listener::{ListenerId, NamedListener, ProxyAuth, Service};
+pub use listener::{HeldPort, ListenerId, NamedListener, ProxyAuth, Service, held_ports};
 pub use listeners::{Bound, Listeners};
 pub use spec::{Cidr, ListenSpec, parse_credential};
 pub use transparent::{PlatformTransparent, TproxyDatagram, Transparent};

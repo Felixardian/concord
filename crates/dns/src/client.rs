@@ -21,6 +21,10 @@ pub(crate) trait Client: Send + Sync {
 
     fn address(&self) -> String;
 
+    fn hash_probe_dns(&self, _hash: &mut std::hash::DefaultHasher) -> Option<()> {
+        None
+    }
+
     fn reset(&self) {}
 
     fn is_rcode(&self) -> bool {
@@ -125,6 +129,41 @@ where
         if resp.metadata.id == req.metadata.id && is_answer_to(req, &resp) {
             return Ok(resp);
         }
+    }
+}
+
+/// `easytier://node`: the node answers from its overlay, as mihomo's `easyTierDNSClient` asks
+/// the outbound registered under that name.
+pub(crate) struct NodeClient {
+    node: String,
+    shared: Arc<crate::dialer::Shared>,
+}
+
+impl NodeClient {
+    pub(crate) fn new(node: &str, shared: Arc<crate::dialer::Shared>) -> Self {
+        NodeClient {
+            node: node.to_string(),
+            shared,
+        }
+    }
+}
+
+#[async_trait]
+impl Client for NodeClient {
+    async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
+        let dialer = self
+            .shared
+            .dialer
+            .upgrade()
+            .ok_or_else(|| io::Error::other("the tunnel is gone"))?
+            .begin();
+        let query = encode(req)?;
+        let reply = by_deadline(cx, dialer.exchange_node(&self.node, &query)).await?;
+        decode(&reply)
+    }
+
+    fn address(&self) -> String {
+        format!("easytier://{}", self.node)
     }
 }
 

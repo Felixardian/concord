@@ -17,10 +17,9 @@ import (
 	"unsafe"
 )
 
-// via carries the node's own connections through Concord: control, DERP and WireGuard's UDP
-// when the node has a dialer-proxy, as mihomo hands tsnet's SystemDialer and
-// SystemPacketListener to a dialer that honours it, and always those to tailnet addresses,
-// which the library has no network stack for.
+// via carries the node's own connections through Concord: its TCP (control, DERP) when the node
+// has a dialer-proxy, and always those to tailnet addresses, which the library has no network
+// stack for.
 type via struct {
 	cb   *C.cts_callbacks
 	gate *gate
@@ -85,19 +84,6 @@ func (v *via) dial(ctx context.Context, network, address string) (net.Conn, erro
 		return nil, err
 	}
 	return &viaConn{viaEnd: end, remote: viaAddr{network, address}}, nil
-}
-
-func (v *via) listenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
-	local := &net.UDPAddr{IP: net.IPv4zero}
-	hint := "0.0.0.0:0"
-	if network == "udp6" {
-		local, hint = &net.UDPAddr{IP: net.IPv6zero}, "[::]:0"
-	}
-	end, err := v.open(ctx, C.CTS_CONN_DATAGRAM, hint)
-	if err != nil {
-		return nil, err
-	}
-	return &viaPacketConn{viaEnd: end, local: local}, nil
 }
 
 // dialTailnet is tsnet's TailnetDial: a connection to dst from the node's own addresses.
@@ -338,7 +324,7 @@ func (c *viaConn) Write(p []byte) (int, error) { return c.write(p, "") }
 func (c *viaConn) LocalAddr() net.Addr  { return viaAddr{c.remote.Network(), ""} }
 func (c *viaConn) RemoteAddr() net.Addr { return c.remote }
 
-// viaPacketConn is a UDP socket of the node; Concord's session sends to any address.
+// viaPacketConn is a UDP session on Concord's stack, which sends to any address.
 type viaPacketConn struct {
 	*viaEnd
 	local *net.UDPAddr

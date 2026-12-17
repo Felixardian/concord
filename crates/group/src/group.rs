@@ -1,3 +1,5 @@
+mod published;
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io;
@@ -135,6 +137,7 @@ pub struct Group {
     fast: Mutex<FastState>,
     fail: Mutex<FailState>,
     smart: Option<Owner>,
+    only_direct: bool,
 }
 
 impl Group {
@@ -158,8 +161,12 @@ impl Group {
             fast: Mutex::new(FastState::default()),
             fail: Mutex::new(FailState::default()),
             smart,
+            only_direct: false,
         };
-        group.members.store(Arc::new(group.compute()));
+        let members = Arc::new(group.compute());
+        group.only_direct =
+            group.parts.uses.is_empty() && members.only_direct(&group.parts.empty_fallback);
+        group.members.store(members);
         if group.parts.uses.is_empty() {
             // `is_current` follows provider versions alone; another reason to recompute needs `own`.
             group.parts.own = Vec::new();
@@ -169,6 +176,10 @@ impl Group {
 
     pub fn name(&self) -> &Arc<str> {
         &self.parts.name
+    }
+
+    pub(crate) fn only_direct(&self) -> bool {
+        self.only_direct
     }
 
     pub fn policy(&self) -> &Policy {
@@ -220,11 +231,6 @@ impl Group {
 
     pub(crate) fn is_smart(&self) -> bool {
         self.smart.is_some()
-    }
-
-    pub(crate) fn current_members_id_if_fresh(&self) -> Option<u64> {
-        let members = self.members.load();
-        self.is_current(&members).then(|| members.id())
     }
 
     /// Select, url-test, smart and fallback take a manual pick.
@@ -335,17 +341,6 @@ impl Group {
 
     pub(crate) fn cancel_pending_pick(&self) {
         *lock(&self.rebuild) = None;
-    }
-
-    fn is_current(&self, members: &Members) -> bool {
-        let versions = members.versions();
-        self.parts.uses.len() == versions.len()
-            && self
-                .parts
-                .uses
-                .iter()
-                .zip(versions)
-                .all(|(provider, version)| provider.version() == *version)
     }
 
     fn compute(&self) -> Members {

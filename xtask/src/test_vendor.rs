@@ -66,6 +66,16 @@ const SUITES: &[Suite] = &[
         skips: &[],
         gated: &["udp::buffer::ready_groups_keep_family_order_and_packet_backpressure"],
     },
+    // A second build: `mock_instant` compiles out the real clock and its test, and without it the
+    // tests that step the clock are compiled out.
+    Suite {
+        name: "gotatun",
+        features: "device,tun,mock_instant",
+        patched: &["gotatun", "mio", "tokio"],
+        siblings: &[],
+        skips: &[],
+        gated: &["noise::tests::verify_cookie_reply"],
+    },
     Suite {
         name: "mio",
         features: "os-poll,os-ext,net",
@@ -113,7 +123,11 @@ fn lock_path(name: &str) -> String {
 }
 
 fn run_suite(root: &Path, suite: &Suite) -> Result<(), String> {
-    let label = format!("vendor/{} tests", suite.name);
+    let label = if suite.features.is_empty() {
+        format!("vendor/{} tests", suite.name)
+    } else {
+        format!("vendor/{} tests ({})", suite.name, suite.features)
+    };
     let copy = TempCopy::new(root, suite.name, suite.siblings, &lock_path(suite.name))?;
     let mut cargo_args: Vec<OsString> = vec!["test".into(), "--locked".into()];
     cargo_args.extend(["--manifest-path".into(), copy.manifest().into_os_string()]);

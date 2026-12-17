@@ -172,7 +172,7 @@ async fn a_fast_attached_reply_reported_late_cannot_move_the_site() {
             traffic
         );
         assert!(matches!(outcome.end, RelayEnd::Eof));
-        tap.finish(flow_end(&outcome));
+        tap.finish(flow_end(&outcome, registration.tracked().record.start));
     };
     timed(50).await;
     for report in reports {
@@ -186,7 +186,7 @@ async fn a_fast_attached_reply_reported_late_cannot_move_the_site() {
             };
             meter.on_upload(1);
             let outcome = attached(&meter, socket, report).await;
-            tap.finish(flow_end(&outcome));
+            tap.finish(flow_end(&outcome, registration.tracked().record.start));
             assert_eq!(group.now(&flow.meta), "DIRECT", "{report:?}");
         }
     }
@@ -194,6 +194,78 @@ async fn a_fast_attached_reply_reported_late_cannot_move_the_site() {
     assert_eq!(group.now(&flow.meta), "DIRECT");
     timed(1001).await;
     assert_eq!(group.now(&flow.meta), "backup");
+}
+
+struct Resetting;
+
+impl Stream for Resetting {}
+
+impl AsyncRead for Resetting {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+    }
+}
+
+impl AsyncWrite for Resetting {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn moves_the_site_after_a_reset(remote_resets: bool) -> bool {
+    let (tunnel, runtime) = smart_tunnel(None).await;
+    let group = runtime.outbounds.group("s").unwrap();
+    let mut flow = crate::tcp::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
+    let decision = crate::tcp::route_traced(&runtime, &mut flow, &runtime.live())
+        .await
+        .unwrap();
+    let tap = classify(
+        runtime
+            .outbounds
+            .smart_flow(&decision.chain, &Arc::from("x.org"))
+            .unwrap(),
+        &[TLS_RECORD],
+    );
+    let record = crate::tcp::new_record(&flow, &decision, String::new(), None);
+    let registration = tunnel.inner().table.register(record, 0);
+    let meter = SmartMeter {
+        tracked: registration.tracked(),
+        flow: &tap,
+    };
+    let (idle, _peer) = tokio::io::duplex(64);
+    let (local, remote): (BoxStream, BoxStream) = if remote_resets {
+        (Box::new(idle), Box::new(Resetting))
+    } else {
+        (Box::new(Resetting), Box::new(idle))
+    };
+    let outcome = concord_net::relay(local, remote, &meter, &meter.tracked.record.cancel).await;
+    assert!(matches!(
+        outcome.end,
+        RelayEnd::Error(_) | RelayEnd::SecondFailed(_)
+    ));
+    tap.finish(flow_end(&outcome, registration.tracked().record.start));
+    tokio::time::sleep(DIAL_TIMEOUT).await;
+    group.now(&flow.meta) == "backup"
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_proxy_reset_before_the_reply_moves_the_site() {
+    assert!(moves_the_site_after_a_reset(true).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_reset_before_the_reply_leaves_the_site() {
+    assert!(!moves_the_site_after_a_reset(false).await);
 }
 
 #[tokio::test(start_paused = true)]
@@ -217,6 +289,7 @@ async fn a_download_report_breaks_a_failure_streak_before_the_flow_ends() {
     };
     let fail = || {
         runtime.outbounds.smart_dial_failed(
+            runtime.outbounds.network_epoch(),
             &decision.chain,
             None,
             &io::ErrorKind::TimedOut.into(),
@@ -237,5 +310,6 @@ async fn a_download_report_breaks_a_failure_streak_before_the_flow_ends() {
         download: 3,
         remote_first: None,
         cancelled: false,
+        remote_failed: None,
     });
 }

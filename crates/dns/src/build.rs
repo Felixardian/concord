@@ -10,7 +10,9 @@ use concord_config::dns::{
 };
 use concord_config::hosts::HostsConfig;
 
-use crate::client::{ClientRef, DisableTypes, EcsClient, Params, RcodeClient, host_port};
+use crate::client::{
+    ClientRef, DisableTypes, EcsClient, NodeClient, Params, RcodeClient, host_port,
+};
 use crate::dialer::{BoundListener, Connector, Shared, Via};
 use crate::doh::{DohClient, DohTarget};
 use crate::doh3::{Doh3Client, PreferH3Client};
@@ -150,6 +152,9 @@ impl<'a> Builder<'a> {
             }
             UpstreamScheme::System | UpstreamScheme::Dhcp(_) => Arc::clone(&self.system_client),
             UpstreamScheme::Rcode(code) => Arc::new(RcodeClient::new(rcode_of(*code), &up.host)),
+            UpstreamScheme::EasyTier => {
+                Arc::new(NodeClient::new(&up.host, Arc::clone(&self.shared)))
+            }
             UpstreamScheme::Quic => Arc::new(
                 DoqClient::new(up.host.clone(), up.port, connector, &params)
                     .map_err(|err| unbuilt("quic", up, err))?,

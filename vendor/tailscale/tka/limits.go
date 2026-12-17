@@ -21,15 +21,13 @@ const (
 	maxSyncIter = 2000
 
 	// Max iterations searching for a head intersection during the sync process.
-	maxSyncHeadIntersectionIter = 400
+	maxSyncHeadIntersectionIter = 1000
 
 	// Limit on scanning AUM trees, chosen arbitrarily.
 	maxScanIterations = 2000
 )
 
-var (
-	CompactionDefaults = CompactionOptions{
-		MinChain: 24,                  // Keep at minimum 24 AUMs since head.
-		MinAge:   14 * 24 * time.Hour, // Keep 2 weeks of AUMs.
-	}
-)
+var CompactionDefaults = CompactionOptions{
+	MinChain: 24,                  // Keep at minimum 24 AUMs since head.
+	MinAge:   14 * 24 * time.Hour, // Keep 2 weeks of AUMs.
+}

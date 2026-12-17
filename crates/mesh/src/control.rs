@@ -16,7 +16,6 @@ use time::format_description::well_known::Rfc3339;
 use crate::digest::{Digest, Peer};
 use crate::slot_view::{PublishedView, ViewStatus};
 
-pub(crate) const LOGOUT: &str = r#"{"op":"logout"}"#;
 pub(crate) const LOGIN: &str = r#"{"op":"login"}"#;
 
 #[derive(Deserialize)]
@@ -40,6 +39,10 @@ pub(crate) fn login_report(report: &str) -> io::Result<MeshLogin> {
 
 pub(crate) fn traffic(timeout: Duration) -> String {
     json!({"op": "traffic", "timeout_ms": timeout_ms(timeout)}).to_string()
+}
+
+pub(crate) fn logout(timeout: Duration) -> String {
+    json!({"op": "logout", "timeout_ms": timeout_ms(timeout)}).to_string()
 }
 
 pub(crate) fn set_exit_node(exit_node: &str) -> String {

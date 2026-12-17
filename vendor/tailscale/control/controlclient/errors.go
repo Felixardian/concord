@@ -6,7 +6,7 @@ package controlclient
 import (
 	"errors"
 	"fmt"
-	"github.com/metacubex/http"
+	"net/http"
 )
 
 // apiResponseError is an error type that can be returned by controlclient

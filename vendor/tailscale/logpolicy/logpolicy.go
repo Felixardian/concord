@@ -10,14 +10,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/metacubex/http"
-	"github.com/metacubex/tls"
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -28,34 +28,33 @@ import (
 	"sync"
 	"time"
 
-	"github.com/metacubex/tailscale/atomicfile"
-	"github.com/metacubex/tailscale/envknob"
-	"github.com/metacubex/tailscale/feature"
-	"github.com/metacubex/tailscale/feature/buildfeatures"
-	"github.com/metacubex/tailscale/health"
-	"github.com/metacubex/tailscale/hostinfo"
-	"github.com/metacubex/tailscale/log/filelogger"
-	"github.com/metacubex/tailscale/logtail"
-	"github.com/metacubex/tailscale/logtail/filch"
-	"github.com/metacubex/tailscale/net/dnscache"
-	"github.com/metacubex/tailscale/net/dnsfallback"
-	"github.com/metacubex/tailscale/net/netknob"
-	"github.com/metacubex/tailscale/net/netmon"
-	"github.com/metacubex/tailscale/net/netns"
-	"github.com/metacubex/tailscale/net/netutil"
-	"github.com/metacubex/tailscale/net/netx"
-	"github.com/metacubex/tailscale/net/tlsdial"
-	"github.com/metacubex/tailscale/paths"
-	"github.com/metacubex/tailscale/safesocket"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/logid"
-	"github.com/metacubex/tailscale/util/clientmetric"
-	"github.com/metacubex/tailscale/util/eventbus"
-	"github.com/metacubex/tailscale/util/must"
-	"github.com/metacubex/tailscale/util/racebuild"
-	"github.com/metacubex/tailscale/util/testenv"
-	"github.com/metacubex/tailscale/version"
-	"github.com/metacubex/tailscale/version/distro"
+	"github.com/sagernet/tailscale/atomicfile"
+	"github.com/sagernet/tailscale/envknob"
+	"github.com/sagernet/tailscale/feature"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/hostinfo"
+	"github.com/sagernet/tailscale/log/filelogger"
+	"github.com/sagernet/tailscale/logtail"
+	"github.com/sagernet/tailscale/logtail/filch"
+	"github.com/sagernet/tailscale/net/dnscache"
+	"github.com/sagernet/tailscale/net/netknob"
+	"github.com/sagernet/tailscale/net/netmon"
+	"github.com/sagernet/tailscale/net/netns"
+	"github.com/sagernet/tailscale/net/netutil"
+	"github.com/sagernet/tailscale/net/netx"
+	"github.com/sagernet/tailscale/net/tlsdial"
+	"github.com/sagernet/tailscale/paths"
+	"github.com/sagernet/tailscale/safesocket"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/logid"
+	"github.com/sagernet/tailscale/util/clientmetric"
+	"github.com/sagernet/tailscale/util/eventbus"
+	"github.com/sagernet/tailscale/util/must"
+	"github.com/sagernet/tailscale/util/racebuild"
+	"github.com/sagernet/tailscale/util/testenv"
+	"github.com/sagernet/tailscale/version"
+	"github.com/sagernet/tailscale/version/distro"
 	"golang.org/x/term"
 )
 
@@ -159,11 +158,11 @@ func (c *Config) ToBytes() []byte {
 // Save writes the JSON representation of c to stateFile.
 func (c *Config) Save(stateFile string) error {
 	c.PublicID = c.PrivateID.Public()
-	if err := os.MkdirAll(filepath.Dir(stateFile), 0750); err != nil {
+	if err := os.MkdirAll(filepath.Dir(stateFile), 0o750); err != nil {
 		return err
 	}
 	data := c.ToBytes()
-	if err := atomicfile.WriteFile(stateFile, data, 0600); err != nil {
+	if err := atomicfile.WriteFile(stateFile, data, 0o600); err != nil {
 		return err
 	}
 	return nil
@@ -253,7 +252,7 @@ func LogsDir(logf logger.Logf) string {
 	// Default to e.g. /var/lib/tailscale or /var/db/tailscale on Unix.
 	if d := paths.DefaultTailscaledStateFile(); d != "" {
 		d = filepath.Dir(d) // directory of e.g. "/var/lib/tailscale/tailscaled.state"
-		if err := os.MkdirAll(d, 0700); err == nil {
+		if err := os.MkdirAll(d, 0o700); err == nil {
 			logf("logpolicy: using system state directory %q", d)
 			return d
 		}
@@ -302,7 +301,7 @@ func redirectStderrToLogPanics() bool {
 // be a Windows %ProgramData% directory) is accessible to the current
 // process. It's created if needed.
 func winProgramDataAccessible(dir string) bool {
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		// TODO: windows ACLs
 		return false
 	}
@@ -648,8 +647,8 @@ func (opts Options) init(disableLogging bool) (*logtail.Config, *Policy) {
 	}
 
 	if disableLogging {
-		opts.Logf("You have disabled logging. Tailscale will not be able to provide support.")
-		conf.HTTPC = &http.Client{Transport: noopPretendSuccessTransport{}}
+		opts.Logf("Tailscale logging is disabled by sing-box. Tailscale will not be able to provide support.")
+		conf.HTTPC = &http.Client{Transport: NoopPretendSuccessTransport{}}
 	} else {
 		// Only attach an on-disk filch buffer if we are going to be sending logs.
 		// No reason to persist them locally just to drop them later.
@@ -687,7 +686,10 @@ func (opts Options) init(disableLogging bool) (*logtail.Config, *Policy) {
 		logID := newc.PublicID.String()
 		exe, _ := os.Executable()
 		if strings.EqualFold(filepath.Base(exe), "tailscaled.exe") {
-			diskLogf := filelogger.New("tailscale-service", logID, lw.Logf)
+			// Alongside the log config: %ProgramData%\Tailscale\Logs for
+			// the service, or %LocalAppData%\Tailscale\Logs for a tailscaled
+			// run by a regular user. See LogsDir.
+			diskLogf := filelogger.New(filepath.Join(opts.Dir, "Logs"), "tailscale-service", logID, lw.Logf)
 			logOutput = logger.FuncWriter(diskLogf)
 		}
 	}
@@ -734,7 +736,7 @@ func attachFilchBuffer(conf *logtail.Config, dir, cmdName string, maxFileSize in
 	// https://github.com/tailscale/tailscale/issues/3551
 	if runtime.GOOS == "linux" && (distro.Get() == distro.Synology || distro.Get() == distro.QNAP) {
 		tmpfsLogs := "/tmp/tailscale-logs"
-		if err := os.MkdirAll(tmpfsLogs, 0755); err == nil {
+		if err := os.MkdirAll(tmpfsLogs, 0o755); err == nil {
 			filchPrefix = filepath.Join(tmpfsLogs, cmdName)
 			filchOptions.MaxFileSize = 1 << 20
 		} else {
@@ -794,9 +796,18 @@ func (p *Policy) Shutdown(ctx context.Context) error {
 	return nil
 }
 
+// logDNSCache is the DNS cache shared by all logtail dialers, so new
+// connections to the log server don't each cost a DNS lookup, even on
+// systems without a caching resolver.
+var logDNSCache = &dnscache.Resolver{
+	Forward:     dnscache.Get().Forward, // use default cache's forwarder
+	UseLastGood: true,
+}
+
 // MakeDialFunc creates a net.Dialer.DialContext function specialized for use
 // by logtail.
 // It does the following:
+//   - Resolves hostnames using a process-wide DNS cache.
 //   - If DNS lookup fails, consults the bootstrap DNS list of Tailscale hostnames.
 //   - If TLS connection fails, try again using LetsEncrypt's built-in root certificate,
 //     for the benefit of older OS platforms which might not include it.
@@ -807,18 +818,24 @@ func MakeDialFunc(netMon *netmon.Monitor, logf logger.Logf) netx.DialFunc {
 	if netMon == nil {
 		netMon = netmon.NewStatic()
 	}
-	return func(ctx context.Context, netw, addr string) (net.Conn, error) {
-		return dialContext(ctx, netw, addr, netMon, logf)
-	}
-}
-
-func dialContext(ctx context.Context, netw, addr string, netMon *netmon.Monitor, logf logger.Logf) (net.Conn, error) {
 	nd := netns.FromDialer(logf, netMon, &net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: netknob.PlatformTCPKeepAlive(),
-	})
+	}, false)
+	return makeDialFunc(nd.DialContext, netMon, logf)
+}
+
+// makeDialFunc is like [MakeDialFunc] but dials IP addresses using dial.
+func makeDialFunc(dial netx.DialFunc, netMon *netmon.Monitor, logf logger.Logf) netx.DialFunc {
+	cachedDial := dnscache.Dialer(dial, logDNSCache)
+	return func(ctx context.Context, netw, addr string) (net.Conn, error) {
+		return dialContext(ctx, netw, addr, dial, cachedDial, netMon, logf)
+	}
+}
+
+func dialContext(ctx context.Context, netw, addr string, dial, cachedDial netx.DialFunc, netMon *netmon.Monitor, logf logger.Logf) (net.Conn, error) {
 	t0 := time.Now()
-	c, err := nd.DialContext(ctx, netw, addr)
+	c, err := cachedDial(ctx, netw, addr)
 	d := time.Since(t0).Round(time.Millisecond)
 	if err == nil {
 		dialLog.Printf("dialed %q in %v", addr, d)
@@ -843,19 +860,7 @@ func dialContext(ctx context.Context, netw, addr string, netMon *netmon.Monitor,
 		}
 	}
 
-	// If we failed to dial, try again with bootstrap DNS.
-	logf("logtail: dial %q failed: %v (in %v), trying bootstrap...", addr, err, d)
-	dnsCache := &dnscache.Resolver{
-		Forward:          dnscache.Get().Forward, // use default cache's forwarder
-		UseLastGood:      true,
-		LookupIPFallback: dnsfallback.MakeLookupFunc(logf, nd.DialContext),
-	}
-	dialer := dnscache.Dialer(nd.DialContext, dnsCache)
-	c, err = dialer(ctx, netw, addr)
-	if err == nil {
-		logf("logtail: bootstrap dial succeeded")
-	}
-	return c, err
+	return nil, err
 }
 
 // Deprecated: Use [TransportOptions.New] instead.
@@ -881,10 +886,6 @@ type TransportOptions struct {
 	// If nil, [log.Printf] will be used instead.
 	Logf logger.Logf
 
-	// DialContext is an optional dialer to use for log uploads.
-	// If nil, MakeDialFunc is used.
-	DialContext netx.DialFunc
-
 	// TLSClientConfig is an optional TLS configuration to use.
 	// If non-nil, the configuration will be cloned.
 	TLSClientConfig *tls.Config
@@ -894,7 +895,7 @@ type TransportOptions struct {
 // to the given host name. See [DialContext] for details on how it works.
 func (opts TransportOptions) New() http.RoundTripper {
 	if testenv.InTest() || envknob.NoLogsNoSupport() {
-		return noopPretendSuccessTransport{}
+		return NoopPretendSuccessTransport{}
 	}
 	if opts.NetMon == nil {
 		opts.NetMon = netmon.NewStatic()
@@ -921,11 +922,7 @@ func (opts TransportOptions) New() http.RoundTripper {
 	if opts.Logf == nil {
 		opts.Logf = log.Printf
 	}
-	if opts.DialContext != nil {
-		tr.DialContext = opts.DialContext
-	} else {
-		tr.DialContext = MakeDialFunc(opts.NetMon, opts.Logf)
-	}
+	tr.DialContext = MakeDialFunc(opts.NetMon, opts.Logf)
 
 	// We're uploading logs ideally infrequently, with specific timing that will
 	// change over time. Try to keep the connection open, to avoid repeatedly
@@ -944,10 +941,10 @@ func (opts TransportOptions) New() http.RoundTripper {
 	if envknob.Bool("TS_DEBUG_FORCE_H1_LOGS") {
 		tr.TLSClientConfig = nil // DefaultTransport's was already initialized w/ h2
 		tr.ForceAttemptHTTP2 = false
-		tr.TLSNextProto = map[string]func(authority string, c http.TLSConn) http.RoundTripper{}
+		tr.TLSNextProto = map[string]func(authority string, c *tls.Conn) http.RoundTripper{}
 	}
 
-	tr.TLSClientConfig = tlsdial.ConfigWithLogf(opts.Health, tr.TLSClientConfig, opts.Logf)
+	tr.TLSClientConfig = tlsdial.Config(opts.Health, tr.TLSClientConfig)
 	// Force TLS 1.3 since we know log.tailscale.com supports it.
 	tr.TLSClientConfig.MinVersion = tls.VersionTLS13
 
@@ -962,9 +959,9 @@ func goVersion() string {
 	return v
 }
 
-type noopPretendSuccessTransport struct{}
+type NoopPretendSuccessTransport struct{}
 
-func (noopPretendSuccessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (NoopPretendSuccessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	io.Copy(io.Discard, req.Body)
 	req.Body.Close()
 	return &http.Response{

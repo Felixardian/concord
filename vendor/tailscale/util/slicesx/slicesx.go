@@ -5,8 +5,8 @@
 package slicesx
 
 import (
-	rand "github.com/metacubex/randv2"
-	"github.com/metacubex/tailscale/util/go120/slices"
+	"math/rand/v2"
+	"slices"
 )
 
 // Interleave combines two slices of the form [a, b, c] and [x, y, z] into a

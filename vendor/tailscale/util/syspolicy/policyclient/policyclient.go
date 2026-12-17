@@ -9,9 +9,9 @@ package policyclient
 import (
 	"time"
 
-	"github.com/metacubex/tailscale/util/syspolicy/pkey"
-	"github.com/metacubex/tailscale/util/syspolicy/ptype"
-	"github.com/metacubex/tailscale/util/testenv"
+	"github.com/sagernet/tailscale/util/syspolicy/pkey"
+	"github.com/sagernet/tailscale/util/syspolicy/ptype"
+	"github.com/sagernet/tailscale/util/testenv"
 )
 
 // Client is the interface between code making questions about the system policy
@@ -74,7 +74,7 @@ type Client interface {
 	GetPolicySnapshot(uid string) (*PolicySnapshot, error)
 }
 
-// PolicySnapshot is retained as an empty stub for IPN API compatibility.
+// PolicySnapshot is an alias for [setting.Snapshot] unless syspolicy is omitted from the build.
 type PolicySnapshot = policySnapshot
 
 // Get returns a non-nil [Client] implementation as a function of the

@@ -13,8 +13,8 @@ import (
 	"net"
 	"net/netip"
 
-	"github.com/metacubex/tailscale/net/netx"
-	"github.com/metacubex/tailscale/syncs"
+	"github.com/sagernet/tailscale/net/netx"
+	"github.com/sagernet/tailscale/syncs"
 )
 
 var _ netx.Network = (*Network)(nil)

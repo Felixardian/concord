@@ -370,6 +370,7 @@ pub fn start_fake_device(
     };
     let platform = Platform {
         plan: crate::route::plan(Os::Linux, options, &iface)?,
+        device_index: 0,
         device_name: iface.name,
         backend: Box::new(recorder),
     };
@@ -378,6 +379,7 @@ pub fn start_fake_device(
         dns: None,
         congestion: Congestion::Cubic,
         exclusion: None,
+        address_sets: None,
         tasks: concord_common::Tasks::current(Default::default(), Default::default()),
     };
     Ok(TunRunner::start_with(

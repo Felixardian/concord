@@ -275,6 +275,19 @@ pub(crate) struct Group {
 }
 
 impl Group {
+    pub(crate) fn hash_probe_dns(&self, hash: &mut std::hash::DefaultHasher) -> Option<()> {
+        if !self.parts.policy.is_empty()
+            || !self.parts.fallback.is_empty()
+            || self.parts.main.is_empty()
+        {
+            return None;
+        }
+        self.parts
+            .main
+            .iter()
+            .try_for_each(|client| client.hash_probe_dns(hash))
+    }
+
     pub(crate) fn cache_usage(&self) -> (u64, u64, u64) {
         lock(&self.state).cache.usage()
     }

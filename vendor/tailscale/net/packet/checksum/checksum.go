@@ -8,8 +8,8 @@ import (
 	"encoding/binary"
 	"net/netip"
 
-	"github.com/metacubex/tailscale/net/packet"
-	"github.com/metacubex/tailscale/types/ipproto"
+	"github.com/sagernet/tailscale/net/packet"
+	"github.com/sagernet/tailscale/types/ipproto"
 )
 
 // UpdateSrcAddr updates the source address in the packet buffer (e.g. during

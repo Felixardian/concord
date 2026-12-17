@@ -4,7 +4,7 @@
 package controlhttp
 
 import (
-	"github.com/metacubex/tailscale/control/controlbase"
+	"github.com/sagernet/tailscale/control/controlbase"
 )
 
 // ClientConn is a Tailscale control client as returned by the Dialer.

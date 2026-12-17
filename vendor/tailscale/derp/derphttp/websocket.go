@@ -11,7 +11,7 @@ import (
 	"net"
 
 	"github.com/coder/websocket"
-	"github.com/metacubex/tailscale/net/wsconn"
+	"github.com/sagernet/tailscale/net/wsconn"
 )
 
 const canWebsockets = true

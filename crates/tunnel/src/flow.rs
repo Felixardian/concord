@@ -26,6 +26,19 @@ pub enum MeshUse {
     Barred,
 }
 
+impl MeshUse {
+    /// `cx` as `node` may be asked for something in it.
+    pub(crate) fn admit<'a>(self, cx: DialCx<'a>, node: &str) -> io::Result<DialCx<'a>> {
+        match self {
+            MeshUse::Allowed => Ok(cx),
+            MeshUse::Barred => {
+                let cx = cx.barring(TAILSCALE);
+                cx.admits(node).map(|()| cx)
+            }
+        }
+    }
+}
+
 /// mihomo's `Metadata`: what a flow has learned about where it is going.
 #[derive(Clone, Debug)]
 pub(crate) struct FlowState {
@@ -152,13 +165,8 @@ impl FlowState {
         let mut cx = DialCx::new(env, Initiator::Other, Some(deadline))
             .with_mesh_name(decision.claimed_name());
         cx.inbound = Some((self.meta.src, self.meta.arrived_at()));
-        match self.mesh_use {
-            MeshUse::Allowed => Ok(cx),
-            MeshUse::Barred => {
-                let cx = cx.barring(TAILSCALE);
-                cx.admits(&decision.leaf.info().name).map(|()| cx)
-            }
-        }
+        cx.carrier = Some(&decision.carried);
+        self.mesh_use.admit(cx, &decision.leaf.info().name)
     }
 
     pub fn is_inner(&self) -> bool {

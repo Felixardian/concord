@@ -2,11 +2,12 @@
 
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use concord_common::{Address, BoxStream, Network, OutboundKind};
 use concord_group::{FlowEnd, Outbounds, Resolved, SmartFlow};
 use concord_net::{Direction, Meter, RelayEnd, RelayOutcome};
+use concord_platform::is_local_exhaustion;
 use tokio::time::{Instant, timeout_at};
 
 use crate::dns_upstream::Upstream;
@@ -42,13 +43,18 @@ impl Meter for SmartMeter<'_> {
     }
 }
 
-pub(crate) fn flow_end(outcome: &RelayOutcome) -> FlowEnd {
+pub(crate) fn flow_end(outcome: &RelayOutcome, started: SystemTime) -> FlowEnd {
+    let remote_failed = match &outcome.end {
+        RelayEnd::SecondFailed(err) => !is_local_exhaustion(err),
+        _ => false,
+    };
     FlowEnd {
         download: outcome.download,
         remote_first: outcome
             .first_finished
             .map(|direction| direction == Direction::Download),
         cancelled: matches!(outcome.end, RelayEnd::Cancelled),
+        remote_failed: remote_failed.then(|| started.elapsed().unwrap_or_default()),
     }
 }
 
@@ -68,6 +74,44 @@ fn budget_ran_out(err: &io::Error, deadline: Instant, overall: Instant, now: Ins
     err.kind() == io::ErrorKind::TimedOut && deadline < overall && now >= deadline
 }
 
+/// What a dial's failure is judged against, read as the dial begins.
+#[derive(Clone, Copy)]
+pub(crate) struct Before {
+    epoch: u64,
+    proxied: u64,
+}
+
+impl Before {
+    pub fn now(inner: &Inner, outbounds: &Outbounds) -> Self {
+        Before {
+            epoch: outbounds.network_epoch(),
+            proxied: inner.table.total(true).1,
+        }
+    }
+
+    fn corroborated(self, inner: &Inner) -> bool {
+        inner.table.total(true).1 > self.proxied
+    }
+
+    pub fn report_to_smart(
+        self,
+        inner: &Inner,
+        outbounds: &Outbounds,
+        chain: &[Arc<str>],
+        err: &io::Error,
+        elapsed: Duration,
+    ) {
+        outbounds.smart_dial_failed(
+            self.epoch,
+            chain,
+            None,
+            err,
+            elapsed,
+            self.corroborated(inner),
+        );
+    }
+}
+
 struct Attempt<'a> {
     inner: &'a Inner,
     runtime: &'a Runtime,
@@ -79,7 +123,7 @@ struct Slow {
     chain: Box<[Arc<str>]>,
     kind: OutboundKind,
     elapsed: Duration,
-    proxied_before: u64,
+    before: Before,
 }
 
 impl Attempt<'_> {
@@ -103,15 +147,15 @@ impl Attempt<'_> {
         decision: &Decision,
         err: &io::Error,
         elapsed: Duration,
-        proxied_before: u64,
+        before: Before,
     ) {
-        let corroborated = self.inner.table.total(true).1 > proxied_before;
         self.report(
             &decision.chain,
             decision.leaf.info().kind,
             err,
             elapsed,
-            corroborated,
+            before,
+            before.corroborated(self.inner),
         );
     }
 
@@ -121,10 +165,11 @@ impl Attempt<'_> {
         kind: OutboundKind,
         err: &io::Error,
         elapsed: Duration,
+        before: Before,
         corroborated: bool,
     ) {
         let outbounds = &self.runtime.outbounds;
-        outbounds.smart_dial_failed(chain, self.site, err, elapsed, corroborated);
+        outbounds.smart_dial_failed(before.epoch, chain, self.site, err, elapsed, corroborated);
         outbounds.note_dial_failed(chain, kind, Network::Tcp, err);
     }
 
@@ -133,8 +178,15 @@ impl Attempt<'_> {
     fn settle(&self, slow: Vec<Slow>, connected: bool) {
         let err = io::Error::from(io::ErrorKind::TimedOut);
         for held in slow {
-            let corroborated = connected || self.inner.table.total(true).1 > held.proxied_before;
-            self.report(&held.chain, held.kind, &err, held.elapsed, corroborated);
+            let corroborated = connected || held.before.corroborated(self.inner);
+            self.report(
+                &held.chain,
+                held.kind,
+                &err,
+                held.elapsed,
+                held.before,
+                corroborated,
+            );
         }
     }
 }
@@ -173,7 +225,7 @@ pub(crate) async fn dial(
             None
         };
         let deadline = attempt_deadline(started, overall, budget);
-        let mut proxied_before = None;
+        let mut before = None;
         let outcome = async {
             if tried.len() > 1
                 && let Some(dns) = &mut upstream
@@ -183,7 +235,7 @@ pub(crate) async fn dial(
                     None => timeout_at(deadline, dns.lookup.lookup(&flow.meta.dst)).await??,
                 };
             }
-            proxied_before = Some(inner.table.total(true).1);
+            before = Some(Before::now(inner, &runtime.outbounds));
             dial_once(runtime, flow, &mut decision, &dst, deadline).await
         }
         .await;
@@ -205,7 +257,7 @@ pub(crate) async fn dial(
         let can_retry =
             tried.len() < MAX_ATTEMPTS && now < overall && Outbounds::smart_retryable(&err);
         let mut quiet = None;
-        if let Some(before) = proxied_before {
+        if let Some(before) = before {
             if can_retry && budget_ran_out(&err, deadline, overall, now) {
                 quiet = Some(before);
             } else {
@@ -231,8 +283,8 @@ pub(crate) async fn dial(
         )) = next
         else {
             attempt.settle(slow, false);
-            if let Some(proxied_before) = quiet {
-                attempt.report_failure(&decision, &err, elapsed, proxied_before);
+            if let Some(before) = quiet {
+                attempt.report_failure(&decision, &err, elapsed, before);
             }
             return Err(FailedDial::logged(flow, decision, err));
         };
@@ -243,14 +295,16 @@ pub(crate) async fn dial(
             flow.remote_text(),
             tried.len() + 1
         );
-        if let Some(proxied_before) = quiet {
+        if let Some(before) = quiet {
             slow.push(Slow {
                 chain: decision.chain.clone(),
                 kind: decision.leaf.info().kind,
                 elapsed,
-                proxied_before,
+                before,
             });
         }
+        decision.direct = runtime.outbounds.counts_direct(leaf.as_ref());
+        decision.carried.take();
         decision.leaf = leaf;
         decision.chain = chain;
         decision.provider_chain = provider_chain;
@@ -328,14 +382,23 @@ mod tests {
     async fn smart_tunnel(
         pending: Option<mpsc::UnboundedSender<PendingDial>>,
     ) -> (Tunnel, Arc<Runtime>) {
+        smart_tunnel_with(pending, "").await
+    }
+
+    async fn smart_tunnel_with(
+        pending: Option<mpsc::UnboundedSender<PendingDial>>,
+        options: &str,
+    ) -> (Tunnel, Arc<Runtime>) {
         let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
         let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
         let profile = concord_config::load_str(
-            "proxy-groups:
-  - {name: backup, type: select, proxies: [DIRECT]}
-  - {name: s, type: smart, proxies: [DIRECT, backup], url: 'http://probe.test/'}
-  - {name: outer, type: smart, proxies: [s, backup], url: 'http://probe.test/'}
-rules: ['DOMAIN,nested.org,outer', 'MATCH,s']",
+            &format!(
+                "proxy-groups:
+  - {{name: backup, type: select, proxies: [DIRECT]}}
+  - {{name: s, type: smart, proxies: [DIRECT, backup], url: 'http://probe.test/'{options}}}
+  - {{name: outer, type: smart, proxies: [s, backup], url: 'http://probe.test/'}}
+rules: ['DOMAIN,nested.org,outer', 'MATCH,s']"
+            ),
             &Default::default(),
         )
         .unwrap();
@@ -399,7 +462,7 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']",
                 let (mut client, stream) = tokio::io::duplex(64);
                 client.write_u8(TLS_RECORD).await.unwrap();
                 client.shutdown().await.unwrap();
-                crate::tcp::handle(inner, meta, Box::new(stream)).await;
+                crate::tcp::handle(inner, meta, Box::new(stream), None).await;
                 assert_eq!(client.read_u8().await.unwrap(), 1);
             })
         };
@@ -459,6 +522,75 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']",
         assert_eq!(budget(&[chain[0].clone(), chain[2].clone()]), None);
     }
 
+    async fn choice_after_a_refused_dial(network_changes: bool) -> String {
+        let (send, mut pending) = mpsc::unbounded_channel();
+        let (tunnel, runtime) = smart_tunnel_with(Some(send), ", max-failed-times: 1").await;
+        let mut flow = crate::tcp::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
+        let live = runtime.live();
+        let dial = crate::tcp::dial_traced(tunnel.inner(), &runtime, &mut flow, &live);
+        let (result, ()) = tokio::join!(dial, async {
+            let first = next_dial(&mut pending).await;
+            if network_changes {
+                runtime.outbounds.network_changed();
+            }
+            first
+                .send(Err(io::ErrorKind::ConnectionRefused.into()))
+                .unwrap();
+            let retry = next_dial(&mut pending).await;
+            retry.send(Ok(tokio::io::duplex(64).0)).unwrap();
+        });
+        assert!(result.is_ok());
+        let fresh = crate::tcp::inner_flow(&Address::new("fresh.org", 443), Network::Tcp, None);
+        runtime.outbounds.group("s").unwrap().now(&fresh.meta)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_dial_ejects_the_member() {
+        assert_eq!(choice_after_a_refused_dial(false).await, "backup");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_refused_after_the_network_changed_is_not_booked() {
+        assert_eq!(choice_after_a_refused_dial(true).await, "DIRECT");
+    }
+
+    async fn choice_after_a_dial_outran_its_budget(network_changes: bool) -> String {
+        let (send, mut pending) = mpsc::unbounded_channel();
+        let (tunnel, runtime) = smart_tunnel_with(Some(send), ", max-failed-times: 1").await;
+        let live = runtime.live();
+        let mut flow = crate::tcp::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
+        let dial = crate::tcp::dial_traced(tunnel.inner(), &runtime, &mut flow, &live);
+        let (result, ()) = tokio::join!(dial, async {
+            let sample = next_dial(&mut pending).await;
+            tokio::time::advance(Duration::from_millis(100)).await;
+            sample.send(Ok(tokio::io::duplex(64).0)).unwrap();
+        });
+        assert!(result.is_ok());
+        let mut flow = crate::tcp::inner_flow(&Address::new("y.org", 443), Network::Tcp, None);
+        let dial = crate::tcp::dial_traced(tunnel.inner(), &runtime, &mut flow, &live);
+        let (result, ()) = tokio::join!(dial, async {
+            let _outlasted = next_dial(&mut pending).await;
+            let retry = next_dial(&mut pending).await;
+            if network_changes {
+                runtime.outbounds.network_changed();
+            }
+            retry.send(Ok(tokio::io::duplex(64).0)).unwrap();
+        });
+        assert!(result.is_ok());
+        let fresh = crate::tcp::inner_flow(&Address::new("fresh.org", 443), Network::Tcp, None);
+        runtime.outbounds.group("s").unwrap().now(&fresh.meta)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_that_outran_its_budget_ejects_the_member_once_another_connects() {
+        assert_eq!(choice_after_a_dial_outran_its_budget(false).await, "backup");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_budget_timeout_settled_after_the_network_changed_is_not_booked() {
+        assert_eq!(choice_after_a_dial_outran_its_budget(true).await, "DIRECT");
+    }
+
     fn outcome(end: RelayEnd, first_finished: Option<Direction>) -> RelayOutcome {
         RelayOutcome {
             upload: 10,
@@ -470,7 +602,10 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']",
 
     #[test]
     fn remote_finishing_first_is_reported() {
-        let end = flow_end(&outcome(RelayEnd::Eof, Some(Direction::Download)));
+        let end = flow_end(
+            &outcome(RelayEnd::Eof, Some(Direction::Download)),
+            SystemTime::now(),
+        );
         assert_eq!(end.download, 20);
         assert_eq!(end.remote_first, Some(true));
         assert!(!end.cancelled);
@@ -478,20 +613,26 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']",
 
     #[test]
     fn local_finishing_first_is_reported() {
-        let end = flow_end(&outcome(RelayEnd::Eof, Some(Direction::Upload)));
+        let end = flow_end(
+            &outcome(RelayEnd::Eof, Some(Direction::Upload)),
+            SystemTime::now(),
+        );
         assert_eq!(end.remote_first, Some(false));
     }
 
     #[test]
     fn a_cancelled_relay_has_no_direction() {
-        let end = flow_end(&outcome(RelayEnd::Cancelled, None));
+        let end = flow_end(&outcome(RelayEnd::Cancelled, None), SystemTime::now());
         assert_eq!(end.remote_first, None);
         assert!(end.cancelled);
     }
 
     #[test]
     fn an_attached_relay_reports_no_direction() {
-        let end = flow_end(&outcome(RelayEnd::Error(io::Error::other("reset")), None));
+        let end = flow_end(
+            &outcome(RelayEnd::Error(io::Error::other("reset")), None),
+            SystemTime::now(),
+        );
         assert_eq!(end.remote_first, None);
         assert!(!end.cancelled);
     }

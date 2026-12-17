@@ -7,6 +7,7 @@ package tstime
 import (
 	"context"
 	"encoding"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -34,8 +35,12 @@ func ParseDuration(s string) (time.Duration, error) {
 		if end < 0 {
 			break
 		}
-		start := end - (len(s[:end]) - len(strings.TrimRight(s[:end], "0123456789")))
-		n, err := strconv.Atoi(s[start:end])
+		start := end - (len(s[:end]) - len(strings.TrimRight(s[:end], "0123456789.")))
+		num := s[start:end]
+		if strings.Contains(num, ".") {
+			return 0, fmt.Errorf("tstime: fractional %q value %q is not supported", string(s[end]), num)
+		}
+		n, err := strconv.Atoi(num)
 		if err != nil {
 			return 0, err
 		}
@@ -74,6 +79,7 @@ func (c DefaultClock) Now() time.Time {
 	}
 	return c.Clock.Now()
 }
+
 func (c DefaultClock) NewTimer(d time.Duration) (TimerController, <-chan time.Time) {
 	if c.Clock == nil {
 		t := time.NewTimer(d)
@@ -81,6 +87,7 @@ func (c DefaultClock) NewTimer(d time.Duration) (TimerController, <-chan time.Ti
 	}
 	return c.Clock.NewTimer(d)
 }
+
 func (c DefaultClock) NewTicker(d time.Duration) (TickerController, <-chan time.Time) {
 	if c.Clock == nil {
 		t := time.NewTicker(d)
@@ -88,12 +95,14 @@ func (c DefaultClock) NewTicker(d time.Duration) (TickerController, <-chan time.
 	}
 	return c.Clock.NewTicker(d)
 }
+
 func (c DefaultClock) AfterFunc(d time.Duration, f func()) TimerController {
 	if c.Clock == nil {
 		return time.AfterFunc(d, f)
 	}
 	return c.Clock.AfterFunc(d, f)
 }
+
 func (c DefaultClock) Since(t time.Time) time.Duration {
 	if c.Clock == nil {
 		return time.Since(t)
@@ -198,6 +207,7 @@ func (StdClock) Since(t time.Time) time.Duration {
 type GoDuration struct{ time.Duration }
 
 var (
+	_ encoding.TextAppender    = (*GoDuration)(nil)
 	_ encoding.TextMarshaler   = (*GoDuration)(nil)
 	_ encoding.TextUnmarshaler = (*GoDuration)(nil)
 )

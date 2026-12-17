@@ -8,19 +8,19 @@ package ipnlocal
 import (
 	"errors"
 	"fmt"
-	"github.com/metacubex/http"
-	"github.com/metacubex/tailscale/util/go120/iter"
-	"github.com/metacubex/tailscale/util/go120/slices"
 	"io"
+	"iter"
+	"net/http"
 	"net/netip"
 	"os"
+	"slices"
 
-	"github.com/metacubex/tailscale/drive"
-	"github.com/metacubex/tailscale/ipn"
-	"github.com/metacubex/tailscale/tailcfg"
-	"github.com/metacubex/tailscale/types/logger"
-	"github.com/metacubex/tailscale/types/views"
-	"github.com/metacubex/tailscale/util/httpm"
+	"github.com/sagernet/tailscale/drive"
+	"github.com/sagernet/tailscale/ipn"
+	"github.com/sagernet/tailscale/tailcfg/peercap"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/types/views"
+	"github.com/sagernet/tailscale/util/httpm"
 )
 
 func init() {
@@ -99,7 +99,7 @@ func (b *LocalBackend) driveSetShareLocked(share *drive.Share) (views.SliceView[
 
 	addedShare := false
 	var shares []*drive.Share
-	existingShares.All()(func(_ int, existing drive.ShareView) bool {
+	for _, existing := range existingShares.All() {
 		if existing.Name() != share.Name {
 			if !addedShare && existing.Name() > share.Name {
 				// Add share in order
@@ -108,8 +108,7 @@ func (b *LocalBackend) driveSetShareLocked(share *drive.Share) (views.SliceView[
 			}
 			shares = append(shares, existing.AsStruct())
 		}
-		return true
-	})
+	}
 	if !addedShare {
 		shares = append(shares, share)
 	}
@@ -157,12 +156,10 @@ func (b *LocalBackend) driveRenameShareLocked(oldName, newName string) (views.Sl
 	}
 
 	found := false
-	var loopErr error
 	var shares []*drive.Share
-	existingShares.All()(func(_ int, existing drive.ShareView) bool {
+	for _, existing := range existingShares.All() {
 		if existing.Name() == newName {
-			loopErr = os.ErrExist
-			return false
+			return existingShares, os.ErrExist
 		}
 		if existing.Name() == oldName {
 			share := existing.AsStruct()
@@ -172,10 +169,6 @@ func (b *LocalBackend) driveRenameShareLocked(oldName, newName string) (views.Sl
 		} else {
 			shares = append(shares, existing.AsStruct())
 		}
-		return true
-	})
-	if loopErr != nil {
-		return existingShares, loopErr
 	}
 
 	if !found {
@@ -224,14 +217,13 @@ func (b *LocalBackend) driveRemoveShareLocked(name string) (views.SliceView[*dri
 
 	found := false
 	var shares []*drive.Share
-	existingShares.All()(func(_ int, existing drive.ShareView) bool {
+	for _, existing := range existingShares.All() {
 		if existing.Name() != name {
 			shares = append(shares, existing.AsStruct())
 		} else {
 			found = true
 		}
-		return true
-	})
+	}
 
 	if !found {
 		return existingShares, os.ErrNotExist
@@ -271,7 +263,7 @@ func (b *LocalBackend) driveNotifyShares(shares views.SliceView[*drive.Share, dr
 
 	// Ensures shares is not nil to distinguish "no shares" from "not notifying shares"
 	if shares.IsNil() {
-		shares = views.SliceOfViews[*drive.Share, drive.ShareView](make([]*drive.Share, 0))
+		shares = views.SliceOfViews(make([]*drive.Share, 0))
 	}
 	b.send(ipn.Notify{DriveShares: shares})
 }
@@ -298,7 +290,7 @@ func driveShareViewsEqual(a *views.SliceView[*drive.Share, drive.ShareView], b v
 		return false
 	}
 
-	for i := 0; i < a.Len(); i++ {
+	for i := range a.Len() {
 		if !drive.ShareViewsEqual(a.At(i), b.At(i)) {
 			return false
 		}
@@ -389,7 +381,7 @@ func (s driveRemoteSource) Remotes() iter.Seq[*drive.Remote] {
 						b.logf("[v2] taildrive: peer %s (%s, id=%v) PeerAPI unreachable", peerKey, peerName, peerID)
 						return false
 					}
-					if cn.PeerHasCap(peer, tailcfg.PeerCapabilityTaildriveSharer) {
+					if cn.PeerHasCap(peer, peercap.TaildriveSharer) {
 						b.logf("[v2] taildrive: peer %s (%s, id=%v) available", peerKey, peerName, peerID)
 						return true
 					}

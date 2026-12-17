@@ -4,6 +4,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use tokio_util::sync::CancellationToken;
+
 use crate::addr::Address;
 use crate::meta::{FlowMeta, UdpFlow};
 use crate::packet::{SendFuture, UdpPayload};
@@ -11,6 +13,13 @@ use crate::stream::BoxStream;
 
 pub trait FlowHandler: Send + Sync + 'static {
     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream);
+
+    /// [`handle_tcp`](Self::handle_tcp) for a flow that serves one request: it is routed and
+    /// relayed the same way, half-closes included, and the dial and the relay also end once
+    /// `scope` is cancelled, however its peers hold their halves.
+    fn handle_tcp_scoped(&self, meta: FlowMeta, stream: BoxStream, _scope: CancellationToken) {
+        self.handle_tcp(meta, stream);
+    }
 
     /// `reply` is borrowed: a handler clones it only when it keeps a different one.
     fn handle_udp(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>);
@@ -31,6 +40,18 @@ pub trait FlowHandler: Send + Sync + 'static {
     /// Opens an explicit UDP association handle whose flows and sessions end on
     /// [`UdpAssoc::close`]. Handlers that do not track associations return `None`.
     fn open_udp_assoc(&self) -> Option<Arc<dyn UdpAssoc>> {
+        None
+    }
+
+    /// Relays `stream` to exactly `meta.dst`, a socket address, from a socket of the device's
+    /// own: no name, rule, sniffer, interceptor or joined network changes where it goes. The
+    /// dial and the relay both end once `scope` is cancelled. A handler that carries no such
+    /// flow drops the stream.
+    fn handle_tcp_fixed(&self, _meta: FlowMeta, _stream: BoxStream, _scope: CancellationToken) {}
+
+    /// The UDP counterpart of [`handle_tcp_fixed`](Self::handle_tcp_fixed): every flow handed
+    /// to the association goes to its own `dst`, and only that address answers it.
+    fn open_udp_assoc_fixed(&self) -> Option<Arc<dyn UdpAssoc>> {
         None
     }
 }

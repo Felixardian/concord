@@ -6,7 +6,7 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/metacubex/tailscale/util/wingoes"
+	"github.com/dblohm7/wingoes"
 	"golang.org/x/sys/windows"
 )
 

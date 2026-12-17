@@ -1,3 +1,4 @@
+mod abort;
 mod arrival;
 #[cfg(any(test, feature = "fuzzing"))]
 mod audit;

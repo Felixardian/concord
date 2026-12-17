@@ -1,7 +1,7 @@
 #!/bin/sh
 # build.sh <goos> <goarch> <out-dir>
 # Builds the Tailscale node library for one platform. omit-tags.txt leaves out tailscale features
-# a node used as an outbound never runs, and go.mod pins the module versions mihomo uses. CC names
+# a node used as an outbound never runs, and go.mod pins the module versions. CC names
 # the target's C compiler, which cgo needs for the c-shared runtime glue; GO names the go binary
 # when it is not on PATH; GOARM, GOFLAGS and GOPROXY pass through.
 set -eu

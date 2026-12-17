@@ -169,6 +169,7 @@ pub fn merge_document(
         lines: merged.lines,
         rules,
         anchored: overlay.anchored,
+        tagged: overlay.tagged,
     })
 }
 
@@ -276,8 +277,8 @@ rules:
                 "MATCH,g"
             ]
         );
-        assert_eq!(raw.general["mixed-port"], 7890);
-        assert_eq!(raw.dns["nameserver"], json!(["1.1.1.1"]));
+        assert_eq!(raw.general()["mixed-port"], 7890);
+        assert_eq!(raw.dns()["nameserver"], json!(["1.1.1.1"]));
         assert_eq!(raw.proxies.len(), 2);
         assert_eq!(raw.proxies[0]["server"], "127.0.0.1");
         assert_eq!(raw.sub_rules["sub"], ["MATCH,g"]);
@@ -374,10 +375,10 @@ rules:
         );
         let built = merge_profile(BASE.as_bytes(), &overlay, None).unwrap();
         let again = parse_raw_str(&built).unwrap();
-        assert_eq!(again.dns["nameserver"], json!(["1.1.1.1"]));
-        assert_eq!(again.dns["fallback"], json!(["8.8.8.8"]));
+        assert_eq!(again.dns()["nameserver"], json!(["1.1.1.1"]));
+        assert_eq!(again.dns()["fallback"], json!(["8.8.8.8"]));
         assert!(
-            !again.dns.contains_key("x-dns-tpl"),
+            !again.dns().contains_key("x-dns-tpl"),
             "nested dns template must be stripped"
         );
         assert_eq!(again.extra["dns.x-dns-tpl"], json!("keep-top"));

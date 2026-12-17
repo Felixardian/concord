@@ -7,9 +7,9 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
-	"github.com/metacubex/tailscale/util/go120/maps"
+	"maps"
 
-	"github.com/metacubex/tailscale/types/tkatype"
+	"github.com/sagernet/tailscale/types/tkatype"
 )
 
 // KeyKind describes the different varieties of a Key.

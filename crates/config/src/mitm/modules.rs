@@ -266,18 +266,18 @@ impl Modules {
             ("fake-ip-filter", &network.fake_ip_filter),
         ] {
             if let Some(edit) = edit {
-                edit_list(&mut raw.dns, key, edit);
+                edit_list(raw.dns_mut(), key, edit);
             }
         }
         if !network.nameserver_policy.is_empty() {
-            let mut policy = match raw.dns.remove("nameserver-policy") {
+            let mut policy = match raw.dns_mut().remove("nameserver-policy") {
                 Some(Value::Object(policy)) => policy,
                 _ => Map::new(),
             };
             for entry in &network.nameserver_policy {
                 policy.insert(entry.domain.clone(), json!(entry.values));
             }
-            raw.dns
+            raw.dns_mut()
                 .insert("nameserver-policy".to_string(), Value::Object(policy));
         }
         for entry in &network.hosts {

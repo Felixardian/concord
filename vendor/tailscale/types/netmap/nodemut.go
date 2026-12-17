@@ -4,14 +4,14 @@
 package netmap
 
 import (
-	"github.com/metacubex/tailscale/util/go120/cmp"
-	"github.com/metacubex/tailscale/util/go120/slices"
+	"cmp"
 	"net/netip"
 	"reflect"
+	"slices"
+	"sync"
 	"time"
 
-	"github.com/metacubex/tailscale/syncs"
-	"github.com/metacubex/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tailcfg"
 )
 
 // NodeMutation is the common interface for types that describe
@@ -29,7 +29,7 @@ func (m mutatingNodeID) NodeIDBeingMutated() tailcfg.NodeID { return tailcfg.Nod
 // has changed its DERP home region.
 type NodeMutationDERPHome struct {
 	mutatingNodeID
-	DERPRegion int
+	DERPRegion tailcfg.DERPRegionID
 }
 
 func (m NodeMutationDERPHome) Apply(n *tailcfg.Node) {
@@ -54,8 +54,7 @@ type NodeMutationOnline struct {
 }
 
 func (m NodeMutationOnline) Apply(n *tailcfg.Node) {
-	online := m.Online
-	n.Online = &online
+	n.Online = new(m.Online)
 }
 
 // NodeMutationLastSeen is a NodeMutation that says a node's LastSeen
@@ -66,8 +65,7 @@ type NodeMutationLastSeen struct {
 }
 
 func (m NodeMutationLastSeen) Apply(n *tailcfg.Node) {
-	lastSeen := m.LastSeen
-	n.LastSeen = &lastSeen
+	n.LastSeen = new(m.LastSeen)
 }
 
 // NodeMutationUpsert is a NodeMutation that says a peer's full Node value
@@ -98,11 +96,11 @@ func MakeNodeMutationRemove(nodeID tailcfg.NodeID) NodeMutationRemove {
 	return NodeMutationRemove{mutatingNodeID(nodeID)}
 }
 
-var peerChangeFields = syncs.OnceValue(func() []reflect.StructField {
+var peerChangeFields = sync.OnceValue(func() []reflect.StructField {
 	var fields []reflect.StructField
-	rt := reflect.TypeOf(tailcfg.PeerChange{})
-	for i := 0; i < rt.NumField(); i++ {
-		fields = append(fields, rt.Field(i))
+	rt := reflect.TypeFor[tailcfg.PeerChange]()
+	for field := range rt.Fields() {
+		fields = append(fields, field)
 	}
 	return fields
 })

@@ -22,6 +22,13 @@ use crate::resources::{digest_open_stream, download_spilled_ok, rule_set_request
 
 type Fetched = Result<Spilled, FetchFailure>;
 
+/// One URL's answer, numbered as its request was sent.
+struct Download {
+    url: String,
+    request: u64,
+    fetched: Fetched,
+}
+
 #[derive(Clone)]
 struct RefreshJob {
     mitm: Arc<Mitm>,
@@ -93,6 +100,7 @@ impl ResourceStore {
             index,
             profile,
             next_refresh_id,
+            ..
         } = &mut *state;
         let Some(Profile { applied, refreshes }) = profile else {
             return Ok(());
@@ -200,28 +208,69 @@ impl ResourceStore {
 
     /// Downloads `urls` under one permit. A URL that cannot be fetched or spilled records why,
     /// and the others still install.
-    async fn download_all(&self, urls: Vec<String>) -> Vec<(String, Fetched)> {
+    async fn download_all(&self, urls: Vec<String>) -> Vec<Download> {
         let _permit = self.downloads.acquire().await;
         let staging = self.home.join(staging_dir());
         let mut downloads = Vec::with_capacity(urls.len());
         for url in urls {
-            let request = rule_set_request(&url);
-            let fetched = download_spilled_ok(&*self.fetcher, request, &self.home, &staging)
-                .await
-                .map_err(FetchFailure::of);
-            downloads.push((url, fetched));
+            let request = {
+                let mut state = lock(&self.state);
+                state.next_request += 1;
+                state.next_request
+            };
+            let fetched =
+                download_spilled_ok(&*self.fetcher, rule_set_request(&url), &self.home, &staging)
+                    .await
+                    .map_err(FetchFailure::of);
+            downloads.push(Download {
+                url,
+                request,
+                fetched,
+            });
         }
         downloads
     }
 
-    /// Caller holds `gate`. Content that brings an error the profile in force lacks changes
+    /// Records the requests among `answered` whose answer the index now holds.
+    fn record_published(state: &mut StoreState, answered: Vec<(String, u64)>) {
+        let StoreState {
+            index, published, ..
+        } = state;
+        for (url, request) in answered {
+            if index
+                .urls
+                .get(&url)
+                .is_some_and(|entry| entry.error.is_none())
+            {
+                published.insert(url, request);
+            }
+        }
+        published.retain(|url, _| index.urls.contains_key(url));
+    }
+
+    /// Caller holds `gate`. An answer to a request older than the one already published for its
+    /// URL is dropped. Content that brings an error the profile in force lacks changes
     /// neither the index nor the engine; its files keep their content names, no index entry
     /// naming them, until the next open.
     async fn publish(
         self: &Arc<Self>,
         job: &RefreshJob,
-        downloads: Vec<(String, Fetched)>,
+        downloads: Vec<Download>,
     ) -> Result<ResourcePhase, FetchFailure> {
+        let mut answered = Vec::new();
+        let downloads: Vec<(String, Fetched)> = {
+            let state = lock(&self.state);
+            let newest = |download: &Download| {
+                let published = state.published.get(&download.url);
+                published.is_none_or(|published| *published < download.request)
+            };
+            downloads
+                .into_iter()
+                .filter(newest)
+                .inspect(|download| answered.push((download.url.clone(), download.request)))
+                .map(|download| (download.url, download.fetched))
+                .collect()
+        };
         let store = Arc::clone(self);
         let candidate = self
             .io_tasks
@@ -235,6 +284,7 @@ impl ResourceStore {
             mut failure,
         } = candidate;
         if !content && index == lock(&self.state).index {
+            Self::record_published(&mut lock(&self.state), answered);
             return Ok(match failure {
                 Some(detail) => ResourcePhase::Failed(detail),
                 None => ResourcePhase::Unchanged,
@@ -294,6 +344,7 @@ impl ResourceStore {
         {
             let mut state = lock(&self.state);
             state.index = index;
+            Self::record_published(&mut state, answered);
             if let Some(engine) = engine {
                 Self::install(&job.mitm, engine, &job.applied.tasks);
             }

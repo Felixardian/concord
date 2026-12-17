@@ -16,7 +16,7 @@ pub use concord_engine::{
     ControllerCors, DelayTarget, IpCidr, RuleView, StatusRanges, TunPatch as ConfigTunUpdate,
     UpdateRequest as ConfigUpdate,
 };
-pub use control::{Control, ControlOptions, ControllerSettings, Reload};
+pub use control::{Control, ControlOptions, ControllerSettings, ListedProxyProvider, Reload};
 pub use convert::connection_info;
 #[cfg(unix)]
 pub use fds::AdoptedFds;

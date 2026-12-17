@@ -568,6 +568,7 @@ fn warm_smart_selection_and_feedback() {
                 download: 1,
                 remote_first: None,
                 cancelled: false,
+                remote_failed: None,
             }));
         });
         assert_eq!(state.book_sites(), SITE_LIMIT);
@@ -578,7 +579,8 @@ fn warm_smart_selection_and_feedback() {
 fn latency_evidence_has_fixed_site_and_member_budgets() {
     let site = size_of::<Option<latency::SiteLatency>>();
     let node = size_of::<Option<Box<latency::SlowDials>>>() + size_of::<latency::SlowDials>();
-    let scores = size_of::<owner::Probe>().saturating_sub(size_of::<Option<f64>>());
+    let scores = size_of::<owner::Probe>().saturating_sub(2 * size_of::<f64>());
+    assert!(size_of::<latency::Tails>() <= 32);
     println!("site={site}, node={node}, scores={scores}");
     assert!(site <= 128);
     assert!(node + scores <= 128);

@@ -22,7 +22,7 @@ pub enum Strategy {
 
 #[derive(Default)]
 pub struct Sticky {
-    entries: HashMap<u64, (usize, Instant, u64)>,
+    pub(crate) entries: HashMap<u64, (usize, Instant, u64)>,
     order: BTreeMap<u64, u64>,
     clock: u64,
 }
