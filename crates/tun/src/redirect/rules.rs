@@ -1,11 +1,13 @@
 //! The nftables ruleset of `auto-redirect`, after sing-tun `611d83b7` `redirect_nftables.go` and
 //! `redirect_nftables_rules.go`.
 
+pub(crate) mod iptables;
+
 use std::net::{IpAddr, SocketAddr};
 
 use concord_common::cidr::IpCidrSet;
 
-use super::{AddressSets, Marks, RedirectOptions};
+use super::{AddressSets, Marks};
 use crate::options::{IdRange, TunOptions};
 use crate::route::{Family, Os, auto_route_ranges, excluded_uids};
 
@@ -187,7 +189,8 @@ pub(crate) fn local_addresses(
 
 pub(crate) struct Inputs<'a> {
     pub options: &'a TunOptions,
-    pub redirect: &'a RedirectOptions,
+    /// Set where connections are told apart by firewall mark, and not by their route.
+    pub marks: Option<&'a Marks>,
     pub device: &'a str,
     pub port: u16,
     pub local: &'a IpCidrSet,
@@ -206,6 +209,13 @@ impl Inputs<'_> {
 
     fn carries(&self, family: Family) -> bool {
         !self.addresses(family).is_empty()
+    }
+
+    pub(crate) fn carried(&self) -> Vec<Family> {
+        FAMILIES
+            .into_iter()
+            .filter(|&family| self.carries(family))
+            .collect()
     }
 
     fn resolver(&self, family: Family) -> Option<IpAddr> {
@@ -457,7 +467,7 @@ impl Inputs<'_> {
 
     fn prerouting(&self) -> Chain {
         let mut rules = Vec::new();
-        if let RedirectOptions::Mark(marks) = self.redirect {
+        if let Some(marks) = self.marks {
             rules.push(vec![Term::CtMark(marks.output()), Term::Return]);
             rules.push(vec![Term::CtMark(marks.input()), Term::Return]);
         }
@@ -467,7 +477,7 @@ impl Inputs<'_> {
         self.dns(&mut rules, Hook::Prerouting, Term::Dnat);
         self.local_returns(&mut rules);
         self.redirect_tcp(&mut rules);
-        if let RedirectOptions::Mark(marks) = self.redirect {
+        if let Some(marks) = self.marks {
             rules.push(vec![Term::SetMark(marks.input()), Term::SaveMark]);
         }
         Chain {
@@ -500,14 +510,14 @@ impl Inputs<'_> {
 }
 
 pub(crate) fn ruleset(inputs: &Inputs<'_>) -> Ruleset {
-    let mut chains = match (inputs.captures_output(), inputs.redirect) {
+    let mut chains = match (inputs.captures_output(), inputs.marks) {
         (false, _) => Vec::new(),
-        (true, RedirectOptions::Mark(marks)) => inputs.output_marked(marks).into(),
-        (true, RedirectOptions::Device) => vec![inputs.output_to_device()],
+        (true, Some(marks)) => inputs.output_marked(marks).into(),
+        (true, None) => vec![inputs.output_to_device()],
     };
     chains.push(inputs.input());
     chains.push(inputs.prerouting());
-    if let RedirectOptions::Mark(marks) = inputs.redirect {
+    if let Some(marks) = inputs.marks {
         chains.push(inputs.prerouting_marks(marks));
     }
     Ruleset {
@@ -616,14 +626,10 @@ mod tests {
     }
 
     fn build_hijacking(options: &TunOptions, sets: &AddressSets, hijack: &[SocketAddr]) -> Ruleset {
-        let redirect = if sets.include.is_some() || sets.exclude.is_some() {
-            RedirectOptions::Mark(Marks::default())
-        } else {
-            RedirectOptions::Device
-        };
+        let marks = (sets.include.is_some() || sets.exclude.is_some()).then(Marks::default);
         ruleset(&Inputs {
             options,
-            redirect: &redirect,
+            marks: marks.as_ref(),
             device: "tun9",
             port: 4321,
             local: &IpCidrSet::default(),

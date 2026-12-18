@@ -91,11 +91,14 @@ impl AnyTls {
             .is_none()
             .then(|| self.pool.take_idle())
             .flatten();
-        let session = match idle {
-            Some(session) => session,
-            None => self.connect_session(cx).await?,
-        };
-        Ok(Box::new(session.open_stream(head).await?))
+        // An idle session may have ended since it was pooled, which is no fault of this dial.
+        if let Some(session) = idle
+            && let Ok(stream) = session.open_stream(head.clone())
+        {
+            return Ok(Box::new(stream));
+        }
+        let session = self.connect_session(cx).await?;
+        Ok(Box::new(session.open_stream(head)?))
     }
 }
 
@@ -103,6 +106,10 @@ impl AnyTls {
 impl Outbound for AnyTls {
     fn info(&self) -> &OutboundInfo {
         &self.info
+    }
+
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.link.egress.underlay()
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {

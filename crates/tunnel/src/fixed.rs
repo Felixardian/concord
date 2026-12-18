@@ -17,6 +17,7 @@ use concord_group::Touch;
 use concord_net::relay;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::task::coop::consume_budget;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::future::FutureExt as _;
 use tokio_util::sync::CancellationToken;
@@ -291,6 +292,7 @@ async fn exchange(
                 if readable.is_err() {
                     return;
                 }
+                consume_budget().await;
                 let mut packet = PacketBuf::take();
                 let Ok(len) = socket.try_recv(packet.spare_mut()) else {
                     continue;

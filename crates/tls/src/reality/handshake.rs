@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use aws_lc_rs::agreement;
 use aws_lc_rs::signature::{self, ED25519};
+use concord_common::budget::{BoundedReader, BudgetExceeded};
+use concord_common::zstd::FrameReader;
 use concord_common::{BoxStream, Tasks};
 use rustls_pki_types::ServerName;
 use tokio::io::AsyncReadExt;
@@ -301,80 +303,23 @@ fn decompress_certificate(spec: &FingerprintSpec, body: &[u8]) -> io::Result<Vec
                 .take(limit)
                 .read_to_end(&mut out)?;
         }
-        3 => inflate_zstd(compressed, expected, &mut out)?,
+        3 => {
+            let frames = FrameReader::new(compressed, MAX_DECOMPRESSED as u64 + 1, u64::MAX);
+            let declared = expected as u64;
+            // A window refusal is a `BudgetExceeded` too, at a limit above any declared length.
+            BoundedReader::new(frames, declared)
+                .read_to_end(&mut out)
+                .map_err(|err| match BudgetExceeded::from_io(&err) {
+                    Some(over) if over.limit == declared => refused("certificate length mismatch"),
+                    _ => refused("invalid zstd certificate"),
+                })?;
+        }
         _ => return Err(refused("unknown certificate compression")),
     }
     if out.len() != expected {
         return Err(refused("certificate length mismatch"));
     }
     Ok(out)
-}
-
-fn inflate_zstd(mut source: &[u8], expected: usize, out: &mut Vec<u8>) -> io::Result<()> {
-    use ruzstd::decoding::FrameDecoder;
-    use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
-    let invalid = || refused("invalid zstd certificate");
-    let mut decoder = FrameDecoder::new();
-    decoder.set_max_window_size(MAX_DECOMPRESSED as u64 + 1);
-    while !source.is_empty() {
-        let descriptor = match source {
-            [0x28, 0xb5, 0x2f, 0xfd, descriptor, ..] => *descriptor,
-            _ => 0,
-        };
-        // ruzstd accepts the reserved bit and does not say whether a size was declared.
-        if descriptor & 0x08 != 0 {
-            return Err(invalid());
-        }
-        let declares_size = descriptor >> 6 != 0 || descriptor & 0x20 != 0;
-        match decoder.init(&mut source) {
-            Ok(()) => {}
-            Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
-                length,
-                ..
-            })) => {
-                source = usize::try_from(length)
-                    .ok()
-                    .and_then(|length| source.get(length..))
-                    .ok_or_else(invalid)?;
-                continue;
-            }
-            Err(_) => return Err(invalid()),
-        }
-        read_zstd_frame(&mut decoder, &mut source, declares_size, expected, out)?;
-    }
-    Ok(())
-}
-
-fn read_zstd_frame(
-    decoder: &mut ruzstd::decoding::FrameDecoder,
-    source: &mut &[u8],
-    declares_size: bool,
-    expected: usize,
-    out: &mut Vec<u8>,
-) -> io::Result<()> {
-    use ruzstd::decoding::BlockDecodingStrategy;
-    let invalid = || refused("invalid zstd certificate");
-    let start = out.len();
-    while !decoder.is_finished() {
-        decoder
-            .decode_blocks(&mut *source, BlockDecodingStrategy::UptoBlocks(1))
-            .map_err(|_| invalid())?;
-        if let Some(chunk) = decoder.collect() {
-            if chunk.len() > expected - out.len() {
-                return Err(refused("certificate length mismatch"));
-            }
-            out.extend_from_slice(&chunk);
-        }
-    }
-    if declares_size && decoder.content_size() != (out.len() - start) as u64 {
-        return Err(invalid());
-    }
-    if let Some(checksum) = decoder.get_checksum_from_data()
-        && decoder.get_calculated_checksum() != Some(checksum)
-    {
-        return Err(invalid());
-    }
-    Ok(())
 }
 
 fn browser_for(spec: &'static FingerprintSpec, tasks: &Option<Tasks>) -> spider::Browser {
@@ -1155,6 +1100,47 @@ mod tests {
         ]
         .concat();
         assert!(read_zstd_certificate(11, &compressed, &[]).is_err());
+    }
+
+    #[test]
+    fn a_refused_zstd_certificate_says_whether_its_length_or_its_frames_were_wrong() {
+        let reason = |declared, compressed: &[u8]| {
+            let error = read_zstd_certificate(declared, compressed, &[]).unwrap_err();
+            error.to_string()
+        };
+        let frame = zstd_frame(b"certificate");
+        assert_eq!(reason(10, &frame), "REALITY: certificate length mismatch");
+        assert_eq!(reason(12, &frame), "REALITY: certificate length mismatch");
+        let mut bad = frame.clone();
+        *bad.last_mut().unwrap() ^= 0xff;
+        assert_eq!(reason(11, &bad), "REALITY: invalid zstd certificate");
+        let trailing = [frame.as_slice(), &[0]].concat();
+        assert_eq!(reason(11, &trailing), "REALITY: invalid zstd certificate");
+
+        let widest = raw_zstd_frame(&[0x00, 14 << 3], b"certificate");
+        assert_eq!(
+            read_zstd_certificate(11, &widest, &[]).unwrap(),
+            b"certificate"
+        );
+        let too_wide = raw_zstd_frame(&[0x00, 14 << 3 | 1], b"certificate");
+        assert_eq!(reason(11, &too_wide), "REALITY: invalid zstd certificate");
+    }
+
+    #[test]
+    fn a_zstd_certificate_past_its_declared_length_is_refused_before_the_output_grows() {
+        let block = raw_zstd_frame(&[0x00, 6 << 3], &[0; 1 << 16]);
+        let compressed = [block.repeat(64), raw_zstd_frame(&[0x20, 1], &[0])].concat();
+        let declared = 64 << 16;
+        let mut body = 3u16.to_be_bytes().to_vec();
+        put_u24(&mut body, declared);
+        put_u24(&mut body, compressed.len());
+        body.extend_from_slice(&compressed);
+        let firefox = ClientFingerprint::Firefox.spec().unwrap();
+        let (read, allocated) =
+            crate::tests::alloc::measure(|| decompress_certificate(firefox, &body));
+        let error = read.unwrap_err();
+        assert_eq!(error.to_string(), "REALITY: certificate length mismatch");
+        assert_eq!(allocated.largest, declared);
     }
 
     #[test]

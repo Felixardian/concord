@@ -46,6 +46,15 @@ impl Results {
         })
     }
 
+    pub fn verdict(&self) -> bool {
+        let cells = self.cells.len();
+        let failed = cells > 0 && self.cells.iter().all(|c| c.trials.is_empty());
+        if failed {
+            eprintln!("error: no trial completed in any of {cells} cells");
+        }
+        !failed
+    }
+
     pub fn cell(&mut self, case: &str, workload: Workload, core: &str) -> &mut Cell {
         let name = workload.name();
         let index = match self
@@ -129,6 +138,8 @@ pub fn meta(key: &str) -> Meta {
     use Better::*;
     let (label, better) = match key {
         "gbps" => ("Gbit/s", Higher),
+        "down_gbps" => ("download Gbit/s", Higher),
+        "up_gbps" => ("upload Gbit/s", Higher),
         "mbps" => ("Mbit/s", Higher),
         "pps" => ("packets/s", Higher),
         "tps" => ("transactions/s", Higher),
@@ -241,6 +252,15 @@ pub fn primary(workload: &str) -> &'static [&'static str] {
             "peak_mib",
         ],
         "tcp-multi" => &["gbps", "cpu_s_per_gb", "jain", "peak_mib"],
+        "tcp-duplex" => &[
+            "gbps",
+            "down_gbps",
+            "up_gbps",
+            "cores",
+            "cpu_s_per_gb",
+            "server_cpu_s_per_gb",
+            "peak_mib",
+        ],
         "tcp-rr" | "mitm-rr" | "mitm-h2-rr" | "http-rr" => {
             &["tps", "p50_us", "p99_us", "cpu_us_per_tx"]
         }
@@ -693,6 +713,16 @@ mod tests {
         assert_eq!(far_state(&trial(53_000.0, 7.0)), Some("large"));
         assert_eq!(far_state(&trial(16_400.0, 7.0)), Some("between"));
         assert_eq!(far_state(&Metrics::new()), None);
+    }
+
+    #[test]
+    fn a_run_fails_only_when_it_has_cells_and_none_completed_a_trial() {
+        let mut results = Results::default();
+        assert!(results.verdict());
+        results.cell("direct", Workload::TcpDown, "a").errors = vec!["refused".into()];
+        assert!(!results.verdict());
+        results.cell("direct", Workload::TcpDown, "b").trials = vec![Metrics::new()];
+        assert!(results.verdict());
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
 use bytes::BytesMut;
+use concord_common::waiters::Ticket;
 use concord_common::{Address, BoxRead, BoxStream, PacketBuf, PacketSession, Tasks};
 use tokio::io::{AsyncRead, ReadBuf};
 
@@ -295,13 +296,14 @@ fn parse_udp_request(packet: &[u8]) -> io::Result<(Address, &[u8])> {
 }
 
 impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        self.outbox.poll_enqueue(cx, |writer, frames| {
+        self.outbox.poll_enqueue(cx, ticket, |writer, frames| {
             writer.scratch.clear();
             match self.role {
                 #[cfg(feature = "server")]
@@ -480,6 +482,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dropped_send_withdraws_its_waiter() {
+        let state = Arc::new(Mutex::new(WriteGateState {
+            open: false,
+            fail: false,
+            written: Vec::new(),
+            waker: None,
+            exited: None,
+        }));
+        let session = SnellPackets::new(
+            Box::new(WriteGate(state)),
+            Scheme::V4,
+            b"psk",
+            Sealer::new(Scheme::V4, b"psk"),
+            &crate::testing::test_tasks(),
+        );
+        crate::testing::assert_a_dropped_send_withdraws(&session, &Address::new("1.1.1.1", 53));
+    }
+
+    #[tokio::test]
     async fn snell_udp_outbox_handles_pending_retry_cancel_and_writer_error() {
         let (exited_tx, exited_rx) = tokio::sync::oneshot::channel();
         let state = Arc::new(Mutex::new(WriteGateState {
@@ -506,7 +527,7 @@ mod tests {
             // First packet wakes the writer task which blocks at WriteGate; further sends fill MAX_QUEUED.
             loop {
                 let mut pkt = PacketBuf::from_slice(&[tag; 8192]);
-                match session.poll_send(&mut cx, &mut pkt, &dst) {
+                match session.poll_send_with(&mut cx, None, &mut pkt, &dst) {
                     Poll::Ready(Ok(())) => count += 1,
                     Poll::Pending => break count,
                     Poll::Ready(Err(err)) => panic!("unexpected error while filling: {err}"),
@@ -517,13 +538,17 @@ mod tests {
         // (a) Pending retry of the same packet does not duplicate it.
         let mut first = PacketBuf::from_slice(b"probe");
         assert!(matches!(
-            session.poll_send(&mut noop, &mut first, &dst),
+            session.poll_send_with(&mut noop, None, &mut first, &dst),
             Poll::Ready(Ok(()))
         ));
         tokio::task::yield_now().await;
         let filler_a = fill_until_pending(b'F');
         let mut pkt_a = PacketBuf::from_slice(b"packet-A");
-        assert!(session.poll_send(&mut noop, &mut pkt_a, &dst).is_pending());
+        assert!(
+            session
+                .poll_send_with(&mut noop, None, &mut pkt_a, &dst)
+                .is_pending()
+        );
 
         {
             let mut g = lock(&state);
@@ -532,7 +557,7 @@ mod tests {
                 w.wake();
             }
         }
-        poll_fn(|cx| session.poll_send(cx, &mut pkt_a, &dst))
+        poll_fn(|cx| session.poll_send_with(cx, None, &mut pkt_a, &dst))
             .await
             .unwrap();
         // Wait until writer drains pkt_a as well.
@@ -554,7 +579,7 @@ mod tests {
         lock(&state).open = false;
         let mut gate_pkt = PacketBuf::from_slice(b"gate-B");
         assert!(matches!(
-            session.poll_send(&mut noop, &mut gate_pkt, &dst),
+            session.poll_send_with(&mut noop, None, &mut gate_pkt, &dst),
             Poll::Ready(Ok(()))
         ));
         tokio::task::yield_now().await;
@@ -563,13 +588,17 @@ mod tests {
         let mut dropped_a = PacketBuf::from_slice(b"dropped-A");
         assert!(
             session
-                .poll_send(&mut noop, &mut dropped_a, &dst)
+                .poll_send_with(&mut noop, None, &mut dropped_a, &dst)
                 .is_pending()
         );
         drop(dropped_a);
 
         let mut pkt_b = PacketBuf::from_slice(b"packet-B");
-        assert!(session.poll_send(&mut noop, &mut pkt_b, &dst).is_pending());
+        assert!(
+            session
+                .poll_send_with(&mut noop, None, &mut pkt_b, &dst)
+                .is_pending()
+        );
 
         {
             let mut g = lock(&state);
@@ -578,7 +607,7 @@ mod tests {
                 w.wake();
             }
         }
-        poll_fn(|cx| session.poll_send(cx, &mut pkt_b, &dst))
+        poll_fn(|cx| session.poll_send_with(cx, None, &mut pkt_b, &dst))
             .await
             .unwrap();
         let expected_total = (1 + filler_a + 1) + (1 + filler_b + 1);
@@ -601,7 +630,7 @@ mod tests {
         lock(&state).fail = true;
         let mut trigger = PacketBuf::from_slice(b"trigger-err");
         assert!(matches!(
-            session.poll_send(&mut noop, &mut trigger, &dst),
+            session.poll_send_with(&mut noop, None, &mut trigger, &dst),
             Poll::Ready(Ok(()))
         ));
         tokio::time::timeout(Duration::from_secs(2), exited_rx)
@@ -609,7 +638,7 @@ mod tests {
             .expect("writer task did not exit after error")
             .expect("writer exit signal dropped");
         let mut probe = PacketBuf::from_slice(b"after-err");
-        let err = match session.poll_send(&mut noop, &mut probe, &dst) {
+        let err = match session.poll_send_with(&mut noop, None, &mut probe, &dst) {
             Poll::Ready(Err(err)) => err,
             other => {
                 panic!("first send after writer error must return original error, got {other:?}")
@@ -669,7 +698,7 @@ mod tests {
             );
             let mut pkt = PacketBuf::from_slice(b"dns-query");
             let dst = Address::new("1.1.1.1", 53);
-            poll_fn(|cx| session.poll_send(cx, &mut pkt, &dst))
+            poll_fn(|cx| session.poll_send_with(cx, None, &mut pkt, &dst))
                 .await
                 .unwrap();
 

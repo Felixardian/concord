@@ -1014,7 +1014,7 @@ mod tests {
         let tailnet_dst = Address::Socket("100.64.0.2:53".parse().unwrap());
         let session = outbound.associate(&cx, &tailnet_dst).await.unwrap();
         let mut pkt = PacketBuf::from_slice(b"hi");
-        poll_fn(|c| session.poll_send(c, &mut pkt, &tailnet_dst))
+        poll_fn(|c| session.poll_send_with(c, None, &mut pkt, &tailnet_dst))
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1027,13 +1027,13 @@ mod tests {
         let sent_after_peer = sent_packets.load(Ordering::SeqCst);
 
         let outside_dst = Address::Socket("198.51.100.9:53".parse().unwrap());
-        let err = poll_fn(|c| session.poll_send(c, &mut pkt, &outside_dst))
+        let err = poll_fn(|c| session.poll_send_with(c, None, &mut pkt, &outside_dst))
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
 
         let split_dst = Address::new("svc.corp.example", 443);
-        let udp_split_err = poll_fn(|c| session.poll_send(c, &mut pkt, &split_dst))
+        let udp_split_err = poll_fn(|c| session.poll_send_with(c, None, &mut pkt, &split_dst))
             .await
             .unwrap_err();
         assert_eq!(udp_split_err.kind(), io::ErrorKind::AddrNotAvailable);
@@ -1085,10 +1085,10 @@ mod tests {
             .unwrap()
             .event(Event::Netmap(&with_exit));
 
-        poll_fn(|c| session.poll_send(c, &mut pkt, &outside_dst))
+        poll_fn(|c| session.poll_send_with(c, None, &mut pkt, &outside_dst))
             .await
             .unwrap();
-        poll_fn(|c| session.poll_send(c, &mut pkt, &split_dst))
+        poll_fn(|c| session.poll_send_with(c, None, &mut pkt, &split_dst))
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -5131,6 +5131,192 @@ mod tests {
         .unwrap();
         assert!(mesh.inner.active.load().same_slot(&slot_b));
         assert!(mesh.inner.active.load().view().generation > gen_mid);
+
+        mesh.stop().await;
+        tracked.token.cancel();
+        tracked.tracker.close();
+        tracked.tracker.wait().await;
+    }
+
+    #[tokio::test]
+    async fn mesh_control_one_receiver_is_told_of_a_failed_start_and_of_the_retry() {
+        use crate::launch::tests::{MockNode, MockState};
+
+        async fn reaches(
+            mesh: &Mesh,
+            changes: &mut watch::Receiver<u64>,
+            state: MeshState,
+        ) -> MeshStatus {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    changes.borrow_and_update();
+                    let status = mesh.status().await;
+                    if status.state == state {
+                        return status;
+                    }
+                    changes.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no change announced {state:?}"))
+        }
+
+        let tracked = crate::testing::Tracked::new();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let bridges: Arc<Mutex<Vec<Arc<crate::tunnel::Bridge>>>> = Arc::default();
+        let (gate_cb, bridges_cb) = (gate.clone(), bridges.clone());
+        let starter: NodeStarter = Arc::new(move |start, tasks, _cancel| {
+            let (gate, starts, bridges) = (gate_cb.clone(), starts.clone(), bridges_cb.clone());
+            Box::pin(async move {
+                gate.acquire().await.unwrap().forget();
+                if starts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(io::Error::other("the first start fails"));
+                }
+                let (launch, bridge) = Launch::spawn_with(start, &tasks, |_| {
+                    Ok(ManagedNode::Mock(MockNode {
+                        state: Arc::new(MockState::default()),
+                        rx_taken: false,
+                    }))
+                })?;
+                lock(&bridges).push(bridge);
+                Ok(launch)
+            })
+        });
+
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mut changes = mesh.changes();
+        assert_eq!(mesh.status().await.state, MeshState::Stopped);
+
+        let spec = sample_spec(&mesh, true).await;
+        assert_eq!(
+            mesh.reconcile(ReconcileGoal::EnsureRunning(spec)).await,
+            ReconcileOutcome::Applied
+        );
+        assert!(changes.has_changed().unwrap());
+        reaches(&mesh, &mut changes, MeshState::Starting).await;
+
+        gate.add_permits(1);
+        let failed = reaches(&mesh, &mut changes, MeshState::Failed).await;
+        assert!(failed.error.contains("the first start fails"), "{failed:?}");
+
+        assert_eq!(
+            mesh.reconcile(ReconcileGoal::StartCurrent).await,
+            ReconcileOutcome::Applied
+        );
+        assert!(changes.has_changed().unwrap());
+        reaches(&mesh, &mut changes, MeshState::Starting).await;
+
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lock(&bridges).is_empty() || !mesh.inner.active.load().is_phase_running() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        changes.borrow_and_update();
+        let bridge = lock(&bridges)[0].clone();
+        bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.1"}"#));
+        bridge.event(Event::Netmap(r#"{"state":"Running","self":{"id":"s"}}"#));
+        reaches(&mesh, &mut changes, MeshState::Running).await;
+
+        mesh.stop().await;
+        tracked.token.cancel();
+        tracked.tracker.close();
+        tracked.tracker.wait().await;
+    }
+
+    #[tokio::test]
+    async fn mesh_control_exit_node_writes_reach_the_node_one_at_a_time_in_call_order() {
+        use crate::launch::tests::{MockNode, MockState};
+
+        type HeldRequest = (Arc<crate::tunnel::Bridge>, u64);
+
+        let tracked = crate::testing::Tracked::new();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let held: Arc<Mutex<Option<HeldRequest>>> = Arc::default();
+        let entered = Arc::new(Notify::new());
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let (seen_cb, held_cb, entered_cb) = (seen.clone(), held.clone(), entered.clone());
+        let starter: NodeStarter = Arc::new(move |start, tasks, _cancel| {
+            let (seen, held, entered) = (seen_cb.clone(), held_cb.clone(), entered_cb.clone());
+            let release = release_rx.clone();
+            Box::pin(async move {
+                let (launch, bridge) = Launch::spawn_with(start, &tasks, |bridge| {
+                    let state = Arc::new(MockState::default());
+                    let b = bridge.clone();
+                    *lock(&state.on_control) = Some(Box::new(move |id, req| {
+                        lock(&seen).push(req.to_string());
+                        if req.contains("exit-1") {
+                            *lock(&held) = Some((b.clone(), id));
+                            entered.notify_one();
+                            // Keeps the submitting task in the tracker while the test counts.
+                            let _ = lock(&release).recv();
+                        } else {
+                            b.control_reply(id, Ok("{}"));
+                        }
+                        true
+                    }));
+                    Ok(ManagedNode::Mock(MockNode {
+                        state,
+                        rx_taken: false,
+                    }))
+                })?;
+                bridge.event(Event::Netmap(r#"{"state":"Running","self":{"id":"s"}}"#));
+                Ok(launch)
+            })
+        });
+
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let spec = sample_spec(&mesh, true).await;
+        assert_eq!(
+            mesh.reconcile(ReconcileGoal::EnsureRunning(spec)).await,
+            ReconcileOutcome::Applied
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mesh.inner.active.load().controllable().is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let writes = || {
+            let seen = lock(&seen);
+            seen.iter()
+                .filter_map(|req| ["exit-1", "exit-2"].into_iter().find(|w| req.contains(*w)))
+                .collect::<Vec<_>>()
+        };
+
+        let first = tokio::spawn({
+            let mesh = mesh.clone();
+            async move { mesh.set_exit_node("exit-1").await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        let mut second = mesh.set_exit_node("exit-2");
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        // A write is registered as it is admitted, before its task first runs.
+        let registered = tracked.tracker.len();
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            tracked.tracker.len(),
+            registered,
+            "the second write did not wait"
+        );
+        assert_eq!(writes(), ["exit-1"]);
+        release.send(()).unwrap();
+
+        let (bridge, id) = lock(&held).take().unwrap();
+        bridge.control_reply(id, Ok("{}"));
+        first.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(writes(), ["exit-1", "exit-2"]);
 
         mesh.stop().await;
         tracked.token.cancel();

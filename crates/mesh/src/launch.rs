@@ -2275,6 +2275,14 @@ pub(super) mod tests {
                     .await
                     .expect("send task did not observe NodeSlot::Revoked and emit done");
             }
+            if matches!(trigger, Trigger::AttemptStopFirst) {
+                // A task the cancelled attempt had stopped would never wait here again.
+                *lock(&h.bridge.on_writable_pending) = Some(writable_pending.clone());
+                h.bridge.writable();
+                tokio::time::timeout(Duration::from_secs(2), writable_pending.notified())
+                    .await
+                    .expect("send task must still run after its attempt was cancelled");
+            }
             // Deterministic single-thread scheduler turns: poke driver and yield until all ready
             // tasks (`send`, `drive_loop`, `supervise`) have polled without any fixed-ms sleep.
             h.bridge.readable_wake().notify_one();

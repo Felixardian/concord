@@ -1,4 +1,5 @@
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use concord_common::Tasks;
@@ -11,11 +12,15 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::docker;
+use super::fw4;
+use super::iptables;
+use super::lease::Lease;
 use super::listener::{self, Handoff};
 use super::netfilter::Netfilter;
 use super::rules::{self, Inputs};
 use super::wire::{self, Batch};
-use super::{AddressSets, RedirectOptions};
+use super::{AddressSets, Backend, Redirect};
 use crate::options::TunOptions;
 use crate::route::Family;
 use crate::stack::{DnsConfig, FlowSink};
@@ -29,11 +34,77 @@ fn delete_table(netfilter: &Netfilter) -> io::Result<()> {
     }
 }
 
-/// Removes the table a run that was killed left behind, where the kernel does not do it itself.
-pub(crate) fn remove_stale() {
+/// What a TUN with `auto-route` does before it touches the host. One that will redirect gets the
+/// namespace's lease, and is refused while another has it. With the lease free, what a killed run
+/// left is removed, the table included, which below Linux 5.12 has no owner to go with.
+pub(crate) async fn claim(redirects: bool) -> io::Result<Option<Lease>> {
+    let lease = match Lease::take() {
+        Ok(Some(lease)) => lease,
+        Ok(None) if redirects => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "auto-redirect is already running in this network namespace",
+            ));
+        }
+        Ok(None) => return Ok(None),
+        Err(err) if redirects => return Err(err),
+        Err(err) => {
+            tracing::warn!("no auto-redirect rules of an earlier run were removed: {err}");
+            return Ok(None);
+        }
+    };
     if let Err(err) = Netfilter::open().and_then(|netfilter| delete_table(&netfilter)) {
         tracing::debug!("no auto-redirect table was removed: {err}");
     }
+    sweep(&lease).await;
+    Ok(redirects.then_some(lease))
+}
+
+/// Removes what a run that was killed left outside of the nftables table, unless an
+/// `auto-redirect` is running here. The table is not touched: below Linux 5.12 it has no owner,
+/// and only a TUN that takes the routes over may remove it.
+pub(crate) async fn remove_stale() {
+    // Every init comes here, and what an init can remove takes root.
+    if !concord_platform::runs_as_root() {
+        return;
+    }
+    match Lease::take() {
+        Ok(Some(lease)) => sweep(&lease).await,
+        Ok(None) => {}
+        Err(err) => tracing::warn!("no auto-redirect rules of an earlier run were removed: {err}"),
+    }
+}
+
+async fn sweep(_held: &Lease) {
+    if let Err(err) = Netfilter::open().and_then(|netfilter| docker::remove(&netfilter, None)) {
+        tracing::debug!("no Docker compatibility rule was removed: {err}");
+    }
+    if !concord_platform::runs_as_root() {
+        return;
+    }
+    for err in [iptables::sweep().await, fw4::sweep().await]
+        .into_iter()
+        .filter_map(Result::err)
+    {
+        tracing::warn!("auto-redirect rules of an earlier run were not removed: {err}");
+    }
+}
+
+pub(crate) fn backend() -> io::Result<Backend> {
+    let disabled = std::env::var("DISABLE_NFTABLES").is_ok_and(|value| says_yes(&value));
+    if !disabled && available()? {
+        return Ok(Backend::Nftables);
+    }
+    Ok(if iptables::found() {
+        Backend::Iptables
+    } else {
+        Backend::Unavailable
+    })
+}
+
+/// Go's `strconv.ParseBool`, which is how mihomo reads the variable.
+fn says_yes(value: &str) -> bool {
+    matches!(value, "1" | "t" | "T" | "TRUE" | "true" | "True")
 }
 
 /// Whether the kernel has nf_tables. An error is a kernel that has it and refused.
@@ -63,7 +134,7 @@ fn supported(asked: io::Result<()>) -> io::Result<bool> {
 
 pub(crate) struct Start<'a> {
     pub options: &'a TunOptions,
-    pub redirect: &'a RedirectOptions,
+    pub redirect: &'a Redirect,
     pub device: &'a str,
     pub device_index: u32,
     pub sink: Arc<dyn FlowSink>,
@@ -80,6 +151,9 @@ pub(crate) struct AutoRedirect {
 impl AutoRedirect {
     /// The ruleset is in the kernel when this returns, and the listener is accepting.
     pub(crate) async fn start(start: Start<'_>) -> io::Result<Self> {
+        let listener = listener::bind()?;
+        let port = listener.local_addr()?.port();
+        // Subscribed before the addresses are read, so that no change between the two is missed.
         let (connection, handle, messages) = rtnetlink::new_multicast_connection(&[
             MulticastGroup::Ipv4Ifaddr,
             MulticastGroup::Ipv6Ifaddr,
@@ -89,38 +163,35 @@ impl AutoRedirect {
             handle,
             device_index: start.device_index,
         };
-        let listener = listener::bind()?;
-        let local = match addresses.read().await {
-            Ok(local) => local,
-            Err(err) => {
-                connection.abort();
-                return Err(err);
-            }
-        };
+        let local = addresses.read().await;
+        let local = local.inspect_err(|_| connection.abort())?;
         let mut sets = start.sets;
         let initial = sets
             .as_mut()
             .map(|sets| sets.borrow_and_update().clone())
             .unwrap_or_default();
-        let ruleset = rules::ruleset(&Inputs {
-            options: start.options,
-            redirect: start.redirect,
-            device: start.device,
-            port: listener.local_addr()?.port(),
-            local: &local,
-            sets: &initial,
-            hijack: start.dns.as_deref().map_or(&[], |dns| dns.matcher.listed()),
-        });
-        let netfilter = match install(&ruleset) {
-            Ok(netfilter) => netfilter,
-            Err(err) => {
-                connection.abort();
-                return Err(err);
-            }
+        let shape = Shape {
+            options: start.options.clone(),
+            redirect: start.redirect.clone(),
+            device: start.device.to_owned(),
+            port,
+            hijack: start
+                .dns
+                .as_deref()
+                .map_or_else(Vec::new, |dns| dns.matcher.listed().to_vec()),
         };
+        let inputs = shape.inputs(&local, &initial);
+        let installing = match start.redirect {
+            Redirect::Iptables => iptables::Installed::new(&inputs)
+                .await
+                .map(Installed::Iptables),
+            Redirect::Nftables(_) => install_nftables(&inputs).await.map(Installed::Nftables),
+        };
+        let installed = installing.inspect_err(|_| connection.abort())?;
         let stop = CancellationToken::new();
         let task = Task {
-            netfilter,
+            installed,
+            shape,
             addresses,
             local,
             applied: initial,
@@ -149,19 +220,117 @@ impl Drop for AutoRedirect {
     }
 }
 
+async fn install_nftables(inputs: &Inputs<'_>) -> io::Result<Nftables> {
+    let netfilter = install(&rules::ruleset(inputs))?;
+    let fw4 = match fw4::install(&netfilter, inputs.device).await {
+        Ok(fw4) => fw4,
+        Err(err) => {
+            if let Err(left) = delete_table(&netfilter) {
+                tracing::error!("auto-redirect rules were not removed: {left}");
+            }
+            return Err(err);
+        }
+    };
+    // Subscribed before the chain is read, so that no rebuild between the two is missed.
+    let changes = docker::Changes::subscribe();
+    docker::accept(&netfilter, inputs.device, &inputs.carried());
+    Ok(Nftables {
+        netfilter,
+        changes,
+        fw4,
+    })
+}
+
 fn install(ruleset: &rules::Ruleset) -> io::Result<Netfilter> {
-    let attempt = |owned: bool| {
-        let netfilter = Netfilter::open()?;
-        delete_table(&netfilter)?;
+    let netfilter = Netfilter::open()?;
+    delete_table(&netfilter)?;
+    let create = |owned: bool| {
         let mut batch = Batch::new();
         batch.add_table(owned);
-        batch.add_ruleset(ruleset);
-        netfilter.commit(batch).map(|()| netfilter)
+        netfilter.commit(batch)
     };
-    match attempt(true) {
-        // Table owners arrived in Linux 5.12.
-        Err(err) if err.raw_os_error() == Some(libc::EOPNOTSUPP) => attempt(false),
-        other => other,
+    match create(true) {
+        // Table owners arrived in Linux 5.12, and before 5.11 an unknown table flag is EINVAL.
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) => {
+            create(false)
+        }
+        created => created,
+    }?;
+    let mut batch = Batch::new();
+    batch.add_ruleset(ruleset);
+    if let Err(err) = netfilter.commit(batch) {
+        let _ = delete_table(&netfilter);
+        return Err(err);
+    }
+    Ok(netfilter)
+}
+
+enum Installed {
+    Nftables(Nftables),
+    Iptables(iptables::Installed),
+}
+
+struct Nftables {
+    /// The socket that owns the table.
+    netfilter: Netfilter,
+    changes: docker::Changes,
+    fw4: Option<fw4::Installed>,
+}
+
+impl Installed {
+    /// Returns when Docker may have rebuilt the chain its rules go in.
+    async fn disturbed(&self) {
+        match self {
+            Installed::Nftables(nftables) => nftables.changes.docker_chain().await,
+            Installed::Iptables(_) => std::future::pending().await,
+        }
+    }
+}
+
+impl Installed {
+    async fn remove(self, device: &str) {
+        let removed = match self {
+            Installed::Nftables(Nftables {
+                netfilter,
+                changes,
+                fw4,
+            }) => {
+                drop(changes);
+                let docker = docker::remove(&netfilter, Some(device));
+                let table = delete_table(&netfilter);
+                let fw4 = match fw4 {
+                    Some(installed) => installed.remove().await,
+                    None => Ok(()),
+                };
+                vec![docker, table, fw4]
+            }
+            Installed::Iptables(installed) => vec![installed.remove().await],
+        };
+        for err in removed.into_iter().filter_map(Result::err) {
+            tracing::error!("auto-redirect rules were not removed: {err}");
+        }
+    }
+}
+
+struct Shape {
+    options: TunOptions,
+    redirect: Redirect,
+    device: String,
+    port: u16,
+    hijack: Vec<SocketAddr>,
+}
+
+impl Shape {
+    fn inputs<'a>(&'a self, local: &'a IpCidrSet, sets: &'a AddressSets) -> Inputs<'a> {
+        Inputs {
+            options: &self.options,
+            marks: self.redirect.marks(),
+            device: &self.device,
+            port: self.port,
+            local,
+            sets,
+            hijack: &self.hijack,
+        }
     }
 }
 
@@ -201,7 +370,8 @@ impl Addresses {
 }
 
 struct Task {
-    netfilter: Netfilter,
+    installed: Installed,
+    shape: Shape,
     addresses: Addresses,
     local: IpCidrSet,
     applied: AddressSets,
@@ -256,6 +426,7 @@ impl Task {
                             self.refresh_local().await;
                         }
                         next = changed(&mut sets) => self.apply_sets(next),
+                        () = self.installed.disturbed() => self.accept_again(),
                     }
                 }
             };
@@ -266,8 +437,13 @@ impl Task {
                 () = maintaining => {}
             }
         }
-        if let Err(err) = delete_table(&self.netfilter) {
-            tracing::error!("auto-redirect rules were not removed: {err}");
+        self.installed.remove(&self.shape.device).await;
+    }
+
+    fn accept_again(&self) {
+        if let Installed::Nftables(Nftables { netfilter, .. }) = &self.installed {
+            let inputs = self.shape.inputs(&self.local, &self.applied);
+            docker::accept(netfilter, &self.shape.device, &inputs.carried());
         }
     }
 
@@ -282,21 +458,34 @@ impl Task {
         if local == self.local {
             return;
         }
-        let mut batch = Batch::new();
-        for family in [Family::V4, Family::V6] {
-            batch.replace_ranges(
-                rules::local_set(family),
-                family,
-                &rules::ranges_of(&local, family),
-            );
-        }
-        match self.netfilter.commit(batch) {
+        let refreshed = match &self.installed {
+            Installed::Nftables(Nftables { netfilter, .. }) => {
+                let mut batch = Batch::new();
+                for family in [Family::V4, Family::V6] {
+                    batch.replace_ranges(
+                        rules::local_set(family),
+                        family,
+                        &rules::ranges_of(&local, family),
+                    );
+                }
+                netfilter.commit(batch)
+            }
+            Installed::Iptables(installed) => {
+                installed
+                    .refresh(&self.shape.inputs(&local, &self.applied))
+                    .await
+            }
+        };
+        match refreshed {
             Ok(()) => self.local = local,
             Err(err) => tracing::warn!("auto-redirect local addresses were not updated: {err}"),
         }
     }
 
     fn apply_sets(&mut self, next: AddressSets) {
+        let Installed::Nftables(Nftables { netfilter, .. }) = &self.installed else {
+            return;
+        };
         if next == self.applied {
             return;
         }
@@ -317,7 +506,7 @@ impl Task {
                 );
             }
         }
-        match self.netfilter.commit(batch) {
+        match netfilter.commit(batch) {
             Ok(()) => self.applied = next,
             Err(err) => tracing::warn!("auto-redirect route sets were not updated: {err}"),
         }
@@ -331,6 +520,16 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn disable_nftables_reads_what_go_reads_as_true() {
+        for value in ["1", "t", "T", "TRUE", "true", "True"] {
+            assert!(says_yes(value), "{value}");
+        }
+        for value in ["", "0", "false", "yes", "on", "tRuE"] {
+            assert!(!says_yes(value), "{value}");
+        }
+    }
 
     #[test]
     fn only_a_missing_protocol_means_no_nftables() {
@@ -398,7 +597,18 @@ mod tests {
             let group = CancellationToken::new();
             let (connection, handle, _) = rtnetlink::new_connection().unwrap();
             let task = Task {
-                netfilter,
+                installed: Installed::Nftables(Nftables {
+                    netfilter,
+                    changes: docker::Changes::subscribe(),
+                    fw4: None,
+                }),
+                shape: Shape {
+                    options: TunOptions::default(),
+                    redirect: Redirect::Nftables(super::super::RedirectOptions::Device),
+                    device: String::new(),
+                    port: 0,
+                    hijack: Vec::new(),
+                },
                 addresses: Addresses {
                     handle,
                     device_index: 0,
@@ -426,6 +636,50 @@ mod tests {
             running.await.unwrap();
             assert!(!listed(), "the table outlived its task in round {round}");
         }
+    }
+
+    fn tables_created(watching: &Netfilter) -> usize {
+        const NEWTABLE: u16 = 10 << 8;
+        let mut created = 0;
+        while let Ok(bytes) = watching.notification() {
+            let mut rest = bytes.as_slice();
+            while let Some(&[a, b, c, d, e, f]) = rest.first_chunk::<6>() {
+                created += usize::from(u16::from_ne_bytes([e, f]) == NEWTABLE);
+                let length = u32::from_ne_bytes([a, b, c, d]) as usize;
+                rest = rest
+                    .get(length.next_multiple_of(4).max(16)..)
+                    .unwrap_or_default();
+            }
+        }
+        created
+    }
+
+    /// A route chain can hook nothing but output, which the kernel answers with one of the errors it
+    /// refuses an owner with.
+    #[test]
+    #[ignore = "needs root in a network namespace of its own, and nft"]
+    fn a_refused_ruleset_is_not_offered_again_without_an_owner() {
+        let netns = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/net")).unwrap();
+        assert_ne!(netns("self"), netns("1"), "run under `unshare -n`");
+        let refused = rules::Ruleset {
+            sets: Vec::new(),
+            chains: vec![rules::Chain {
+                name: "refused",
+                kind: rules::ChainType::Route,
+                hook: rules::Hook::Input,
+                priority: 0,
+                rules: Vec::new(),
+            }],
+        };
+        let watching = Netfilter::subscribed().unwrap();
+        let err = install(&refused).err().unwrap();
+        let code = err.raw_os_error();
+        assert!(
+            matches!(code, Some(libc::EOPNOTSUPP | libc::EINVAL)),
+            "{err}"
+        );
+        assert_eq!(tables_created(&watching), 1);
+        assert!(!listed());
     }
 
     fn listed() -> bool {

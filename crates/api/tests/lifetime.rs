@@ -241,7 +241,7 @@ async fn a_refused_reload_from_the_last_lifetime_leaves_the_next_one_as_it_is() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reload_refuses_a_pipe_and_takes_a_file_of_any_size() {
+async fn a_reload_refuses_a_pipe_and_takes_a_file_larger_than_a_message() {
     let home = tempfile::tempdir().unwrap();
     let (control, _) = standalone();
     init(&control, home.path()).await;

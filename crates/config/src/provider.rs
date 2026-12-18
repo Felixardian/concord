@@ -330,17 +330,18 @@ impl ProxyProviderDef {
     pub fn select_proxies(&self, mut proxies: Vec<Map>) -> Result<Vec<Map>> {
         let excluded_types = (!self.exclude_type.is_empty()).then(|| self.exclude_type.split('|'));
         let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::new();
+        let mut out: Vec<Map> = Vec::new();
+        // A mapping's latest selection stays in `proxies`, where later segments match and
+        // rewrite it; only a second selection needs the first as a copy.
+        let mut slots = vec![None; proxies.len()];
         let limit = match &self.source {
             ProxySource::Http(source) => source.limit(),
             ProxySource::File { .. } | ProxySource::Inline { .. } => None,
         }
         .unwrap_or(DEFAULT_RESOURCE_LIMIT);
         let mut name_bytes = ByteBudget::new(limit.min(max_slice_bytes()));
-        let parts = self.filters.include.1.parts();
-        for (done, part) in parts.iter().enumerate() {
-            let last = done + 1 == parts.len();
-            for mapping in &mut proxies {
+        for part in self.filters.include.1.parts() {
+            for (mapping, slot) in proxies.iter_mut().zip(&mut slots) {
                 if let Some(mut types) = excluded_types.clone()
                     && mapping
                         .get("type")
@@ -358,6 +359,10 @@ impl ProxyProviderDef {
                 if !seen.insert(name.clone()) {
                     continue;
                 }
+                if let Some(earlier) = slot.replace(out.len()).and_then(|i| out.get_mut(i)) {
+                    *earlier = mapping.clone();
+                }
+                out.push(Map::new());
                 if !self.dialer_proxy.is_empty() {
                     put(
                         mapping,
@@ -366,11 +371,11 @@ impl ProxyProviderDef {
                     );
                 }
                 self.apply_override(mapping, &mut name_bytes)?;
-                out.push(if last {
-                    std::mem::take(mapping)
-                } else {
-                    mapping.clone()
-                });
+            }
+        }
+        for (mapping, slot) in proxies.into_iter().zip(slots) {
+            if let Some(selected) = slot.and_then(|i| out.get_mut(i)) {
+                *selected = mapping;
             }
         }
         if out.is_empty() {
@@ -785,8 +790,20 @@ mod tests {
                 .is_ok()
         );
         assert!(
-            provider(8, grow_then_shrink)
+            provider(8, grow_then_shrink.clone())
                 .select_proxies(nodes())
+                .is_err()
+        );
+        // Alone, `blue` publishes 4 bytes: only the 9 between the rewrites can exceed the limit.
+        let blue = || vec![map(json!({"name": "blue", "type": "direct"}))];
+        assert!(
+            provider(9, grow_then_shrink.clone())
+                .select_proxies(blue())
+                .is_ok()
+        );
+        assert!(
+            provider(8, grow_then_shrink)
+                .select_proxies(blue())
                 .is_err()
         );
         let growing = json!([{"pattern": "^(.*)$", "target": "$1$1"}]);

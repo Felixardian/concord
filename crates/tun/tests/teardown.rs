@@ -293,6 +293,7 @@ async fn a_conflicting_route_in_the_private_table_fails_start_and_stays_intact()
         .err()
         .expect("route conflict must fail start");
     assert_eq!(err.step, StartStep::Routes);
+    assert_eq!(err.kind, std::io::ErrorKind::AlreadyExists);
     assert!(
         err.detail.contains("File exists") || err.detail.contains("os error 17"),
         "unexpected route conflict detail: {}",

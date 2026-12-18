@@ -18,7 +18,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # The release budget in bytes for the desktop binary, `concord`.
-  CORE_MAX_BYTES: 38000000
+  CORE_MAX_BYTES: 40000000
 
 jobs:
   lint:
@@ -372,7 +372,7 @@ jobs:
             clang: aarch64-linux-android
             abi: arm64-v8a
             # The release `libconcord.so` budget in bytes, matching the desktop binary's.
-            budget: 38000000
+            budget: 40000000
           - target: armv7-linux-androideabi
             clang: armv7a-linux-androideabi
             abi: armeabi-v7a

@@ -135,6 +135,14 @@ fn append(
     true
 }
 
+/// `data` keeping `lease` until the last holder of it drops.
+pub(crate) fn leased(data: Bytes, lease: BodyLease) -> Bytes {
+    Bytes::from_owner(LeasedBytes {
+        data,
+        _lease: lease,
+    })
+}
+
 struct LeasedBytes {
     data: Bytes,
     _lease: BodyLease,
@@ -216,10 +224,8 @@ impl ResumedBody {
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
         if !self.head.is_empty() {
             let empty = self.lease.sibling();
-            let data = Bytes::from_owner(LeasedBytes {
-                data: std::mem::take(&mut self.head),
-                _lease: std::mem::replace(&mut self.lease, empty),
-            });
+            let lease = std::mem::replace(&mut self.lease, empty);
+            let data = leased(std::mem::take(&mut self.head), lease);
             return Poll::Ready(Ok(Some(data)));
         }
         if let Some(overflow) = self.overflow.take()

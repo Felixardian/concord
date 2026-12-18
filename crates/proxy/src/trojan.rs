@@ -110,6 +110,14 @@ impl Outbound for Trojan {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.link.egress.underlay()
+    }
+
+    fn reset_sessions(&self) {
+        self.link.stack.reset_sessions();
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let stream = self.open(cx).await?;
         let head = self.header(CMD_TCP, dst)?;

@@ -1,5 +1,6 @@
 use std::pin::pin;
 
+use concord_common::PacketSessionExt as _;
 use concord_net::LoopbackGuard;
 use dashmap::mapref::entry::Entry;
 
@@ -337,7 +338,11 @@ fn start(
         return false;
     }
     let bytes = packet.len() as u64;
-    let unsent = match poll_inline(|cx| session.inner.poll_target(cx, &mut packet, target)) {
+    let unsent = match poll_inline(|cx| {
+        session
+            .inner
+            .poll_target_with(cx, None, &mut packet, target)
+    }) {
         Poll::Ready(Ok(())) => {
             session.registration.tracked().uploaded(bytes);
             None
@@ -448,7 +453,7 @@ async fn drain_overflow(inner: Arc<Inner>, session: Arc<Session>) {
         let send = if target.exit {
             wire.send(&mut packet, &dst)
         } else {
-            Box::pin(poll_fn(|cx| wire.poll_target(cx, &mut packet, target)))
+            wire.send_target(&mut packet, target)
         };
         match until_cancelled(&closed, send).await {
             None => return session.overflow.clear(),

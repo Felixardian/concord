@@ -788,3 +788,105 @@ async fn a_jq_rewrite_waits_for_room_for_its_parse_tree() {
         "a tree larger than the whole quota runs alone"
     );
 }
+
+#[test]
+fn a_rewrite_whose_caller_goes_away_keeps_its_charge_until_the_work_ends() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered.await.unwrap();
+
+        let tracker = tokio_util::task::TaskTracker::new();
+        let tasks = concord_common::Tasks::current(
+            tracker.clone(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let pool = crate::body_pool::BodyPool::new(1024);
+        let mut body = ExchangeBody::open(
+            full(Bytes::from_static(b"{}")),
+            Some(2),
+            BodyLease::from_permit(pool.try_acquire(128).unwrap()),
+        );
+        let mut headers = HeaderMap::new();
+        let mut caller = Box::pin(rewrite_body(
+            &mut headers,
+            &mut body,
+            RewriteInput {
+                limit: 1024,
+                rules: rules(&[r"http-response ^http:// no-match replacement"]),
+                coding: crate::body::Coding::Identity,
+                jq: crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY),
+            },
+            &tasks,
+            Duration::from_secs(600),
+        ));
+        assert!(futures_util::poll!(caller.as_mut()).is_pending());
+        assert_eq!(tracker.len(), 1, "the rewrite is queued behind the worker");
+        drop(caller);
+        drop(body);
+        assert_eq!(pool.used(), 128, "the queued rewrite holds its input");
+
+        drop(release);
+        blocker.await.unwrap();
+        // The sole worker takes this only after it has dropped the abandoned output.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert_eq!(pool.used(), 0);
+    });
+}
+
+#[tokio::test]
+async fn an_overflow_of_a_joined_body_sends_the_allocation_it_was_read_into() {
+    use futures_util::stream;
+    use hyper::body::Frame;
+
+    let frames = [&b"aaaa"[..], b"aaaa"]
+        .map(|part| Ok::<Frame<Bytes>, io::Error>(Frame::data(Bytes::from_static(part))));
+    let source: Body = http_body_util::StreamBody::new(stream::iter(frames)).boxed_unsync();
+    let pool = crate::body_pool::BodyPool::new(256);
+    let mut body = ExchangeBody::open(source, Some(8), BodyLease::empty(pool));
+    body.read_whole(crate::body::Coding::Identity, 16)
+        .await
+        .unwrap();
+    let BodyState::Whole {
+        content: Content::Plain(data),
+        ..
+    } = &body.state
+    else {
+        panic!("expected a whole plain body");
+    };
+    let read_into = data.as_ptr();
+
+    let tasks = concord_common::Tasks::current(
+        tokio_util::task::TaskTracker::new(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let rewritten = rewrite_body(
+        &mut HeaderMap::new(),
+        &mut body,
+        RewriteInput {
+            limit: 16,
+            rules: rules(&[r"http-response ^http:// a bbbbbbbb"]),
+            coding: crate::body::Coding::Identity,
+            jq: crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY),
+        },
+        &tasks,
+        Duration::from_secs(600),
+    )
+    .await
+    .unwrap();
+    assert!(!rewritten);
+    assert!(matches!(body.state, BodyState::Sealed(_)));
+    let mut sent = body.into_body(&HeaderMap::new());
+    let frame = sent.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(&frame[..], b"aaaaaaaa");
+    assert_eq!(frame.as_ptr(), read_into);
+}

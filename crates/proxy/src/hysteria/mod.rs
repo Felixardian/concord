@@ -150,6 +150,10 @@ impl Outbound for Hysteria {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.link.egress.underlay()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let (_conn, mut stream) = self
             .request(cx, false, &dst.host_string(), dst.port())

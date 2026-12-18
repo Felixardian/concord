@@ -35,6 +35,10 @@ impl Outbound for Muxed {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.inner.underlay()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let scope = DialScope::from_cx(cx);
         let stream = self.client.connect_tcp(dst, &scope).await?;

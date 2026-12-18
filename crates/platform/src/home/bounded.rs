@@ -7,6 +7,21 @@ use concord_common::budget::{BudgetExceeded, read_to_vec_bounded};
 
 use super::{HomeDir, ReplaceError};
 
+/// Reads `file` up to `limit` bytes. A regular file already longer is refused unread.
+pub(super) fn read_file(file: File, limit: u64) -> io::Result<Vec<u8>> {
+    let meta = file.metadata()?;
+    check_length(&meta, limit)?;
+    read_to_vec_bounded(file, limit)
+}
+
+fn check_length(meta: &std::fs::Metadata, limit: u64) -> io::Result<()> {
+    if meta.is_file() && meta.len() > limit {
+        let attempted = meta.len();
+        return Err(BudgetExceeded { limit, attempted }.into_io());
+    }
+    Ok(())
+}
+
 impl HomeDir {
     pub fn write_atomic(&self, path: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
         Ok(self.replace_atomic(path, bytes)?)
@@ -43,13 +58,7 @@ impl HomeDir {
     ) -> io::Result<(Vec<u8>, Option<SystemTime>)> {
         let file = self.open_read(path)?;
         let meta = file.metadata()?;
-        if meta.is_file() && meta.len() > limit {
-            return Err(BudgetExceeded {
-                limit,
-                attempted: meta.len(),
-            }
-            .into_io());
-        }
+        check_length(&meta, limit)?;
         let modified = meta.modified().ok();
         let bytes = read_to_vec_bounded(file, limit)?;
         Ok((bytes, modified))

@@ -88,19 +88,18 @@ pub(crate) async fn connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
 struct HttpProxy {
     info: OutboundInfo,
     link: Link,
-    probe_key: Option<u64>,
     auth: Option<(String, String)>,
     headers: Vec<(String, String)>,
 }
 
 #[async_trait]
 impl Outbound for HttpProxy {
-    fn probe_route(&self) -> Option<concord_common::ProbeRoute<'_>> {
-        Some(self.link.probe_route(self.probe_key?))
-    }
-
     fn info(&self) -> &OutboundInfo {
         &self.info
+    }
+
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.link.egress.underlay()
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
@@ -127,19 +126,17 @@ pub(crate) fn build(
     let link = simple_link(def, &opts.server, opts.port, &opts.tls, ctx)?;
     let auth = (!opts.username.is_empty() && !opts.password.is_empty())
         .then(|| (opts.username.clone(), opts.password.clone()));
-    let headers: Vec<_> = opts
-        .headers
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
     Ok(Arc::new(HttpProxy {
-        probe_key: link.simple_probe_key(&opts.tls, (&auth, &headers)),
         info: link
             .egress
             .info(OutboundKind::Http, &opts.server, opts.port, false),
         link,
         auth,
-        headers,
+        headers: opts
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
     }))
 }
 

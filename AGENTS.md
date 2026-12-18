@@ -17,7 +17,7 @@ Read these when the task touches their area:
 - [.agents/performance.md](.agents/performance.md): the bar against Go, the landing gate, deferring a gap, how to
   measure, and measurement pitfalls. Required before any change to the data path.
 - [.agents/reference-choices.md](.agents/reference-choices.md): what mihomo, sing and sing-box chose for sizes, flush
-  points, windows and timers, and where Concord still deviates.
+  points, windows and timers, and where Concord still deviates. It links the entries by area and the tunables by crate.
 - [.agents/embedding.md](.agents/embedding.md): how a host runs Concord, the session handshake, the C ABI, and the
   build- and run-time variables.
 - [.agents/behaviour-checklist.md](.agents/behaviour-checklist.md): behaviour a host relies on beyond the method

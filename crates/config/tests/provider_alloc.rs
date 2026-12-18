@@ -33,24 +33,78 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+fn definition(provider: Value) -> ProxyProviderDef {
+    let Value::Object(mapping) = provider else {
+        unreachable!()
+    };
+    let mut raw = RawConfig::default();
+    raw.proxy_providers.insert("p".into(), mapping);
+    load_raw(raw, &LoadOptions::default())
+        .unwrap()
+        .proxy_providers
+        .pop()
+        .unwrap()
+}
+
 #[test]
-fn selecting_proxies_does_not_recompile_the_definition_filters() {
-    fn definition(include: &str, exclude: &str) -> ProxyProviderDef {
-        let Value::Object(mapping) = json!({"type":"file", "path":"providers.yaml", "filter":include, "exclude-filter":exclude})
-        else {
+fn selecting_proxies_copies_a_mapping_only_when_a_later_segment_emits_it_again() {
+    const PAYLOAD: usize = 1 << 20;
+    let node = |name: &str| json!({"name": name, "type": "direct", "extra": "x".repeat(PAYLOAD)});
+    let cases = [
+        ("hk`jp", json!({}), "hk", vec!["hk"], 0),
+        (
+            "^a$`zz",
+            json!({"additional-prefix": "b-"}),
+            "a",
+            vec!["b-a"],
+            0,
+        ),
+        (
+            "^a$`^b-a$`zz",
+            json!({"additional-prefix": "b-"}),
+            "a",
+            vec!["b-a", "b-b-a"],
+            1,
+        ),
+        (
+            "^a$`^b-a$`^b-b-a$",
+            json!({"additional-prefix": "b-"}),
+            "a",
+            vec!["b-a", "b-b-a", "b-b-b-a"],
+            2,
+        ),
+    ];
+    let mut measured = Vec::new();
+    let mut wanted = Vec::new();
+    for (filter, override_, name, published, copies) in cases {
+        let definition = definition(
+            json!({"type":"file", "path":"providers.yaml", "filter":filter, "override":override_}),
+        );
+        let Value::Object(mapping) = node(name) else {
             unreachable!()
         };
-        let mut raw = RawConfig::default();
-        raw.proxy_providers.insert("p".into(), mapping);
-        load_raw(raw, &LoadOptions::default())
-            .unwrap()
-            .proxy_providers
-            .pop()
-            .unwrap()
+        let proxies = vec![mapping];
+        ALLOCATED.set(0);
+        let selected = definition.select_proxies(proxies).unwrap();
+        let bytes = ALLOCATED.get();
+        let expected: Vec<Value> = published.into_iter().map(node).collect();
+        let selected: Vec<Value> = selected.into_iter().map(Value::Object).collect();
+        assert!(selected == expected, "{filter}: selected nodes differ");
+        measured.push((filter, bytes / PAYLOAD));
+        wanted.push((filter, copies));
     }
+    assert_eq!(measured, wanted);
+}
 
-    let simple = definition("hk", "jp");
-    let complex = definition(
+#[test]
+fn selecting_proxies_does_not_recompile_the_definition_filters() {
+    let filtered = |include: &str, exclude: &str| {
+        definition(
+            json!({"type":"file", "path":"providers.yaml", "filter":include, "exclude-filter":exclude}),
+        )
+    };
+    let simple = filtered("hk", "jp");
+    let complex = filtered(
         r"^(?:hk|jp|sg)\d{1,6}$",
         r"^(?:test|local|regional)\d{1,4}$",
     );

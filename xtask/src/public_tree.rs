@@ -40,8 +40,12 @@ const PUBLIC_RESOLVERS: &[Ipv4Addr] = &[
     Ipv4Addr::new(223, 6, 6, 6),
 ];
 
-pub(crate) fn check(root: &Path) -> Result<(), String> {
-    let mut problems = Vec::new();
+/// The published docs, each with its text.
+fn read_docs(root: &Path) -> std::io::Result<Vec<(String, String)>> {
+    let read = |path: String| match std::fs::read_to_string(root.join(&path)) {
+        Ok(text) => Ok((path, text)),
+        Err(err) => Err(std::io::Error::new(err.kind(), format!("{path}: {err}"))),
+    };
     let mut docs = Vec::new();
     for file in DOC_FILES {
         if let Ok(text) = std::fs::read_to_string(root.join(file)) {
@@ -49,7 +53,8 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
         }
     }
     for dir in DOC_DIRS {
-        let entries = std::fs::read_dir(root.join(dir)).map_err(|err| format!("{dir}: {err}"))?;
+        let entries = std::fs::read_dir(root.join(dir))
+            .map_err(|err| std::io::Error::new(err.kind(), format!("{dir}: {err}")))?;
         let mut names: Vec<String> = entries
             .filter_map(Result::ok)
             .filter(|entry| entry.path().is_file())
@@ -58,12 +63,18 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
             .collect();
         names.sort();
         for name in names {
-            let path = format!("{dir}/{name}");
-            let text =
-                std::fs::read_to_string(root.join(&path)).map_err(|e| format!("{path}: {e}"))?;
-            docs.push((path, text));
+            docs.push(read(format!("{dir}/{name}"))?);
         }
     }
+    for path in crate::reference_choices::files(root)? {
+        docs.push(read(path)?);
+    }
+    Ok(docs)
+}
+
+pub(crate) fn check(root: &Path) -> Result<(), String> {
+    let mut problems = Vec::new();
+    let docs = read_docs(root).map_err(|err| err.to_string())?;
     let candidates: Vec<String> = docs
         .iter()
         .flat_map(|(_, text)| hex_words(text))
@@ -383,6 +394,24 @@ mod tests {
         if let Err(problems) = check(&root) {
             panic!("{problems}");
         }
+    }
+
+    #[test]
+    fn a_reference_choices_file_at_any_depth_is_a_published_doc() {
+        let root = tempfile::tempdir().unwrap();
+        let deep = ".agents/reference-choices/deliberate/quic";
+        std::fs::create_dir_all(root.path().join(deep)).unwrap();
+        std::fs::create_dir(root.path().join("docs")).unwrap();
+        let text = "see `docs/private/notes`\n";
+        std::fs::write(root.path().join(deep).join("pacing.md"), text).unwrap();
+        let problems: Vec<String> = read_docs(root.path())
+            .unwrap()
+            .iter()
+            .flat_map(|(path, text)| doc_problems(path, text, &[]))
+            .collect();
+        assert_eq!(problems.len(), 1, "{problems:#?}");
+        assert!(problems[0].starts_with(&format!("{deep}/pacing.md:1")));
+        assert!(problems[0].contains("only one line"));
     }
 
     #[test]

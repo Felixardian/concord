@@ -15,7 +15,7 @@ fn urls(servers: &[&Server]) -> Vec<String> {
 }
 
 async fn lookup(prober: &Prober, proxy: &str, urls: &[String], timeout: i64) -> OutboundIpResult {
-    prober.outbound_ip(proxy, urls, timeout).await
+    prober.outbound_ip(proxy, urls, timeout, None).await
 }
 
 #[tokio::test]
@@ -54,6 +54,99 @@ async fn skips_an_answer_without_an_address() {
     let answer = lookup(&env.prober(), "node-a", &urls(&[&limited, &later]), 4000).await;
 
     assert_eq!(answer.url, later.url(""));
+}
+
+#[tokio::test]
+async fn an_answer_reached_through_a_redirect_offers_nothing_to_reuse() {
+    let env = FakeEnv::new(&["node-a"]);
+    let end = serve_fn(|_| Resp::ok("ip=203.0.113.7")).await;
+    let location = end.url("/");
+    let start = serve_fn(move |_| Resp::status(302).header("Location", &location)).await;
+    let prober = env.prober();
+
+    let direct = lookup(&prober, "node-a", &urls(&[&end]), 4000).await;
+    assert!(direct.route.is_some(), "{direct:?}");
+    let followed = lookup(&prober, "node-a", &urls(&[&start]), 4000).await;
+    assert_eq!(followed.body, "ip=203.0.113.7", "{followed:?}");
+    assert_eq!(followed.route, None);
+}
+
+#[tokio::test]
+async fn an_answer_stands_only_for_its_epoch_and_a_source_still_asked() {
+    let env = FakeEnv::new(&["node-a"]);
+    let server = serve_fn(|_| Resp::ok("ip=203.0.113.7")).await;
+    let other = serve_fn(|_| Resp::ok("ip=203.0.113.8")).await;
+    let prober = env.prober();
+    env.set_stamp(1, 1);
+    let first = lookup(&prober, "node-a", &urls(&[&server]), 4000).await;
+    let token = first.route.as_deref();
+
+    env.set_stamp(1, 2);
+    let kept = prober
+        .outbound_ip("node-a", &urls(&[&server]), 4000, token)
+        .await;
+    assert!(kept.reused, "{kept:?}");
+    assert_eq!((kept.core_epoch, kept.route_version), (1, 2));
+
+    let elsewhere = prober
+        .outbound_ip("node-a", &urls(&[&other]), 4000, token)
+        .await;
+    assert!(!elsewhere.reused, "{elsewhere:?}");
+    assert_eq!(elsewhere.body, "ip=203.0.113.8");
+
+    let garbled = prober
+        .outbound_ip("node-a", &urls(&[&server]), 4000, Some("{"))
+        .await;
+    assert_eq!(garbled.body, "ip=203.0.113.7", "{garbled:?}");
+
+    env.set_stamp(2, 3);
+    let reset = prober
+        .outbound_ip("node-a", &urls(&[&server]), 4000, token)
+        .await;
+    assert!(!reset.reused, "{reset:?}");
+    assert_eq!(lock(&server.requests).len(), 3);
+}
+
+async fn pass(minutes: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(minutes * 60)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn a_wall_clock_set_back_does_not_extend_an_answer() {
+    let env = FakeEnv::new(&["node-a"]);
+    let server = serve_fn(|_| Resp::ok("ip=203.0.113.7")).await;
+    let urls = urls(&[&server]);
+    let prober = env.prober();
+    let first = lookup(&prober, "node-a", &urls, 4000).await;
+    let token = first.route.as_deref();
+
+    pass(29).await;
+    let kept = prober.outbound_ip("node-a", &urls, 4000, token).await;
+    assert!(kept.reused, "{kept:?}");
+
+    pass(2).await;
+    let aged = prober.outbound_ip("node-a", &urls, 4000, token).await;
+    assert!(!aged.reused, "{aged:?}");
+}
+
+#[tokio::test]
+async fn an_answer_from_before_a_long_sleep_is_asked_again() {
+    let env = FakeEnv::new(&["node-a"]);
+    let server = serve_fn(|_| Resp::ok("ip=203.0.113.7")).await;
+    let urls = urls(&[&server]);
+    let prober = env.prober();
+    let first = lookup(&prober, "node-a", &urls, 4000).await;
+    let mut token: serde_json::Value =
+        serde_json::from_str(first.route.as_deref().unwrap()).unwrap();
+    token[3] = (token[3].as_u64().unwrap() - 31 * 60).into();
+
+    let token = token.to_string();
+    let aged = prober
+        .outbound_ip("node-a", &urls, 4000, Some(&token))
+        .await;
+    assert!(!aged.reused, "{aged:?}");
 }
 
 #[test]
@@ -111,7 +204,6 @@ async fn drops_the_losers_once_the_race_is_won() {
     let answer = lookup(&env.prober(), "node-a", &sources, 5000).await;
 
     assert_eq!(answer.body, "ip=203.0.113.9");
-    assert!(answer.target_route_stamp.starts_with('v'));
     tokio::time::timeout(Duration::from_secs(2), async {
         while !closed.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -137,7 +229,7 @@ async fn a_lookup_from_an_older_epoch_is_cancelled() {
     let older = {
         let prober = prober.clone();
         let sources = urls(&[&hanging]);
-        tokio::spawn(async move { prober.outbound_ip("node-a", &sources, 5000).await })
+        tokio::spawn(async move { prober.outbound_ip("node-a", &sources, 5000, None).await })
     };
     reached.recv().await.unwrap();
     env.set_stamp(2, 0);
@@ -167,7 +259,7 @@ async fn a_lookup_from_the_same_epoch_is_left_alone() {
     let first = {
         let prober = prober.clone();
         let sources = urls(&[&slow]);
-        tokio::spawn(async move { prober.outbound_ip("node-a", &sources, 5000).await })
+        tokio::spawn(async move { prober.outbound_ip("node-a", &sources, 5000, None).await })
     };
     reached.recv().await.unwrap();
     lookup(&prober, "node-a", &urls(&[&fast]), 5000).await;
@@ -210,9 +302,10 @@ async fn an_empty_source_list_is_a_failure_with_the_stamp() {
         error,
         core_epoch,
         route_version,
-        target_route_stamp,
+        route,
+        reused,
     } = answer;
-    assert_eq!(target_route_stamp, "v7-42");
+    assert_eq!((route, reused), (None, false));
     assert_eq!((url, body, delay), (String::new(), String::new(), 0));
     assert!(chains.is_empty());
     assert_eq!(error, Some("failed"));
@@ -251,60 +344,4 @@ async fn the_chains_name_the_node_under_a_group() {
     let answer = lookup(&env.prober(), "group-x", &urls(&[&server]), 4000).await;
 
     assert_eq!(answer.chains, ["node-of-group-x", "group-x"]);
-}
-
-#[tokio::test]
-async fn redirected_answer_uses_the_global_version() {
-    let server = serve_fn(|req| {
-        if req.path == "/" {
-            Resp::status(302).header("Location", "/ip")
-        } else {
-            Resp::ok("203.0.113.7")
-        }
-    })
-    .await;
-    let env = FakeEnv::new(&[]);
-    env.set_stamp(7, 42);
-    let prober = env.prober();
-    let urls = urls(&[&server]);
-    let answer = lookup(&prober, "", &urls, 1000).await;
-    assert_eq!(answer.error, None);
-    assert_ne!(
-        answer.target_route_stamp,
-        prober.target_route_stamp("", &urls)
-    );
-    assert_eq!(answer.target_route_stamp, "v7-42");
-}
-
-#[tokio::test]
-async fn version_move_during_lookup_uses_starting_version() {
-    let env = FakeEnv::new(&["node-a"]);
-    env.set_stamp(7, 42);
-    let prober = env.prober();
-    let server = serve_fn(move |_| {
-        env.set_stamp(7, 43);
-        Resp::ok("203.0.113.7")
-    })
-    .await;
-    let answer = lookup(&prober, "node-a", &urls(&[&server]), 1000).await;
-    assert_eq!(answer.error, None);
-    assert_eq!(answer.target_route_stamp, "v7-42");
-}
-
-#[tokio::test]
-async fn a_failed_redirect_makes_the_whole_race_uncertain() {
-    let env = FakeEnv::new(&[]);
-    env.set_stamp(7, 42);
-    let first = serve_fn(|req| {
-        if req.path == "/" {
-            Resp::status(302).header("Location", "/error")
-        } else {
-            Resp::status(503)
-        }
-    })
-    .await;
-    let second = serve_fn(|_| Resp::ok("203.0.113.9")).await;
-    let answer = lookup(&env.prober(), "", &urls(&[&first, &second]), 3000).await;
-    assert_eq!(answer.url, second.url(""));
-    assert_eq!(answer.target_route_stamp, "v7-42");
 }

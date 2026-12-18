@@ -15,6 +15,10 @@ use crate::views::{ValidationIssue, WarningView};
 
 const PARSE_STACK_BYTES: usize = 32 * 1024 * 1024;
 
+/// The longest file the profile parser can take: a byte order mark and the `u32::MAX` bytes of
+/// text `concord_config::yaml::parse_document` indexes. Nothing longer is read.
+pub(crate) const PROFILE_FILE_LIMIT: u64 = u32::MAX as u64 + 3;
+
 /// YAML, regex and JSON trees all recurse with the depth of the document.
 pub(crate) async fn on_parse_stack<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
@@ -65,9 +69,9 @@ pub(crate) async fn read_rule_set<T: Send + 'static>(
     .await?
 }
 
-/// A profile is the user's own file and is read whole.
-pub(crate) fn read_file(scope: &CallerScope, path: &str) -> Result<Vec<u8>, Failure> {
-    read_within(scope, path, u64::MAX)
+/// A YAML profile is the user's own file and is read as far as its parser could take it.
+pub(crate) fn read_yaml(scope: &CallerScope, path: &str) -> Result<Vec<u8>, Failure> {
+    read_within(scope, path, PROFILE_FILE_LIMIT)
 }
 
 fn read_within(scope: &CallerScope, path: &str, limit: u64) -> Result<Vec<u8>, Failure> {
@@ -93,7 +97,7 @@ pub async fn validate_config(
     context: LoadContext,
 ) -> Result<Option<String>, Failure> {
     on_parse_stack(move || {
-        let bytes = match read_file(&scope, &path) {
+        let bytes = match read_yaml(&scope, &path) {
             Ok(bytes) => bytes,
             Err(failure) => return Some(failure.to_string()),
         };
@@ -113,7 +117,7 @@ pub async fn check_config(
     context: LoadContext,
 ) -> Result<Vec<WarningView>, Failure> {
     on_parse_stack(move || {
-        let raw = parse_raw(&read_file(&scope, &path)?).map_err(Failure::Config)?;
+        let raw = parse_raw(&read_yaml(&scope, &path)?).map_err(Failure::Config)?;
         let profile = apply::load(raw, &context).map_err(Failure::Config)?;
         Ok(crate::views::warning_views(&profile))
     })
@@ -122,7 +126,7 @@ pub async fn check_config(
 
 pub async fn read_config(scope: CallerScope, path: String) -> Result<Value, Failure> {
     on_parse_stack(move || {
-        let bytes = read_file(&scope, &path)?;
+        let bytes = read_yaml(&scope, &path)?;
         let raw = parse_raw(&bytes).map_err(Failure::Config)?;
         Ok(raw.to_json())
     })
@@ -135,7 +139,9 @@ pub(crate) fn configured_proxy(
     path: &Path,
     name: &str,
 ) -> Result<Option<Map>, Failure> {
-    let bytes = home.read(path).map_err(Failure::from)?;
+    let bytes = home
+        .read_bounded(path, PROFILE_FILE_LIMIT)
+        .map_err(Failure::from)?;
     let raw = parse_raw(&bytes).map_err(Failure::Config)?;
     Ok(raw
         .proxies
@@ -149,7 +155,8 @@ pub async fn decrypt_config(
     key: String,
 ) -> Result<String, Failure> {
     on_parse_stack(move || {
-        let bytes = read_file(&scope, &path)?;
+        // Armour makes an encrypted file longer than the profile inside it.
+        let bytes = read_within(&scope, &path, u64::MAX)?;
         let plain = crypt::decrypt_bytes(&bytes, &[key.as_str()]).map_err(Failure::Config)?;
         Ok(String::from_utf8_lossy(&plain).into_owned())
     })
@@ -158,7 +165,7 @@ pub async fn decrypt_config(
 
 pub async fn profile_base(scope: CallerScope, path: String) -> Result<ProfileBase, Failure> {
     on_parse_stack(move || {
-        let bytes = read_file(&scope, &path)?;
+        let bytes = read_yaml(&scope, &path)?;
         concord_config::profile_base(&bytes, None).map_err(Failure::Config)
     })
     .await?
@@ -169,7 +176,7 @@ pub async fn profile_outbounds(
     path: String,
 ) -> Result<ProfileOutbounds, Failure> {
     on_parse_stack(move || {
-        let bytes = read_file(&scope, &path)?;
+        let bytes = read_yaml(&scope, &path)?;
         concord_config::profile_outbounds(&bytes, None).map_err(Failure::Config)
     })
     .await?
@@ -181,7 +188,7 @@ pub async fn merge_profile(
     overlay: String,
 ) -> Result<String, Failure> {
     on_parse_stack(move || {
-        let bytes = read_file(&scope, &path)?;
+        let bytes = read_yaml(&scope, &path)?;
         concord_config::merge_profile(&bytes, &overlay, None).map_err(Failure::Config)
     })
     .await?
@@ -226,7 +233,7 @@ pub fn validate_proxies(proxies: &[Map]) -> Vec<ValidationIssue> {
 
 pub async fn convert_proxies(scope: CallerScope, path: String) -> Result<Vec<Map>, Failure> {
     on_parse_stack(move || {
-        let bytes = read_file(&scope, &path)?;
+        let bytes = read_within(&scope, &path, u64::MAX)?;
         share_link::decode_subscription_bytes(&bytes).map_err(Failure::Config)
     })
     .await?
@@ -382,7 +389,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_profile_of_any_size_is_read_and_a_rule_set_is_not() {
+    async fn a_profile_past_the_resource_budget_is_read_and_a_rule_set_is_not() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.yaml");
         let mut text = vec![b'#'; concord_common::budget::DEFAULT_RESOURCE_LIMIT as usize];
@@ -407,7 +414,7 @@ mod tests {
 
     #[test]
     fn a_missing_file_reads_like_the_other_core() {
-        let failure = read_file(&CallerScope::Standalone, "/definitely/not/here").unwrap_err();
+        let failure = read_yaml(&CallerScope::Standalone, "/definitely/not/here").unwrap_err();
         assert_eq!(
             failure.to_string(),
             "open /definitely/not/here: no such file or directory"

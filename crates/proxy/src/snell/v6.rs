@@ -38,6 +38,10 @@ impl Outbound for SnellV6 {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.link.egress.underlay()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let raw = self.link.open(cx).await?;
         let mut stream = SnellStream::with_codecs(

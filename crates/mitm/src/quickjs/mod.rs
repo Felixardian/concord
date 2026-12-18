@@ -13,7 +13,7 @@ use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 
 use crate::body_pool::BodyPool;
-use crate::limits::{Limits, ScriptPermit, script_slot_bytes};
+use crate::limits::{Limits, script_slot_bytes};
 use crate::script::{
     CompileError, ScriptError, ScriptInvocation, ScriptProgram, ScriptResult, ScriptRuntime,
 };
@@ -152,7 +152,7 @@ impl ScriptProgram for Program {
     async fn run(&self, mut invocation: ScriptInvocation) -> Result<ScriptResult, ScriptError> {
         let pool = invocation.input_pool.take();
         let pool = pool.unwrap_or_else(|| self.inputs.clone());
-        let slot = invocation.permit.as_ref().map(ScriptPermit::memory_limit);
+        let slot = invocation.permit.as_ref().map(|slot| slot.memory_limit());
         let slot = slot.unwrap_or(self.default_memory_limit);
         invocation.memory_limit = match invocation.memory_limit {
             0 => slot,
@@ -174,4 +174,4 @@ impl ScriptProgram for Program {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

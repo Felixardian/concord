@@ -55,9 +55,10 @@ counters are the Core's; the host keeps no shadow copy.
 A session admits at most `rpc::session::MAX_INFLIGHT` requests at a time, each from its arrival until its final
 answer is queued or its stream ends, and the parameters its admitted requests still hold may add up to one message
 (`limits.maxMessage` in the `core.hello` answer). A request past either is answered at once with `unavailable`
-(target `session`) under its own id and never runs; `$/cancel` and `$/credit` are never refused. A request reusing
-the id of an admitted request still in flight is refused with `invalid_request` and a null id, leaving the first
-untouched. A message above `limits.maxMessage` is answered `payload_too_large` with a null id and the session goes on, over IPC and through
+(target `session`) under its own id and never runs; `$/cancel` and `$/credit` are never refused. A message reusing
+the id of an admitted request still in flight (string ids compare by decoded value, numeric ids as written, so
+`7` and `7.0` are two ids), whether it names a known method, an unknown one or none, is refused
+with `invalid_request` and a null id, leaving the first untouched. A message above `limits.maxMessage` is answered `payload_too_large` with a null id and the session goes on, over IPC and through
 `concord_send` alike, which does not copy it. What the core sends is held to the larger reply limit: an answer or an
 event above it is answered or counted as dropped, and a sized method (`usage.take`) keeps its batches within
 `limits.maxMessage`. These refusals do not wait for the host to read: when its answers are
@@ -164,6 +165,7 @@ events are gone, so the host change lands in the same commit as the core it embe
 | `CONCORD_TSNET_SHA256` | Build | Pins the Tailscale library to this SHA-256. A required build sets it itself, to nothing on Android; another build takes the host's, and refuses an empty one. A core started with privileges loads the library into that process, so it is pinned: the core checks the bytes and loads them from an anonymous memfd on Linux, elsewhere from a directory it creates for itself (0700, or on Windows a protected DACL for SYSTEM, Administrators and the owner) and clears at the next start. That directory goes in the temporary directory (for the SYSTEM account a Windows Helper runs the core as, `C:\Windows\SystemTemp` whatever the environment says), except in a core running as root for another user (setuid root, FlClash's TUN mode on macOS), whose `TMPDIR` its caller chose: there it goes in root's own temporary directory (on macOS under `/var/folders`), the library does not load unless that directory and every one above it belong to root and nobody else may write them, and only the library beside the executable (on macOS also in `../Frameworks`) is a candidate, not `CONCORD_TSNET_LIB` or the bare name. Those can still be the caller's on macOS, through a writable bundle or a link to the core, so a candidate must be a regular file and a mismatch there does not report the hash found. A library that does not match fails every tailscale dial; no other candidate is tried. Unset, the library loads unchecked |
 | `CONCORD_DEBUG` | Run | Any value also writes errors to standard error |
 | `CONCORD_HOME_OWNER_SID` | Run (Windows) | Interactive user SID (`S-1-5-21-...` or Entra ID `S-1-12-1-...`, never a service or well-known privileged SID) of the host user when an elevated Windows service starts the core. With it set, `HomeDir::validate_root` accepts only a real directory owned by that SID (or owned by `BUILTIN\Administrators` with an explicit Allow ACE naming that SID with directory write and no matching Deny ACE) and refuses foreign-owned files for in-place modification |
+| `DISABLE_NFTABLES` | Run (Linux) | `1`, `t`, `T`, `TRUE`, `true` or `True`, as mihomo reads it: `tun.auto-redirect` installs its rules with iptables even where nftables is available |
 | `TOKIO_WORKER_THREADS` | Run | The desktop binary's runtime worker count; unset, it is the number of CPUs the process may run on |
 | `BORING_BSSL_RUST_CPPLIB=c++_static` | Android build | Links BoringSSL against the NDK's static C++ runtime |
 | `AWS_LC_SYS_NO_JITTER_ENTROPY` | Build | Workspace default `1` disables AWS-LC's optional CPU jitter entropy collector; `0` restores the dependency default |

@@ -807,17 +807,6 @@
       }
     },
     {
-      "name": "probe.routeStamps",
-      "kind": "unary",
-      "exec": "concurrent",
-      "params": {
-        "$ref": "#/$defs/RouteTargets"
-      },
-      "result": {
-        "$ref": "#/$defs/TargetRouteStamps"
-      }
-    },
-    {
       "name": "probe.outboundIp",
       "kind": "unary",
       "exec": "concurrent",
@@ -5791,52 +5780,6 @@
       ],
       "description": "How a ping reached its peer."
     },
-    "RouteTargets": {
-      "type": "object",
-      "properties": {
-        "targets": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RouteTarget"
-          }
-        }
-      },
-      "required": [
-        "targets"
-      ]
-    },
-    "RouteTarget": {
-      "type": "object",
-      "properties": {
-        "proxy": {
-          "type": "string"
-        },
-        "urls": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      },
-      "required": [
-        "proxy",
-        "urls"
-      ]
-    },
-    "TargetRouteStamps": {
-      "type": "object",
-      "properties": {
-        "stamps": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      },
-      "required": [
-        "stamps"
-      ]
-    },
     "OutboundIpParams": {
       "type": "object",
       "properties": {
@@ -5857,6 +5800,13 @@
           "format": "uint64",
           "minimum": 0,
           "description": "Milliseconds."
+        },
+        "reuse": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`route` of an earlier answer for this `proxy`. When that answer still stands,\nnothing is asked and the answer is `reused`."
         }
       },
       "required": [
@@ -5867,10 +5817,6 @@
     "OutboundIp": {
       "type": "object",
       "properties": {
-        "targetRouteStamp": {
-          "type": "string",
-          "default": ""
-        },
         "url": {
           "type": "string"
         },
@@ -5902,6 +5848,17 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "route": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Opaque, sent back as `reuse`. Absent where the core cannot tell later whether\nthe answer stands."
+        },
+        "reused": {
+          "type": "boolean",
+          "description": "The answer `reuse` came with stands at `epoch` and `version`; `body` is empty."
         }
       },
       "required": [

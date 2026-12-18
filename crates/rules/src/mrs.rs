@@ -1,13 +1,12 @@
 //! The `.mrs` container: a zstd stream holding a header and a domain or IP-CIDR set.
 
-use std::io::{self, ErrorKind, Read};
+use std::io::Read;
 
 use concord_common::budget::{
     BoundedReader, BudgetExceeded, DEFAULT_MRS_INFLATE_LIMIT, max_slice_bytes,
 };
 use concord_common::cidr::IpCidrSet;
-use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
-use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+use concord_common::zstd::FrameReader;
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 
 use crate::cidr_set;
@@ -124,92 +123,6 @@ pub fn decode(buf: &[u8], expected: MrsBehavior) -> Result<Mrs, FormatError> {
     decode_bounded(buf, expected, DEFAULT_MRS_INFLATE_LIMIT)
 }
 
-struct ZstdStream<'a> {
-    source: &'a [u8],
-    decoder: FrameDecoder,
-    output_limit: u64,
-    frame_declared: Option<u64>,
-    frame_emitted: u64,
-}
-
-fn invalid_data(err: impl std::fmt::Display) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, err.to_string())
-}
-
-impl ZstdStream<'_> {
-    fn next_frame(&mut self) -> io::Result<bool> {
-        while !self.source.is_empty() {
-            let mut has_fcs = false;
-            if let [0x28, 0xB5, 0x2F, 0xFD, desc, ..] = self.source {
-                if (desc & 0x08) != 0 {
-                    return Err(invalid_data("zstd frame reserved bit set"));
-                }
-                has_fcs = (desc >> 6) != 0 || (desc & 0x20) != 0;
-            }
-            match self.decoder.reset(&mut self.source) {
-                Ok(()) => {
-                    let declared = has_fcs.then(|| self.decoder.content_size());
-                    if let Some(attempted) = declared.filter(|s| *s > self.output_limit) {
-                        let limit = self.output_limit;
-                        return Err(BudgetExceeded { limit, attempted }.into_io());
-                    }
-                    self.frame_declared = declared;
-                    self.frame_emitted = 0;
-                    return Ok(true);
-                }
-                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
-                    length,
-                    ..
-                })) => {
-                    let len =
-                        usize::try_from(length).map_err(|_| invalid_data("skip too large"))?;
-                    let eof = || io::Error::new(ErrorKind::UnexpectedEof, "truncated skip");
-                    self.source = self.source.get(len..).ok_or_else(eof)?;
-                }
-                Err(FrameDecoderError::WindowSizeTooBig {
-                    requested: attempted,
-                    max: limit,
-                }) => return Err(BudgetExceeded { limit, attempted }.into_io()),
-                Err(other) => return Err(invalid_data(other)),
-            }
-        }
-        Ok(false)
-    }
-}
-
-impl Read for ZstdStream<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            if self.decoder.is_finished() && self.decoder.can_collect() == 0 {
-                if self.frame_declared.is_some_and(|n| self.frame_emitted != n) {
-                    return Err(invalid_data("zstd frame content size mismatch"));
-                }
-                if let Some(sum) = self.decoder.get_checksum_from_data()
-                    && self.decoder.get_calculated_checksum() != Some(sum)
-                {
-                    return Err(invalid_data("zstd content checksum mismatch"));
-                }
-                if !self.next_frame()? {
-                    return Ok(0);
-                }
-            }
-            while self.decoder.can_collect() == 0 && !self.decoder.is_finished() {
-                self.decoder
-                    .decode_blocks(&mut self.source, BlockDecodingStrategy::UptoBlocks(1))
-                    .map_err(invalid_data)?;
-            }
-            if self.decoder.can_collect() > 0 {
-                let n = self.decoder.read(buf)?;
-                self.frame_emitted = self.frame_emitted.saturating_add(n as u64);
-                return Ok(n);
-            }
-        }
-    }
-}
-
 /// Reads an `.mrs` file whose header must declare `expected`, capping ruzstd's internal
 /// window at `min(128 MiB, max_uncompressed)` and capping declared frame size and actual
 /// uncompressed output at `min(max_uncompressed, isize::MAX)`.
@@ -232,22 +145,9 @@ fn read(
     max_uncompressed: u64,
 ) -> Result<Mrs, FormatError> {
     let output_limit = max_uncompressed.min(max_slice_bytes());
-    let mut decoder = FrameDecoder::new();
-    let window_limit = decoder
-        .max_window_size()
-        .min(DEFAULT_MRS_INFLATE_LIMIT)
-        .min(output_limit);
-    decoder.set_max_window_size(window_limit);
-    let mut reader = BoundedReader::new(
-        ZstdStream {
-            source: buf,
-            decoder,
-            output_limit,
-            frame_declared: None,
-            frame_emitted: 0,
-        },
-        output_limit,
-    );
+    let window_limit = DEFAULT_MRS_INFLATE_LIMIT.min(output_limit);
+    let frames = FrameReader::new(buf, window_limit, output_limit);
+    let mut reader = BoundedReader::new(frames, output_limit);
     let mut header = [0u8; 4 + 1 + 8 + 8];
     reader.read_exact(&mut header).map_err(read_err)?;
     let mut cur = Cursor::new(&header);
@@ -316,6 +216,7 @@ pub fn encode(count: u64, payload: &MrsPayload) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::domain_set::DomainSetBuilder;
+    use ruzstd::decoding::FrameDecoder;
 
     #[test]
     fn domain_file_round_trips() {

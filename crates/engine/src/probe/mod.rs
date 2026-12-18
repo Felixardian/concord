@@ -1,6 +1,5 @@
 mod ctx;
 mod fetch;
-pub(crate) use fetch::probe_address;
 mod outbound_ip;
 mod region;
 mod rules;
@@ -35,6 +34,8 @@ pub struct Dialed {
     pub stream: BoxStream,
     /// Exit first: the node that dialed out, then the groups above it.
     pub chains: Vec<String>,
+    /// What [ProbeEnv::route] has to give again for an answer read over the stream to stand.
+    pub route: Option<String>,
 }
 
 #[async_trait]
@@ -42,10 +43,13 @@ pub trait ProbeEnv: Send + Sync {
     /// `None` routes by the rules as an inbound connection would; `Some` pins the outbound.
     async fn dial(&self, target: &Address, proxy: Option<&str>) -> io::Result<Dialed>;
 
+    /// The route `dial` would take now, with nothing dialled, or `None` where a walk of the
+    /// route does not fix the exit.
+    async fn route(&self, target: &Address, proxy: Option<&str>) -> Option<String>;
+
     fn knows(&self, proxy: &str) -> bool;
 
     fn stamp(&self) -> RouteStamp;
-    fn target_hash(&self, proxy: &str, urls: &[String]) -> Option<u64>;
 
     fn trust(&self) -> Arc<TrustStore>;
 
@@ -81,6 +85,7 @@ pub struct Prober {
     slots: Arc<Semaphore>,
     claims: Claims,
     services: services::Registry,
+    born: tokio::time::Instant,
 }
 
 impl Prober {
@@ -94,6 +99,7 @@ impl Prober {
             slots: Arc::new(Semaphore::new(PROBE_CONCURRENCY)),
             claims: Claims::default(),
             services: services::Registry::new(checkers),
+            born: tokio::time::Instant::now(),
         }
     }
 }

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
 use concord_common::sync::lock;
+use concord_common::waiters::Ticket;
 use concord_common::{Address, BoxStream, PacketBuf, PacketSession, Tasks, recv_packet};
 use concord_easytier_host::{Io, Notifier};
 use tokio::io::{AsyncRead as _, AsyncWrite as _, ReadBuf};
@@ -18,7 +19,7 @@ use tokio::task::AbortHandle;
 use super::underlay::Reach;
 
 /// Destinations one socket behind a `dialer-proxy` keeps a session for at once.
-const VIA_PATHS: usize = 256;
+pub(super) const VIA_PATHS: usize = 256;
 /// Datagrams received for one socket behind a `dialer-proxy` and not yet read by the node; more
 /// are dropped, as a full socket buffer drops them.
 const VIA_INBOX: usize = 256;
@@ -106,6 +107,7 @@ struct Path {
     carrier: Arc<Mutex<Carrier>>,
     used: u64,
     task: AbortHandle,
+    ticket: Ticket,
 }
 
 impl Drop for Path {
@@ -391,6 +393,7 @@ impl Handles {
                     carrier,
                     used: now,
                     task: task.abort_handle(),
+                    ticket: Ticket::default(),
                 },
             );
             drop(paths);
@@ -401,7 +404,6 @@ impl Handles {
             return Io::Again;
         };
         path.used = now;
-        let carrier = Arc::downgrade(&path.carrier);
         let session = match &*lock(&path.carrier) {
             Carrier::Opening => return Io::Again,
             Carrier::Open(session) => Some(session.clone()),
@@ -411,24 +413,27 @@ impl Handles {
             paths.open.remove(&to);
             return Io::Failed;
         };
-        drop(paths);
         let mut packet = PacketBuf::with_headroom(session.headroom());
         packet.extend_from_slice(data);
         let mut cx = Context::from_waker(&resource.wakers.write);
-        match session.poll_send(&mut cx, &mut packet, &Address::Socket(to)) {
+        // Polled under `paths`: an eviction before this returned would take the waker back out,
+        // and the node would wait for a wake that never comes.
+        let sent = session.poll_send_with(
+            &mut cx,
+            Some(&mut path.ticket),
+            &mut packet,
+            &Address::Socket(to),
+        );
+        let failed = match &sent {
+            Poll::Ready(Err(_)) => paths.open.remove(&to),
+            _ => None,
+        };
+        drop(paths);
+        drop(failed);
+        match sent {
             Poll::Pending => Io::Again,
             Poll::Ready(Ok(())) => Io::Done(data.len()),
-            Poll::Ready(Err(_)) => {
-                let mut paths = lock(&socket.paths);
-                if paths
-                    .open
-                    .get(&to)
-                    .is_some_and(|path| Arc::as_ptr(&path.carrier) == carrier.as_ptr())
-                {
-                    paths.open.remove(&to);
-                }
-                Io::Failed
-            }
+            Poll::Ready(Err(_)) => Io::Failed,
         }
     }
 

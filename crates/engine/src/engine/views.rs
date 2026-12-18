@@ -234,17 +234,15 @@ impl Engine {
         self.faults.tun()
     }
 
-    pub fn target_route_stamp(&self, proxy: &str, urls: &[String]) -> String {
-        self.prober.target_route_stamp(proxy, urls)
-    }
-
     pub async fn probe_outbound_ip(
         &self,
         proxy: String,
         urls: Vec<String>,
         timeout: i64,
+        reuse: Option<String>,
     ) -> OutboundIpResult {
-        self.prober.outbound_ip(&proxy, &urls, timeout).await
+        let reuse = reuse.as_deref();
+        self.prober.outbound_ip(&proxy, &urls, timeout, reuse).await
     }
 
     pub async fn probe_services(

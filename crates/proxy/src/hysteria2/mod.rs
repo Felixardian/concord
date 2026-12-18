@@ -224,6 +224,10 @@ impl Outbound for Hysteria2 {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.link.egress.underlay()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let (conn, send, recv) = self.open_stream(cx).await?;
         let head = wire::tcp_request(&dst.to_string());

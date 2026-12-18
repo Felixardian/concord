@@ -22,6 +22,10 @@ const GETTABLE: u16 = 1;
 const DELTABLE: u16 = 2;
 const NEWCHAIN: u16 = 3;
 const NEWRULE: u16 = 6;
+const GETCHAIN: u16 = 4;
+const DELCHAIN: u16 = 5;
+const GETRULE: u16 = 7;
+const DELRULE: u16 = 8;
 const NEWSET: u16 = 9;
 const NEWSETELEM: u16 = 12;
 const DELSETELEM: u16 = 14;
@@ -43,6 +47,7 @@ const TYPE_INET_PROTO: u32 = 12;
 const REG: u32 = 1;
 const REG_VERDICT: u32 = 0;
 const VERDICT_DROP: u32 = 0;
+const VERDICT_ACCEPT: u32 = 1;
 const VERDICT_RETURN: u32 = -5_i32 as u32;
 
 const META_MARK: u32 = 3;
@@ -115,12 +120,118 @@ impl Attrs {
 
 /// Lists the IPv4 tables, which only a kernel with nf_tables answers.
 pub(crate) fn table_query() -> Vec<u8> {
+    dump_query(GETTABLE, NFPROTO_IPV4)
+}
+
+/// Lists the tables of every family.
+pub(crate) fn tables_query() -> Vec<u8> {
+    dump_query(GETTABLE, 0)
+}
+
+fn dump_query(operation: u16, family: u8) -> Vec<u8> {
     let mut out = 20_u32.to_ne_bytes().to_vec();
-    out.extend_from_slice(&((SUBSYSTEM << 8) | GETTABLE).to_ne_bytes());
+    out.extend_from_slice(&((SUBSYSTEM << 8) | operation).to_ne_bytes());
     out.extend_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
     out.extend_from_slice(&[0; 8]);
-    out.extend_from_slice(&[NFPROTO_IPV4, 0, 0, 0]);
+    out.extend_from_slice(&[family, 0, 0, 0]);
     out
+}
+
+/// The attribute `kind` of a message as a dump returns it: an `nfgenmsg` and its attributes.
+fn attribute(message: &[u8], kind: u16) -> Option<&[u8]> {
+    let mut rest = message.get(4..)?;
+    while let Some(&[a, b, c, d]) = rest.first_chunk::<4>() {
+        let length = usize::from(u16::from_ne_bytes([a, b]));
+        let value = rest.get(4..length)?;
+        if u16::from_ne_bytes([c, d]) & 0x3fff == kind {
+            return Some(value);
+        }
+        rest = rest.get(length.next_multiple_of(4)..).unwrap_or_default();
+    }
+    None
+}
+
+fn names(message: &[u8], kind: u16, name: &str) -> bool {
+    attribute(message, kind).is_some_and(|value| value.strip_suffix(&[0]) == Some(name.as_bytes()))
+}
+
+pub(crate) fn is_inet_table(message: &[u8], name: &str) -> bool {
+    message.first() == Some(&NFPROTO_INET) && names(message, 1, name)
+}
+
+pub(crate) const NFNLGRP_NFTABLES: i32 = 7;
+const DOCKER_TABLE: &str = "filter";
+const DOCKER_CHAIN: &str = "DOCKER-USER";
+/// libnftnl's `NFTNL_UDATA_RULE_COMMENT`, the type of a comment in a rule's user data.
+const UDATA_COMMENT: u8 = 0;
+
+fn family_of(family: Family) -> u8 {
+    nfproto(family == Family::V4)
+}
+
+pub(crate) fn chains_query(family: Family) -> Vec<u8> {
+    dump_query(GETCHAIN, family_of(family))
+}
+
+pub(crate) fn is_docker_chain(message: &[u8]) -> bool {
+    names(message, 1, DOCKER_TABLE) && names(message, 3, DOCKER_CHAIN)
+}
+
+pub(crate) fn docker_rules_query(family: Family) -> Vec<u8> {
+    dump_query(GETRULE, family_of(family))
+}
+
+/// A rule with a comment, as far as Concord reads one.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FilterRule {
+    pub handle: u64,
+    pub comment: String,
+}
+
+pub(crate) fn docker_rule(message: &[u8]) -> Option<FilterRule> {
+    if !(names(message, 1, DOCKER_TABLE) && names(message, 2, DOCKER_CHAIN)) {
+        return None;
+    }
+    let handle = u64::from_be_bytes(attribute(message, 3)?.try_into().ok()?);
+    let mut data = attribute(message, 7)?;
+    while let [kind, length, rest @ ..] = data {
+        let value = rest.get(..usize::from(*length))?;
+        if *kind == UDATA_COMMENT {
+            let text = value.strip_suffix(&[0]).unwrap_or(value);
+            let comment = String::from_utf8(text.to_vec()).ok()?;
+            return Some(FilterRule { handle, comment });
+        }
+        data = rest.get(usize::from(*length)..)?;
+    }
+    None
+}
+
+/// Whether a datagram of nftables notifications speaks of `DOCKER-USER` or of its table.
+pub(crate) fn touches_docker(mut bytes: &[u8]) -> bool {
+    while let Some(header) = bytes.first_chunk::<16>() {
+        let [a, b, c, d, e, f, ..] = *header;
+        let length = u32::from_ne_bytes([a, b, c, d]) as usize;
+        let kind = u16::from_ne_bytes([e, f]);
+        let Some(message) = bytes.get(16..length) else {
+            return false;
+        };
+        let ip = matches!(message.first(), Some(&(NFPROTO_IPV4 | NFPROTO_IPV6)));
+        if ip && kind >> 8 == SUBSYSTEM && names(message, 1, DOCKER_TABLE) {
+            let relevant = match kind & 0xff {
+                NEWTABLE | DELTABLE => true,
+                NEWCHAIN | DELCHAIN => names(message, 3, DOCKER_CHAIN),
+                NEWRULE | DELRULE => names(message, 2, DOCKER_CHAIN),
+                _ => false,
+            };
+            if relevant {
+                return true;
+            }
+        }
+        bytes = bytes
+            .get(length.next_multiple_of(4).max(16)..)
+            .unwrap_or_default();
+    }
+    false
 }
 
 /// One nfnetlink batch: the kernel applies all of its messages or none.
@@ -154,14 +265,55 @@ impl Batch {
     }
 
     fn message(&mut self, operation: u16, flags: u16, attrs: &Attrs) {
+        self.message_in(NFPROTO_INET, operation, flags, attrs);
+    }
+
+    fn message_in(&mut self, family: u8, operation: u16, flags: u16, attrs: &Attrs) {
         self.messages += 1;
         self.header(
             (SUBSYSTEM << 8) | operation,
             NLM_F_REQUEST | NLM_F_ACK | flags,
-            NFPROTO_INET,
+            family,
             0,
             &attrs.0,
         );
+    }
+
+    /// An accept of what comes from, or goes to, `device`, ahead of the rules of `DOCKER-USER`.
+    pub(crate) fn insert_docker_accept(
+        &mut self,
+        family: Family,
+        device: &str,
+        incoming: bool,
+        comment: &str,
+    ) {
+        let mut text = comment.as_bytes().to_vec();
+        text.truncate(usize::from(u8::MAX) - 1);
+        text.push(0);
+        let mut data = vec![UDATA_COMMENT, text.len() as u8];
+        data.extend_from_slice(&text);
+        let mut attrs = Attrs::default();
+        attrs
+            .string(1, DOCKER_TABLE)
+            .string(2, DOCKER_CHAIN)
+            .nested(4, |list| {
+                let key = if incoming { META_IIFNAME } else { META_OIFNAME };
+                Exprs(list)
+                    .name(key, CMP_EQ, device)
+                    .expr("counter", |_| {})
+                    .verdict(VERDICT_ACCEPT);
+            })
+            .bytes(7, &data);
+        self.message_in(family_of(family), NEWRULE, NLM_F_CREATE, &attrs);
+    }
+
+    pub(crate) fn delete_docker_rule(&mut self, family: Family, handle: u64) {
+        let mut attrs = Attrs::default();
+        attrs
+            .string(1, DOCKER_TABLE)
+            .string(2, DOCKER_CHAIN)
+            .bytes(3, &handle.to_be_bytes());
+        self.message_in(family_of(family), DELRULE, 0, &attrs);
     }
 
     /// The bytes to send and how many acknowledgements answer them.

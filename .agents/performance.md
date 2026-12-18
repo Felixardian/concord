@@ -45,6 +45,13 @@ held to and what goes wrong when measuring.
     the predictions name are enough; otherwise the standard quick tier as well. When those runs have no
     unexplained regression, the change lands before the full tier, marked as such: the mark names the change, what it
     reaches, the runs, and the side effects it could still have.
+- **Heaviest cell first, widen on a surprise.** Within its reach, a plan first measures, for each code path the change
+  reaches, the one workload that loads that path hardest (full rate, the most bytes or operations through the changed
+  code), plus one control case that does not run it. Other load modes (rate-limited, keep-awake), other cases on the
+  same path and repeat runs are added only when those first cells show an unpredicted change, or when the cost the
+  change adds does not grow with the load the heaviest cell applies (timers, wakeups, idle work). The plan names its
+  first cells and the triggers for adding more before measuring; the review entry lists the cells not run and why, and
+  Known Gaps records the conditions left unmeasured when the change lands.
 - **Each change measures its own reach, the same way on every platform.** Reach is the cases and
   workloads its code paths execute, on each platform those paths run on, and nothing beyond it; a branch behind a
   condition reaches only the cases that can meet it (next rule). A path the change
@@ -124,7 +131,7 @@ held to and what goes wrong when measuring.
   - when the choice is forced, CPU outranks throughput and throughput outranks memory;
   - no metric falls more than 10% behind Go, and the protocol still leads Go over its cases as a whole.
   A gap that is fixable but not yet fixed, or whose cause is unknown, is not a trade-off. Each trade-off is a row
-  in `reference-choices.md` (Deliberate Differences) and a known gap.
+  under `.agents/reference-choices/deliberate/` and a known gap.
 
 ## Known Gaps
 

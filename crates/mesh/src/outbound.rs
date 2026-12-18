@@ -622,6 +622,7 @@ mod tests {
     use crate::tailnet::Tailnet;
     use crate::testing::{test_env, test_platform};
     use crate::tunnel::{Bridge, Start};
+    use concord_common::PacketSessionExt as _;
 
     struct IdleRx(Arc<Notify>);
 
@@ -999,7 +1000,7 @@ mod tests {
         let reused = wire.admit_udp(addr.into()).unwrap();
         let send = async |target| {
             let mut pkt = PacketBuf::from_slice(b"ping");
-            poll_fn(|c| wire.poll_target(c, &mut pkt, target)).await
+            poll_fn(|c| wire.poll_target_with(c, None, &mut pkt, target)).await
         };
         for target in [resolved, raw, reused] {
             send(target).await.unwrap();
@@ -1044,7 +1045,7 @@ mod tests {
         );
         send(other).await.unwrap();
         let mut pkt = PacketBuf::from_slice(b"node");
-        let first = poll_fn(|cx| node.poll_send(cx, &mut pkt, &hint)).await;
+        let first = poll_fn(|cx| node.poll_send_with(cx, None, &mut pkt, &hint)).await;
         let retry = node.send(&mut PacketBuf::from_slice(b"retry"), &hint).await;
         assert_eq!(
             [first, retry].map(|r| r.err().map(|e| e.kind())),
@@ -1114,7 +1115,7 @@ mod tests {
         let session = dial.await.unwrap();
         let send = async |dst: &Address| {
             let mut pkt = PacketBuf::from_slice(b"ping");
-            poll_fn(|cx| session.poll_send(cx, &mut pkt, dst)).await
+            poll_fn(|cx| session.poll_send_with(cx, None, &mut pkt, dst)).await
         };
         send(&first).await.unwrap();
         send(&later).await.unwrap();
@@ -1573,12 +1574,12 @@ mod tests {
             .expect("associate should retry and succeed on v3");
         v2.request_stop();
         let mut pkt1 = PacketBuf::from_slice(b"ping");
-        poll_fn(|c| session.poll_send(c, &mut pkt1, &udp_dst))
+        poll_fn(|c| session.poll_send_with(c, None, &mut pkt1, &udp_dst))
             .await
             .expect("delivered UDP session must NOT be bound to replaced stack v2");
         v3.request_stop();
         let mut pkt2 = PacketBuf::from_slice(b"ping");
-        let err = poll_fn(|c| session.poll_send(c, &mut pkt2, &udp_dst))
+        let err = poll_fn(|c| session.poll_send_with(c, None, &mut pkt2, &udp_dst))
             .await
             .expect_err("delivered UDP session must break when new stack v3 stops");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
@@ -1935,7 +1936,7 @@ mod tests {
             "associate must resolve and filter domain ONCE without re-resolving in seed"
         );
         let mut pkt = PacketBuf::from_slice(b"hello");
-        poll_fn(|c| session.poll_send(c, &mut pkt, &hint))
+        poll_fn(|c| session.poll_send_with(c, None, &mut pkt, &hint))
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -3174,7 +3175,7 @@ mod tests {
             "Gate 3 stack-swap retry must NOT re-resolve the domain"
         );
         let mut pkt = concord_common::PacketBuf::from_slice(b"ping-x");
-        poll_fn(|c| session.poll_send(c, &mut pkt, &hint))
+        poll_fn(|c| session.poll_send_with(c, None, &mut pkt, &hint))
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -3479,7 +3480,7 @@ mod tests {
             "stack-swap retry must not re-resolve the domain"
         );
         let mut pkt = concord_common::PacketBuf::from_slice(b"ping-exit");
-        poll_fn(|c| session.poll_send(c, &mut pkt, &hint))
+        poll_fn(|c| session.poll_send_with(c, None, &mut pkt, &hint))
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {

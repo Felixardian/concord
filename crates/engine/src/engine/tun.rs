@@ -7,8 +7,8 @@ use std::sync::{Arc, Weak};
 use concord_common::sync::lock;
 use concord_config::tun::TunConfig;
 use concord_tun::{
-    Congestion, DeviceSource, Finished, Prefix, RedirectOptions, Refusal, SelfExclusion,
-    StartError, Starting, TunOptions, TunRunner,
+    Congestion, DeviceSource, Finished, Prefix, Redirect, Refusal, SelfExclusion, StartError,
+    Starting, TunOptions, TunRunner,
 };
 use tokio::task::JoinError;
 
@@ -30,7 +30,7 @@ pub(super) struct DesiredTun {
     config: TunConfig,
     inet4: Option<Prefix>,
     ipv6: bool,
-    redirect: Result<Option<RedirectOptions>, Refusal>,
+    redirect: Result<Option<Redirect>, Refusal>,
 }
 
 impl DesiredTun {
@@ -38,14 +38,14 @@ impl DesiredTun {
         tun: &TunConfig,
         inet4: Option<Prefix>,
         ipv6: bool,
-        redirect: Result<Option<RedirectOptions>, Refusal>,
+        redirect: Result<Option<Redirect>, Refusal>,
     ) -> Self {
         let mut config = tun.clone();
         config.auto_redirect = matches!(redirect, Ok(Some(_)));
         config.auto_redirect_input_mark = 0;
         config.auto_redirect_output_mark = 0;
         config.auto_redirect_iproute2_fallback_rule_index = 0;
-        if !matches!(redirect, Ok(Some(RedirectOptions::Mark(_)))) {
+        if !matches!(&redirect, Ok(Some(settled)) if settled.marks().is_some()) {
             config.route_address_set.clear();
             config.route_exclude_address_set.clear();
         }
@@ -172,12 +172,9 @@ impl Engine {
         self.faults.set_tun(None);
         let asked = cfg!(target_os = "linux") && applied.tun.enable && applied.tun.auto_redirect;
         if asked && desired.redirect == Ok(None) {
-            tracing::warn!(
-                "[TUN] auto-redirect is off: this kernel has no nftables, and TCP goes through the TUN"
-            );
+            tracing::warn!("{}", concord_tun::REDIRECT_OFF);
         }
         let options = TunOptions {
-            routing_mark: applied.general.routing_mark,
             auto_redirect: desired.redirect.clone().unwrap_or_default(),
             ..options_of(&desired.config, desired.inet4, desired.ipv6)
         };
@@ -327,7 +324,14 @@ mod tests {
         |tun| tun.route_exclude_address_set = vec!["bypass".into()],
     ];
 
-    fn target(tun: &TunConfig, redirect: Option<RedirectOptions>) -> DesiredTun {
+    use concord_tun::RedirectOptions;
+
+    fn settled(requested: RedirectOptions) -> Option<Redirect> {
+        let nftables = || concord_tun::Backend::Nftables;
+        concord_tun::settle(true, 0, nftables, || Ok(requested)).unwrap()
+    }
+
+    fn target(tun: &TunConfig, redirect: Option<Redirect>) -> DesiredTun {
         DesiredTun::of(tun, None, true, Ok(redirect))
     }
 
@@ -350,7 +354,7 @@ mod tests {
 
     #[test]
     fn a_tun_that_redirects_by_device_is_the_same_whatever_the_marks_say() {
-        let device = Some(RedirectOptions::Device);
+        let device = settled(RedirectOptions::Device);
         let running = target(&redirecting(), device.clone());
         assert_ne!(running, target(&TunConfig::default(), None));
         for edit in MARK_KEYS {
@@ -362,7 +366,7 @@ mod tests {
 
     #[test]
     fn a_tun_that_redirects_by_mark_is_compared_by_its_settled_marks_and_its_sets() {
-        let marked = |marks| Some(RedirectOptions::Mark(marks));
+        let marked = |marks| settled(RedirectOptions::Mark(marks));
         let defaults = marked(Marks::default());
         let mut tun = redirecting();
         SETS[1](&mut tun);

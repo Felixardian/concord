@@ -97,8 +97,8 @@
   finds for itself (Android reports network changes through `network_update`), the reference is the path it takes
   when its own host supplies it (sing-box's platform interface), not its standalone path. `reference-choices.md`
   names the path for each area.
-- Every entry under "Deviations To Resolve", "Matching The References" and "Deliberate Differences" in
-  `reference-choices.md` states its kind and cites `file:line` or `file::symbol` in a pinned reference; a
+- Every entry under "Deviations To Resolve", "Matching The References" and "Deliberate Differences", in
+  `reference-choices.md` or a file it links, states its kind and cites `file:line` or `file::symbol` in a pinned reference; a
   language-neutral deliberate difference also names its run. xtask's `reference_choices` test holds that shape. It
   checks form, not the design; the reviewer still opens a citation.
 - A plan or review entry that says what a reference does cites `file:line` in the version `reference-choices.md`
@@ -137,9 +137,9 @@
   not pick a constant.
 - A value that differs by platform or shape follows from a condition derived from the mechanism and written where
   the value is registered. If no condition can be derived, use one value.
-- xtask's `tunables` test holds every numeric or `Duration` `const` and `static` in non-test code to this: a row in
-  `reference-choices.md` "Tunables" with its value, basis and citation, or a line under "Wire And Format
-  Constants" there with its spec. B, C and O need a `file:line`. A row's value must equal the code's, so a changed
+- xtask's `tunables` test holds every numeric or `Duration` `const` and `static` in non-test code to this: a row for
+  its crate in `.agents/reference-choices/tunables/` with its value, basis and citation, or a line in
+  `.agents/reference-choices/wire.md` with its spec. B, C and O need a `file:line`. A row's value must equal the code's, so a changed
   value updates its row and basis in the same commit. `xtask/tunables.txt` lists the tunables still without a basis;
   it only shrinks, except when retracting an unsupported basis (values unchanged, naming the retracted items in the
   same change), and a new tunable without a basis fails at once. A literal inside an expression is not gated; the

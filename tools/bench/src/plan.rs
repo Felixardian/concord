@@ -124,7 +124,7 @@ impl Plan {
                     .collect(),
                 workloads: Workload::ALL
                     .into_iter()
-                    .filter(|w| !w.needs_mitm() && *w != Workload::PageLoad)
+                    .filter(|w| !w.needs_mitm() && !w.on_request())
                     .collect(),
                 rounds: 5,
                 warmup: Duration::from_secs(1),
@@ -184,5 +184,50 @@ impl Plan {
             }
         }
         per_case * self.cases.len() as u32 + once
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tiers_keep_their_workloads() {
+        let names = |tier| {
+            Plan::tier(tier)
+                .workloads
+                .into_iter()
+                .map(Workload::name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(Tier::Quick),
+            [
+                "tcp-down",
+                "tcp-up",
+                "tcp-rr",
+                "tcp-crr",
+                "udp-stream",
+                "startup"
+            ]
+        );
+        assert_eq!(
+            names(Tier::Full),
+            [
+                "tcp-down",
+                "tcp-up",
+                "tcp-multi",
+                "tcp-rr",
+                "tcp-crr",
+                "udp-stream",
+                "udp-multi",
+                "udp-rr",
+                "udp-crr",
+                "idle",
+                "quiet",
+                "startup",
+                "large"
+            ]
+        );
     }
 }

@@ -267,6 +267,44 @@ async fn a_setup_whose_caller_goes_away_still_hands_its_callback_the_installed_l
     engine.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_second_init_waits_for_the_switch_the_first_has_begun() {
+    let engine = super::tests::bare_engine();
+    let homes = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let [initial, first_home, second_home] = homes.each_ref().map(|home| home.path());
+    engine
+        .init_async(initial.to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    // A switch closes the old home's MITM behind this gate.
+    let gate = engine.mitm().gate();
+    let held = gate.clone().lock_owned().await;
+    let holders = Arc::strong_count(&gate);
+    let mut first = Box::pin(engine.init_async(first_home.to_str().unwrap(), 61));
+    until("the first init did not reach the gate", || {
+        assert!((&mut first).now_or_never().is_none());
+        Arc::strong_count(&gate) > holders
+    })
+    .await;
+    assert!(
+        engine.state.try_lock().is_err(),
+        "the switch under way let the config go"
+    );
+    let mut second = Box::pin(engine.init_async(second_home.to_str().unwrap(), 62));
+    assert!((&mut second).now_or_never().is_none());
+    assert_eq!(engine.home().unwrap().root(), initial);
+
+    drop(held);
+    let (first, second) = timeout(PATIENCE, async { tokio::join!(first, second) })
+        .await
+        .unwrap();
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(engine.home().unwrap().root(), second_home);
+    assert_eq!(engine.sdk_version(), 62);
+    engine.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_settles_before_the_old_saver_has_written() {
     let (engine, _, _home) = running(STORED_FAKE_IP).await;

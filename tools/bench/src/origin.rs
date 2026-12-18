@@ -28,7 +28,7 @@ pub fn decode_report(raw: [u8; REPORT_BYTES]) -> (u64, u64) {
     (elapsed_ns, total)
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Ports {
     pub source: u16,
     pub sink: u16,
@@ -37,6 +37,7 @@ pub struct Ports {
     pub udp: u16,
     pub https: u16,
     pub http: u16,
+    pub duplex: u16,
 }
 
 impl Ports {
@@ -49,6 +50,7 @@ impl Ports {
             udp: base + 4,
             https: base + 5,
             http: base + 6,
+            duplex: base + 7,
         }
     }
 }
@@ -62,6 +64,7 @@ pub async fn serve(bind: IpAddr, base: Option<u16>, rate_mbit: Option<f64>) -> s
     let udp = UdpSocket::bind((bind, port(4))).await?;
     let https = TcpListener::bind((bind, port(5))).await?;
     let http = TcpListener::bind((bind, port(6))).await?;
+    let duplex = TcpListener::bind((bind, port(7))).await?;
     let _ = socket2::SockRef::from(&udp).set_recv_buffer_size(8 << 20);
     let _ = socket2::SockRef::from(&udp).set_send_buffer_size(8 << 20);
     let ports = Ports {
@@ -72,6 +75,7 @@ pub async fn serve(bind: IpAddr, base: Option<u16>, rate_mbit: Option<f64>) -> s
         udp: udp.local_addr()?.port(),
         https: https.local_addr()?.port(),
         http: http.local_addr()?.port(),
+        duplex: duplex.local_addr()?.port(),
     };
     let (authority, tls) = mitm::authority().map_err(std::io::Error::other)?;
     for line in [
@@ -87,6 +91,7 @@ pub async fn serve(bind: IpAddr, base: Option<u16>, rate_mbit: Option<f64>) -> s
     tokio::spawn(accept(sink, |s| async move { sink_flow(s).await }));
     tokio::spawn(accept(echo, |s| async move { echo_flow(s).await }));
     tokio::spawn(accept(crr, |s| async move { crr_flow(s).await }));
+    tokio::spawn(crate::duplex::serve(duplex, rate_mbit));
     tokio::spawn(udp_echo(udp));
     tokio::spawn(accept(https, move |s| mitm::serve_https(s, tls.clone())));
     tokio::spawn(accept(http, |s| mitm::serve_http(s, false)));
@@ -97,7 +102,7 @@ pub async fn serve(bind: IpAddr, base: Option<u16>, rate_mbit: Option<f64>) -> s
     Ok(())
 }
 
-async fn accept<F, Fut>(listener: TcpListener, flow: F)
+pub(crate) async fn accept<F, Fut>(listener: TcpListener, flow: F)
 where
     F: Fn(TcpStream) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = std::io::Result<()>> + Send + 'static,

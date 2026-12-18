@@ -5,7 +5,8 @@ use concord_config::mitm::ScriptBodyMode;
 use http::header::{CONTENT_ENCODING, HOST};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 
-use crate::body::{BodyState, Coding, Content, ExchangeBody, empty, failing};
+use crate::body::{BodyState, Coding, Content, ExchangeBody, empty, failing, leased};
+use crate::body_pool::BodyLease;
 use crate::capture::{AnsweredBy, PHASE_REQUEST, PHASE_RESPONSE};
 use crate::exchange::{
     Answer, OutRequest, RULE_SCRIPT, ReplyError, Sent, Target, has_response_body, set_length,
@@ -13,6 +14,7 @@ use crate::exchange::{
 use crate::headers::{
     from_list, is_grpc, parse_header_list, remove_hop_by_hop, script_header, to_list, with_host,
 };
+use crate::limits::ScriptPermit;
 use crate::rewrite::finalize_outbound_headers;
 use crate::script::{Script, ScriptInvocation, ScriptRequest, ScriptResponse, ScriptResult};
 use crate::session::{Session, SessionDial};
@@ -28,6 +30,7 @@ struct ScriptBody {
 
 /// A body that came encoded, kept beside the bytes a script reads of it: it goes on as it came
 /// unless the script changes them.
+#[derive(Clone)]
 struct Encoded {
     wire: Bytes,
     coding: HeaderValue,
@@ -77,14 +80,26 @@ impl Session {
         script: &Script,
         host: &str,
         invocation: ScriptInvocation,
-    ) -> Option<ScriptResult> {
+    ) -> Option<(ScriptResult, Arc<ScriptPermit>)> {
         match self.core.invoke(script, invocation).await {
-            Ok(result) => Some(result),
+            Ok(ran) => Some(ran),
             Err(err) => {
                 tracing::warn!("[MITM] script {} on {host}: {err}", script.name);
                 None
             }
         }
+    }
+
+    /// Whether `lease` can cover the `sent` bytes of a returned body; if not, the run fails.
+    fn has_room(script: &Script, host: &str, lease: &mut BodyLease, sent: Option<usize>) -> bool {
+        let fits = sent.is_none_or(|bytes| lease.ensure(bytes));
+        if !fits {
+            tracing::warn!(
+                "[MITM] script {} on {host}: no room for the body it returned",
+                script.name
+            );
+        }
+        fits
     }
 
     fn base_invocation(self: &Arc<Self>, target: &Target) -> ScriptInvocation {
@@ -134,7 +149,7 @@ impl Session {
         }
         let mut invocation = self.base_invocation(target);
         invocation.request = Some(request);
-        let Some(mut result) = self.run_script(script, &host, invocation).await else {
+        let Some((mut result, _slot)) = self.run_script(script, &host, invocation).await else {
             if let Some(encoded) = encoded {
                 encoded.restore(&mut out.headers, &mut out.body);
             }
@@ -153,14 +168,27 @@ impl Session {
             return;
         }
         if let Some(response) = result.response {
-            target.answer = Some(script_answer(response));
+            let mut answer = script_answer(response);
+            let carries = has_response_body(&target.method, answer.status);
+            let sent = Some(answer.body.len()).filter(|len| carries && *len > 0);
+            let mut lease = BodyLease::empty(self.core.shared.bodies.clone());
+            if !Self::has_room(script, &host, &mut lease, sent) {
+                if let Some(encoded) = encoded {
+                    encoded.restore(&mut out.headers, &mut out.body);
+                }
+                return;
+            }
+            answer.body = leased(answer.body, lease);
+            target.answer = Some(answer);
             self.answered(target, AnsweredBy::Script, RULE_SCRIPT, &script.name);
             tracing::info!("[MITM] script {} answered a request to {host}", script.name);
             return;
         }
-        let encoded = encoded.and_then(|it| it.unchanged_by(&mut result.body));
-        apply_request_script_result(out, target, script, &host, buffered, result);
-        if let Some(encoded) = encoded {
+        let unchanged = encoded
+            .clone()
+            .and_then(|it| it.unchanged_by(&mut result.body));
+        let applied = apply_request_script_result(out, target, script, &host, buffered, result);
+        if let Some(encoded) = unchanged.or(encoded.filter(|_| !applied)) {
             encoded.restore(&mut out.headers, &mut out.body);
         }
     }
@@ -177,7 +205,7 @@ impl Session {
             return Ok(());
         }
         let host = &sent.url.host;
-        let mut data_seen = if script.requires_body {
+        let data_seen = if script.requires_body {
             let read = self.buffer_for_script(script, host, &mut head.headers, body);
             let Some(read) = read.await else {
                 return Ok(());
@@ -186,7 +214,6 @@ impl Session {
         } else {
             None
         };
-        let encoded = data_seen.as_mut().and_then(|read| read.encoded.take());
         finalize_outbound_headers(&mut head.headers, body);
         let request = ScriptRequest {
             id: target.request_id(),
@@ -206,8 +233,8 @@ impl Session {
         let mut invocation = self.base_invocation(target);
         invocation.request = Some(request);
         invocation.response = Some(response);
-        let Some(mut result) = self.run_script(script, host, invocation).await else {
-            if let Some(encoded) = encoded {
+        let Some((result, _slot)) = self.run_script(script, host, invocation).await else {
+            if let Some(encoded) = data_seen.and_then(|read| read.encoded) {
                 encoded.restore(&mut head.headers, body);
             }
             return Ok(());
@@ -218,14 +245,7 @@ impl Session {
             &script.name,
             script.module.as_deref(),
         );
-        let encoded = encoded.and_then(|it| it.unchanged_by(&mut result.body));
-        apply_response_script_result(head, body, &target.method, host, script, data_seen, result)?;
-        if let Some(encoded) = encoded
-            && has_response_body(&target.method, head.status)
-        {
-            encoded.restore(&mut head.headers, body);
-        }
-        Ok(())
+        apply_response_script_result(head, body, &target.method, host, script, data_seen, result)
     }
 
     /// Reads the body for a script that requires it, or leaves it to go on and the script
@@ -333,6 +353,7 @@ fn decode_for_script(
     }
 }
 
+/// `false` when there is no room for the body it returned, and nothing was applied.
 fn apply_request_script_result(
     out: &mut OutRequest,
     target: &mut Target,
@@ -340,8 +361,37 @@ fn apply_request_script_result(
     host: &str,
     buffered: Option<Option<HeaderMap>>,
     result: crate::script::ScriptResult,
-) {
-    let mut changed = false;
+) -> bool {
+    let unread = buffered.is_none();
+    let sent = buffered.as_ref().and(result.body.as_ref()).map(Vec::len);
+    let replacement = result.body.zip(buffered).map(|(data, trailers)| {
+        let mut body = ExchangeBody::open(empty(), None, out.body.lease_mut().sibling());
+        body.replace(data, trailers);
+        body
+    });
+    let mut head = None;
+    if let Some(list) = &result.header {
+        let (given, invalid_framing) = parse_header_list(list);
+        let mut header = script_head(given.clone(), unread.then_some(&out.headers));
+        let script_host = header
+            .remove(HOST)
+            .and_then(|value| value.to_str().ok().map(str::to_string))
+            .filter(|host| !host.is_empty());
+        let length = frame_script_head(&mut header, replacement.as_ref().unwrap_or(&out.body));
+        if invalid_framing || ambiguous_framing(&given, &out.headers, length) {
+            target.abort = true;
+            tracing::warn!(
+                "[MITM] script {} framed a request to {host} ambiguously; the request is rejected",
+                script.name
+            );
+            return true;
+        }
+        head = Some((header, script_host));
+    }
+    if !Session::has_room(script, host, out.body.lease_mut(), sent) {
+        return false;
+    }
+    let mut changed = replacement.is_some() || head.is_some();
     if !result.url.is_empty() {
         match TargetUrl::parse_http(&result.url) {
             Some(rewritten) => {
@@ -354,37 +404,19 @@ fn apply_request_script_result(
             ),
         }
     }
-    let unread = buffered.is_none();
-    if let Some((data, trailers)) = result.body.zip(buffered) {
+    if let Some(mut body) = replacement {
         out.headers.remove(http::header::CONTENT_ENCODING);
-        out.body.replace(data, trailers);
-        changed = true;
+        std::mem::swap(body.lease_mut(), out.body.lease_mut());
+        out.body = body;
     }
-    if let Some(list) = &result.header {
-        let (given, invalid_framing) = parse_header_list(list);
-        let mut header = script_head(given.clone(), unread.then_some(&out.headers));
-        let script_host = header
-            .remove(HOST)
-            .and_then(|value| value.to_str().ok().map(str::to_string))
-            .filter(|host| !host.is_empty());
-        if script_host.is_some() {
-            out.host = script_host;
-        }
-        let length = frame_script_head(&mut header, &out.body);
-        if invalid_framing || ambiguous_framing(&given, &out.headers, length) {
-            target.abort = true;
-            tracing::warn!(
-                "[MITM] script {} framed a request to {host} ambiguously; the request is rejected",
-                script.name
-            );
-            return;
-        }
+    if let Some((header, script_host)) = head {
+        out.host = script_host.or(out.host.take());
         out.headers = header;
-        changed = true;
     }
     if changed {
         tracing::info!("[MITM] script {} rewrote a request to {host}", script.name);
     }
+    true
 }
 
 /// Whether the framing `given` fails to frame a body of `length` in one way. Handed back
@@ -453,8 +485,8 @@ fn apply_response_script_result(
     asked: &Method,
     host: &str,
     script: &Script,
-    data_seen: Option<ScriptBody>,
-    result: crate::script::ScriptResult,
+    mut data_seen: Option<ScriptBody>,
+    mut result: crate::script::ScriptResult,
 ) -> Result<(), ReplyError> {
     if result.abort {
         tracing::info!(
@@ -470,21 +502,31 @@ fn apply_response_script_result(
         );
         return Err(ReplyError::Abort);
     }
-    let mut changed = false;
-    if result.status != 0 {
-        match StatusCode::from_u16(result.status).ok() {
-            Some(status) => {
-                head.status = status;
-                changed = true;
-            }
-            None => tracing::warn!(
-                "[MITM] script {} gave status {} for a response from {host}",
-                script.name,
-                result.status
-            ),
-        }
+    let status = StatusCode::from_u16(result.status).ok();
+    if status.is_none() && result.status != 0 {
+        tracing::warn!(
+            "[MITM] script {} gave status {} for a response from {host}",
+            script.name,
+            result.status
+        );
     }
-    let carries = has_response_body(asked, head.status);
+    let carries = has_response_body(asked, status.unwrap_or(head.status));
+    let encoded = data_seen.as_mut().and_then(|read| read.encoded.take());
+    let sent = result
+        .body
+        .as_ref()
+        .filter(|body| carries && !encoded.as_ref().is_some_and(|it| it.decoded == body[..]));
+    if !Session::has_room(script, host, body.lease_mut(), sent.map(Vec::len)) {
+        if let Some(encoded) = encoded {
+            encoded.restore(&mut head.headers, body);
+        }
+        return Ok(());
+    }
+    let encoded = encoded
+        .filter(|_| carries)
+        .and_then(|it| it.unchanged_by(&mut result.body));
+    let mut changed = status.is_some();
+    head.status = status.unwrap_or(head.status);
     if carries && result.body.is_some() {
         head.headers.remove(http::header::CONTENT_ENCODING);
     }
@@ -511,6 +553,9 @@ fn apply_response_script_result(
         };
         body.replace(data, trailers);
         changed = true;
+    }
+    if let Some(encoded) = encoded {
+        encoded.restore(&mut head.headers, body);
     }
     if changed {
         tracing::info!(

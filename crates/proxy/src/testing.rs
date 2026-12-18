@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use concord_common::PacketSessionExt as _;
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps,
@@ -196,8 +197,8 @@ impl concord_platform::Platform for Pressured {
         None
     }
 
-    fn system_dns(&self) -> Vec<SocketAddr> {
-        Vec::new()
+    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
+        Some(Vec::new())
     }
 
     fn fd_pressure(&self) -> bool {
@@ -375,9 +376,10 @@ struct HopSession {
 }
 
 impl PacketSession for HopSession {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
@@ -728,4 +730,42 @@ pub(crate) async fn gun_window4_client(
     assert_eq!(ack, [0xAA]);
     drop(warmup);
     gun
+}
+
+/// Fills `session` until it takes no more, then drops a send that waits and checks that
+/// nothing still holds its waker. Nothing here yields, so no task drains the session.
+#[cfg(test)]
+pub(crate) fn assert_a_dropped_send_withdraws(session: &dyn PacketSession, dst: &Address) {
+    struct Unwoken;
+    #[allow(
+        clippy::manual_noop_waker,
+        reason = "the test counts who holds the waker"
+    )]
+    impl std::task::Wake for Unwoken {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    let cx = &mut Context::from_waker(std::task::Waker::noop());
+    let full = (0..4096).any(|_| {
+        let mut pkt = PacketBuf::from_slice(&[0; 1024]);
+        session.poll_send_with(cx, None, &mut pkt, dst).is_pending()
+    });
+    assert!(full, "the session never made a send wait");
+    for targeted in [false, true] {
+        let waiter = Arc::new(Unwoken);
+        let waker = std::task::Waker::from(waiter.clone());
+        let mut pkt = PacketBuf::from_slice(b"waits");
+        let mut send = match dst {
+            Address::Socket(addr) if targeted => session.send_target(&mut pkt, (*addr).into()),
+            _ => session.send(&mut pkt, dst),
+        };
+        let polled = send.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        assert!(
+            Arc::strong_count(&waiter) > 2,
+            "nothing registered the waker"
+        );
+        drop((send, waker));
+        assert_eq!(Arc::strong_count(&waiter), 1);
+    }
 }

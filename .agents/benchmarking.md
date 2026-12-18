@@ -28,6 +28,9 @@ full tier runs only when the user asks for it; `performance.md` says what a chan
 `target/bench/runs/<time>/`: `report.md`, `results.json` with every trial, `logs/`, and copies of the binaries that were
 measured.
 
+`concord-bench run` exits 1 when no cell completed a trial. A run in which only some cells failed exits 0, so a script
+that needs every cell reads `errors` in `results.json`.
+
 `concord-bench compare <base.json> <new.json>` matches two runs by case and workload. It exits 1 when a headline metric
 got worse beyond `--threshold` (5% by default) with significance, so CI can use it as a gate.
 
@@ -57,7 +60,7 @@ Four roles take part, and each one is measured:
 |---|---|
 | core | the core under test: `concord` driven over its control connection (`core.hello`, `core.init`, `config.apply`, `engine.start`), or mihomo with `-d -f` |
 | server | mihomo, or sing-box for Hysteria v1; the serving process is measured for each case |
-| origin | `concord-bench origin`: TCP source, sink, echo and close-first, UDP echo, and HTTPS and plain HTTP answering 64 bytes |
+| origin | `concord-bench origin`: TCP source, sink, echo, close-first and duplex, UDP echo, and HTTPS and plain HTTP answering 64 bytes |
 | client | the harness, generating load through the core's SOCKS5 mixed port, or through its TUN device with `--tun` |
 
 For each case, every core starts on its own port and stays up. Rounds run the cores in rotating order (AB, BA, ...), so
@@ -280,6 +283,7 @@ and a drift of at most 1.61%. The same case on the second machine is a separate 
 |---|---|
 | `tcp-down`, `tcp-up` | Gbit/s, core CPU-s/GB, cycles/byte, server CPU-s/GB, peak memory |
 | `tcp-multi` | aggregate Gbit/s over parallel flows, Jain fairness, slowest flow |
+| `tcp-duplex` | one TCP flow loaded in both directions at once, in no tier (`--workloads tcp-duplex`): download, upload and summed Gbit/s, core CPUs busy, core and server CPU-s/GB over the bytes of both directions, peak memory. The origin counts the upload and reports it over a second connection through the core; a trial in which either direction moves nothing fails |
 | `tcp-rr` | 64-byte transactions/s, p50/p90/p99/p99.9 latency, CPU-µs per transaction |
 | `tcp-crr` | connect, exchange one byte, close: connections/s, p50/p99 setup latency, errors, CPU-µs per connection |
 | `udp-stream` | windowed UDP echo through SOCKS5 UDP ASSOCIATE: Mbit/s, loss, RTT percentiles, CPU-s/GB |
@@ -340,6 +344,9 @@ rate (the server's CPU per GB at the slower core's rate, say); the origin paces 
 core takes the data. `--background W` runs workload `W` through the same core for the whole of every trial of the
 others, to read one flow's latency while another loads the core (`--workloads tcp-rr --background udp-stream`); its
 figures are kept with a `bg_` prefix, and the core's CPU figures then cover both loads.
+In `tcp-duplex` the server divides its capacity between the two directions, so a core that takes the download faster
+can show a slower upload: cap both arms' download at one rate with `--origin-rate` before reading an upload gap as the
+core's.
 
 ## Counters
 

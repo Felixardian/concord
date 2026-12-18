@@ -356,6 +356,44 @@ async fn datagrams_go_to_loopback_and_its_answers_come_back() {
 }
 
 #[tokio::test]
+async fn a_flow_whose_socket_stays_ready_gives_the_worker_back() {
+    // More than tokio's budget for one poll, and within Linux's default receive buffer.
+    const WAITING: usize = 200;
+    let rig = rig();
+    let (service, addr) = udp_service(Ipv4Addr::LOCALHOST.into()).await;
+    let admitted = admit(rig.inner(), meta(Network::Udp, peer(40000), addr))
+        .await
+        .unwrap();
+    let scope = CancellationToken::new();
+    let closes = rig.inner().table.closes();
+    let registration = register(rig.inner(), &admitted, &scope, closes).unwrap();
+    let socket = connect_udp(&admitted).await.unwrap();
+    let local = socket.local_addr().unwrap();
+    for _ in 0..WAITING {
+        service.send_to(b"x", local).await.unwrap();
+    }
+    socket.readable().await.unwrap();
+    tokio::task::yield_now().await;
+
+    let mut client = Peer::new(40000);
+    let (_queue, mut queued) = mpsc::channel(1);
+    let tracked = registration.tracked();
+    let idle = Duration::from_secs(60);
+    let reply = client.reply.clone();
+    let mut exchange = std::pin::pin!(exchange(&socket, &mut queued, &*reply, tracked, addr, idle));
+    std::future::poll_fn(|cx| {
+        assert!(exchange.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let mut taken = 0;
+    while client.heard.try_recv().is_ok() {
+        taken += 1;
+    }
+    assert!(taken > 0 && taken < WAITING, "one poll took {taken}");
+}
+
+#[tokio::test]
 async fn only_the_target_answers_a_flow() {
     let rig = rig();
     let assoc = rig.tunnel.open_udp_assoc_fixed().unwrap();

@@ -6,7 +6,7 @@ use arc_swap::ArcSwapOption;
 use concord_common::Tasks;
 use concord_common::cidr::IpCidrSet;
 use concord_config::tun::TunConfig;
-use concord_tun::{AddressSets, Marks, RedirectOptions, Refusal};
+use concord_tun::{AddressSets, Backend, Marks, Redirect, RedirectOptions, Refusal};
 use tokio::sync::watch;
 
 use crate::resources::RuleProviders;
@@ -20,15 +20,12 @@ pub(crate) struct UnknownProvider {
 }
 
 /// What `auto-redirect` runs as on this host: `None` is a TUN that does not redirect.
-pub(crate) fn resolved(
-    tun: &TunConfig,
-    routing_mark: u32,
-) -> Result<Option<RedirectOptions>, Refusal> {
+pub(crate) fn resolved(tun: &TunConfig, routing_mark: u32) -> Result<Option<Redirect>, Refusal> {
     resolve(
         tun,
         routing_mark,
         cfg!(target_os = "linux"),
-        concord_tun::redirect_unsupported,
+        concord_tun::redirect_backend,
     )
 }
 
@@ -38,7 +35,7 @@ pub(crate) fn admit(tun: &TunConfig, routing_mark: u32) -> Result<(), Refusal> {
     admitted(resolved(tun, routing_mark))
 }
 
-fn admitted(resolved: Result<Option<RedirectOptions>, Refusal>) -> Result<(), Refusal> {
+fn admitted(resolved: Result<Option<Redirect>, Refusal>) -> Result<(), Refusal> {
     match resolved {
         Ok(_) | Err(Refusal::NoAutoRoute) => Ok(()),
         Err(refusal) => Err(refusal),
@@ -49,13 +46,12 @@ fn resolve(
     tun: &TunConfig,
     routing_mark: u32,
     desktop_linux: bool,
-    unsupported: impl FnOnce() -> bool,
-) -> Result<Option<RedirectOptions>, Refusal> {
+    backend: impl FnOnce() -> Backend,
+) -> Result<Option<Redirect>, Refusal> {
     if !(desktop_linux && tun.enable && tun.auto_redirect) {
         return Ok(None);
     }
-    let supported = || Ok::<_, Refusal>(!unsupported());
-    concord_tun::settle(tun.auto_route, routing_mark, supported, || requested(tun))
+    concord_tun::settle(tun.auto_route, routing_mark, backend, || requested(tun))
 }
 
 fn requested(tun: &TunConfig) -> Result<RedirectOptions, Refusal> {
@@ -238,13 +234,17 @@ mod tests {
         config
     }
 
-    fn on_linux(config: &TunConfig, routing_mark: u32) -> Result<Option<RedirectOptions>, Refusal> {
-        resolve(config, routing_mark, true, || false)
+    fn settled(backend: Backend, requested: RedirectOptions) -> Result<Option<Redirect>, Refusal> {
+        concord_tun::settle(true, 0, || backend, || Ok(requested))
+    }
+
+    fn on_linux(config: &TunConfig, routing_mark: u32) -> Result<Option<Redirect>, Refusal> {
+        resolve(config, routing_mark, true, || Backend::Nftables)
     }
 
     #[test]
     fn a_route_set_of_either_kind_selects_the_mark_mode() {
-        let marked = Ok(Some(RedirectOptions::Mark(Marks::default())));
+        let marked = settled(Backend::Nftables, RedirectOptions::Mark(Marks::default()));
         assert_eq!(on_linux(&marking(|_| {}), 0), marked);
         let including = marking(|tun| {
             tun.route_address_set = std::mem::take(&mut tun.route_exclude_address_set);
@@ -255,7 +255,18 @@ mod tests {
             tun.auto_redirect_input_mark = 7;
             tun.auto_redirect_output_mark = 7;
         });
-        assert_eq!(on_linux(&device, 6666), Ok(Some(RedirectOptions::Device)));
+        let by_device = settled(Backend::Nftables, RedirectOptions::Device);
+        assert_eq!(on_linux(&device, 6666), by_device);
+    }
+
+    #[test]
+    fn with_iptables_only_a_tun_without_route_sets_redirects() {
+        let on_iptables = |config: &TunConfig| resolve(config, 6666, true, || Backend::Iptables);
+        assert_eq!(on_iptables(&marking(|_| {})), Ok(None));
+        let plain = marking(|tun| tun.route_exclude_address_set.clear());
+        let by_device = settled(Backend::Iptables, RedirectOptions::Device);
+        assert!(matches!(by_device, Ok(Some(Redirect::Iptables { .. }))));
+        assert_eq!(on_iptables(&plain), by_device);
     }
 
     #[test]
@@ -309,8 +320,14 @@ mod tests {
             tun.auto_redirect_output_mark = 7;
         };
         let config = marking(equal);
-        assert_eq!(resolve(&config, 6666, true, || true), Ok(None));
-        assert_eq!(resolve(&config, 6666, false, || false), Ok(None));
+        assert_eq!(
+            resolve(&config, 6666, true, || Backend::Unavailable),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve(&config, 6666, false, || Backend::Nftables),
+            Ok(None)
+        );
         for off in [
             TunConfig {
                 enable: false,

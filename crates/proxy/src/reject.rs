@@ -31,14 +31,6 @@ impl Reject {
 
 #[async_trait]
 impl Outbound for Reject {
-    fn probe_route(&self) -> Option<concord_common::ProbeRoute<'_>> {
-        Some(concord_common::ProbeRoute {
-            config: 0,
-            server: None,
-            dialer: None,
-        })
-    }
-
     fn info(&self) -> &OutboundInfo {
         &self.info
     }
@@ -112,9 +104,10 @@ impl Stream for Closed {
 struct Blackhole;
 
 impl PacketSession for Blackhole {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         _cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         _pkt: &mut PacketBuf,
         _dst: &Address,
     ) -> Poll<io::Result<()>> {

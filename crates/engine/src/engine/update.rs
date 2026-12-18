@@ -93,6 +93,11 @@ impl Engine {
         if previous.is_none_or(|previous| !Arc::ptr_eq(&previous, &home)) {
             self.selected_file.close().await;
         }
+        // Before the first init this engine has no TUN, and later ones remove their own rules.
+        #[cfg(target_os = "linux")]
+        if !self.initialized.load(Ordering::SeqCst) {
+            concord_tun::remove_stale_redirect().await;
+        }
         self.commit_init_home(home, sdk);
         Ok(())
     }

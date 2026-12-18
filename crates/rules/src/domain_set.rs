@@ -75,6 +75,20 @@ fn set_bit(bitmap: &mut Vec<u64>, i: usize, value: bool) {
     }
 }
 
+/// Whether the stored `key` is a pattern a query can match: a query stops at the first `+`, and
+/// leaves a `*` only by a dot.
+fn matchable(key: &[u8], terminal: bool) -> bool {
+    let (suffix, before) = match key.split_last() {
+        Some((&COMPLEX_WILDCARD, before)) => (true, before),
+        _ => (false, key),
+    };
+    (terminal || suffix)
+        && !before.contains(&COMPLEX_WILDCARD)
+        && !key
+            .windows(2)
+            .any(|pair| matches!(pair, [WILDCARD, next] if *next != STEP))
+}
+
 fn get_bit(bitmap: &[u64], i: usize) -> bool {
     bitmap.get(i >> 6).is_some_and(|w| w & (1 << (i & 63)) != 0)
 }
@@ -261,13 +275,16 @@ impl DomainSet {
         Some(get_bit(&self.leaves, node_id))
     }
 
-    /// Visits the stored patterns: lowercase labels, `*` for one label, a leading
+    /// Visits the stored patterns a query can match: lowercase labels, `*` for one label, a leading
     /// `.` for sub-domains only. Exact and suffix-only entries are separate.
     pub fn foreach(&self, mut f: impl FnMut(&str) -> bool) {
         let mut key: Vec<u8> = Vec::new();
         let mut budget = self.bits();
         self.keys(0, 0, &mut key, &mut budget, &mut |raw| {
-            let trimmed = raw.strip_suffix(&[COMPLEX_WILDCARD]).unwrap_or(raw);
+            let trimmed = match raw.strip_suffix(&[COMPLEX_WILDCARD]) {
+                Some(suffix) if suffix.ends_with(&[STEP]) => suffix,
+                _ => raw,
+            };
             let text = String::from_utf8_lossy(trimmed);
             let reversed: String = text.chars().rev().collect();
             f(&reversed)
@@ -284,7 +301,7 @@ impl DomainSet {
     ) -> bool {
         let mut parents = Vec::new();
         loop {
-            if get_bit(&self.leaves, node_id) && !f(key) {
+            if matchable(key, get_bit(&self.leaves, node_id)) && !f(key) {
                 return false;
             }
             loop {
@@ -340,6 +357,10 @@ impl DomainSet {
         let len = cur.count()?;
         set.labels = cur.bytes(len)?.to_vec();
         set.validate_layout()?;
+        // No pattern is empty, but mihomo before v1.19.30 stored a bare `+` as the empty key.
+        if let Some(root) = set.leaves.first_mut() {
+            *root &= !1;
+        }
         set.index();
         Ok((set, cur.position()))
     }
@@ -697,7 +718,103 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_plus_of_an_older_file_leaves_its_other_rules() {
+        // As mihomo before v1.19.30 wrote it: the bare `+` is the empty key.
+        let keys: Vec<&[u8]> = vec![b"", b"moc.elpmaxe", b"gro.elpmaxe.+"];
+        let mut bytes = Vec::new();
+        DomainSet::from_keys(keys).unwrap().write_bin(&mut bytes);
+        let read = DomainSet::read_bin(&bytes).unwrap().0;
+        assert!(read.has("example.com") && read.has("www.example.org"));
+        assert!(!read.has(""));
+    }
+
+    #[test]
+    fn a_domain_set_is_written_again_without_a_root_terminal() {
+        let keys: Vec<&[u8]> = vec![b"", b"moc.elpmaxe"];
+        let mut bytes = Vec::new();
+        DomainSet::from_keys(keys).unwrap().write_bin(&mut bytes);
+        let mut again = Vec::new();
+        DomainSet::read_bin(&bytes).unwrap().0.write_bin(&mut again);
+        // The version, the number of words, then the first word of the leaves, big-endian.
+        assert_eq!(bytes[16] & 1, 1);
+        assert_eq!(again[16] & 1, 0);
+    }
+
+    #[test]
+    fn an_exported_set_imported_again_answers_the_same_hosts() {
+        // Keys as a file holds them, reversed. mihomo before v1.19.30 wrote `a.+.b` and `a*b.com`.
+        let files: [&[&str]; 4] = [
+            &["b.+.a", "moc.elpmaxe"],
+            &["moc.b*a", "gro.elpmaxe"],
+            &["moc.+.ndc.a", "moc.ndc", "ten.*.x"],
+            &[
+                "moc.elppa",
+                "moc.elppa.+",
+                "moc.elpmaxe.*",
+                "gro.elpmaxe.+",
+                "ten.elpmaxe",
+            ],
+        ];
+        let hosts = [
+            "b",
+            "x.b",
+            "a.z.b",
+            "a.+.b",
+            "example.com",
+            "www.example.com",
+            "a.www.example.com",
+            "ab.com",
+            "axb.com",
+            "a*b.com",
+            "example.org",
+            "www.example.org",
+            "com",
+            "q.com",
+            "cdn.com",
+            "a.cdn.z.com",
+            "x.q.net",
+            "x.net",
+            "apple.com",
+            "www.apple.com",
+            "example.net",
+            "www.example.net",
+        ];
+        for keys in files {
+            let mut bytes = Vec::new();
+            DomainSet::from_keys(keys.iter().map(|key| key.as_bytes()).collect())
+                .unwrap()
+                .write_bin(&mut bytes);
+            let read = DomainSet::read_bin(&bytes).unwrap().0;
+            let exported = dump(&read);
+            let mut builder = DomainSetBuilder::new();
+            for pattern in &exported {
+                builder
+                    .insert(pattern)
+                    .unwrap_or_else(|err| panic!("{keys:?} exported {exported:?}: {err}"));
+            }
+            let imported = builder.build().unwrap();
+            for host in hosts {
+                assert_eq!(
+                    imported.has(host),
+                    read.has(host),
+                    "{host} in {keys:?}, exported as {exported:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn binary_domain_set_enumerates_a_deep_branch() {
+        // A frame per label would not fit in this stack.
+        std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(enumerate_a_deep_branch)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn enumerate_a_deep_branch() {
         let key = vec![b'a'; 4096];
         let set = DomainSet::from_keys(vec![&key]).unwrap();
         let mut bytes = Vec::new();

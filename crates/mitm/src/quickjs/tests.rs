@@ -19,7 +19,7 @@ use crate::script::{
 };
 use crate::testing::{Reply, start_server};
 
-pub(super) struct Loopback(pub(super) Option<SocketAddr>);
+pub(crate) struct Loopback(pub(crate) Option<SocketAddr>);
 
 #[async_trait]
 impl ScriptDial for Loopback {
@@ -1860,7 +1860,7 @@ async fn quickjs_cancel_holds_script_permit_until_runtime_thread_exits() {
     let permit = pool.enter(Duration::from_secs(1)).await.unwrap();
     let mut inv = request_invocation();
     inv.memory_limit = permit.memory_limit();
-    inv.permit = Some(permit);
+    inv.permit = Some(Arc::new(permit));
     inv.console = Some(Arc::new({
         let entered = entered.clone();
         let release_rx = release_rx.clone();

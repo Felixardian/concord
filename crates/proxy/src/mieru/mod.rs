@@ -232,6 +232,10 @@ impl Outbound for Mieru {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.egress.underlay()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         Ok(Box::new(self.session(cx, CONNECT, dst).await?))
     }

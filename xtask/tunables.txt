@@ -1,5 +1,5 @@
 # Tunables without a basis yet (`.agents/rules.md`, "Tunables"): `<item> <value>`, then a note.
-# The list only shrinks, except when retracting an unsupported basis (values unchanged, naming the retracted items in the same change): give an item its basis in `.agents/reference-choices.md` "Tunables" and delete its line.
+# The list only shrinks, except when retracting an unsupported basis (values unchanged, naming the retracted items in the same change): give an item its basis in the table for its crate under `.agents/reference-choices/tunables/` and delete its line.
 api::bus::CONN_CAPACITY 8192  # sing-box queues 64 opens/closes per subscriber (`common/trafficcontrol/manager.go:60`); taking it would resync the host inside one 250 ms batch window and drop short connections from its list. Needs a host-side measurement of that loss.
 desktop::EXIT_CLEANUP_TIMEOUT 3 s  # sing-box bounds cleanup at FatalStopTimeout 10 s (`constant/timeout.go:18`), but the host also waits 10 s for the exit and then reports it unconfirmed. Needs a margin the host and core agree on.
 dns::fakeip::STORED_SIZE 65536  # Listed under Deviations To Resolve (reference-choices.md, "Stored fake-ip pool size"): mihomo bounds a stored pool only by its range because bbolt keeps it on disk; Concord keeps it in memory and writes it whole. No value follows; needs a memory budget.

@@ -132,6 +132,20 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn dns_cached(
+        &self,
+        flow: &FlowState,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+    ) -> Option<io::Result<LookupIps>> {
+        if flow.is_inner() {
+            self.inner_resolver(flow).cached(host, version, initiator)
+        } else {
+            self.dns.cached(host, version, initiator)
+        }
+    }
+
     /// The joined network, when it may take `flow` on its own: not when the inbound names the
     /// proxy the flow goes through, which is taken as written.
     pub(crate) fn mesh_for(&self, flow: &FlowState) -> Option<&dyn MeshClaims> {
@@ -141,7 +155,7 @@ impl Runtime {
     }
 
     /// The joined network, when `flow` may be dialed through it at all.
-    fn usable_mesh(&self, flow: &FlowState) -> Option<&Arc<dyn MeshClaims>> {
+    pub(crate) fn usable_mesh(&self, flow: &FlowState) -> Option<&Arc<dyn MeshClaims>> {
         self.mesh
             .as_ref()
             .filter(|_| flow.mesh_use == MeshUse::Allowed)
@@ -419,20 +433,33 @@ impl Tunnel {
     }
 
     pub async fn dial_inner(&self, target: &Address, proxy: Option<&str>) -> io::Result<BoxStream> {
-        self.dial_inner_routed(target, proxy)
-            .await
-            .map(|(stream, _)| stream)
+        let runtime = self.inner.own_runtime()?;
+        let own = Self::own(&runtime, target, proxy);
+        let (stream, _) = tcp::dial_inner(&self.inner, &runtime, own).await?;
+        Ok(stream)
     }
 
-    /// As `dial_inner`, with the chains the connection took: exit first, then the
-    /// groups above it.
-    pub async fn dial_inner_routed(
+    /// As `dial_inner`, with the chains the connection took (exit first, then the groups
+    /// above it) and what `probe_route` has to repeat for an answer read over it to stand.
+    pub async fn dial_probe(
         &self,
         target: &Address,
         proxy: Option<&str>,
-    ) -> io::Result<(BoxStream, Box<[Arc<str>]>)> {
+    ) -> io::Result<(BoxStream, Box<[Arc<str>]>, Option<String>)> {
         let runtime = self.inner.own_runtime()?;
-        tcp::dial_inner(&self.inner, &runtime, Self::own(&runtime, target, proxy)).await
+        tcp::dial_probe(&self.inner, &runtime, Self::own(&runtime, target, proxy)).await
+    }
+
+    /// The route `dial_probe` would take now, with nothing dialled.
+    pub async fn probe_route(&self, target: &Address, proxy: Option<&str>) -> Option<String> {
+        let runtime = self.inner.own_runtime().ok()?;
+        let own = Self::own(&runtime, target, proxy);
+        let mut flow = own.flow(concord_common::Network::Tcp, &runtime).ok()?;
+        flow.cached_only = true;
+        let decision = route(&mut flow, &runtime, &own.live, Touch::No)
+            .await
+            .ok()?;
+        decision.reuse_key(&runtime, &flow)
     }
 
     pub async fn associate_inner(

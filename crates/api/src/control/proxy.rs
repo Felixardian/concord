@@ -174,19 +174,6 @@ impl Control {
         )
     }
 
-    pub(super) async fn probe_route_stamps(
-        &self,
-        params: RouteTargets,
-    ) -> Result<TargetRouteStamps, ApiError> {
-        Ok(TargetRouteStamps {
-            stamps: params
-                .targets
-                .iter()
-                .map(|t| self.engine.target_route_stamp(&t.proxy, &t.urls))
-                .collect(),
-        })
-    }
-
     pub(super) async fn probe_outbound_ip(
         &self,
         params: OutboundIpParams,
@@ -196,7 +183,7 @@ impl Control {
             .map_or(0, |ms| i64::try_from(ms).unwrap_or(i64::MAX));
         let result = self
             .engine
-            .probe_outbound_ip(params.proxy, params.urls, timeout)
+            .probe_outbound_ip(params.proxy, params.urls, timeout, params.reuse)
             .await;
         Ok(convert::outbound_ip(result))
     }

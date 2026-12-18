@@ -184,8 +184,12 @@ impl<K: Hash + Eq + Clone, V> LruCache<K, V> {
         self.lists.node(idx)?.value.as_ref()
     }
 
-    #[cfg(test)]
-    pub fn peek(&self, key: &K) -> Option<&V> {
+    /// `get` that leaves the eviction order as it was.
+    pub fn peek<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let idx = *self.index.get(key)?;
         self.lists.node(idx)?.value.as_ref()
     }
@@ -284,6 +288,16 @@ impl<K: Hash + Eq + Clone, V> ArcCache<K, V> {
 
     pub fn len(&self) -> usize {
         self.lists.len[T1] + self.lists.len[T2]
+    }
+
+    /// `get` that leaves the eviction order as it was.
+    pub fn peek<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let idx = *self.index.get(key)?;
+        self.lists.node(idx)?.value.as_ref()
     }
 
     pub fn get<Q>(&mut self, key: &Q) -> Option<&V>

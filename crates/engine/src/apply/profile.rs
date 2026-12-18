@@ -7,7 +7,7 @@ use concord_platform::{HomeDir, ReplaceError};
 
 use super::{ApplyError, Shared, capabilities};
 use crate::error::Failure;
-use crate::ops::{LoadContext, on_parse_stack};
+use crate::ops::{LoadContext, PROFILE_FILE_LIMIT, on_parse_stack};
 
 type Staged = Result<(RawConfig, Option<Vec<u8>>), ApplyError>;
 
@@ -43,7 +43,8 @@ fn merged(path: String, read: io::Result<Vec<u8>>, overlay: &str) -> Staged {
 }
 
 fn working(home: &HomeDir, path: &std::path::Path) -> Staged {
-    let bytes = home.read(path).map_err(|err| ApplyError::Open {
+    let read = home.read_bounded(path, PROFILE_FILE_LIMIT);
+    let bytes = read.map_err(|err| ApplyError::Open {
         path: path.display().to_string(),
         source: err,
     })?;
@@ -71,7 +72,8 @@ pub(crate) async fn read_profile(
             } => (merged(path, read, &overlay), false),
             Source::Replacement(bytes) => (Ok((replacement(&bytes)?, Some(bytes))), true),
             Source::Started => {
-                let bytes = home.read(&path).map_err(|source| Failure::Open {
+                let read = home.read_bounded(&path, PROFILE_FILE_LIMIT);
+                let bytes = read.map_err(|source| Failure::Open {
                     path: path.display().to_string(),
                     source,
                 })?;

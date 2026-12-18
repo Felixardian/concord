@@ -926,6 +926,22 @@ fn compilation_bounds_nesting_in_typed_rules() {
 }
 
 #[test]
+fn a_typed_rule_is_refused_for_its_depth_before_its_condition_is_compiled() {
+    let kit = Kit::new();
+    let mut rules = defs(&["RULE-SET,missing,DIRECT"]);
+    let shallow = RouteProgram::compile(&rules, &Default::default(), &kit.env(8));
+    assert!(!shallow.err().unwrap().to_string().contains("nesting"));
+    rules[0].cond = (0..40).fold(rules[0].cond.clone(), |inner, _| Cond::Not(Box::new(inner)));
+    match RouteProgram::compile(&rules, &Default::default(), &kit.env(8)) {
+        Err(CompileError::Invalid { message, .. }) => {
+            assert!(message.contains("nesting"), "{message}");
+        }
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("accepted an over-depth typed rule"),
+    }
+}
+
+#[test]
 fn a_long_sub_rule_chain_can_share_a_verified_suffix() {
     let kit = Kit::new();
     let count = 256;

@@ -244,7 +244,7 @@ async fn a_provider_on_the_network_is_fetched_through_it() {
     rig.engine.shutdown().await;
 }
 
-pub(super) async fn nameserver(
+async fn nameserver(
     records: &'static [(&'static str, &'static [[u8; 4]])],
 ) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     nameserver_by(move |name, _| {
@@ -1526,22 +1526,5 @@ async fn a_datagram_whose_session_fails_lists_no_address_it_looked_up() {
     assert!(eventually(|| failed().is_some()).await);
     assert_eq!(*lock(&asked), ["public.example"]);
     assert_eq!(failed().unwrap().meta.dst_ip, None);
-    rig.engine.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn target_stamp_mesh_includes_pinned_proxies() {
-    let rig = joined();
-    rig.apply(&format!(
-        "{}\n{}",
-        super::target_stamp::FIXED,
-        profile(1080, "rule")
-    ))
-    .await
-    .unwrap();
-    let urls = vec!["https://a.test/".into()];
-    for proxy in ["DIRECT", "TAILSCALE", ""] {
-        assert!(rig.engine.target_route_stamp(proxy, &urls).starts_with('v'));
-    }
     rig.engine.shutdown().await;
 }

@@ -1327,6 +1327,50 @@ async fn a_patch_that_moves_the_mode_moves_the_route_stamp() {
     rig.finish().await;
 }
 
+#[tokio::test]
+async fn a_patch_whose_request_goes_away_still_takes_its_controller_settings() {
+    let rig = Rig::new().await;
+    rig.write_config("rules:\n  - MATCH,DIRECT\n");
+    rig.apply().await.unwrap();
+    let before = rig.control.config_general(Empty::default()).await.unwrap();
+    let mut settings = rig.control.external_controller();
+    settings.borrow_and_update();
+
+    let address = format!("127.0.0.1:{}", port_to_bind_later());
+    let mut request = Box::pin(rig.control.config_patch(ConfigPatchParams {
+        mode: Some(TunnelMode::Global),
+        external_controller: Some(address.clone()),
+        secret: Some("s3cret".into()),
+        external_controller_cors: Some(ControllerCorsPatch {
+            allow_origins: Some(vec!["https://a.test".into()]),
+            allow_private_network: Some(false),
+        }),
+        ..ConfigPatchParams::default()
+    }));
+    // On one thread the commit this poll hands over has not run when the request goes away.
+    let first_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(request.as_mut(), cx))
+    })
+    .await;
+    assert!(first_poll.is_pending());
+    drop(request);
+    assert!(!settings.has_changed().unwrap());
+
+    timeout(PATIENCE, settings.changed())
+        .await
+        .expect("the settings went with the request")
+        .unwrap();
+    let taken = settings.borrow().clone();
+    assert_eq!(taken.address, address);
+    assert_eq!(taken.secret, "s3cret");
+    assert_eq!(taken.cors.allow_origins, ["https://a.test"]);
+    assert!(!taken.cors.allow_private_network);
+    let after = rig.control.config_general(Empty::default()).await.unwrap();
+    assert_eq!(after.mode, TunnelMode::Global);
+    assert_eq!(after.seq, before.seq + 1);
+    rig.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_log_gate_follows_the_log_subscriptions() {
     let rig = Rig::new().await;
@@ -3533,28 +3577,4 @@ fn memory_stats_accept_legacy_rss_and_optional_views() {
     ];
     let accepted = objects.map(|raw| serde_json::from_str::<CoreStatsParams>(raw).ok());
     assert_eq!(accepted, [None, None]);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn route_stamps_keep_target_order_and_duplicates() {
-    let rig = Rig::new().await;
-    rig.write_config("dns: {enable: true, use-system-hosts: false, enhanced-mode: normal, nameserver: [192.0.2.53]}\nrules:\n  - MATCH,REJECT\n");
-    rig.apply().await.unwrap();
-    let urls = vec!["https://a.test/".to_string()];
-    let targets = ["DIRECT", "", "DIRECT"].map(|proxy| RouteTarget {
-        proxy: proxy.into(),
-        urls: urls.clone(),
-    });
-    let answer = rig
-        .control
-        .probe_route_stamps(RouteTargets {
-            targets: targets.into(),
-        })
-        .await
-        .unwrap();
-    let direct = rig.engine.target_route_stamp("DIRECT", &urls);
-    let routed = rig.engine.target_route_stamp("", &urls);
-    assert_ne!(direct, routed);
-    assert_eq!(answer.stamps, [direct.clone(), routed, direct]);
-    rig.finish().await;
 }

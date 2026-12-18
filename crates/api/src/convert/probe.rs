@@ -10,7 +10,8 @@ pub fn outbound_ip(result: OutboundIpResult) -> OutboundIp {
         error,
         core_epoch,
         route_version,
-        target_route_stamp,
+        route,
+        reused,
     } = result;
     OutboundIp {
         url,
@@ -20,7 +21,8 @@ pub fn outbound_ip(result: OutboundIpResult) -> OutboundIp {
         error: error.map(str::to_owned),
         epoch: core_epoch,
         version: route_version,
-        target_route_stamp,
+        route,
+        reused,
     }
 }
 

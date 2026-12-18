@@ -105,6 +105,25 @@ async fn a_system_dns_update_sent_before_shutdown_has_landed_when_it_returns() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn of_two_system_dns_updates_the_later_stays_whichever_task_runs_first() {
+    let engine = bare_engine();
+    // Spawned from the only worker, the second update's task takes its LIFO slot and runs first.
+    let updates = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine.update_system_dns("192.0.2.1:53".to_string());
+            engine.update_system_dns("192.0.2.2:53".to_string());
+        }
+    });
+    updates.await.unwrap();
+    engine.shutdown().await;
+    assert_eq!(
+        lock(&engine.runtime_settings).system_dns,
+        Some(vec!["192.0.2.2:53".parse().unwrap()])
+    );
+}
+
 #[tokio::test]
 #[allow(
     clippy::disallowed_methods,
@@ -485,7 +504,10 @@ async fn a_profile_that_fails_to_build_is_not_saved_as_the_working_one() {
         matches!(rejected, Err(Failure::ConfigRejected { .. })),
         "{rejected:?}"
     );
-    assert!(engine.is_configured(), "a host gets the built-in default");
+    assert!(
+        engine.general().await.unwrap().fell_back,
+        "a host gets the built-in default"
+    );
     assert_eq!(
         std::fs::read(home.path().join("config.yaml")).unwrap(),
         working,

@@ -331,8 +331,9 @@ fn a_reload_whose_profile_cannot_build_keeps_the_listener_and_the_working_copy()
     std::fs::write(
         &config,
         format!(
-            "mixed-port: {mixed}\ngeox-url:\n  mmdb: http://127.0.0.1:1/country.mmdb\n\
-             rules:\n  - GEOIP,CN,DIRECT\n"
+            "mixed-port: {mixed}\ngeox-url:\n  mmdb: http://127.0.0.1:{}/country.mmdb\n\
+             rules:\n  - GEOIP,CN,DIRECT\n",
+            answers_not_found()
         ),
     )
     .unwrap();
@@ -351,6 +352,27 @@ fn a_reload_whose_profile_cannot_build_keeps_the_listener_and_the_working_copy()
         "the working copy took the profile"
     );
     assert!(listening, "the rejected profile replaced the running one");
+}
+
+fn answers_not_found() -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(read) if read > 0 => head.extend_from_slice(&buf[..read]),
+                    _ => break,
+                }
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    port
 }
 
 fn controller(port: u16, method: &str, body: &str) -> String {
@@ -383,10 +405,14 @@ fn every_kind_of_refusal_is_kept_out_by_put_and_by_sighup() {
 
     let working = || std::fs::read_to_string(home.path().join("config.yaml")).unwrap_or_default();
     let level = || controller(api, "GET", "").contains("\"log-level\":\"warning\"");
+    let unfetchable = format!(
+        "log-level: debug\ngeox-url: {{mmdb: 'http://127.0.0.1:{}/m'}}\nrules: ['GEOIP,CN,DIRECT']",
+        answers_not_found()
+    );
     let mut seen = Vec::new();
     for bad in [
         "log-level: [",
-        "log-level: debug\ngeox-url: {mmdb: 'http://127.0.0.1:1/m'}\nrules: ['GEOIP,CN,DIRECT']",
+        unfetchable.as_str(),
         "log-level: debug\nmitm: {enable: true, hostname: [a.test], limits: {script-concurrency: 4, script-memory: 2}}",
     ] {
         let candidate = format!("{base}{bad}\n");

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 
 use concord_common::sync::lock;
+use concord_common::waiters::{Ticket, Waiters};
 use concord_common::{Address, PacketBuf, PacketSession, Tasks, recv_packet};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
@@ -36,7 +37,7 @@ struct SendSlot(Mutex<Slot>);
 struct Slot {
     send: SendState,
     task: Option<Waker>,
-    writable: Vec<Waker>,
+    writable: Waiters,
 }
 
 #[derive(Default)]
@@ -96,6 +97,7 @@ impl SessionSocket {
 }
 
 async fn finish_sends(session: Arc<dyn PacketSession>, target: Address, send: Arc<SendSlot>) {
+    let mut ticket = Ticket::default();
     poll_fn(|cx| {
         loop {
             let mut slot = lock(&send.0);
@@ -103,15 +105,13 @@ async fn finish_sends(session: Arc<dyn PacketSession>, target: Address, send: Ar
                 slot.task = Some(cx.waker().clone());
                 return Poll::Pending;
             };
-            let sent = ready!(session.poll_send(cx, packet, &target));
+            let sent = ready!(session.poll_send_with(cx, Some(&mut ticket), packet, &target));
             slot.send = if sent.is_ok() {
                 SendState::Idle
             } else {
                 SendState::Failed
             };
-            for waker in slot.writable.drain(..) {
-                waker.wake();
-            }
+            slot.writable.wake_all();
             if sent.is_err() {
                 return Poll::Ready(());
             }
@@ -122,6 +122,7 @@ async fn finish_sends(session: Arc<dyn PacketSession>, target: Address, send: Ar
 
 struct SessionPoller {
     send: Arc<SendSlot>,
+    ticket: Ticket,
 }
 
 impl fmt::Debug for SessionPoller {
@@ -132,15 +133,14 @@ impl fmt::Debug for SessionPoller {
 
 impl UdpPoller for SessionPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut slot = lock(&self.send.0);
+        let this = self.get_mut();
+        let slot = lock(&this.send.0);
         match slot.send {
             SendState::Idle => return Poll::Ready(Ok(())),
             SendState::Failed => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
             SendState::Pending(_) => {}
         }
-        if !slot.writable.iter().any(|w| w.will_wake(cx.waker())) {
-            slot.writable.push(cx.waker().clone());
-        }
+        slot.writable.register(Some(&mut this.ticket), cx.waker());
         Poll::Pending
     }
 }
@@ -149,6 +149,7 @@ impl AsyncUdpSocket for SessionSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(SessionPoller {
             send: self.send.clone(),
+            ticket: Ticket::default(),
         })
     }
 
@@ -165,7 +166,10 @@ impl AsyncUdpSocket for SessionSocket {
         let mut packet = PacketBuf::with_headroom(self.session.headroom());
         packet.extend_from_slice(transmit.contents);
         let mut cx = Context::from_waker(Waker::noop());
-        match self.session.poll_send(&mut cx, &mut packet, &self.target) {
+        match self
+            .session
+            .poll_send_with(&mut cx, None, &mut packet, &self.target)
+        {
             Poll::Ready(sent) => sent,
             Poll::Pending => {
                 slot.send = SendState::Pending(packet);
@@ -250,9 +254,10 @@ mod tests {
     }
 
     impl PacketSession for GateSession {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             pkt: &mut PacketBuf,
             _dst: &Address,
         ) -> Poll<io::Result<()>> {
@@ -306,6 +311,80 @@ mod tests {
                 result => return result.unwrap(),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_poller_withdraws_its_waiter() {
+        struct Unwoken;
+        #[allow(
+            clippy::manual_noop_waker,
+            reason = "the test counts who holds the waker"
+        )]
+        impl std::task::Wake for Unwoken {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let session = Arc::new(GateSession::default());
+        lock(&session.0).held = true;
+        let socket = SessionSocket::new(
+            session,
+            remote(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
+        socket.try_send(&transmit(b"first")).unwrap();
+        let mut poller = socket.clone().create_io_poller();
+        let waiter = Arc::new(Unwoken);
+        let waker = Waker::from(waiter.clone());
+        let polled = poller
+            .as_mut()
+            .poll_writable(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+        assert!(Arc::strong_count(&waiter) > 2);
+        drop((poller, waker));
+        assert_eq!(Arc::strong_count(&waiter), 1);
+    }
+
+    #[tokio::test]
+    async fn the_send_task_waits_with_a_ticket() {
+        #[derive(Default)]
+        struct Full(Waiters);
+        impl PacketSession for Full {
+            fn poll_send_with(
+                &self,
+                cx: &mut Context<'_>,
+                ticket: Option<&mut Ticket>,
+                _pkt: &mut PacketBuf,
+                _dst: &Address,
+            ) -> Poll<io::Result<()>> {
+                if let Some(ticket) = ticket {
+                    self.0.register(Some(ticket), cx.waker());
+                }
+                Poll::Pending
+            }
+
+            fn poll_recv(
+                &self,
+                _cx: &mut Context<'_>,
+                _buf: &mut PacketBuf,
+            ) -> Poll<io::Result<Address>> {
+                Poll::Pending
+            }
+        }
+
+        let session = Arc::new(Full::default());
+        let socket = SessionSocket::new(
+            session.clone(),
+            remote(),
+            &concord_common::Tasks::current(Default::default(), Default::default()),
+        );
+        socket.try_send(&transmit(b"waits")).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !session.0.awaited() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the send task waited for the session without a ticket");
     }
 
     #[tokio::test]

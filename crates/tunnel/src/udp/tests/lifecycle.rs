@@ -45,9 +45,10 @@ impl PacketSession for AdmissionWire {
         Ok(target)
     }
 
-    fn poll_target(
+    fn poll_target_with(
         &self,
         _cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
         target: UdpTarget,
     ) -> Poll<io::Result<()>> {
@@ -65,13 +66,14 @@ impl PacketSession for AdmissionWire {
         }
     }
 
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        self.poll_target(cx, pkt, socket_of(dst).into())
+        self.poll_target_with(cx, ticket, pkt, socket_of(dst).into())
     }
 
     fn poll_recv(&self, _: &mut Context<'_>, _: &mut PacketBuf) -> Poll<io::Result<Address>> {
@@ -246,7 +248,7 @@ async fn own_udp(dst: Address, restrict: bool, retry: bool) {
         .await
         .unwrap();
     let mut pkt = PacketBuf::from_slice(b"dns");
-    let mut send = |to: &Address| poll_inline(|cx| session.poll_send(cx, &mut pkt, to));
+    let mut send = |to: &Address| poll_inline(|cx| session.poll_send_with(cx, None, &mut pkt, to));
     assert!(matches!(send(&dst), Poll::Ready(Ok(()))));
     if retry {
         wire.pending.store(true, Ordering::Relaxed);
@@ -324,7 +326,7 @@ async fn forwarded_udp_held_address_stays_restricted_while_waiting_for_a_session
     let (session, target) = wait.await.unwrap();
     assert!(Arc::ptr_eq(&session, &created));
     let mut pkt = PacketBuf::from_slice(b"held");
-    let sent = poll_inline(|cx| session.inner.poll_target(cx, &mut pkt, target));
+    let sent = poll_inline(|cx| session.inner.poll_target_with(cx, None, &mut pkt, target));
     assert!(matches!(sent, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::AddrNotAvailable));
 }
 
@@ -1203,6 +1205,7 @@ fn direct_decision(leaf: Arc<dyn Outbound>) -> Decision {
         provider_chain: Box::new([Arc::from("")]),
         exit_group: None,
         rule: None,
+        rematched: false,
         http_pending: false,
         smart: false,
         claim: None,
@@ -1418,9 +1421,10 @@ impl LastWaker {
 }
 
 impl PacketSession for LastWaker {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
         _dst: &Address,
     ) -> Poll<io::Result<()>> {
@@ -1445,7 +1449,7 @@ impl PacketSession for LastWaker {
             return Poll::Ready(Ok(0));
         };
         let mut packet = PacketBuf::from_slice(first.payload);
-        let sent = self.poll_send(cx, &mut packet, &Address::Socket(first.dst));
+        let sent = self.poll_send_with(cx, None, &mut packet, &Address::Socket(first.dst));
         sent.map_ok(|()| 1)
     }
 
@@ -2452,9 +2456,10 @@ async fn plain_session_early_receive_exit_does_not_publish_dead_slot() {
         closed_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     }
     impl PacketSession for EarlyErrWire {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _pkt: &mut PacketBuf,
             _dst: &Address,
         ) -> Poll<io::Result<()>> {
@@ -2869,9 +2874,10 @@ async fn retire_and_sniff_finish_drop_domain_matcher_outside_pending_lock() {
 async fn a_wire_close_that_unwinds_still_tells_the_reply_the_session_ended() {
     struct PanicCloseWire;
     impl PacketSession for PanicCloseWire {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _packet: &mut PacketBuf,
             _target: &Address,
         ) -> Poll<io::Result<()>> {
@@ -2959,9 +2965,10 @@ async fn take_batch_close_mid_poll_stops_before_write_back() {
         on_recv: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
     impl PacketSession for CountingBatchWire {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _packet: &mut PacketBuf,
             _target: &Address,
         ) -> Poll<io::Result<()>> {

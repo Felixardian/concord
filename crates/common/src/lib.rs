@@ -16,7 +16,11 @@ pub mod redirect;
 pub mod sync;
 mod timing;
 pub mod tls_wire;
+#[cfg(feature = "io")]
+pub mod waiters;
 pub mod xhttp;
+#[cfg(any(test, feature = "zstd"))]
+pub mod zstd;
 
 #[cfg(feature = "io")]
 pub mod addr_codec;
@@ -103,14 +107,14 @@ pub use flow::{
 #[cfg(feature = "io")]
 pub use outbound::{
     DialCx, DialEnv, Found, HostResolver, LookupIps, NodeDialer, Outbound, OutboundInfo,
-    OutboundKind, ProbeRoute, SockOpts, SocketFactory, Underlay, arrange, candidates,
+    OutboundKind, SockOpts, SocketFactory, Underlay, arrange, candidates,
 };
 #[cfg(feature = "io")]
 pub use owned_tcp::{Guarded, OwnedTcp, TcpRead};
 #[cfg(feature = "io")]
 pub use packet::{
-    Datagram, PacketBuf, PacketSession, RecvBatch, SendFuture, UdpIp, UdpPayload, recv_packet,
-    send_packet,
+    Datagram, PacketBuf, PacketSession, PacketSessionExt, RecvBatch, SendFuture, UdpIp, UdpPayload,
+    recv_packet, send_packet,
 };
 #[cfg(feature = "io")]
 pub use stream::{

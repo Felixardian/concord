@@ -149,13 +149,13 @@ and Intel macOS, vendored cpufeatures' tests on Windows on Arm, the tests on Lin
 - `cargo test --workspace` also runs xtask's source checks: `stream_policy` holds every `Stream` wrapper to its
   declared capability policy (`rules.md`, Layering And Ownership); `vendor_patches` holds `vendor/` to the files
   `vendor/PATCHES.md` lists, by the hashes in `vendor/UPSTREAM.sha256`; `reference_choices` holds each choice in
-  `reference-choices.md` to its Entry Shape; `unsafe_policy` holds `allow(unsafe_code)` to the crates and files
+  `reference-choices.md` and the files it links to its Entry Shape; `unsafe_policy` holds `allow(unsafe_code)` to the crates and files
   `rules.md` names and every member to `[lints] workspace = true`; `doc_paths` holds every repository path the docs
   name in backticks to a file or line that exists; `ratchets` holds file and function sizes and `Result<_, String>`
   counts to `xtask/ratchets.txt`; `fuzz_lock` holds `fuzz/Cargo.lock`, which only a `--locked` command checks, to the
   manifests of the crates the fuzz targets link.
-  `tunables` holds every numeric or `Duration` `const` and `static` to a row with its basis in `reference-choices.md`
-  "Tunables", a wire or format line there, or `xtask/tunables.txt` (`rules.md`, Tunables); after adding or changing
+  `tunables` holds every numeric or `Duration` `const` and `static` to a row with its basis in
+  `.agents/reference-choices/tunables/`, a wire or format line in `.agents/reference-choices/wire.md`, or `xtask/tunables.txt` (`rules.md`, Tunables); after adding or changing
   one, `cargo test -p xtask tunables::tests::list_unregistered -- --ignored --nocapture` prints what is missing.
   After a change that moves one, `cargo test -p xtask ratchets::tests::regenerate -- --ignored` rewrites the file,
   keeping raise notes and marking a new growth `raised from <old>: ?` for you to replace with the reason.

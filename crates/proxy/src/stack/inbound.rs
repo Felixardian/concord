@@ -8,6 +8,8 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
 use concord_common::mesh::InboundPorts;
+use concord_common::packet::SendFuture;
+use concord_common::waiters::{Ticket, send_future};
 use concord_common::{
     Address, FlowHandler, FlowMeta, InboundInfo, InboundKind, Network, UdpAssoc, UdpFlow,
     UdpPayload, UdpReply,
@@ -49,7 +51,7 @@ pub(super) struct Admitted {
     tcp: HashMap<u16, TcpEntry>,
     udp: HashMap<u16, Arc<dyn UdpAssoc>>,
     next_tag: u32,
-    stopped: bool,
+    pub(super) stopped: bool,
     arrivals: Vec<Arrival>,
 }
 
@@ -216,15 +218,17 @@ impl Stack {
     pub(super) fn poll_send_udp(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         data: &[u8],
         src: impl FnOnce(&Inner) -> io::Result<SocketAddr>,
         dst: SocketAddr,
     ) -> Poll<io::Result<()>> {
         let mut guard = lock(&self.inner);
         let inner = &mut *guard;
+        inner.live()?;
         let src = src(inner)?;
         if !inner.tx.has_room() {
-            inner.send_wakers.push(cx.waker().clone());
+            inner.send_wakers.register(ticket, cx.waker());
             return Poll::Pending;
         }
         let mut result = Ok(());
@@ -303,6 +307,20 @@ struct Reply {
     peer: SocketAddr,
 }
 
+impl Reply {
+    fn poll_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        payload: &[u8],
+    ) -> Poll<io::Result<()>> {
+        let Some(stack) = self.stack.upgrade() else {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
+        };
+        stack.poll_send_udp(cx, ticket, payload, |_| Ok(self.node), self.peer)
+    }
+}
+
 impl UdpReply for Reply {
     fn poll_write_back(
         &self,
@@ -310,10 +328,11 @@ impl UdpReply for Reply {
         payload: &[u8],
         _from: &Address,
     ) -> Poll<io::Result<()>> {
-        let Some(stack) = self.stack.upgrade() else {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
-        };
-        stack.poll_send_udp(cx, payload, |_| Ok(self.node), self.peer)
+        self.poll_with(cx, None, payload)
+    }
+
+    fn write_back<'a>(&'a self, payload: &'a [u8], _from: &'a Address) -> SendFuture<'a> {
+        send_future(move |cx, ticket| self.poll_with(cx, ticket, payload))
     }
 }
 

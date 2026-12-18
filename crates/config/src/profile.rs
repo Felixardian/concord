@@ -953,13 +953,19 @@ rules:
     #[test]
     fn profile_load_checks_a_sub_rule_chain_with_shared_successors() {
         let mut yaml = String::from("sub-rules:\n");
-        for index in 0..12 {
+        // Every level names the next twice: walked once per path, this would not end.
+        for index in 0..64 {
             let next = index + 1;
             let rule = format!("\"SUB-RULE,(DOMAIN,example.com),sub-{next}\"");
             yaml.push_str(&format!("  sub-{index}: [{rule}, {rule}]\n"));
         }
-        yaml.push_str("  sub-12: ['MATCH,DIRECT']\nrules: ['MATCH,DIRECT']\n");
-        assert!(load_text(&yaml).is_ok());
+        yaml.push_str("  sub-64: ['MATCH,DIRECT']\nrules: ['MATCH,DIRECT']\n");
+        let (done, loaded) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(load_text(&yaml).is_ok()));
+        let ok = loaded
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the check walked a shared successor once per path");
+        assert!(ok);
     }
 
     #[test]

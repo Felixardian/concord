@@ -63,6 +63,8 @@ pub(crate) struct FlowState {
     pub mesh_use: MeshUse,
     pub timing: ConnTiming,
     pub dns_queries: Vec<u64>,
+    /// The walk may ask nobody: what it would have to ask for fails it.
+    pub cached_only: bool,
 }
 
 /// `netip.ParseAddr`: an IPv6 literal may carry a `%zone`, which the address drops.
@@ -143,6 +145,7 @@ impl FlowState {
             mesh_use: MeshUse::Allowed,
             timing: ConnTiming::start(),
             dns_queries: Vec::new(),
+            cached_only: false,
         }
     }
 

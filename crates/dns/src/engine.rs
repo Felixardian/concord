@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use concord_common::dns_relay::DnsHijack;
-use concord_common::mesh::MeshClaims;
+use concord_common::mesh::{MeshClaims, NameClaim};
 use concord_common::{
     CoreError, DnsMode, EventSink, Host, HostResolver, Initiator, IpVersion, LookupIps, SockOpts,
     SocketFactory,
@@ -286,24 +286,9 @@ impl Resolver {
         }
     }
 
-    pub fn hash_probe_domain(&self, host: &str, hash: &mut std::hash::DefaultHasher) -> Option<()> {
-        if !self.hosts.excludes(host) {
-            return None;
-        }
-        if self.dial.listener.get().is_some() {
-            self.main.hash_probe_dns(hash)?;
-        }
-        self.group_for(Initiator::Direct).hash_probe_dns(hash)?;
-        self.group_for(Initiator::Proxy).hash_probe_dns(hash)
-    }
-
     pub fn set_system_servers(&self, servers: Vec<SocketAddr>) {
         self.system.set(servers);
         self.reset_connections_and_clear_cache();
-    }
-
-    pub fn set_system_blacklist(&self, ips: Vec<IpAddr>) {
-        self.system.set_blacklist(ips);
     }
 
     fn groups(&self) -> impl Iterator<Item = &Arc<Group>> {
@@ -383,31 +368,8 @@ impl Resolver {
         {
             return Ok(found);
         }
-        if let Some(ips) = lookup.ips() {
-            let found = split(ips);
-            match version {
-                IpVersion::Ipv4 if !found.v4.is_empty() => {
-                    return Ok(LookupIps {
-                        v4: found.v4,
-                        v6: Vec::new(),
-                    });
-                }
-                IpVersion::Ipv6 if !found.v6.is_empty() => {
-                    return Ok(LookupIps {
-                        v4: Vec::new(),
-                        v6: found.v6,
-                    });
-                }
-                IpVersion::Ipv4 | IpVersion::Ipv6 => {}
-                _ => return Ok(found),
-            }
-        }
-        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-            let ip = concord_common::addr::unmap(ip);
-            return match (version, ip.is_ipv4()) {
-                (IpVersion::Ipv4, false) | (IpVersion::Ipv6, true) => Err(version_error()),
-                _ => Ok(split(vec![ip])),
-            };
+        if let Some(found) = local(lookup.ips(), host, version)? {
+            return Ok(found);
         }
         if self.mesh.is_some()
             && let ipv6 = self.ipv6.load(Ordering::Relaxed)
@@ -422,6 +384,71 @@ impl Resolver {
             _ if self.ipv6.load(Ordering::Relaxed) => group.lookup_dual(host, initiator).await,
             _ => group.lookup_v4(host, initiator).await,
         }
+    }
+}
+
+impl Resolver {
+    fn cached_with(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+        view: &Scope,
+    ) -> Option<io::Result<LookupIps>> {
+        let ipv6 = self.ipv6.load(Ordering::Relaxed);
+        if version == IpVersion::Ipv6 && !ipv6 {
+            return Some(Err(CoreError::Ipv6Disabled.into()));
+        }
+        let lookup = self.hosts.lookup(host);
+        if !matches!(view, Scope::Inner) && lookup.script().is_some() {
+            return None;
+        }
+        match local(lookup.ips(), host, version) {
+            Ok(None) => {}
+            answered => return answered.transpose(),
+        }
+        if let Some(mesh) = self.mesh.as_deref()
+            && mesh.name(host) != NameClaim::No
+        {
+            return None;
+        }
+        let v4 = version != IpVersion::Ipv6;
+        let v6 = version == IpVersion::Ipv6 || (version != IpVersion::Ipv4 && ipv6);
+        self.group_for(initiator).cached_ips(host, v4, v6)
+    }
+}
+
+fn local(
+    hosts: Option<Vec<IpAddr>>,
+    host: &str,
+    version: IpVersion,
+) -> io::Result<Option<LookupIps>> {
+    if let Some(ips) = hosts {
+        let found = split(ips);
+        match version {
+            IpVersion::Ipv4 if !found.v4.is_empty() => {
+                return Ok(Some(LookupIps {
+                    v4: found.v4,
+                    v6: Vec::new(),
+                }));
+            }
+            IpVersion::Ipv6 if !found.v6.is_empty() => {
+                return Ok(Some(LookupIps {
+                    v4: Vec::new(),
+                    v6: found.v6,
+                }));
+            }
+            IpVersion::Ipv4 | IpVersion::Ipv6 => {}
+            _ => return Ok(Some(found)),
+        }
+    }
+    let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() else {
+        return Ok(None);
+    };
+    let ip = concord_common::addr::unmap(ip);
+    match (version, ip.is_ipv4()) {
+        (IpVersion::Ipv4, false) | (IpVersion::Ipv6, true) => Err(version_error()),
+        _ => Ok(Some(split(vec![ip]))),
     }
 }
 
@@ -449,6 +476,17 @@ where
         held.as_ref()
             .lookup_with(host, version, initiator, &self.1)
             .await
+    }
+
+    fn cached(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+    ) -> Option<io::Result<LookupIps>> {
+        (self.0)()?
+            .as_ref()
+            .cached_with(host, version, initiator, &self.1)
     }
 
     async fn resolve_ech(&self, host: &str, initiator: Initiator) -> io::Result<Vec<u8>> {
@@ -495,6 +533,15 @@ impl HostResolver for Resolver {
     ) -> io::Result<LookupIps> {
         self.lookup_with(host, version, initiator, &Scope::Live)
             .await
+    }
+
+    fn cached(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+    ) -> Option<io::Result<LookupIps>> {
+        self.cached_with(host, version, initiator, &Scope::Live)
     }
 
     async fn resolve_ech(&self, host: &str, initiator: Initiator) -> io::Result<Vec<u8>> {

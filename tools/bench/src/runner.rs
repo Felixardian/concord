@@ -552,6 +552,7 @@ impl Rig {
         } else {
             Entry::Socks(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), mixed))
         };
+        let mesh = cases::mesh_section(case).filter(|_| profile.is_none());
         let profile = profile.unwrap_or_else(|| {
             let base = cases::client_profile(case, mixed, tun, spec.kind == Kind::Concord);
             mitm::profile(base, case.name(), far.ip, self.plan.mitm_rules)
@@ -576,6 +577,7 @@ impl Rig {
                     )
                 })
                 .flatten(),
+            mesh,
             trust: Some(self.dir.join("server/certs/cert.pem")).filter(|p| p.exists()),
             mixed,
             placement: self.placement(Role::Core),

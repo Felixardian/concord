@@ -252,45 +252,6 @@ impl Outbounds {
         }
     }
 
-    pub fn hash_static_route(
-        &self,
-        name: &str,
-        flow: &FlowMeta,
-        hash: &mut std::hash::DefaultHasher,
-        hash_address: impl Fn(&Address, &mut std::hash::DefaultHasher) -> Option<()>,
-    ) -> Option<()> {
-        use std::hash::Hash;
-        let env = self.env.load();
-        (env.tcp_concurrent, env.ipv6).hash(hash);
-        let mut node = self.node(name)?;
-        let mut seen = Vec::new();
-        loop {
-            let leaf = loop {
-                node.name().hash(hash);
-                match node {
-                    Node::Group(group) => node = group.published_selection(flow)?,
-                    Node::Leaf(leaf) => break leaf,
-                }
-            };
-            if non_route(&leaf).is_some() {
-                return None;
-            }
-            let route = leaf.outbound().probe_route()?;
-            if let Some(server) = route.server {
-                hash_address(server, hash)?;
-            }
-            (leaf.provider(), leaf.info().kind, route.config).hash(hash);
-            let Some(dialer) = route.dialer else {
-                return Some(());
-            };
-            if seen.iter().any(|prior| Arc::ptr_eq(prior, leaf.name())) {
-                return None;
-            }
-            seen.push(leaf.name().clone());
-            node = self.node(dialer)?;
-        }
-    }
-
     pub fn resolve(
         &self,
         name: &str,
@@ -309,7 +270,7 @@ impl Outbounds {
 
     pub fn counts_direct(&self, leaf: &dyn Outbound) -> bool {
         match leaf.underlay() {
-            Underlay::Own => leaf.info().kind.is_direct(),
+            Underlay::Own | Underlay::Dialer => leaf.info().kind.is_direct(),
             Underlay::Device => true,
             Underlay::Policy(name) => self.node(name).is_some_and(|node| node.only_direct()),
         }

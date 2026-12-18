@@ -192,6 +192,10 @@ impl Outbound for ShadowQuic {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.link.egress.underlay()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let (_conn, stream) = self.open(cx, CONNECT, dst).await?;
         Ok(Box::new(stream))

@@ -1,6 +1,6 @@
 //! Holds every numeric or `Duration` `const` and `static` in non-test code under `crates/` and
 //! `bins/` to the tunables rule in `.agents/rules.md`. Each item is registered once: as a tunable
-//! with its basis in the "Tunables" table of `.agents/reference-choices.md`, as a wire or format
+//! with its basis in a "Tunables" table under `.agents/reference-choices/`, as a wire or format
 //! constant under "Wire And Format Constants" there, or in `xtask/tunables.txt`, the ratchet of
 //! tunables still without a basis, which only shrinks except when retracting an unsupported basis
 //! (values unchanged, naming the retracted items in the same change). A table row or ratchet line
@@ -15,10 +15,11 @@ pub(crate) use scan::{TestCfg, test_only};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::reference_choices::Doc;
 use scan::{Item, scan};
 use value::{parse_values, render_values, values_match};
 
-const DOC: &str = ".agents/reference-choices.md";
+const DOC: &str = ".agents/reference-choices";
 const RATCHET: &str = "xtask/tunables.txt";
 const TUNABLES: &str = "## Tunables";
 const WIRE: &str = "## Wire And Format Constants";
@@ -30,10 +31,10 @@ const RATCHET_CEILING: usize = 44;
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {
     let items = scan(root)?;
-    let doc = std::fs::read_to_string(root.join(DOC)).map_err(|err| format!("{DOC}: {err}"))?;
+    let docs = crate::reference_choices::read(root).map_err(|err| err.to_string())?;
     let ratchet =
         std::fs::read_to_string(root.join(RATCHET)).map_err(|err| format!("{RATCHET}: {err}"))?;
-    let problems = problems(&items, &doc, &ratchet, RATCHET_CEILING);
+    let problems = problems(&items, &docs, &ratchet, RATCHET_CEILING);
     if problems.is_empty() {
         Ok(())
     } else {
@@ -42,7 +43,7 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
 }
 
 struct Row {
-    line: usize,
+    at: String,
     items: Vec<String>,
     value: String,
     basis: String,
@@ -50,7 +51,7 @@ struct Row {
 }
 
 struct Exemption {
-    line: usize,
+    at: String,
     pattern: String,
     spec: String,
 }
@@ -100,54 +101,62 @@ fn item_names(cell: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse_doc(doc: &str, problems: &mut Vec<String>) -> (Vec<Row>, Vec<Exemption>) {
+/// Every file's table under `heading`, each row with its `file:line`. A table split over files is one table.
+fn rows_under(
+    docs: &[Doc],
+    heading: &str,
+    columns: &[&str],
+    problems: &mut Vec<String>,
+) -> Vec<(String, Vec<String>)> {
     let mut rows = Vec::new();
-    match table(doc, TUNABLES) {
-        None => problems.push(format!("{DOC}: section `{TUNABLES}` is missing")),
-        Some((header, _)) if header != TUNABLE_COLUMNS => problems.push(format!(
-            "{DOC}: `{TUNABLES}` columns are not {TUNABLE_COLUMNS:?}"
-        )),
-        Some((_, cells)) => {
-            for (line, cells) in cells {
-                let [items, value, basis, citation] = cells.as_slice() else {
-                    problems.push(format!(
-                        "{DOC}:{line}: expected {} cells",
-                        TUNABLE_COLUMNS.len()
-                    ));
-                    continue;
-                };
-                rows.push(Row {
-                    line,
-                    items: item_names(items),
-                    value: value.clone(),
-                    basis: basis.clone(),
-                    citation: citation.clone(),
-                });
+    let mut found = false;
+    for doc in docs {
+        let Some((header, cells)) = table(&doc.text, heading) else {
+            continue;
+        };
+        found = true;
+        let path = &doc.path;
+        if header != columns {
+            problems.push(format!("{path}: `{heading}` columns are not {columns:?}"));
+            continue;
+        }
+        for (line, cells) in cells {
+            let at = format!("{path}:{line}");
+            if cells.len() == columns.len() {
+                rows.push((at, cells));
+            } else {
+                problems.push(format!("{at}: expected {} cells", columns.len()));
             }
         }
     }
-    let mut exemptions = Vec::new();
-    match table(doc, WIRE) {
-        None => problems.push(format!("{DOC}: section `{WIRE}` is missing")),
-        Some((header, _)) if header != WIRE_COLUMNS => {
-            problems.push(format!("{DOC}: `{WIRE}` columns are not {WIRE_COLUMNS:?}"));
+    if !found {
+        problems.push(format!("{DOC}: section `{heading}` is missing"));
+    }
+    rows
+}
+
+fn parse_doc(docs: &[Doc], problems: &mut Vec<String>) -> (Vec<Row>, Vec<Exemption>) {
+    let mut rows = Vec::new();
+    for (at, cells) in rows_under(docs, TUNABLES, TUNABLE_COLUMNS, problems) {
+        if let [items, value, basis, citation] = cells.as_slice() {
+            rows.push(Row {
+                at,
+                items: item_names(items),
+                value: value.clone(),
+                basis: basis.clone(),
+                citation: citation.clone(),
+            });
         }
-        Some((_, cells)) => {
-            for (line, cells) in cells {
-                let [patterns, spec] = cells.as_slice() else {
-                    problems.push(format!(
-                        "{DOC}:{line}: expected {} cells",
-                        WIRE_COLUMNS.len()
-                    ));
-                    continue;
-                };
-                for pattern in item_names(patterns) {
-                    exemptions.push(Exemption {
-                        line,
-                        pattern,
-                        spec: spec.clone(),
-                    });
-                }
+    }
+    let mut exemptions = Vec::new();
+    for (at, cells) in rows_under(docs, WIRE, WIRE_COLUMNS, problems) {
+        if let [patterns, spec] = cells.as_slice() {
+            for pattern in item_names(patterns) {
+                exemptions.push(Exemption {
+                    at: at.clone(),
+                    pattern,
+                    spec: spec.clone(),
+                });
             }
         }
     }
@@ -247,9 +256,9 @@ fn exempts(pattern: &str, path: &str) -> bool {
     }
 }
 
-fn problems(items: &[Item], doc: &str, ratchet: &str, ceiling: usize) -> Vec<String> {
+fn problems(items: &[Item], docs: &[Doc], ratchet: &str, ceiling: usize) -> Vec<String> {
     let mut problems = Vec::new();
-    let (rows, exemptions) = parse_doc(doc, &mut problems);
+    let (rows, exemptions) = parse_doc(docs, &mut problems);
     let ratcheted = parse_ratchet(ratchet, &mut problems);
     let by_path: BTreeMap<&str, &Item> = items.iter().map(|i| (i.path.as_str(), i)).collect();
     let mut claims = Claims::default();
@@ -258,7 +267,7 @@ fn problems(items: &[Item], doc: &str, ratchet: &str, ceiling: usize) -> Vec<Str
     }
     ratchet_problems(&ratcheted, ceiling, &by_path, &mut claims, &mut problems);
     for exemption in &exemptions {
-        let at = format!("{DOC}:{}", exemption.line);
+        let at = &exemption.at;
         if exemption.spec.trim().is_empty() || exemption.spec.trim() == "—" {
             problems.push(format!("{at}: `{}` names no spec", exemption.pattern));
         }
@@ -270,7 +279,7 @@ fn problems(items: &[Item], doc: &str, ratchet: &str, ceiling: usize) -> Vec<Str
         {
             matched = true;
             if !(module && claims.0.contains_key(&item.path)) {
-                claims.claim(&item.path, &at, &mut problems);
+                claims.claim(&item.path, at, &mut problems);
             }
         }
         if !matched {
@@ -283,7 +292,7 @@ fn problems(items: &[Item], doc: &str, ratchet: &str, ceiling: usize) -> Vec<Str
     for item in items {
         if !claims.0.contains_key(&item.path) {
             problems.push(format!(
-                "{}:{}: `{}` = {} has no basis. A tunable gets a row in {DOC} `{TUNABLES}` \
+                "{}:{}: `{}` = {} has no basis. A tunable gets a row in {DOC}/tunables/ under its crate \
                  (value, basis A/B/C/O and its citation; `.agents/rules.md`, \"Tunables\"); a wire \
                  or format constant gets a line under `{WIRE}` with its spec",
                 item.file,
@@ -320,7 +329,7 @@ fn row_problems(
     claims: &mut Claims,
     problems: &mut Vec<String>,
 ) {
-    let at = format!("{DOC}:{}", row.line);
+    let at = &row.at;
     if row.items.is_empty() {
         problems.push(format!(
             "{at}: name the item in backticks, `crate::module::NAME`"
@@ -345,7 +354,7 @@ fn row_problems(
             ));
             continue;
         };
-        claims.claim(path, &at, problems);
+        claims.claim(path, at, problems);
         if !values_match(&item.values, &written) {
             problems.push(format!(
                 "{at}: `{path}` is {} in {}:{}, the row says {}; update the row and its basis",
@@ -369,8 +378,8 @@ fn ratchet_problems(
         problems.push(format!(
             "{RATCHET}: {} entries, above the ceiling of {ceiling}; the ratchet only shrinks \
              (raise it only when retracting an unsupported basis with values unchanged, naming \
-             the retracted items in the same change): give a new tunable its basis in {DOC} \
-             `{TUNABLES}`",
+             the retracted items in the same change): give a new tunable its basis in \
+             {DOC}/tunables/",
             ratcheted.len()
         ));
     } else if ratcheted.len() < ceiling {
@@ -394,7 +403,7 @@ fn ratchet_problems(
         if !parse_values(&entry.value).is_some_and(|written| values_match(&item.values, &written)) {
             problems.push(format!(
                 "{at}: `{}` is {} in {}:{}, the ratchet says {}; a tunable without a basis keeps \
-                 its value: give it a basis in {DOC} `{TUNABLES}` and delete this line",
+                 its value: give it a basis in {DOC}/tunables/ and delete this line",
                 entry.path,
                 render_values(&item.values),
                 item.file,
@@ -426,9 +435,9 @@ mod tests {
     #[ignore = "prints every unregistered item as a ratchet line; for an author, not the gate"]
     fn list_unregistered() {
         let items = scan(&root()).unwrap();
-        let doc = std::fs::read_to_string(root().join(DOC)).unwrap();
+        let docs = crate::reference_choices::read(&root()).unwrap();
         let ratchet = std::fs::read_to_string(root().join(RATCHET)).unwrap_or_default();
-        let problems = problems(&items, &doc, &ratchet, usize::MAX);
+        let problems = problems(&items, &docs, &ratchet, usize::MAX);
         for item in &items {
             if problems
                 .iter()
@@ -458,8 +467,16 @@ mod tests {
     const WIRE_HEAD: &str =
         "\n## Wire And Format Constants\n\n| Item or module | Spec |\n|---|---|\n";
 
-    fn doc(rows: &str, wire: &str) -> String {
-        format!("{DOC_HEAD}{rows}{WIRE_HEAD}{wire}\n## Next\n")
+    fn file(path: &str, text: String) -> Doc {
+        Doc {
+            path: path.to_string(),
+            text,
+        }
+    }
+
+    fn doc(rows: &str, wire: &str) -> Vec<Doc> {
+        let text = format!("{DOC_HEAD}{rows}{WIRE_HEAD}{wire}\n## Next\n");
+        vec![file("doc.md", text)]
     }
 
     const SOURCE: &str = "use std::time::Duration;\n\
@@ -708,9 +725,9 @@ mod tests {
                 "const NEW_LIMIT: usize = 7;\n",
             ));
         }
-        let doc = std::fs::read_to_string(root().join(DOC)).unwrap();
+        let docs = crate::reference_choices::read(&root()).unwrap();
         let ratchet = std::fs::read_to_string(root().join(RATCHET)).unwrap();
-        let problems = problems(&all, &doc, &ratchet, RATCHET_CEILING);
+        let problems = problems(&all, &docs, &ratchet, RATCHET_CEILING);
         for module in ["gzip", "hostlist", "target"] {
             let unregistered = format!("`mitm::{module}::NEW_LIMIT` = 7 has no basis");
             assert!(
@@ -718,6 +735,19 @@ mod tests {
                 "{module}: {problems:#?}"
             );
         }
+    }
+
+    #[test]
+    fn an_item_registered_in_two_files_fails() {
+        let row = "| `net::relay::WAIT` | 5 | B | mihomo `tunnel/tunnel.go:63` |\n";
+        let mut docs = doc(row, "");
+        let items = items("crates/net/src/relay.rs", "const WAIT: usize = 5;\n");
+        assert!(problems(&items, &docs, "# header\n", 0).is_empty());
+        docs.push(file("other.md", format!("{DOC_HEAD}{row}")));
+        assert_eq!(
+            problems(&items, &docs, "# header\n", 0),
+            ["`net::relay::WAIT` is registered twice: doc.md:5 and other.md:5; keep one"]
+        );
     }
 
     #[test]

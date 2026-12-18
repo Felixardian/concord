@@ -21,11 +21,16 @@ pub(crate) struct TunnelProbes {
 #[async_trait]
 impl ProbeEnv for TunnelProbes {
     async fn dial(&self, target: &Address, proxy: Option<&str>) -> io::Result<Dialed> {
-        let (stream, chains) = self.tunnel.dial_inner_routed(target, proxy).await?;
+        let (stream, chains, route) = self.tunnel.dial_probe(target, proxy).await?;
         Ok(Dialed {
             stream,
             chains: chains.iter().map(ToString::to_string).collect(),
+            route,
         })
+    }
+
+    async fn route(&self, target: &Address, proxy: Option<&str>) -> Option<String> {
+        self.tunnel.probe_route(target, proxy).await
     }
 
     fn knows(&self, proxy: &str) -> bool {
@@ -36,17 +41,6 @@ impl ProbeEnv for TunnelProbes {
 
     fn stamp(&self) -> RouteStamp {
         self.route.stamp()
-    }
-
-    fn target_hash(&self, proxy: &str, urls: &[String]) -> Option<u64> {
-        use std::hash::{DefaultHasher, Hasher};
-        let runtime = self.tunnel.runtime()?;
-        let mut hash = DefaultHasher::new();
-        for url in urls {
-            let target = crate::probe::probe_address(url)?;
-            runtime.hash_probe_route(&target, proxy, &mut hash)?;
-        }
-        (!urls.is_empty()).then(|| hash.finish())
     }
 
     fn trust(&self) -> Arc<TrustStore> {

@@ -386,7 +386,10 @@ impl Engine {
     /// the file if the home has changed since.
     pub async fn read_profile_file(&self, path: String) -> Result<ProfileFile, Failure> {
         let (home, bytes) = self
-            .read_in_home(move |home| home.read(&path).map_err(|source| (path, source)))
+            .read_in_home(move |home| {
+                let read = home.read_bounded(&path, ops::PROFILE_FILE_LIMIT);
+                read.map_err(|source| (path, source))
+            })
             .await?;
         let bytes = bytes.map_err(|(path, source)| Failure::Open { path, source })?;
         Ok(ProfileFile { bytes, home })
@@ -400,7 +403,7 @@ impl Engine {
         path: PathBuf,
     ) -> Result<ProfileFile, Failure> {
         let (home, bytes) = self
-            .read_in_home(move |_| HomeDir::read_scoped(&scope, &path, u64::MAX))
+            .read_in_home(move |_| HomeDir::read_scoped(&scope, &path, ops::PROFILE_FILE_LIMIT))
             .await?;
         let bytes = bytes.map_err(|err| Failure::core(err.to_string()))?;
         Ok(ProfileFile { bytes, home })
@@ -442,7 +445,7 @@ impl Engine {
                 self.lifetime.still(ticket)?;
                 let name = path.clone();
                 let (home, read) = self
-                    .read_in_home(move |home| home.read_caller(&name))
+                    .read_in_home(move |home| home.read_caller(&name, ops::PROFILE_FILE_LIMIT))
                     .await?;
                 let source = apply::Source::Merged {
                     path,

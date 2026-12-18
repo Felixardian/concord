@@ -282,6 +282,8 @@ The package archive checksum is `5e37c2134d46523ed5b3c4bbdb578225e2e7379d03aea65
   public API changes with them: `gotatun::x25519` re-exports x25519-dalek 3, and the generator bounds of `IndexTable`
   and `Tunn` are rand 0.10's. `daita` keeps `rand` 0.9 as `rand09`, the version `maybenot` 2.2.2 takes. Upstream
   gotatun 0.10.2 is on the previous releases, which put a second copy of each of these crates in the binary.
+  `src/device/integration_tests/` compiles only off macOS and Windows, so a change to its call sites is checked by
+  `cargo xtask test-vendor gotatun` on Linux.
 - `Cargo.toml`, `benches/`, `tests/`: the `[[test]]` and `[[bench]]` targets are removed with their sources.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 
@@ -806,7 +808,7 @@ behavior change. ShadowQUIC uses it when claiming an authenticating capture.
   the controller's own packets changes nothing. BBR publishes an explicit pacing rate from its first packet, with a
   65,536 B/s floor, 1 ms minimum pacing delay, 100 ms unmeasured-RTT fallback, and a unified 4 ms burst of that rate
   (at least 10 packets, matching mihomo `bbr_sender.go:26,606-653`, `pacer.go:12,53-58`; the runtime-bound difference
-  from sing-quic's 2 ms burst is recorded in `.agents/reference-choices.md`). Contracts are in
+  from sing-quic's 2 ms burst is recorded in `.agents/reference-choices/deliberate/quic.md`). Contracts are in
   `crates/quic/tests/{quinn_bbr,bbr_startup}.rs`.
 - `src/congestion/bbr/min_max.rs`: the three-choice max filter follows mihomo `3c0d10a5`
   `congestion_v2/windowed_filter.go:102-149` and sing-quic `7e0a5869a5f4` `congestion_meta2/windowed_filter.go:104-151`:

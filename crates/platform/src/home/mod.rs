@@ -25,8 +25,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use concord_common::budget::read_to_vec_bounded;
-
 /// Identifies whether a caller-supplied file path crosses an embedded host boundary or comes
 /// from a standalone CLI / direct library call.
 #[derive(Clone, Debug)]
@@ -501,7 +499,7 @@ impl HomeDir {
             } if *elevated_uninit || Self::process_is_elevated() => Err(invalid(
                 "elevated process requires an initialized home directory",
             )),
-            _ => read_to_vec_bounded(File::open(path)?, limit),
+            _ => bounded::read_file(File::open(path)?, limit),
         }
     }
 
@@ -517,10 +515,8 @@ impl HomeDir {
     }
 
     /// Reads a caller-supplied file using this initialized embedded `HomeDir`.
-    pub fn read_caller(&self, path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        self.open_caller(path)?.read_to_end(&mut bytes)?;
-        Ok(bytes)
+    pub fn read_caller(&self, path: impl AsRef<Path>, limit: u64) -> io::Result<Vec<u8>> {
+        bounded::read_file(self.open_caller(path)?, limit)
     }
 
     pub fn open_read(&self, path: impl AsRef<Path>) -> io::Result<File> {

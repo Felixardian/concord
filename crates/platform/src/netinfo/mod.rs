@@ -1,5 +1,7 @@
 mod identity;
 mod resolv;
+#[cfg(any(target_os = "linux", test))]
+mod resolved;
 mod select;
 mod tables;
 mod watch;
@@ -55,10 +57,18 @@ pub fn interface_by_name(name: &str) -> Option<InterfaceInfo> {
 
 #[cfg(unix)]
 pub fn system_dns() -> Vec<SocketAddr> {
-    std::fs::read_to_string("/etc/resolv.conf")
+    read_servers("/etc/resolv.conf")
+}
+
+#[cfg(unix)]
+fn read_servers(file: &str) -> Vec<SocketAddr> {
+    std::fs::read_to_string(file)
         .map(|text| parse_resolv_conf(&text))
         .unwrap_or_default()
 }
+
+#[cfg(target_os = "linux")]
+pub use resolved::system_upstreams;
 
 #[cfg(windows)]
 pub fn system_dns() -> Vec<SocketAddr> {

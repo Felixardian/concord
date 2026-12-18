@@ -87,7 +87,6 @@ pub(crate) async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
 struct Socks5 {
     info: OutboundInfo,
     link: Link,
-    probe_key: Option<u64>,
     auth: Option<(String, String)>,
 }
 
@@ -99,12 +98,12 @@ impl Socks5 {
 
 #[async_trait]
 impl Outbound for Socks5 {
-    fn probe_route(&self) -> Option<concord_common::ProbeRoute<'_>> {
-        Some(self.link.probe_route(self.probe_key?))
-    }
-
     fn info(&self) -> &OutboundInfo {
         &self.info
+    }
+
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.link.egress.underlay()
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
@@ -226,7 +225,6 @@ pub(crate) fn build(
     let link = simple_link(def, &opts.server, opts.port, &tls, ctx)?;
     let auth = (!opts.username.is_empty()).then(|| (opts.username.clone(), opts.password.clone()));
     Ok(Arc::new(Socks5 {
-        probe_key: link.simple_probe_key(&tls, &auth),
         info: link.egress.info(
             OutboundKind::Socks5,
             &opts.server,
@@ -246,6 +244,7 @@ mod tests {
 
     use super::*;
     use crate::testing::{outbound, send_round, test_env};
+    use concord_common::PacketSessionExt as _;
     use concord_common::{RecvBatch, recv_packet};
 
     async fn fake_server(mut io: tokio::io::DuplexStream, expect_auth: bool) -> Vec<u8> {

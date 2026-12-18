@@ -39,6 +39,122 @@ pub async fn run_quiet(program: &str, args: &[&str]) -> io::Result<ExitStatus> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn runs_as_root() -> bool {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirewallTable {
+    Nat,
+    Filter,
+}
+
+/// The host firewall operations Concord runs a program for. They are all that a setuid root
+/// process runs as root, so no caller chooses the program or its arguments.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Firewall<'a> {
+    /// `iptables -S` of one table.
+    List { ipv6: bool, table: FirewallTable },
+    /// `iptables-restore --noflush`, which reads `input`.
+    Restore { ipv6: bool, input: &'a str },
+    /// `fw4 reload`.
+    ReloadFw4,
+}
+
+#[cfg(target_os = "linux")]
+impl Firewall<'_> {
+    fn invocation(&self) -> (&'static str, &'static [&'static str], &[u8]) {
+        match *self {
+            Firewall::List { ipv6, table } => (
+                if ipv6 { "ip6tables" } else { "iptables" },
+                match table {
+                    FirewallTable::Nat => &["-w", "-t", "nat", "-S"],
+                    FirewallTable::Filter => &["-w", "-t", "filter", "-S"],
+                },
+                &[],
+            ),
+            Firewall::Restore { ipv6, input } => (
+                if ipv6 {
+                    "ip6tables-restore"
+                } else {
+                    "iptables-restore"
+                },
+                &["-w", "--noflush"],
+                input.as_bytes(),
+            ),
+            Firewall::ReloadFw4 => ("fw4", &["reload"], &[]),
+        }
+    }
+
+    /// Whether the host has the program this runs.
+    pub fn installed(&self) -> bool {
+        system_program(self.invocation().0).is_some()
+    }
+
+    /// Runs the program from a system directory and returns what it wrote to standard output.
+    pub async fn run(&self) -> io::Result<String> {
+        let (name, args, input) = self.invocation();
+        let program = system_program(name).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("{name} was not found"))
+        })?;
+        let output = run_piped(&program, args, input).await?;
+        if output.status.success() {
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+        let said = String::from_utf8_lossy(&output.stderr);
+        Err(io::Error::other(format!(
+            "{}: {}: {}",
+            program.display(),
+            output.status,
+            said.trim()
+        )))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn system_program(name: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(SYSTEM_PATH)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+#[cfg(target_os = "linux")]
+async fn run_piped(
+    program: &std::path::Path,
+    args: &[&str],
+    input: &[u8],
+) -> io::Result<std::process::Output> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut command = tokio::process::Command::new(program);
+    command
+        .env_clear()
+        .env("PATH", SYSTEM_PATH)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // iptables refuses to run while its real and effective uid differ.
+    if crate::is_setuid_elevated() {
+        command.uid(0);
+    }
+    let mut child = command.spawn()?;
+    let stdin = child.stdin.take();
+    let feed = async move {
+        if let Some(mut stdin) = stdin {
+            // A child that exits without reading closes the pipe, and its status says why.
+            let _ = stdin.write_all(input).await;
+        }
+    };
+    let ((), output) = tokio::join!(feed, child.wait_with_output());
+    output
+}
+
 #[cfg(target_os = "macos")]
 mod spawn {
     use std::ffi::{CStr, CString};
@@ -218,6 +334,66 @@ mod tests {
     fn a_missing_program_is_not_found() {
         let err = block_on(run_quiet("/nonexistent/program", &[])).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(target_os = "linux")]
+    use std::path::Path;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_firewall_programs_are_run_and_with_fixed_arguments() {
+        let input = "*nat\nCOMMIT\n";
+        let ran = |operation: Firewall<'_>| {
+            let (name, args, _) = operation.invocation();
+            format!("{name} {}", args.join(" "))
+        };
+        let list = |ipv6, table| Firewall::List { ipv6, table };
+        assert_eq!(
+            ran(list(false, FirewallTable::Nat)),
+            "iptables -w -t nat -S"
+        );
+        assert_eq!(
+            ran(list(true, FirewallTable::Filter)),
+            "ip6tables -w -t filter -S"
+        );
+        assert_eq!(
+            ran(Firewall::Restore { ipv6: false, input }),
+            "iptables-restore -w --noflush"
+        );
+        assert_eq!(
+            ran(Firewall::Restore { ipv6: true, input }),
+            "ip6tables-restore -w --noflush"
+        );
+        assert_eq!(ran(Firewall::ReloadFw4), "fw4 reload");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_piped_child_reads_the_input_and_its_output_comes_back() {
+        let script = "cat; echo refused >&2; exit 4";
+        let output =
+            block_on(run_piped(Path::new("/bin/sh"), &["-c", script], b"rules\n")).unwrap();
+        assert_eq!(output.status.code(), Some(4));
+        assert_eq!(output.stdout, b"rules\n");
+        assert_eq!(output.stderr, b"refused\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_piped_child_that_reads_nothing_still_reports_its_status() {
+        let input = vec![b'x'; 1 << 20];
+        let output = block_on(run_piped(Path::new("/bin/sh"), &["-c", "exit 5"], &input)).unwrap();
+        assert_eq!(output.status.code(), Some(5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root, and changes the uid of its whole process"]
+    fn a_piped_child_of_a_setuid_root_process_is_wholly_root() {
+        // SAFETY: setresuid takes no pointers.
+        assert_eq!(unsafe { libc::setresuid(65534, 0, 0) }, 0);
+        let output = block_on(run_piped(Path::new("/usr/bin/id"), &["-ru"], &[])).unwrap();
+        assert_eq!(output.stdout, b"0\n");
     }
 
     #[cfg(target_os = "macos")]

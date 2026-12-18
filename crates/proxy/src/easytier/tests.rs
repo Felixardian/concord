@@ -429,6 +429,7 @@ mod behind_a_proxy {
     use std::time::Duration;
 
     use concord_common::sync::lock;
+    use concord_common::waiters::{Ticket, Waiters};
     use concord_common::{
         Address, BoxStream, DialCx, Initiator, NodeDialer, PacketBuf, PacketSession, Stream,
     };
@@ -440,7 +441,7 @@ mod behind_a_proxy {
 
     use super::super::config::DEFAULT_MTU;
     use super::super::generation::Generation;
-    use super::super::handles::Handles;
+    use super::super::handles::{Handles, VIA_PATHS};
     use super::super::underlay::Reach;
     use super::node_def;
     use crate::node::Egress;
@@ -566,9 +567,10 @@ mod behind_a_proxy {
     }
 
     impl PacketSession for Silent {
-        fn poll_send(
+        fn poll_send_with(
             &self,
             _: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _: &mut PacketBuf,
             _: &Address,
         ) -> Poll<io::Result<()>> {
@@ -607,6 +609,65 @@ mod behind_a_proxy {
         woken(&writable).await;
         assert_eq!(send(), Io::Failed);
         assert_eq!(front.associations.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Default)]
+    struct Full {
+        senders: Waiters,
+    }
+
+    impl PacketSession for Full {
+        fn poll_send_with(
+            &self,
+            cx: &mut Context<'_>,
+            ticket: Option<&mut Ticket>,
+            _: &mut PacketBuf,
+            _: &Address,
+        ) -> Poll<io::Result<()>> {
+            self.senders.register(ticket, cx.waker());
+            Poll::Pending
+        }
+
+        fn poll_recv(&self, _: &mut Context<'_>, _: &mut PacketBuf) -> Poll<io::Result<Address>> {
+            Poll::Pending
+        }
+    }
+
+    /// `end` runs on a socket whose send to [`peer`] waits on its carrier.
+    async fn waiters_left_after(end: impl FnOnce(&Arc<Handles>, i64)) -> usize {
+        let front = Arc::new(Front::default());
+        let session = Arc::new(Full::default());
+        *lock(&front.session) = Some(session.clone());
+        let tracked = Tracked::new();
+        let (notifier, writable) = observed();
+        let handles = Handles::new(notifier, reach(&front), tracked.tasks.clone());
+        let (socket, _) = handles.udp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let send = || handles.write(socket, b"x", Some(peer()));
+        assert_eq!(send(), Io::Again);
+        woken(&writable).await;
+        assert_eq!(send(), Io::Again);
+        assert_eq!(session.senders.take().len(), 1, "the send did not wait");
+        assert_eq!(send(), Io::Again);
+        end(&handles, socket);
+        session.senders.take().len()
+    }
+
+    #[tokio::test]
+    async fn a_released_socket_withdraws_its_waiting_send() {
+        let left = waiters_left_after(|handles, socket| handles.release(socket)).await;
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn an_evicted_destination_withdraws_its_waiting_send() {
+        let left = waiters_left_after(|handles, socket| {
+            for port in (1..).take(VIA_PATHS) {
+                let to = SocketAddr::new([192, 0, 2, 8].into(), port);
+                assert_eq!(handles.write(socket, b"x", Some(to)), Io::Again);
+            }
+        })
+        .await;
+        assert_eq!(left, 0);
     }
 
     struct HalfClose(Arc<Mutex<Option<io::Result<()>>>>);

@@ -10,6 +10,7 @@ use std::task::{Context, Poll, ready};
 use concord_common::error::context;
 use concord_common::packet::{UdpIp, UdpTarget};
 use concord_common::sync::lock;
+use concord_common::waiters::Ticket;
 use concord_common::{Address, PacketBuf, PacketSession};
 
 use super::UdpPort;
@@ -97,13 +98,8 @@ impl<T: SessionTunnel<R>, R: Copy> StackSession<T, R> {
     }
 }
 
-impl<T: SessionTunnel<R>, R: Copy + Send + Into<UdpIp>> PacketSession for StackSession<T, R> {
-    fn poll_send(
-        &self,
-        cx: &mut Context<'_>,
-        pkt: &mut PacketBuf,
-        dst: &Address,
-    ) -> Poll<io::Result<()>> {
+impl<T: SessionTunnel<R>, R: Copy + Send + Into<UdpIp>> StackSession<T, R> {
+    fn poll_aim(&self, cx: &mut Context<'_>, dst: &Address) -> Poll<io::Result<UdpTarget>> {
         let target = match dst {
             Address::Socket(addr) => self.tunnel.socket_target(*addr),
             Address::Domain(host, port) => {
@@ -115,24 +111,49 @@ impl<T: SessionTunnel<R>, R: Copy + Send + Into<UdpIp>> PacketSession for StackS
                 UdpTarget { addr, exit }
             }
         };
-        self.poll_target(cx, pkt, target)
+        Poll::Ready(Ok(target))
+    }
+
+    fn poll_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        pkt: &PacketBuf,
+        target: UdpTarget,
+    ) -> Poll<io::Result<()>> {
+        if self.broken() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        self.tunnel.admit_udp(target)?;
+        self.port
+            .poll_send_with(cx, ticket, pkt.as_slice(), target.addr)
+    }
+}
+
+impl<T: SessionTunnel<R>, R: Copy + Send + Into<UdpIp>> PacketSession for StackSession<T, R> {
+    fn poll_send_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        let target = ready!(self.poll_aim(cx, dst))?;
+        self.poll_with(cx, ticket, pkt, target)
     }
 
     fn admit_udp(&self, target: UdpTarget) -> io::Result<UdpTarget> {
         self.tunnel.admit_udp(target)
     }
 
-    fn poll_target(
+    fn poll_target_with(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         pkt: &mut PacketBuf,
         target: UdpTarget,
     ) -> Poll<io::Result<()>> {
-        if self.broken() {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        self.admit_udp(target)?;
-        self.port.poll_send_to(cx, pkt.as_slice(), target.addr)
+        self.poll_with(cx, ticket, pkt, target)
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
@@ -171,6 +192,7 @@ mod tests {
 
     use super::super::{Stack, StackConfig};
     use super::*;
+    use concord_common::PacketSessionExt as _;
 
     const ADDR: Ipv4Addr = Ipv4Addr::new(10, 9, 0, 1);
     const ECHO: u16 = 7001;
@@ -241,7 +263,7 @@ mod tests {
         dst: &Address,
     ) -> io::Result<()> {
         let mut pkt = PacketBuf::from_slice(data);
-        poll_fn(|cx| session.poll_send(cx, &mut pkt, dst)).await
+        poll_fn(|cx| session.poll_send_with(cx, None, &mut pkt, dst)).await
     }
 
     async fn recv<T: SessionTunnel>(session: &StackSession<T>) -> io::Result<(Vec<u8>, Address)> {
@@ -257,6 +279,91 @@ mod tests {
 
     fn echo() -> SocketAddr {
         SocketAddr::new(ADDR.into(), ECHO)
+    }
+
+    fn undriven() -> super::super::Wired {
+        Stack::start(
+            &StackConfig {
+                addrs: vec![ADDR.into()],
+                mtu: 1400,
+                gso: false,
+            },
+            &crate::testing::test_tasks(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_dropped_send_withdraws_its_waiter() {
+        let wired = undriven();
+        let session = session(&wired.stack, &Arc::default());
+        crate::testing::assert_a_dropped_send_withdraws(&session, &Address::Socket(echo()));
+    }
+
+    #[tokio::test]
+    async fn a_send_waiting_for_room_fails_when_the_driver_stops() {
+        struct Woken(AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let wired = undriven();
+        let session = session(&wired.stack, &Arc::default());
+        let dst = Address::Socket(echo());
+        let noop = &mut Context::from_waker(Waker::noop());
+        let full = (0..4096).any(|_| {
+            let mut pkt = PacketBuf::from_slice(&[0; 1024]);
+            session
+                .poll_send_with(noop, None, &mut pkt, &dst)
+                .is_pending()
+        });
+        assert!(full);
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(woken.clone());
+        let cx = &mut Context::from_waker(&waker);
+        let mut pkt = PacketBuf::from_slice(b"waits");
+        let mut send = session.send(&mut pkt, &dst);
+        assert!(send.as_mut().poll(cx).is_pending());
+        wired.driver.stop();
+        wired.driver.wait_exited().await;
+        assert!(
+            woken.0.load(Ordering::Relaxed),
+            "the waiting send was not woken"
+        );
+        let Poll::Ready(Err(err)) = send.as_mut().poll(cx) else {
+            panic!("the send waits on a stopped driver");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn a_waker_that_polls_again_is_held_once() {
+        struct Unwoken;
+        #[allow(
+            clippy::manual_noop_waker,
+            reason = "the test counts who holds the waker"
+        )]
+        impl std::task::Wake for Unwoken {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let wired = undriven();
+        let port = wired.stack.bind_udp().unwrap();
+        let noop = &mut Context::from_waker(Waker::noop());
+        let full = (0..4096).any(|_| {
+            port.poll_send_with(noop, None, &[0; 1024], echo())
+                .is_pending()
+        });
+        assert!(full);
+        let waiter = Arc::new(Unwoken);
+        let waker = Waker::from(waiter.clone());
+        for _ in 0..3 {
+            let polled =
+                port.poll_send_with(&mut Context::from_waker(&waker), None, b"waits", echo());
+            assert!(polled.is_pending());
+        }
+        assert_eq!(Arc::strong_count(&waiter), 3);
     }
 
     #[tokio::test]
@@ -333,8 +440,16 @@ mod tests {
         let dst = Address::Domain(NAME.into(), ECHO);
         let mut cx = Context::from_waker(Waker::noop());
         let mut pkt = PacketBuf::from_slice(b"held");
-        assert!(session.poll_send(&mut cx, &mut pkt, &dst).is_pending());
-        assert!(session.poll_send(&mut cx, &mut pkt, &dst).is_pending());
+        assert!(
+            session
+                .poll_send_with(&mut cx, None, &mut pkt, &dst)
+                .is_pending()
+        );
+        assert!(
+            session
+                .poll_send_with(&mut cx, None, &mut pkt, &dst)
+                .is_pending()
+        );
         assert_eq!(probe.lookups.load(Ordering::Relaxed), 1);
         probe.gate.as_ref().unwrap().notify_one();
         send(&session, b"held", &dst).await.unwrap();

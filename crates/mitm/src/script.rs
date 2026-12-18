@@ -109,7 +109,7 @@ pub struct ScriptInvocation {
     pub exchange: Option<i64>,
     /// Slot permit from the shared script pool; held by the execution thread until its QuickJS
     /// runtime has been dropped and exited.
-    pub(crate) permit: Option<crate::limits::ScriptPermit>,
+    pub(crate) permit: Option<Arc<crate::limits::ScriptPermit>>,
     /// What the input's copy of a body is charged to.
     pub(crate) input_pool: Option<std::sync::Arc<crate::body_pool::BodyPool>>,
     /// Trust store snapshot belonging to the `MitmEngine` that dispatched this invocation.

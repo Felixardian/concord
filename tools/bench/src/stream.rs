@@ -492,6 +492,7 @@ mod tests {
                 udp: 0,
                 https: 0,
                 http: 0,
+                duplex: 0,
             },
             warmup,
             first_byte_timeout,

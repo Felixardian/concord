@@ -16,7 +16,7 @@ doctest = false
 fuzzing = ["concord-common/fuzzing"]
 
 [dependencies]
-concord-common = { workspace = true, features = ["io"] }
+concord-common = { workspace = true, features = ["io", "zstd"] }
 concord-platform = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true, features = ["net", "time", "io-util", "macros", "rt", "sync"] }
@@ -32,7 +32,6 @@ boring-sys = { workspace = true }
 tokio-boring = { workspace = true }
 brotli-decompressor = { workspace = true }
 flate2 = { workspace = true }
-ruzstd = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
 aes-gcm = { workspace = true }
@@ -48,6 +47,7 @@ concord-common = { workspace = true, features = ["io", "fuzzing"] }
 concord-test-support = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 rcgen = { workspace = true }
+ruzstd = { workspace = true }
 tempfile = { workspace = true }
 time = { workspace = true }
 

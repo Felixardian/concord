@@ -452,3 +452,45 @@ async fn a_table_covering_the_ephemeral_range_refuses_outbound_sockets() {
     rig.admit(&[], &[]);
     assert!(rig.stack.bind_udp().is_ok());
 }
+
+#[tokio::test]
+async fn a_dropped_write_back_withdraws_its_waiter() {
+    struct Unwoken;
+    #[allow(
+        clippy::manual_noop_waker,
+        reason = "the test counts who holds the waker"
+    )]
+    impl std::task::Wake for Unwoken {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    let wired = Stack::start(
+        &StackConfig {
+            addrs: vec!["10.9.0.1".parse().unwrap()],
+            mtu: 1400,
+            gso: false,
+        },
+        &crate::testing::test_tasks(),
+    );
+    let reply = super::Reply {
+        stack: Arc::downgrade(&wired.stack),
+        node: "10.9.0.1:53".parse().unwrap(),
+        peer: "10.9.0.2:4000".parse().unwrap(),
+    };
+    let from = Address::new("10.9.0.1", 53);
+    let noop = &mut Context::from_waker(std::task::Waker::noop());
+    let full = (0..4096).any(|_| reply.poll_write_back(noop, &[0; 1024], &from).is_pending());
+    assert!(full);
+    let waiter = Arc::new(Unwoken);
+    let waker = std::task::Waker::from(waiter.clone());
+    let mut write = reply.write_back(b"waits", &from);
+    assert!(
+        write
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert!(Arc::strong_count(&waiter) > 2);
+    drop((write, waker));
+    assert_eq!(Arc::strong_count(&waiter), 1);
+}

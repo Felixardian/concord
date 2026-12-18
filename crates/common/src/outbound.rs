@@ -154,22 +154,13 @@ pub enum Underlay<'a> {
     Device,
     /// A policy by name.
     Policy(&'a str),
-}
-
-pub struct ProbeRoute<'a> {
-    pub config: u64,
-    pub server: Option<&'a Address>,
-    pub dialer: Option<&'a str>,
+    /// A policy by name that carries the node to its server; what it sends counts as the node's.
+    Dialer,
 }
 
 #[async_trait]
 pub trait Outbound: Send + Sync + 'static {
     fn info(&self) -> &OutboundInfo;
-
-    /// None when the current configuration cannot describe the actual TCP carrier.
-    fn probe_route(&self) -> Option<ProbeRoute<'_>> {
-        None
-    }
 
     fn rematch(&self) -> Option<&Rematch> {
         None
@@ -439,6 +430,17 @@ pub trait HostResolver: Send + Sync {
         version: IpVersion,
         initiator: Initiator,
     ) -> io::Result<LookupIps>;
+
+    /// What `lookup` would answer from what is already held, or `None` where it would have to ask.
+    fn cached(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+    ) -> Option<io::Result<LookupIps>> {
+        let _ = (host, version, initiator);
+        None
+    }
 
     /// The `ECHConfigList` of the HTTPS record for `host`.
     async fn resolve_ech(&self, host: &str, initiator: Initiator) -> io::Result<Vec<u8>> {

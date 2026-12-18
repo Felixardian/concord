@@ -54,6 +54,7 @@ pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
         if !servers.is_empty() {
             plan.steps.push(Step::Dns {
                 ifname: iface.name.clone(),
+                if_index: iface.index,
                 servers,
             });
         }
@@ -238,7 +239,9 @@ mod manager {
                     Ok(())
                 }
                 #[cfg(target_os = "macos")]
-                Step::Dns { ifname, servers } => {
+                Step::Dns {
+                    ifname, servers, ..
+                } => {
                     match op {
                         Op::Add => {
                             let (ifname, servers) = (ifname.clone(), servers.clone());
@@ -321,6 +324,7 @@ mod tests {
             plan.steps.last(),
             Some(&Step::Dns {
                 ifname: "utun9".into(),
+                if_index: 14,
                 servers: vec![
                     "198.18.0.2".parse().unwrap(),
                     "fdfe:dcba:9876::2".parse().unwrap(),

@@ -95,6 +95,10 @@ impl Outbound for WireGuard {
         &self.shared.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.shared.egress.underlay()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let shared = &self.shared;
         let tunnel = shared.tunnel(cx).await?;

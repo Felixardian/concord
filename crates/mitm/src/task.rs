@@ -271,7 +271,10 @@ async fn run_task(
         invocation.cronexp.clone_from(&script.cronexp);
     }
     fill(&mut invocation);
-    let result = core.invoke(script, invocation).await;
+    let result = core
+        .invoke(script, invocation)
+        .await
+        .map(|(result, _)| result);
     if let Err(err) = &result {
         tracing::warn!("[MITM] script {}: {err}", script.name);
     }

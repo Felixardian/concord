@@ -18,6 +18,7 @@ io = ["dep:bytes", "dep:thiserror", "dep:tokio", "dep:tokio-util", "dep:futures-
 hyper = ["io", "dep:hyper"]
 testing = []
 fuzzing = ["io", "tokio/test-util"]
+zstd = ["dep:ruzstd"]
 
 [dependencies]
 compact_str = { workspace = true }
@@ -30,9 +31,11 @@ pin-project-lite = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 concord-test-support = { workspace = true }
+ruzstd = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 
 [lints]

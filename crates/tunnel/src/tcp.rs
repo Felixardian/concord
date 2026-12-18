@@ -10,6 +10,7 @@ use concord_common::query_trail::traced;
 use concord_common::stream::PeekedStream;
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
 use concord_common::task::until_cancelled;
+use concord_common::waiters::Ticket;
 use concord_common::{
     Address, BoxRead, BoxStream, BoxWrite, ConnEnd, ConnStep, EndReason, FlowMeta, InboundInfo,
     InboundKind, Network, Stream,
@@ -439,6 +440,26 @@ pub(crate) async fn dial_inner(
     runtime: &Arc<Runtime>,
     own: Own<'_>,
 ) -> io::Result<(BoxStream, Box<[Arc<str>]>)> {
+    let (stream, decision, _) = dial_own(inner, runtime, own).await?;
+    Ok((stream, decision.chain))
+}
+
+/// As `dial_inner`, with the connection's [Decision::reuse_key].
+pub(crate) async fn dial_probe(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    own: Own<'_>,
+) -> io::Result<(BoxStream, Box<[Arc<str>]>, Option<String>)> {
+    let (stream, decision, flow) = dial_own(inner, runtime, own).await?;
+    let key = decision.reuse_key(runtime, &flow);
+    Ok((stream, decision.chain, key))
+}
+
+async fn dial_own(
+    inner: &Arc<Inner>,
+    runtime: &Arc<Runtime>,
+    own: Own<'_>,
+) -> io::Result<(BoxStream, Decision, FlowState)> {
     let mut flow = own.flow(Network::Tcp, runtime)?;
     let mut decision = route_traced(runtime, &mut flow, &own.live).await?;
     let mut upstream = own.lookup.map(|lookup| Upstream {
@@ -470,10 +491,8 @@ pub(crate) async fn dial_inner(
     let registration = inner
         .table
         .register(record_of(&flow, &decision, &remote), 0);
-    Ok((
-        Box::new(MeteredStream::new(remote, registration)),
-        decision.chain,
-    ))
+    let stream = Box::new(MeteredStream::new(remote, registration));
+    Ok((stream, decision, flow))
 }
 
 /// A UDP session the core uses itself, with the same bookkeeping as `dial_inner`.
@@ -519,21 +538,23 @@ struct MeteredSession {
 }
 
 impl PacketSession for MeteredSession {
-    fn poll_send(
+    fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         let bytes = pkt.len() as u64;
         let (original, target) = &self.aimed;
         let sent = ready!(if dst != original {
-            self.inner.poll_send(cx, pkt, dst)
+            self.inner.poll_send_with(cx, ticket, pkt, dst)
         } else if let Address::Socket(addr) = target.addr {
             let exit = target.exit;
-            self.inner.poll_target(cx, pkt, UdpTarget { addr, exit })
+            self.inner
+                .poll_target_with(cx, ticket, pkt, UdpTarget { addr, exit })
         } else {
-            self.inner.poll_send(cx, pkt, &target.addr)
+            self.inner.poll_send_with(cx, ticket, pkt, &target.addr)
         });
         if sent.is_ok() {
             self.registration.tracked().uploaded(bytes);
@@ -755,6 +776,7 @@ mod tests {
     use crate::runtime::Tunnel;
     use crate::table::ConnTable;
     use crate::udp::tests::lifecycle::{GateOutbound, test_runtime};
+    use concord_common::PacketSessionExt as _;
 
     /// A DIRECT node on a plain socket.
     struct Plain(concord_common::OutboundInfo);
@@ -786,6 +808,93 @@ mod tests {
             _hint: &Address,
         ) -> io::Result<Arc<dyn PacketSession>> {
             Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// A send that never completes: it keeps a waker without a ticket until a wake that
+    /// never comes.
+    #[derive(Default)]
+    struct Kept(concord_common::waiters::Waiters);
+
+    impl PacketSession for Kept {
+        fn poll_send_with(
+            &self,
+            cx: &mut Context<'_>,
+            ticket: Option<&mut Ticket>,
+            _pkt: &mut PacketBuf,
+            _dst: &Address,
+        ) -> Poll<io::Result<()>> {
+            self.0.register(ticket, cx.waker());
+            Poll::Pending
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _buf: &mut PacketBuf,
+        ) -> Poll<io::Result<Address>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_send_withdraws_its_waiter_through_the_meter() {
+        struct Unwoken;
+        #[allow(
+            clippy::manual_noop_waker,
+            reason = "the test counts who holds the waker"
+        )]
+        impl std::task::Wake for Unwoken {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+        let socket = Address::new("192.0.2.1", 53);
+        let named = Address::new("example.com", 53);
+        for (aimed, dst) in [
+            (socket.clone(), socket.clone()),
+            (named.clone(), named.clone()),
+            (socket, named),
+        ] {
+            let state = FlowState::new(FlowMeta {
+                dscp: 0,
+                network: Network::Udp,
+                inbound: InboundInfo::new(InboundKind::Inner),
+                src: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                dst: aimed.clone(),
+            });
+            let record = Arc::new(concord_common::ConnRecord::new(
+                state.conn_meta(String::new()),
+                Box::new([]),
+                Box::new([]),
+                Arc::from(""),
+                Arc::from(""),
+                false,
+                0,
+            ));
+            let session = MeteredSession {
+                inner: Arc::new(Kept::default()),
+                registration: table.register(record, 0),
+                aimed: (
+                    aimed.clone(),
+                    UdpTarget {
+                        addr: aimed,
+                        exit: false,
+                    },
+                ),
+            };
+            let waiter = Arc::new(Unwoken);
+            let waker = std::task::Waker::from(waiter.clone());
+            let mut pkt = PacketBuf::from_slice(b"waits");
+            let mut send = session.send(&mut pkt, &dst);
+            assert!(
+                send.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert!(Arc::strong_count(&waiter) > 2);
+            drop((send, waker));
+            assert_eq!(Arc::strong_count(&waiter), 1);
         }
     }
 

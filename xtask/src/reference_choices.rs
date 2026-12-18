@@ -1,12 +1,16 @@
-//! Holds the entries of `.agents/reference-choices.md` under its three choice sections to the shape its
+//! Holds the entries of `.agents/reference-choices.md`, and of the files it links under
+//! `.agents/reference-choices/`, under its three choice sections to the shape its
 //! "Entry Shape" section sets: a kind, a citation in a pinned reference, an owner for a deviation and, for a
 //! language-neutral deliberate difference, a measurement that names its platform and gives figures, or for a
 //! behaviour difference the test that holds it. It checks form; whether a citation says what the entry claims is
 //! the reviewer's to open.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
-const FILE: &str = ".agents/reference-choices.md";
+pub(crate) const FILE: &str = ".agents/reference-choices.md";
+const DIR: &str = ".agents/reference-choices";
+const LINK: &str = "](reference-choices/";
 const REFERENCES: &str = "## References";
 const DEVIATIONS: &str = "## Deviations To Resolve";
 const MATCHING: &str = "## Matching The References";
@@ -42,9 +46,89 @@ const NAMES: &[&str] = &[
     "hyper",
 ];
 
+pub(crate) struct Doc {
+    pub(crate) path: String,
+    pub(crate) text: String,
+}
+
+impl Doc {
+    fn read(root: &Path, path: String) -> std::io::Result<Self> {
+        let text = std::fs::read_to_string(root.join(&path))
+            .map_err(|err| std::io::Error::new(err.kind(), format!("{path}: {err}")))?;
+        Ok(Self { path, text })
+    }
+}
+
+/// Every Markdown file under [`DIR`] at any depth, relative to it, whether or not [`FILE`] links it.
+fn under_dir(root: &Path) -> std::io::Result<BTreeSet<String>> {
+    let mut present = BTreeSet::new();
+    let mut pending = vec![String::new()];
+    while let Some(under) = pending.pop() {
+        for entry in std::fs::read_dir(root.join(DIR).join(&under))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_dir() {
+                pending.push(format!("{under}{name}/"));
+            } else if name.ends_with(".md") {
+                present.insert(format!("{under}{name}"));
+            }
+        }
+    }
+    Ok(present)
+}
+
+/// The repository paths of the files the reference choices are split into, for checks that read every doc.
+pub(crate) fn files(root: &Path) -> std::io::Result<Vec<String>> {
+    let present = under_dir(root)?;
+    Ok(present.iter().map(|file| format!("{DIR}/{file}")).collect())
+}
+
+/// [`FILE`] first, then every file under [`DIR`]. The files there are exactly the ones [`FILE`] links, so
+/// an entry cannot sit in a file no reader is sent to and a lost file does not pass as fewer entries.
+pub(crate) fn read(root: &Path) -> std::io::Result<Vec<Doc>> {
+    let present = under_dir(root)?;
+    let main = Doc::read(root, FILE.to_string())?;
+    let problems = link_problems(&main.text, &present);
+    if !problems.is_empty() {
+        return Err(std::io::Error::other(problems.join("\n")));
+    }
+    let mut docs = vec![main];
+    for file in present {
+        docs.push(Doc::read(root, format!("{DIR}/{file}"))?);
+    }
+    Ok(docs)
+}
+
+fn link_problems(main: &str, present: &BTreeSet<String>) -> Vec<String> {
+    let linked: BTreeSet<String> = main
+        .split(LINK)
+        .skip(1)
+        .filter_map(|rest| Some(rest.split_once(')')?.0.to_string()))
+        .collect();
+    let lost = linked
+        .difference(present)
+        .map(|file| format!("{FILE} links `{DIR}/{file}`, which is not a file"));
+    let unlinked = present
+        .difference(&linked)
+        .map(|file| format!("{DIR}/{file} is not linked from {FILE}"));
+    lost.chain(unlinked).collect()
+}
+
+/// The choice section a file under [`DIR`] exists for, which it must therefore open.
+fn section_of(path: &str) -> Option<&'static str> {
+    let file = path.strip_prefix(DIR)?;
+    if file == "/matching.md" {
+        Some(MATCHING)
+    } else if file.starts_with("/deliberate/") {
+        Some(DELIBERATE)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn check(root: &Path) -> Result<(), String> {
-    let text = std::fs::read_to_string(root.join(FILE)).map_err(|err| format!("{FILE}: {err}"))?;
-    let problems = problems(&text);
+    let docs = read(root).map_err(|err| err.to_string())?;
+    let problems = problems(&docs);
     if problems.is_empty() {
         Ok(())
     } else {
@@ -60,44 +144,60 @@ struct Entry {
 
 #[derive(Default)]
 struct Section {
+    file: String,
     header: Option<Vec<String>>,
     entries: Vec<Entry>,
 }
 
-fn problems(text: &str) -> Vec<String> {
+fn problems(docs: &[Doc]) -> Vec<String> {
     let mut problems = Vec::new();
     let mut sections: Vec<(&'static str, Section)> = Vec::new();
     let mut references = String::new();
-    let mut current: Option<&'static str> = None;
-    let mut in_references = false;
-    let mut open_bullet = false;
-    for (index, line) in text.lines().enumerate() {
-        let line_no = index + 1;
-        if line.starts_with("## ") {
-            let heading = line.trim_end();
-            in_references = heading == REFERENCES;
-            current = GATED.iter().copied().find(|gated| *gated == heading);
-            if let Some(name) = current {
-                if sections.iter().any(|(seen, _)| *seen == name) {
-                    problems.push(format!("{FILE}:{line_no}: `{name}` appears twice"));
+    for doc in docs {
+        let file = &doc.path;
+        let before = sections.len();
+        let mut current: Option<&'static str> = None;
+        let mut in_references = false;
+        let mut open_bullet = false;
+        for (index, line) in doc.text.lines().enumerate() {
+            let line_no = index + 1;
+            if line.starts_with("## ") {
+                let heading = line.trim_end();
+                in_references = *file == FILE && heading == REFERENCES;
+                current = GATED.iter().copied().find(|gated| *gated == heading);
+                if let Some(name) = current {
+                    let here = sections.get(before..).unwrap_or_default();
+                    if here.iter().any(|(seen, _)| *seen == name) {
+                        problems.push(format!("{file}:{line_no}: `{name}` appears twice"));
+                    }
+                    let section = Section {
+                        file: file.clone(),
+                        ..Section::default()
+                    };
+                    sections.push((name, section));
                 }
-                sections.push((name, Section::default()));
+                open_bullet = false;
+                continue;
             }
-            open_bullet = false;
-            continue;
+            if in_references {
+                references.push_str(line);
+                references.push('\n');
+            }
+            if current.is_none() {
+                continue;
+            }
+            let Some((_, section)) = sections.last_mut() else {
+                continue;
+            };
+            if let Some(problem) = take_line(section, line, line_no, &mut open_bullet) {
+                problems.push(format!("{file}:{line_no}: {problem}"));
+            }
         }
-        if in_references {
-            references.push_str(line);
-            references.push('\n');
-        }
-        if current.is_none() {
-            continue;
-        }
-        let Some((_, section)) = sections.last_mut() else {
-            continue;
-        };
-        if let Some(problem) = take_line(section, line, line_no, &mut open_bullet) {
-            problems.push(format!("{FILE}:{line_no}: {problem}"));
+        if let Some(owed) = section_of(file) {
+            let here = sections.get(before..).unwrap_or_default();
+            if !here.iter().any(|(name, _)| *name == owed) {
+                problems.push(format!("{file}: section `{owed}` is missing"));
+            }
         }
     }
     for gated in GATED {
@@ -120,14 +220,18 @@ fn problems(text: &str) -> Vec<String> {
                 .is_some_and(|h| h != DELIBERATE_COLUMNS)
         {
             problems.push(format!(
-                "{FILE}: `{name}` columns are not {DELIBERATE_COLUMNS:?}"
+                "{}: `{name}` columns are not {DELIBERATE_COLUMNS:?}",
+                section.file
             ));
         }
         for entry in &section.entries {
             problems.extend(
                 entry_problems(name, section.header.as_deref(), entry)
                     .into_iter()
-                    .map(|problem| format!("{FILE}:{} `{}`: {problem}", entry.line, title(entry))),
+                    .map(|problem| {
+                        let at = format!("{}:{}", section.file, entry.line);
+                        format!("{at} `{}`: {problem}", title(entry))
+                    }),
             );
         }
     }
@@ -384,8 +488,19 @@ mod tests {
         )
     }
 
+    fn doc(path: &str, text: String) -> Doc {
+        Doc {
+            path: path.to_string(),
+            text,
+        }
+    }
+
+    fn in_main(text: String) -> Vec<String> {
+        problems(&[doc(FILE, text)])
+    }
+
     fn found(deviation: &str, matching: &str, difference: &str) -> Vec<String> {
-        problems(&document(deviation, matching, difference))
+        in_main(document(deviation, matching, difference))
     }
 
     #[test]
@@ -405,12 +520,67 @@ mod tests {
     fn a_missing_section_or_reference_name_is_reported() {
         let text = document(DEVIATION, MATCH, DIFFERENCE)
             .replace("## Matching The References", "## Matching");
-        assert!(problems(&text).iter().any(|p| p.contains("is missing")));
+        assert!(in_main(text).iter().any(|p| p.contains("is missing")));
         let text = document(DEVIATION, MATCH, DIFFERENCE).replace("Tokio", "tokio");
         assert!(
-            problems(&text)
+            in_main(text)
                 .iter()
                 .any(|p| p.contains("`Tokio` is not named"))
+        );
+    }
+
+    #[test]
+    fn a_section_split_over_files_is_checked_in_each() {
+        let table = |row: &str| {
+            format!(
+                "## Deliberate Differences\n\n| Area | Kind | Reference and reason | Measurement |\n\
+                 |---|---|---|---|\n{row}"
+            )
+        };
+        let unkinded = DIFFERENCE.replace("language-neutral", "neutral");
+        let split = |second: String| {
+            problems(&[
+                doc(FILE, document(DEVIATION, MATCH, DIFFERENCE)),
+                doc(
+                    ".agents/reference-choices/deliberate/a.md",
+                    table(DIFFERENCE),
+                ),
+                doc(".agents/reference-choices/deliberate/b.md", second),
+            ])
+        };
+        assert_eq!(split(table(DIFFERENCE)), Vec::<String>::new());
+        assert_eq!(
+            split(table(&unkinded)),
+            [
+                ".agents/reference-choices/deliberate/b.md:5 `D`: states no kind; \
+              one of [\"language-neutral\", \"runtime-bound\"]"
+            ]
+        );
+        assert_eq!(
+            split(DIFFERENCE.to_string()),
+            [
+                ".agents/reference-choices/deliberate/b.md: section `## Deliberate Differences` is missing"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_linked_files_are_the_files_that_exist() {
+        let main = "[m](reference-choices/matching.md) [a](reference-choices/deliberate/a.md)";
+        let files = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        assert!(link_problems(main, &files(&["matching.md", "deliberate/a.md"])).is_empty());
+        assert_eq!(
+            link_problems(main, &files(&["matching.md"])),
+            [format!(
+                "{FILE} links `{DIR}/deliberate/a.md`, which is not a file"
+            )]
+        );
+        assert_eq!(
+            link_problems(
+                main,
+                &files(&["matching.md", "deliberate/a.md", "stray.md"])
+            ),
+            [format!("{DIR}/stray.md is not linked from {FILE}")]
         );
     }
 

@@ -245,6 +245,10 @@ impl Outbound for Ssh {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.link.egress.underlay()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let handle = self.handle(cx).await?;
         let host = match dst {

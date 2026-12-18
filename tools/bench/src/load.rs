@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::duplex;
 use crate::mitm::{self, Wire};
 use crate::origin::Ports;
 use crate::probe::{self, Delta, Window};
@@ -25,6 +26,7 @@ pub enum Workload {
     TcpDown,
     TcpUp,
     TcpMulti,
+    TcpDuplex,
     TcpRr,
     TcpCrr,
     UdpStream,
@@ -43,10 +45,11 @@ pub enum Workload {
 }
 
 impl Workload {
-    pub const ALL: [Workload; 18] = [
+    pub const ALL: [Workload; 19] = [
         Workload::TcpDown,
         Workload::TcpUp,
         Workload::TcpMulti,
+        Workload::TcpDuplex,
         Workload::TcpRr,
         Workload::TcpCrr,
         Workload::UdpStream,
@@ -69,6 +72,7 @@ impl Workload {
             Workload::TcpDown => "tcp-down",
             Workload::TcpUp => "tcp-up",
             Workload::TcpMulti => "tcp-multi",
+            Workload::TcpDuplex => "tcp-duplex",
             Workload::TcpRr => "tcp-rr",
             Workload::TcpCrr => "tcp-crr",
             Workload::UdpStream => "udp-stream",
@@ -92,6 +96,7 @@ impl Workload {
             Workload::TcpDown => "one TCP flow, origin to client",
             Workload::TcpUp => "one TCP flow, client to origin, rate as the origin saw it",
             Workload::TcpMulti => "parallel TCP downloads: aggregate rate and fairness",
+            Workload::TcpDuplex => "one TCP flow, both directions at once",
             Workload::TcpRr => "64-byte request and response on one connection: per-packet latency",
             Workload::TcpCrr => "connect, one byte each way, close: handshake latency and rate",
             Workload::UdpStream => "windowed UDP echo: goodput, loss and RTT",
@@ -141,6 +146,11 @@ impl Workload {
             self,
             Workload::MitmRr | Workload::MitmH2Rr | Workload::MitmCrr | Workload::HttpRr
         )
+    }
+
+    /// In no tier: it runs when `--workloads` names it.
+    pub fn on_request(self) -> bool {
+        matches!(self, Workload::PageLoad | Workload::TcpDuplex)
     }
 
     /// Runs against a fresh core each trial rather than the case's shared one.
@@ -397,6 +407,7 @@ pub async fn run(workload: Workload, ctx: &Ctx) -> Io<Metrics> {
         Workload::TcpDown => stream::run(ctx, Direction::Down, 1).await,
         Workload::TcpUp => stream::run(ctx, Direction::Up, 1).await,
         Workload::TcpMulti => stream::run(ctx, Direction::Down, ctx.flows).await,
+        Workload::TcpDuplex => duplex::run(ctx).await,
         Workload::TcpRr => rr(ctx).await,
         Workload::TcpCrr => crr(ctx).await,
         Workload::UdpStream => udp(ctx, ctx.udp_size, ctx.udp_window, 1).await,

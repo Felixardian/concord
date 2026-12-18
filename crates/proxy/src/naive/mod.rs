@@ -174,6 +174,13 @@ impl Outbound for Naive {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        match &self.dialer {
+            Dialer::H2 { link, .. } => link.egress.underlay(),
+            Dialer::H3(link) => link.egress.underlay(),
+        }
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         self.tunnel(cx, dst).await
     }

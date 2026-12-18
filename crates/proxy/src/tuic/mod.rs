@@ -105,6 +105,10 @@ impl Outbound for Tuic {
         &self.info
     }
 
+    fn underlay(&self) -> concord_common::Underlay<'_> {
+        self.shared.link.egress.underlay()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         self.open_stream(cx, dst).await
     }

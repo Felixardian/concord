@@ -8,8 +8,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use concord_common::Tasks;
 use concord_tun::{
-    Congestion, DeviceSource, DnsHijack, Marks, Prefix, RedirectOptions, TunDeps, TunOptions,
-    TunRunner,
+    Backend, Congestion, DeviceSource, DnsHijack, Marks, Prefix, RedirectOptions, TunDeps,
+    TunOptions, TunRunner,
 };
 use support::channel_sink;
 
@@ -34,7 +34,13 @@ async fn chains_with(dns: Option<Arc<dyn DnsHijack>>) -> Vec<String> {
         auto_route: true,
         inet4_address: vec![Prefix::parse("198.18.0.1/30").unwrap()],
         dns_hijack: vec!["203.0.113.10:53".to_owned()],
-        auto_redirect: Some(RedirectOptions::Mark(Marks::default())),
+        auto_redirect: concord_tun::settle(
+            true,
+            0,
+            || Backend::Nftables,
+            || Ok(RedirectOptions::Mark(Marks::default())),
+        )
+        .unwrap(),
         ..TunOptions::default()
     };
     let (sink, _tcp, _udp) = channel_sink();
