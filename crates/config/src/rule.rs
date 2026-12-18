@@ -10,10 +10,9 @@ pub use composition::{SubRuleError, resolve_sub_target, sub_rule_section, verify
 
 use std::net::IpAddr;
 
+use concord_common::NetworkType;
 use concord_common::domain::lowercase;
-use concord_common::{NetworkIdentity, NetworkType};
 
-use crate::domain::wildcard_match;
 use crate::error::{ConfigError, Result};
 use crate::filter;
 use crate::net::{IpCidr, PortRange, parse_port_ranges, parse_unsigned_ranges};
@@ -43,80 +42,6 @@ pub enum SubnetCond {
     /// No prefix: an SSID, a BSSID or a router address, whichever it equals.
     /// With `*`/`?` in it, a pattern over the SSID.
     Bare(String),
-}
-
-impl SubnetCond {
-    /// Whether the reported network satisfies the condition: `None` when the
-    /// field it reads was not reported, so `NOT` cannot turn an unknown
-    /// network into a match. A reported field that differs is `Some(false)`.
-    pub fn matches(&self, id: &NetworkIdentity) -> Option<bool> {
-        match self {
-            SubnetCond::Type(kind) => id.kind.map(|current| current == *kind),
-            SubnetCond::Ssid(pattern) => id
-                .ssid
-                .as_deref()
-                .map(|ssid| wildcard_match(pattern.as_bytes(), ssid.as_bytes(), false)),
-            SubnetCond::Bssid(pattern) => id
-                .bssid
-                .as_deref()
-                .map(|bssid| wildcard_match(pattern.as_bytes(), bssid.as_bytes(), true)),
-            SubnetCond::Router(router) => (!id.routers.is_empty()).then(|| {
-                id.routers
-                    .iter()
-                    .any(|known| concord_common::addr::unmap(*known) == *router)
-            }),
-            SubnetCond::MccMnc(code) => {
-                if id.kind == Some(NetworkType::Wifi) {
-                    Some(false)
-                } else {
-                    id.mcc_mnc
-                        .as_deref()
-                        .map(|current| current == code.as_str())
-                }
-            }
-            SubnetCond::Bare(value) => {
-                if value.contains(['*', '?']) {
-                    return id
-                        .ssid
-                        .as_deref()
-                        .map(|ssid| wildcard_match(value.as_bytes(), ssid.as_bytes(), false));
-                }
-                let router = value
-                    .parse::<IpAddr>()
-                    .ok()
-                    .map(concord_common::addr::unmap);
-                let matched = id.ssid.as_deref() == Some(value.as_str())
-                    || id
-                        .bssid
-                        .as_deref()
-                        .is_some_and(|bssid| bssid.eq_ignore_ascii_case(value))
-                    || router.is_some_and(|router| {
-                        id.routers
-                            .iter()
-                            .any(|known| concord_common::addr::unmap(*known) == router)
-                    });
-                if matched {
-                    Some(true)
-                } else if id.ssid.is_some() && id.bssid.is_some() && !id.routers.is_empty() {
-                    Some(false)
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    /// The payload as a connection record and a logic rule show it.
-    pub fn payload(&self) -> String {
-        match self {
-            SubnetCond::Type(kind) => format!("TYPE:{}", kind.as_str()),
-            SubnetCond::Ssid(pattern) => format!("SSID:{pattern}"),
-            SubnetCond::Bssid(pattern) => format!("BSSID:{pattern}"),
-            SubnetCond::Router(router) => format!("ROUTER:{router}"),
-            SubnetCond::MccMnc(code) => format!("MCCMNC:{code}"),
-            SubnetCond::Bare(value) => value.clone(),
-        }
-    }
 }
 
 /// A list of ranges with the text it was written as, which is what a rule's payload

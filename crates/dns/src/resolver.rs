@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
@@ -16,7 +15,7 @@ use concord_config::dns::CacheAlgorithm;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use hickory_proto::op::{Message, Query, ResponseCode};
-use hickory_proto::rr::{Name, RecordType};
+use hickory_proto::rr::RecordType;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -26,6 +25,8 @@ use crate::lru::{ArcCache, LruCache};
 use crate::policy::PolicyItem;
 use crate::record::Trace;
 use crate::{DomainMatch, IpMatch, NetworkSource, msg};
+
+pub(crate) use crate::msg::Asked;
 
 pub(crate) use concord_common::dns_relay::DNS_TIMEOUT;
 const DEFAULT_CACHE_SIZE: usize = 4096;
@@ -778,45 +779,6 @@ fn either_family(v4: io::Result<Vec<IpAddr>>, v6: Vec<IpAddr>) -> io::Result<Loo
     }
 }
 
-/// A request known to hold a question.
-pub(crate) struct Asked<'a>(Cow<'a, Message>);
-
-impl<'a> Asked<'a> {
-    pub(crate) fn of(message: &'a Message) -> io::Result<Self> {
-        if msg::first_query(message).is_none() {
-            return Err(io::Error::other("should have one question at least"));
-        }
-        Ok(Self(Cow::Borrowed(message)))
-    }
-
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`of` admits no request without one"
-    )]
-    pub(crate) fn query(&self) -> &Query {
-        &self.0.queries[0]
-    }
-
-    pub(crate) fn message(&self) -> &Message {
-        &self.0
-    }
-
-    pub(crate) fn to_owned(&self) -> Asked<'static> {
-        Asked(Cow::Owned(self.0.as_ref().clone()))
-    }
-
-    /// The same request asking `name`.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`of` admits no request without one"
-    )]
-    pub(crate) fn renamed(&self, name: Name) -> Asked<'static> {
-        let mut message = self.0.as_ref().clone();
-        message.queries[0].name = name;
-        Asked(Cow::Owned(message))
-    }
-}
-
 /// A node's lookup of its own server is the node's, not the connection's.
 fn note_for(initiator: Initiator, id: Option<u64>) {
     if let Some(id) = id
@@ -872,8 +834,8 @@ mod memory_tests {
 
 #[cfg(test)]
 mod read_only_tests {
-    use hickory_proto::rr::RData;
     use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{Name, RData};
 
     use super::*;
     use crate::tests::support::Sink;

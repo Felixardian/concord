@@ -392,8 +392,6 @@ impl Resolver {
     ) -> Result<Arc<Self>, DnsError> {
         let mut builder = Builder::new(config, &deps, system.clone());
         let tasks = builder.shared.tasks.clone();
-        let timeout = Duration::from_millis(u64::from(config.ipv6_timeout));
-        let network = deps.network.clone();
         let parts =
             |main, fallback, filters: Filters, lazy, policy, config: &DnsConfig| GroupParts {
                 main,
@@ -402,10 +400,10 @@ impl Resolver {
                 fallback_ip: filters.ip,
                 fallback_lazy: lazy,
                 policy: Arc::new(policy),
-                network: network.clone(),
+                network: deps.network.clone(),
                 cache_algorithm: config.cache_algorithm,
                 cache_size: config.cache_max_size,
-                ipv6_timeout: timeout,
+                ipv6_timeout: Duration::from_millis(u64::from(config.ipv6_timeout)),
                 tasks: tasks.clone(),
             };
         let no_filters = || Filters {
