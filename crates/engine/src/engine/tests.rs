@@ -829,6 +829,7 @@ fn fake_ip_resolver(engine: &Engine, ipv6: bool) -> Arc<concord_dns::Resolver> {
             tasks: engine.shared.proxy_tasks.tasks(),
             scripts: engine.shared.scripts.clone(),
             mesh: None,
+            network: None,
             own_dialer: upstreams.own(),
         },
     )

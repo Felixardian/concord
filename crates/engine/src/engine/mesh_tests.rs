@@ -3399,6 +3399,7 @@ async fn retired_in_flight_query_paused_before_recheck_absorbs_late_callbacks() 
             tasks: engine.shared.proxy_tasks.tasks(),
             scripts: engine.shared.scripts.clone(),
             mesh: Some(barrier_claims),
+            network: None,
             own_dialer: upstreams.own(),
         },
     )

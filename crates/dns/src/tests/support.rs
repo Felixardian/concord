@@ -22,7 +22,9 @@ use hickory_proto::rr::RecordType;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-use crate::{NoRules, Resolver, ResolverDeps, UpstreamDialer, UpstreamTunnel, msg};
+use crate::{
+    NetworkSource, NoRules, Resolver, ResolverDeps, RuleEnv, UpstreamDialer, UpstreamTunnel, msg,
+};
 
 pub type Handler = Arc<dyn Fn(&Message) -> Option<Message> + Send + Sync>;
 
@@ -284,6 +286,7 @@ pub fn deps(sink: &Arc<Sink>) -> ResolverDeps {
         tasks: test_tasks(),
         scripts: Arc::new(concord_common::scripts::ScriptSlot::default()),
         mesh: None,
+        network: None,
         own_dialer: Weak::<NoDialerImpl>::new(),
     }
 }
@@ -504,6 +507,18 @@ pub fn build_with_hosts(config: &DnsConfig, hosts: &HostsConfig) -> (Arc<Resolve
     let sink = Arc::new(Sink::default());
     let resolver = Resolver::new(config, hosts, deps(&sink)).unwrap();
     (resolver, sink)
+}
+
+pub fn build_with_rules_network(
+    config: &DnsConfig,
+    rules: Arc<dyn RuleEnv>,
+    network: Option<NetworkSource>,
+) -> Arc<Resolver> {
+    let sink = Arc::new(Sink::default());
+    let mut deps = deps(&sink);
+    deps.rules = rules;
+    deps.network = network;
+    Resolver::new(config, &HostsConfig::default(), deps).unwrap()
 }
 
 pub fn query_bytes(host: &str, rt: RecordType) -> Vec<u8> {

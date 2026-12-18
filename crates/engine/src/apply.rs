@@ -644,6 +644,14 @@ async fn build_dns(
             tasks: shared.proxy_tasks.tasks(),
             scripts: shared.scripts.clone(),
             mesh: globals.mesh.clone(),
+            network: Some({
+                let slot = shared.network.clone();
+                let platform = shared.platform.clone();
+                Arc::new(move || {
+                    slot.load_full()
+                        .or_else(|| platform.network_identity().map(Arc::new))
+                })
+            }),
             own_dialer: own.clone(),
         };
         let old = shareable.map(|dns| &**dns);

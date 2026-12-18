@@ -375,7 +375,9 @@ impl Resolver {
                 if through().contains(&hop) {
                     return Err(io::Error::other("DNS upstream points back to dns.listen"));
                 }
-                passing(hop, self.main.run_query(asked, cx)).await?.msg
+                passing(hop, self.main.run_query(asked, cx, self.main.identity()))
+                    .await?
+                    .msg
             }
         };
         let rcode = resp.metadata.response_code;

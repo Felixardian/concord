@@ -639,6 +639,18 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   skipped with a warning: they are unnecessary because `mesh.tailscale` resolves MagicDNS names and split-DNS suffixes
   automatically from the node's effective DNS snapshot. A list, such as `nameserver` or one `nameserver-policy` entry, left with no other server
   answers REFUSED, and a `nameserver` left so drops `fallback` as well, so those names do not go to another resolver.
+- **Logic `nameserver-policy` keys:** besides a domain, `geosite:` and `rule-set:`, a
+  `nameserver-policy` or `proxy-server-nameserver-policy` key may be a rule condition:
+  `SUBNET,TYPE:WIFI` alone, or an `AND`/`OR`/`NOT` combination of `SUBNET`, `RULE-SET`,
+  `GEOIP`, `GEOSITE`, `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`,
+  `DOMAIN-WILDCARD` and `IP-CIDR`/`IP-CIDR6` conditions (rule types are case-insensitive;
+  anything else is refused). The network condition is judged first: off that network, or
+  with the network unreported, the entry does not match and its servers are not asked.
+  Name conditions are judged before asking; address conditions (`GEOIP`, an IP rule set)
+  are judged on the policy servers' answer, which is kept only when an answer address
+  satisfies them and otherwise discarded for the next entry or the default servers. An
+  answer with no addresses is kept as it stands, and a query that is not A/AAAA never
+  triggers an address condition. Cached answers are split by the reported network.
 - **Accepted without effect:** `inbound-tfo` (a non-empty value is noted at `info`).
 - **Deprecated fingerprint names:** `chrome_psk`, the other `chrome_*` variants and `randomized` are read as `chrome`
   and `random`, noted at `info`.

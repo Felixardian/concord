@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use concord_common::query_trail;
 use concord_common::sync::lock;
-use concord_common::{CoreError, EventSink, Initiator, Joined, LookupIps, Tasks, shared};
+use concord_common::{
+    CoreError, EventSink, Initiator, Joined, LookupIps, NetworkIdentity, Tasks, shared,
+};
 use concord_config::dns::CacheAlgorithm;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -21,9 +23,9 @@ use tokio::task::JoinHandle;
 use crate::client::{ClientRef, timed_out};
 use crate::dialer::{self, Cx};
 use crate::lru::{ArcCache, LruCache};
+use crate::policy::PolicyItem;
 use crate::record::Trace;
-use crate::trie::DomainTrie;
-use crate::{DomainMatch, IpMatch, msg};
+use crate::{DomainMatch, IpMatch, NetworkSource, msg};
 
 pub(crate) use concord_common::dns_relay::DNS_TIMEOUT;
 const DEFAULT_CACHE_SIZE: usize = 4096;
@@ -139,23 +141,6 @@ async fn joined(handle: JoinHandle<Option<io::Result<Batch>>>) -> io::Result<Bat
         .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::Interrupted)))
 }
 
-pub(crate) enum PolicyItem {
-    Trie(DomainTrie<Vec<ClientRef>>),
-    Matcher(Arc<dyn DomainMatch>, Vec<ClientRef>),
-}
-
-impl PolicyItem {
-    fn clients_for(&self, domain: &str) -> Option<&[ClientRef]> {
-        let found = match self {
-            PolicyItem::Trie(trie) => trie.search(domain).map(Vec::as_slice),
-            PolicyItem::Matcher(matcher, clients) => {
-                matcher.matches(domain).then_some(clients.as_slice())
-            }
-        };
-        found.filter(|clients| !clients.is_empty())
-    }
-}
-
 #[derive(Clone)]
 struct Entry {
     msg: Arc<Message>,
@@ -164,7 +149,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn from_batch(query: &Query, batch: &Batch) -> Option<(String, Self)> {
+    fn from_batch(query: &Query, batch: &Batch, key: String) -> Option<(String, Self)> {
         if !batch.cache || msg::is_acme_challenge(query) {
             return None;
         }
@@ -175,7 +160,7 @@ impl Entry {
         let mut copy = batch.msg.clone();
         copy.edns = None;
         Some((
-            msg::cache_key(query),
+            key,
             Self {
                 msg: Arc::new(copy),
                 expire: Instant::now() + Duration::from_secs(u64::from(ttl)),
@@ -264,6 +249,8 @@ pub(crate) struct GroupParts {
     pub fallback_ip: Vec<Arc<dyn IpMatch>>,
     pub fallback_lazy: bool,
     pub policy: Arc<Vec<PolicyItem>>,
+    /// The host-reported current network, for `SUBNET` policy keys.
+    pub network: Option<NetworkSource>,
     pub cache_algorithm: CacheAlgorithm,
     pub cache_size: i32,
     pub ipv6_timeout: Duration,
@@ -280,6 +267,9 @@ pub(crate) struct Group {
     parts: GroupParts,
     state: Mutex<GroupState>,
     events: Arc<dyn EventSink>,
+    /// A logic policy key can answer differently per network, so its
+    /// cache and flight keys carry the network identity.
+    logic_policy: bool,
 }
 
 impl Group {
@@ -292,6 +282,10 @@ impl Group {
     }
 
     pub(crate) fn new(parts: GroupParts, events: Arc<dyn EventSink>) -> Arc<Self> {
+        let logic_policy = parts
+            .policy
+            .iter()
+            .any(|item| matches!(item, PolicyItem::Logic(_, _)));
         Arc::new(Group {
             state: Mutex::new(GroupState {
                 cache: Cache::new(parts.cache_algorithm, parts.cache_size),
@@ -299,7 +293,16 @@ impl Group {
             }),
             parts,
             events,
+            logic_policy,
         })
+    }
+
+    pub(crate) fn identity(&self) -> Option<Arc<NetworkIdentity>> {
+        self.parts.network.as_ref().and_then(|source| source())
+    }
+
+    fn cache_key(&self, query: &Query, identity: Option<&NetworkIdentity>) -> String {
+        crate::policy::cache_key(query, identity, self.logic_policy)
     }
 
     pub(crate) fn policy(&self) -> Arc<Vec<PolicyItem>> {
@@ -312,8 +315,13 @@ impl Group {
         state.cache.clear();
     }
 
-    fn cached(&self, query: &hickory_proto::op::Query) -> Option<Entry> {
-        msg::with_cache_key(query, |key| lock(&self.state).cache.get(key))
+    fn cached(&self, query: &Query, identity: Option<&NetworkIdentity>) -> Option<Entry> {
+        if self.logic_policy {
+            let key = self.cache_key(query, identity);
+            lock(&self.state).cache.get(&key)
+        } else {
+            msg::with_cache_key(query, |key| lock(&self.state).cache.get(key))
+        }
     }
 
     fn should_ip_fallback(&self, ip: IpAddr) -> bool {
@@ -351,24 +359,37 @@ impl Group {
         }
     }
 
-    pub(crate) async fn run_query(&self, asked: &Asked<'_>, cx: Cx) -> io::Result<Batch> {
+    pub(crate) async fn run_query(
+        &self,
+        asked: &Asked<'_>,
+        cx: Cx,
+        identity: Option<Arc<NetworkIdentity>>,
+    ) -> io::Result<Batch> {
         let (req, query) = (asked.message(), asked.query());
         let ip = msg::is_ip_request(query);
         let domain = msg::query_domain(query);
         let domain = (!domain.is_empty()).then_some(domain.as_str());
-        let policy =
-            domain.and_then(|name| self.parts.policy.iter().find_map(|p| p.clients_for(name)));
-        let mut batch = if let Some(clients) = policy {
-            batch_exchange(clients, req, cx).await
-        } else if !ip || self.parts.fallback.is_empty() {
-            batch_exchange(&self.parts.main, req, cx).await
-        } else if domain
-            .is_some_and(|name| self.parts.fallback_domain.iter().any(|f| f.matches(name)))
+        let mut batch = match crate::policy::policy_batch(
+            &self.parts.policy,
+            req,
+            query,
+            domain,
+            identity.as_deref(),
+            cx,
+        )
+        .await?
         {
-            batch_exchange(&self.parts.fallback, req, cx).await
-        } else {
-            self.ip_exchange(req, cx).await
-        }?;
+            Some(batch) => batch,
+            None if !ip || self.parts.fallback.is_empty() => {
+                batch_exchange(&self.parts.main, req, cx).await?
+            }
+            None if domain
+                .is_some_and(|name| self.parts.fallback_domain.iter().any(|f| f.matches(name))) =>
+            {
+                batch_exchange(&self.parts.fallback, req, cx).await?
+            }
+            None => self.ip_exchange(req, cx).await?,
+        };
         batch.cache |= ip;
         Ok(batch)
     }
@@ -380,16 +401,19 @@ impl Group {
         initiator: Initiator,
         tx: watch::Sender<Option<Outcome>>,
         retry: Retry,
+        identity: Option<Arc<NetworkIdentity>>,
     ) {
         let group = Arc::clone(self);
         dialer::spawn(&self.parts.tasks, async move {
             let query = asked.query();
             let trace = Trace::new(query, initiator);
-            let result = group.run_query(&asked, Cx::new(initiator)).await;
-            let cached = result
-                .as_ref()
-                .ok()
-                .and_then(|batch| Entry::from_batch(query, batch));
+            let result = group
+                .run_query(&asked, Cx::new(initiator), identity.clone())
+                .await;
+            let cached = result.as_ref().ok().and_then(|batch| {
+                let key = group.cache_key(query, identity.as_deref());
+                Entry::from_batch(query, batch, key)
+            });
             let successor = {
                 let mut state = lock(&group.state);
                 if state
@@ -427,7 +451,7 @@ impl Group {
             };
             tx.send_replace(Some((answer, id)));
             if let Some(next_tx) = successor {
-                group.spawn_flight(key, asked, initiator, next_tx, Retry::Never);
+                group.spawn_flight(key, asked, initiator, next_tx, Retry::Never, identity);
             }
         });
     }
@@ -438,9 +462,19 @@ impl Group {
         initiator: Initiator,
         retry: Retry,
     ) -> Flight {
+        self.join_flight_on(asked, initiator, retry, self.identity())
+    }
+
+    fn join_flight_on(
+        self: &Arc<Self>,
+        asked: &Asked<'_>,
+        initiator: Initiator,
+        retry: Retry,
+        identity: Option<Arc<NetworkIdentity>>,
+    ) -> Flight {
         // A node asking for its own server must not join the flight that dials it.
         let key = (
-            msg::cache_key(asked.query()),
+            self.cache_key(asked.query(), identity.as_deref()),
             initiator == Initiator::Proxy,
             dialer::through(),
         );
@@ -456,7 +490,7 @@ impl Group {
             state.flights.insert(key.clone(), rx.clone());
             (tx, rx)
         };
-        self.spawn_flight(key, asked.to_owned(), initiator, tx, retry);
+        self.spawn_flight(key, asked.to_owned(), initiator, tx, retry, identity);
         rx
     }
 
@@ -488,24 +522,27 @@ impl Group {
         asked: &Asked<'_>,
         initiator: Initiator,
     ) -> Option<(Arc<Message>, Age)> {
-        let held = self.cached(asked.query())?;
-        Some(self.answer_from(asked, initiator, held))
+        let identity = self.identity();
+        let held = self.cached(asked.query(), identity.as_deref())?;
+        Some(self.answer_from(asked, initiator, held, identity))
     }
 
     fn answer_from(
         self: &Arc<Self>,
         asked: &Asked<'_>,
         initiator: Initiator,
-        Entry {
+        held: Entry,
+        identity: Option<Arc<NetworkIdentity>>,
+    ) -> (Arc<Message>, Age) {
+        let Entry {
             msg: cached,
             expire,
             upstream,
-        }: Entry,
-    ) -> (Arc<Message>, Age) {
+        } = held;
         let query = asked.query();
         let now = Instant::now();
         let age = if expire < now {
-            self.join_flight(asked, initiator, Retry::Never);
+            self.join_flight_on(asked, initiator, Retry::Never, identity);
             Age::Stale
         } else {
             Age::Remaining(u32::try_from(expire.duration_since(now).as_secs()).unwrap_or(u32::MAX))
@@ -655,10 +692,11 @@ impl Group {
         aaaa: &Asked<'_>,
         initiator: Initiator,
     ) -> Option<io::Result<LookupIps>> {
-        let first = self.cached(a.query())?;
-        let second = self.cached(aaaa.query())?;
-        let (v4, _) = self.answer_from(a, initiator, first);
-        let (v6, _) = self.answer_from(aaaa, initiator, second);
+        let identity = self.identity();
+        let first = self.cached(a.query(), identity.as_deref())?;
+        let second = self.cached(aaaa.query(), identity.as_deref())?;
+        let (v4, _) = self.answer_from(a, initiator, first, identity.clone());
+        let (v6, _) = self.answer_from(aaaa, initiator, second, identity);
         Some(either_family(
             found(host, addresses(&v4, RecordType::A)),
             addresses(&v6, RecordType::AAAA),
@@ -678,7 +716,12 @@ impl Group {
             }
             let query = question(host, record_type).ok()?;
             let asked = Asked::of(&query).ok()?;
-            let held = msg::with_cache_key(asked.query(), |key| lock(&self.state).cache.peek(key))?;
+            let held = if self.logic_policy {
+                let key = self.cache_key(asked.query(), self.identity().as_deref());
+                lock(&self.state).cache.peek(&key)?
+            } else {
+                msg::with_cache_key(asked.query(), |key| lock(&self.state).cache.peek(key))?
+            };
             (held.expire >= Instant::now()).then(|| addresses(&held.msg, record_type))
         };
         let (a, aaaa) = (read(v4, RecordType::A)?, read(v6, RecordType::AAAA)?);
@@ -844,6 +887,7 @@ mod read_only_tests {
                 fallback_ip: Vec::new(),
                 fallback_lazy: false,
                 policy: Arc::new(Vec::new()),
+                network: None,
                 cache_algorithm: algorithm,
                 cache_size: 2,
                 ipv6_timeout: Duration::ZERO,

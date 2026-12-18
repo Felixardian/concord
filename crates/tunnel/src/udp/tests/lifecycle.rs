@@ -1135,6 +1135,7 @@ fn test_runtime_built(
             tasks: Tasks::current(Default::default(), Default::default()),
             scripts: scripts.clone(),
             mesh: None,
+            network: None,
             own_dialer: upstreams.own(),
         },
     )

@@ -16,6 +16,7 @@ mod matchers;
 mod mesh;
 mod msg;
 mod plain;
+mod policy;
 mod query;
 mod record;
 mod resets;
@@ -29,6 +30,8 @@ mod trie;
 
 use std::net::IpAddr;
 use std::sync::Arc;
+
+use concord_common::NetworkIdentity;
 
 pub use dialer::{RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel};
 pub use engine::{DnsMemory, Resolver, ResolverDeps};
@@ -60,6 +63,11 @@ impl DnsError {
 }
 
 pub type RuleError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The current default network as the host reported it, read at query time:
+/// what a `SUBNET` condition in a `nameserver-policy` key is judged
+/// against. `None` when nothing was reported.
+pub type NetworkSource = Arc<dyn Fn() -> Option<Arc<NetworkIdentity>> + Send + Sync>;
 
 pub trait DomainMatch: Send + Sync {
     fn matches(&self, domain: &str) -> bool;

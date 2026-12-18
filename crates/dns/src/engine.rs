@@ -15,7 +15,6 @@ use concord_tls::TrustStore;
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::RecordType;
 
-use crate::RuleEnv;
 use crate::client::ClientRef;
 use crate::dialer::UpstreamTunnel;
 use crate::enhance::Enhancer;
@@ -24,6 +23,7 @@ use crate::hosts::Hosts;
 use crate::msg;
 use crate::resolver::Group;
 use crate::system::SystemServers;
+use crate::{NetworkSource, RuleEnv};
 
 const SAFE_UDP_PACKET_SIZE: usize = 2048;
 
@@ -41,6 +41,8 @@ pub struct ResolverDeps {
     pub tasks: concord_common::Tasks,
     pub scripts: Arc<dyn concord_common::scripts::ScriptHooks>,
     pub mesh: Option<Arc<dyn MeshClaims>>,
+    /// The host-reported current network, for `SUBNET` policy keys.
+    pub network: Option<NetworkSource>,
     /// Reaches an upstream for the network's own lookups: no flow it opens is the network's.
     /// Nothing dials through it without `mesh`.
     pub own_dialer: Weak<dyn UpstreamTunnel>,
@@ -63,6 +65,7 @@ impl ResolverDeps {
             tasks: self.tasks.clone(),
             scripts: self.scripts.clone(),
             mesh: None,
+            network: self.network.clone(),
             own_dialer: self.own_dialer.clone(),
         }
     }

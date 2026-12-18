@@ -70,7 +70,7 @@ impl IpMatch for GeoFallback {
     }
 }
 
-enum DomainCond {
+pub(crate) enum DomainCond {
     Exact(String),
     Suffix(String),
     Keyword(String),
@@ -81,7 +81,7 @@ enum DomainCond {
 }
 
 impl DomainCond {
-    fn matches(&self, host: &str) -> bool {
+    pub(crate) fn matches(&self, host: &str) -> bool {
         match self {
             DomainCond::Exact(domain) => host == domain,
             DomainCond::Suffix(suffix) => {
@@ -186,9 +186,15 @@ pub fn domain_matchers(
 
 /// `geoip:` of `skip-src-address`/`skip-dst-address`: the plain GEOIP rule, so
 /// `lan` is the private ranges and anything else is a country-code hit.
-struct GeoIpIs {
+pub(crate) struct GeoIpIs {
     lookup: Arc<dyn GeoIpLookup>,
     code: String,
+}
+
+impl GeoIpIs {
+    pub(crate) fn new(lookup: Arc<dyn GeoIpLookup>, code: String) -> Self {
+        GeoIpIs { lookup, code }
+    }
 }
 
 impl IpMatch for GeoIpIs {
@@ -220,7 +226,7 @@ pub fn ip_matchers(
             env.geoip()
                 .map_err(|err| DnsError::rule(err.to_string(), err))?
         };
-        out.push(Arc::new(GeoIpIs { lookup, code }));
+        out.push(Arc::new(GeoIpIs::new(lookup, code)));
     }
     for name in rule_sets {
         out.push(
@@ -234,7 +240,7 @@ pub fn ip_matchers(
     Ok(out)
 }
 
-struct NoCountry;
+pub(crate) struct NoCountry;
 
 impl GeoIpLookup for NoCountry {
     fn country_codes(&self, _: IpAddr) -> Vec<String> {

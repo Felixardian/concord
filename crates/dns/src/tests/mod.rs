@@ -446,6 +446,288 @@ async fn nameserver_policy_is_matched_in_document_order() {
     );
 }
 
+struct PolicyEnv {
+    domain_evals: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct CnDomain;
+impl crate::DomainMatch for CnDomain {
+    fn matches(&self, domain: &str) -> bool {
+        domain == "cn.test" || domain.ends_with(".cn.test")
+    }
+}
+
+struct CountingNo(Arc<std::sync::atomic::AtomicUsize>);
+impl crate::DomainMatch for CountingNo {
+    fn matches(&self, _domain: &str) -> bool {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        false
+    }
+}
+
+struct CnIp;
+impl crate::IpMatch for CnIp {
+    fn matches(&self, ip: IpAddr) -> bool {
+        matches!(ip, IpAddr::V4(v4) if v4.octets()[..2] == [10, 9])
+    }
+}
+
+struct CnCodes;
+impl crate::GeoIpLookup for CnCodes {
+    fn country_codes(&self, ip: IpAddr) -> Vec<String> {
+        if crate::IpMatch::matches(&CnIp, ip) {
+            vec!["CN".into()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+impl crate::RuleEnv for PolicyEnv {
+    fn geosite(&self, name: &str) -> Result<Arc<dyn crate::DomainMatch>, crate::RuleError> {
+        assert_eq!(name, "cn");
+        Ok(Arc::new(CnDomain))
+    }
+    fn domain_rule_set(&self, name: &str) -> Result<Arc<dyn crate::DomainMatch>, crate::RuleError> {
+        match name {
+            "cn_ip" => Ok(Arc::new(CountingNo(Arc::clone(&self.domain_evals)))),
+            "cn_domain" => Ok(Arc::new(CnDomain)),
+            other => Err(format!("not found rule-set: {other}").into()),
+        }
+    }
+    fn geoip(&self) -> Result<Arc<dyn crate::GeoIpLookup>, crate::RuleError> {
+        Ok(Arc::new(CnCodes))
+    }
+    fn ip_rule_set(&self, name: &str) -> Result<Arc<dyn crate::IpMatch>, crate::RuleError> {
+        match name {
+            "cn_ip" => Ok(Arc::new(CnIp)),
+            other => Err(format!(
+                "rule provider type error, expect ipcidr,actual domain ({other})"
+            )
+            .into()),
+        }
+    }
+}
+
+type NetworkCell = Arc<std::sync::Mutex<Option<concord_common::NetworkIdentity>>>;
+
+fn network_cell(kind: Option<concord_common::NetworkType>) -> NetworkCell {
+    Arc::new(std::sync::Mutex::new(
+        kind.map(concord_common::NetworkIdentity::of_kind),
+    ))
+}
+
+fn set_network(cell: &NetworkCell, kind: Option<concord_common::NetworkType>) {
+    *concord_common::sync::lock(cell) = kind.map(concord_common::NetworkIdentity::of_kind);
+}
+
+fn policy_resolver(
+    general: &Server,
+    key: &str,
+    policy_server: &Server,
+    cell: &NetworkCell,
+    env: &Arc<PolicyEnv>,
+) -> Arc<crate::Resolver> {
+    let mut cfg = config(&[general.udp_url()]);
+    cfg.nameserver_policy = vec![PolicyEntry {
+        key: PolicyKey::Logic(concord_config::rule::parse_cond(key).unwrap()),
+        servers: vec![up(&policy_server.udp_url())],
+    }];
+    let cell = Arc::clone(cell);
+    build_with_rules_network(
+        &cfg,
+        Arc::clone(env) as Arc<dyn crate::RuleEnv>,
+        Some(Arc::new(move || {
+            concord_common::sync::lock(&cell).clone().map(Arc::new)
+        })),
+    )
+}
+
+#[tokio::test]
+async fn a_wifi_cn_ip_policy_is_kept_only_when_the_answer_is_cn() {
+    use concord_common::NetworkType;
+    let general = serve_udp(answer_with(Ipv4Addr::new(10, 1, 0, 1)), Duration::ZERO).await;
+    let policy = serve_udp(answer_with(Ipv4Addr::new(10, 9, 0, 5)), Duration::ZERO).await;
+    let env = Arc::new(PolicyEnv {
+        domain_evals: Arc::default(),
+    });
+    // SUBNET written second: the network gate still runs first.
+    let key = "AND,((RULE-SET,cn_ip),(SUBNET,TYPE:WIFI))";
+    let cell = network_cell(Some(NetworkType::Cellular));
+    let resolver = policy_resolver(&general, key, &policy, &cell, &env);
+    assert_eq!(
+        lookup_v4(&resolver, "a.test").await.unwrap(),
+        vec![ip("10.1.0.1")]
+    );
+    assert_eq!(policy.hits(), 0, "cellular must not ask the policy servers");
+    assert_eq!(
+        env.domain_evals.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "cellular must not even judge the rule-set"
+    );
+    set_network(&cell, None);
+    assert_eq!(
+        lookup_v4(&resolver, "b.test").await.unwrap(),
+        vec![ip("10.1.0.1")]
+    );
+    assert_eq!(policy.hits(), 0, "unknown network must not ask either");
+    set_network(&cell, Some(NetworkType::Wifi));
+    assert_eq!(
+        lookup_v4(&resolver, "c.test").await.unwrap(),
+        vec![ip("10.9.0.5")],
+        "a CN answer from the policy servers is kept"
+    );
+    assert_eq!(policy.hits(), 1);
+
+    // The same key with a non-CN policy answer falls back to the default.
+    let foreign = serve_udp(answer_with(Ipv4Addr::new(10, 8, 0, 5)), Duration::ZERO).await;
+    let cell = network_cell(Some(NetworkType::Wifi));
+    let resolver = policy_resolver(
+        &general,
+        "AND,((SUBNET,TYPE:WIFI),(RULE-SET,cn_ip))",
+        &foreign,
+        &cell,
+        &env,
+    );
+    assert_eq!(
+        lookup_v4(&resolver, "d.test").await.unwrap(),
+        vec![ip("10.1.0.1")]
+    );
+    assert_eq!(foreign.hits(), 1);
+}
+
+#[tokio::test]
+async fn wifi_logic_policies_for_geosite_geoip_and_subnet_alone() {
+    use concord_common::NetworkType;
+    let general = serve_udp(answer_with(Ipv4Addr::new(10, 1, 0, 1)), Duration::ZERO).await;
+    let policy = serve_udp(answer_with(Ipv4Addr::new(10, 9, 0, 5)), Duration::ZERO).await;
+    let env = Arc::new(PolicyEnv {
+        domain_evals: Arc::default(),
+    });
+
+    let cell = network_cell(Some(NetworkType::Wifi));
+    let resolver = policy_resolver(
+        &general,
+        "AND,((SUBNET,TYPE:WIFI),(geosite,cn))",
+        &policy,
+        &cell,
+        &env,
+    );
+    assert_eq!(
+        lookup_v4(&resolver, "www.cn.test").await.unwrap(),
+        vec![ip("10.9.0.5")]
+    );
+    assert_eq!(
+        lookup_v4(&resolver, "www.other.test").await.unwrap(),
+        vec![ip("10.1.0.1")]
+    );
+    set_network(&cell, Some(NetworkType::Cellular));
+    assert_eq!(
+        lookup_v4(&resolver, "www.cn.test").await.unwrap(),
+        vec![ip("10.1.0.1")],
+        "cellular re-asks instead of serving the Wi-Fi cache entry"
+    );
+
+    let cell = network_cell(Some(NetworkType::Wifi));
+    let resolver = policy_resolver(
+        &general,
+        "AND,((SUBNET,TYPE:WIFI),(geoip,cn))",
+        &policy,
+        &cell,
+        &env,
+    );
+    assert_eq!(
+        lookup_v4(&resolver, "geo.test").await.unwrap(),
+        vec![ip("10.9.0.5")]
+    );
+
+    let cell = network_cell(Some(NetworkType::Wifi));
+    let resolver = policy_resolver(&general, "SUBNET,TYPE:WIFI", &policy, &cell, &env);
+    assert_eq!(
+        lookup_v4(&resolver, "any.test").await.unwrap(),
+        vec![ip("10.9.0.5")]
+    );
+    let hits = policy.hits();
+    set_network(&cell, Some(NetworkType::Cellular));
+    assert_eq!(
+        lookup_v4(&resolver, "any.test").await.unwrap(),
+        vec![ip("10.1.0.1")],
+        "the cache is split by network"
+    );
+    assert_eq!(policy.hits(), hits);
+    set_network(&cell, Some(NetworkType::Wifi));
+    assert_eq!(
+        lookup_v4(&resolver, "any.test").await.unwrap(),
+        vec![ip("10.9.0.5")]
+    );
+    assert_eq!(policy.hits(), hits, "the Wi-Fi entry is still cached");
+    set_network(&cell, None);
+    assert_eq!(
+        lookup_v4(&resolver, "any.test").await.unwrap(),
+        vec![ip("10.1.0.1")]
+    );
+}
+
+#[tokio::test]
+async fn a_pending_policy_keeps_an_empty_answer_and_skips_non_address_queries() {
+    use concord_common::NetworkType;
+    let general = serve_udp(answer_with(Ipv4Addr::new(10, 1, 0, 1)), Duration::ZERO).await;
+    let nxdomain = serve_udp(
+        Arc::new(|req| Some(crate::msg::error_reply(req, ResponseCode::NXDomain))),
+        Duration::ZERO,
+    )
+    .await;
+    let env = Arc::new(PolicyEnv {
+        domain_evals: Arc::default(),
+    });
+    let cell = network_cell(Some(NetworkType::Wifi));
+    let resolver = policy_resolver(
+        &general,
+        "AND,((SUBNET,TYPE:WIFI),(RULE-SET,cn_ip))",
+        &nxdomain,
+        &cell,
+        &env,
+    );
+    assert!(lookup_v4(&resolver, "gone.test").await.is_err());
+    assert_eq!(nxdomain.hits(), 1);
+    assert_eq!(general.hits(), 0, "NXDOMAIN is kept, not re-asked");
+
+    let reply = resolver
+        .handle_query(&query_bytes("txt.test", RecordType::TXT), Initiator::App)
+        .await
+        .unwrap();
+    assert!(parse(&reply).answers.is_empty());
+    assert_eq!(nxdomain.hits(), 1, "a TXT query never triggers the policy");
+    assert_eq!(general.hits(), 1);
+}
+
+#[tokio::test]
+async fn not_subnet_needs_a_reported_network() {
+    use concord_common::NetworkType;
+    let general = serve_udp(answer_with(Ipv4Addr::new(10, 1, 0, 1)), Duration::ZERO).await;
+    let policy = serve_udp(answer_with(Ipv4Addr::new(10, 9, 0, 5)), Duration::ZERO).await;
+    let env = Arc::new(PolicyEnv {
+        domain_evals: Arc::default(),
+    });
+    let cell = network_cell(None);
+    let resolver = policy_resolver(&general, "NOT,((SUBNET,TYPE:WIFI))", &policy, &cell, &env);
+    assert_eq!(
+        lookup_v4(&resolver, "n.test").await.unwrap(),
+        vec![ip("10.1.0.1")],
+        "unknown network: NOT does not match"
+    );
+    set_network(&cell, Some(NetworkType::Cellular));
+    assert_eq!(
+        lookup_v4(&resolver, "n.test").await.unwrap(),
+        vec![ip("10.9.0.5")]
+    );
+    set_network(&cell, Some(NetworkType::Wifi));
+    assert_eq!(
+        lookup_v4(&resolver, "n.test").await.unwrap(),
+        vec![ip("10.1.0.1")]
+    );
+}
+
 #[tokio::test]
 async fn proxy_server_names_use_the_proxy_server_nameserver() {
     let main = serve_udp(answer_with(Ipv4Addr::new(10, 2, 0, 1)), Duration::ZERO).await;

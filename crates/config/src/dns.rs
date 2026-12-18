@@ -340,6 +340,11 @@ pub enum PolicyKey {
     Domain(String),
     GeoSite(String),
     RuleSet(String),
+    /// A rule condition as the key: `SUBNET,TYPE:WIFI` alone, or a logic
+    /// combination such as `AND,((SUBNET,TYPE:WIFI),(RULE-SET,cn_ip))`.
+    /// Only the condition types a DNS query can answer are accepted; see
+    /// `policy_keys`.
+    Logic(Cond),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -348,7 +353,43 @@ pub struct PolicyEntry {
     pub servers: Vec<Upstream>,
 }
 
-fn policy_keys(key: &str) -> Vec<PolicyKey> {
+/// Condition types a `nameserver-policy` logic key may carry: what a DNS
+/// query knows before it is answered (the name, the current network) and
+/// what its answer's addresses can be checked against afterwards.
+const POLICY_COND_TYPES: &[&str] = &[
+    "AND",
+    "OR",
+    "NOT",
+    "SUBNET",
+    "RULE-SET",
+    "GEOIP",
+    "GEOSITE",
+    "DOMAIN",
+    "DOMAIN-SUFFIX",
+    "DOMAIN-KEYWORD",
+    "DOMAIN-REGEX",
+    "DOMAIN-WILDCARD",
+    "IP-CIDR",
+    "IP-CIDR6",
+];
+
+fn check_policy_cond(cond: &Cond, key: &str) -> Result<()> {
+    let mut bad: Option<&'static str> = None;
+    cond.walk(&mut |inner| {
+        if bad.is_none() && !POLICY_COND_TYPES.contains(&inner.type_name()) {
+            bad = Some(inner.type_name());
+        }
+    });
+    match bad {
+        Some(kind) => Err(ConfigError::new(format!(
+            "nameserver-policy key {key:?}: rule type {kind} is not supported in a policy key; only {} are",
+            POLICY_COND_TYPES.join("/")
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn policy_keys(key: &str) -> Result<Vec<PolicyKey>> {
     let lower = key.to_lowercase();
     let prefixed = |prefix: &str, make: fn(String) -> PolicyKey| -> Option<Vec<PolicyKey>> {
         if !lower.starts_with(prefix) {
@@ -362,18 +403,34 @@ fn policy_keys(key: &str) -> Vec<PolicyKey> {
         })
     };
     if let Some(keys) = prefixed("geosite:", PolicyKey::GeoSite) {
-        return keys;
+        return Ok(keys);
     }
     if let Some(keys) = prefixed("rule-set:", PolicyKey::RuleSet) {
-        return keys;
+        return Ok(keys);
+    }
+    // A logic key names a rule type before its first comma; a domain list
+    // (`a.test,b.test`) does not. Anything parenthesised is a logic attempt
+    // and is parsed as one, so a mistyped type errors instead of being
+    // split into domain fragments.
+    let head = key
+        .split(',')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    if POLICY_COND_TYPES.contains(&head.as_str()) || key.contains("((") {
+        let cond = rule::parse_cond(key)
+            .map_err(|err| ConfigError::new(format!("nameserver-policy key {key:?}: {err}")))?;
+        check_policy_cond(&cond, key)?;
+        return Ok(vec![PolicyKey::Logic(cond)]);
     }
     if key.contains(',') {
-        return key
+        return Ok(key
             .split(',')
             .map(|part| PolicyKey::Domain(part.to_string()))
-            .collect();
+            .collect());
     }
-    vec![PolicyKey::Domain(key.to_string())]
+    Ok(vec![PolicyKey::Domain(key.to_string())])
 }
 
 pub fn parse_policy(
@@ -388,7 +445,7 @@ pub fn parse_policy(
     for (key, value) in map {
         let servers = crate::lenient::value_to_strings(value);
         let upstreams = parse_upstreams(&servers, &format!("{what}[{key}]"), notes)?;
-        let mut keys = policy_keys(key);
+        let mut keys = policy_keys(key).map_err(|err| err.prefixed(&format!("{what}: ")))?;
         for (index, key) in keys.iter().enumerate() {
             if let PolicyKey::Domain(pattern) = key {
                 check_domain(pattern, what, out.len() + index)?;
@@ -726,6 +783,62 @@ mod tests {
                 .is_none()
         );
         assert!(DnsConfig::from_map(&map, true).is_err());
+    }
+
+    #[test]
+    fn logic_nameserver_policy_keys_parse() {
+        let dns = dns_with(serde_json::json!({
+            "nameserver-policy": {
+                "AND,((SUBNET,TYPE:WIFI),(RULE-SET,cn_ip))": ["https://223.5.5.5/dns-query"],
+                "AND,((SUBNET,TYPE:WIFI),(geoip,cn))": ["https://223.5.5.5/dns-query"],
+                "AND,((SUBNET,TYPE:WIFI),(geosite,cn))": ["https://223.5.5.5/dns-query#策略组"],
+                "SUBNET,TYPE:WIFI": ["https://223.5.5.5/dns-query"],
+                "geosite:cn": ["223.5.5.5"],
+                "rule-set:cn_domain": ["223.5.5.5"],
+                "+.corp.test,other.test": ["223.5.5.5"]
+            },
+            "proxy-server-nameserver": ["223.5.5.5"],
+            "proxy-server-nameserver-policy": {
+                "SUBNET,TYPE:CELLULAR": ["223.5.5.5"]
+            }
+        }))
+        .unwrap();
+        let keys: Vec<&PolicyKey> = dns.nameserver_policy.iter().map(|e| &e.key).collect();
+        assert_eq!(keys.len(), 8);
+        assert!(matches!(keys[0], PolicyKey::Logic(Cond::And(_))));
+        assert!(matches!(keys[1], PolicyKey::Logic(Cond::And(_))));
+        assert!(matches!(keys[2], PolicyKey::Logic(Cond::And(_))));
+        assert!(matches!(keys[3], PolicyKey::Logic(Cond::Subnet(_))));
+        assert_eq!(keys[4], &PolicyKey::GeoSite("cn".into()));
+        assert_eq!(keys[5], &PolicyKey::RuleSet("cn_domain".into()));
+        assert_eq!(keys[6], &PolicyKey::Domain("+.corp.test".into()));
+        assert_eq!(keys[7], &PolicyKey::Domain("other.test".into()));
+        // The `#策略组` fragment still names the outbound group.
+        assert_eq!(
+            dns.nameserver_policy[2].servers[0].proxy.as_deref(),
+            Some("策略组")
+        );
+        assert!(matches!(
+            dns.proxy_server_nameserver_policy[0].key,
+            PolicyKey::Logic(Cond::Subnet(_))
+        ));
+    }
+
+    #[test]
+    fn unsupported_logic_policy_keys_error_instead_of_splitting() {
+        for key in [
+            "AND,((SUBNET,TYPE:WIFI),(PROCESS-NAME,chrome))",
+            "AND,((SUBNET,TYPE:WIFI),(MATCH))",
+            "FOO,((SUBNET,TYPE:WIFI))",
+            "AND,((SUBNET,TYPE:WIFI)",
+        ] {
+            let err = dns_with(serde_json::json!({
+                "nameserver-policy": { key: ["223.5.5.5"] }
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("nameserver-policy"), "{key}: {err}");
+        }
     }
 
     #[test]

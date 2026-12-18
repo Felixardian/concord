@@ -24,7 +24,8 @@ use crate::fakeip::{FakeIpPool, STORE_SIZE, STORED_SIZE};
 use crate::hosts::Hosts;
 use crate::matchers::{CidrSet, FilterRule, GeoFallback, Skipper, domain_matchers};
 use crate::plain::{PlainClient, Transport};
-use crate::resolver::{Group, GroupParts, PolicyItem};
+use crate::policy::{PolicyCond, PolicyItem};
+use crate::resolver::{Group, GroupParts};
 use crate::system::{SystemClient, SystemServers, udp_client};
 use crate::trie::{DomainSet, DomainTrie};
 use crate::{DnsError, DomainMatch, IpMatch, RuleEnv};
@@ -208,19 +209,32 @@ impl<'a> Builder<'a> {
         let mut trie: Option<DomainTrie<Vec<ClientRef>>> = None;
         for (index, entry) in entries.iter().enumerate() {
             let clients = self.clients(&entry.servers, respect_rules)?;
-            let matcher = match &entry.key {
+            let item = match &entry.key {
                 PolicyKey::Domain(pattern) => {
                     trie.get_or_insert_with(DomainTrie::new)
                         .insert(pattern, clients)
                         .map_err(|err| DnsError::config(format!("{what}[{index}]: {err}")))?;
                     continue;
                 }
-                PolicyKey::GeoSite(name) => self.rules.geosite(name),
-                PolicyKey::RuleSet(name) => self.rules.domain_rule_set(name),
-            }
-            .map_err(|err| DnsError::rule(format!("{what}[{index}]: {err}"), err))?;
+                PolicyKey::GeoSite(name) => PolicyItem::Matcher(
+                    self.rules
+                        .geosite(name)
+                        .map_err(|err| DnsError::rule(format!("{what}[{index}]: {err}"), err))?,
+                    clients,
+                ),
+                PolicyKey::RuleSet(name) => PolicyItem::Matcher(
+                    self.rules
+                        .domain_rule_set(name)
+                        .map_err(|err| DnsError::rule(format!("{what}[{index}]: {err}"), err))?,
+                    clients,
+                ),
+                PolicyKey::Logic(cond) => PolicyItem::Logic(
+                    PolicyCond::compile(cond, self.rules, &format!("{what}[{index}]"))?,
+                    clients,
+                ),
+            };
             items.extend(trie.take().map(PolicyItem::Trie));
-            items.push(PolicyItem::Matcher(matcher, clients));
+            items.push(item);
         }
         items.extend(trie.take().map(PolicyItem::Trie));
         Ok(items)
@@ -379,6 +393,7 @@ impl Resolver {
         let mut builder = Builder::new(config, &deps, system.clone());
         let tasks = builder.shared.tasks.clone();
         let timeout = Duration::from_millis(u64::from(config.ipv6_timeout));
+        let network = deps.network.clone();
         let parts =
             |main, fallback, filters: Filters, lazy, policy, config: &DnsConfig| GroupParts {
                 main,
@@ -387,6 +402,7 @@ impl Resolver {
                 fallback_ip: filters.ip,
                 fallback_lazy: lazy,
                 policy: Arc::new(policy),
+                network: network.clone(),
                 cache_algorithm: config.cache_algorithm,
                 cache_size: config.cache_max_size,
                 ipv6_timeout: timeout,

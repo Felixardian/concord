@@ -149,6 +149,7 @@ pub(super) async fn start(list: Vec<u8>, names: &'static [&'static str]) -> Arc<
             tasks: concord_common::Tasks::current(Default::default(), Default::default()),
             scripts: Arc::new(concord_common::scripts::ScriptSlot::default()),
             mesh: None,
+            network: None,
             own_dialer: Weak::<NoTunnel>::new(),
         },
     )
