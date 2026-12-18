@@ -539,7 +539,8 @@
       "rematch",
       "gost-relay",
       "naive",
-      "easytier"
+      "easytier",
+      "cns"
     ],
     "t2": [
       "tailscale",

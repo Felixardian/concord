@@ -475,6 +475,19 @@ pub struct NaiveOpts {
     pub quic_congestion_control: String,
 }
 
+/// sing-box's `cns` outbound; mihomo has no such type. `key` names the request
+/// header carrying the target, `password` XORs the stream, `flag` marks a UDP
+/// session in the handshake.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CnsOpts {
+    pub server: String,
+    pub port: u16,
+    pub key: String,
+    pub password: String,
+    pub flag: String,
+    pub headers: IndexMap<String, String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WgPeer {
     pub server: String,
@@ -678,6 +691,7 @@ pub enum ProxyKind {
     ShadowQuic(Box<ShadowQuicOpts>),
     Naive(Box<NaiveOpts>),
     EasyTier(Box<super::EasyTierOpts>),
+    Cns(CnsOpts),
 }
 
 impl ProxyKind {
@@ -708,6 +722,7 @@ impl ProxyKind {
             ProxyKind::ShadowQuic(_) => "shadowquic",
             ProxyKind::Naive(_) => "naive",
             ProxyKind::EasyTier(_) => "easytier",
+            ProxyKind::Cns(_) => "cns",
         }
     }
 
@@ -739,6 +754,7 @@ impl ProxyKind {
             ProxyKind::Ssh(o) => Some((&o.server, o.port)),
             ProxyKind::ShadowQuic(o) => Some((&o.server, o.port)),
             ProxyKind::Naive(o) => Some((&o.server, o.port)),
+            ProxyKind::Cns(o) => Some((&o.server, o.port)),
         }
     }
 }

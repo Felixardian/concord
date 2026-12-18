@@ -846,6 +846,16 @@ requests on a new connection before the tunnels) and its tunnel rotation are not
 the network changes, the node drops its HTTP/2 connections without a GOAWAY frame, where Chromium sends one first;
 HTTP/3 connections are closed with a CONNECTION_CLOSE.
 
+### CNS (`type: cns`)
+
+sing-box's CNS outbound under the same keys: `server`, `port`, `key` (the request header naming
+the target, default `Meng`), `password` (the XOR stream password; empty leaves the stream plain),
+`flag` (the bare handshake line marking a UDP session, default `httpUDP`) and `headers`. A `Host`
+header also names the CONNECT target, with `:443` added when it carries no port. UDP needs
+`udp: true` and travels as frames over the TCP connection; frames carry IP addresses only, so a
+UDP datagram addressed to a domain is refused rather than resolved. The XOR is obfuscation, not
+encryption.
+
 ## Self-Compiled `linux-musl` Builds
 
 Concord does not publish official `linux-musl` release binaries, and default builds keep the platform libc allocator.

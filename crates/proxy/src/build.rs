@@ -56,5 +56,6 @@ fn build_kind(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound>, Build
         ProxyKind::ShadowQuic(opts) => crate::shadowquic::build(def, opts, ctx),
         ProxyKind::Mieru(opts) => crate::mieru::build(def, opts, ctx),
         ProxyKind::EasyTier(opts) => crate::easytier::build(def, opts, ctx),
+        ProxyKind::Cns(opts) => crate::cns::build(def, opts, ctx),
     }
 }

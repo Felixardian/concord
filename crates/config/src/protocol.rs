@@ -63,3 +63,31 @@ impl SnellV6Mode {
         }
     }
 }
+
+/// A CNS `key` (and each handshake header name) is an HTTP token.
+pub fn cns_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|b| {
+            b > 32
+                && b < 127
+                && !matches!(
+                    b,
+                    b'(' | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'='
+                        | b'{'
+                        | b'}'
+                )
+        })
+}

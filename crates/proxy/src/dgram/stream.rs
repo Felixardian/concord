@@ -209,6 +209,23 @@ fn closed_error() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "session closed")
 }
 
+impl<E: Encoder, D: Decoder> StreamSession<E, D> {
+    /// A send whose framing needs the encoder's own state, as a stream cipher's
+    /// key position does.
+    pub(crate) fn poll_send_framed(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+        frame: impl FnOnce(&mut E, &mut PacketBuf, &Address, &mut Vec<u8>) -> io::Result<()>,
+    ) -> Poll<io::Result<()>> {
+        self.outbox.poll_enqueue(cx, ticket, |encoder, frames| {
+            frame(encoder, pkt, dst, frames)
+        })
+    }
+}
+
 impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
     fn poll_send_with(
         &self,

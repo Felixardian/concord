@@ -48,6 +48,7 @@ pub enum OutboundKind {
     ShadowQuic,
     Naive,
     EasyTier,
+    Cns,
 }
 
 impl OutboundKind {
@@ -83,6 +84,7 @@ impl OutboundKind {
             OutboundKind::ShadowQuic => "ShadowQuic",
             OutboundKind::Naive => "Naive",
             OutboundKind::EasyTier => "EasyTier",
+            OutboundKind::Cns => "CNS",
         }
     }
 
@@ -123,7 +125,8 @@ impl OutboundKind {
             | OutboundKind::Mieru
             | OutboundKind::AnyTls
             | OutboundKind::ShadowQuic
-            | OutboundKind::Naive => false,
+            | OutboundKind::Naive
+            | OutboundKind::Cns => false,
         }
     }
 }

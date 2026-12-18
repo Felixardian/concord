@@ -6,6 +6,7 @@ mod build;
 pub mod builtin;
 #[cfg(test)]
 mod capabilities;
+mod cns;
 mod ctx;
 mod dgram;
 mod direct;

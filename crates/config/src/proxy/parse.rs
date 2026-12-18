@@ -53,6 +53,7 @@ pub const T1_PROXY_TYPES: &[&str] = &[
     "gost-relay",
     "naive",
     "easytier",
+    "cns",
 ];
 pub const T2_PROXY_TYPES: &[&str] = &["tailscale", "zerotier", "sudoku", "trusttunnel"];
 
@@ -220,6 +221,7 @@ fn parse_typed(
         "shadowquic" => ProxyKind::ShadowQuic(Box::new(parse_shadowquic(f)?)),
         "naive" => ProxyKind::Naive(Box::new(naive::parse(f, caps)?)),
         "easytier" => ProxyKind::EasyTier(Box::new(easytier::parse(f)?)),
+        "cns" => ProxyKind::Cns(parse_cns(f)?),
         _ => return quarantine("'type': unknown proxy type"),
     };
     Ok((kind, common, smux))
@@ -491,6 +493,35 @@ fn parse_http(f: &mut Fields<'_>) -> R<HttpProxyOpts> {
         password: f.string("password")?,
         tls,
         headers: headers(f, "headers")?,
+    })
+}
+
+fn parse_cns(f: &mut Fields<'_>) -> R<CnsOpts> {
+    let (server, port) = server_port(f)?;
+    let key = f.string("key")?;
+    let key = if key.is_empty() { "Meng".into() } else { key };
+    let flag = f.string("flag")?;
+    let flag = if flag.is_empty() {
+        "httpUDP".into()
+    } else {
+        flag
+    };
+    if !crate::protocol::cns_key(&key) || flag.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return quarantine("cns: invalid 'key' or 'flag'");
+    }
+    let headers = headers(f, "headers")?;
+    for (name, value) in &headers {
+        if !crate::protocol::cns_key(name) || value.contains(['\r', '\n']) {
+            return quarantine(format!("cns: invalid header '{name}'"));
+        }
+    }
+    Ok(CnsOpts {
+        server,
+        port,
+        key,
+        password: f.string("password")?,
+        flag,
+        headers,
     })
 }
 
