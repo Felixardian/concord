@@ -12,14 +12,11 @@ use concord_proto::StreamPolicy;
 use concord_proto::types::{ConnectionDelta, CoreEvent, DnsEntry, LogEntry, LogLevel, RouteStamp};
 use futures_util::stream::Stream;
 
+use concord_engine::EventCapacities;
+
 use crate::convert;
 use crate::logging::{IgnoreLevel, LogGate};
 use crate::stream::{Delivery, PolicyQueue, QueueStream, policy_of};
-
-const LOG_CAPACITY: usize = 1024;
-const DNS_CAPACITY: usize = 1024;
-const EVENT_CAPACITY: usize = 1024;
-const CONN_CAPACITY: usize = 8192;
 
 type Hook = Box<dyn Fn(bool) + Send + Sync>;
 
@@ -170,13 +167,15 @@ impl ConnPending {
 pub struct ConnSub {
     pending: Mutex<ConnPending>,
     counters: bool,
+    capacity: usize,
 }
 
 impl ConnSub {
-    pub fn new(counters: bool) -> Arc<Self> {
+    fn new(counters: bool, capacity: usize) -> Arc<Self> {
         Arc::new(ConnSub {
             pending: Mutex::default(),
             counters,
+            capacity,
         })
     }
 
@@ -187,7 +186,7 @@ impl ConnSub {
                 return;
             }
             apply(&mut pending);
-            if pending.len() > CONN_CAPACITY {
+            if pending.len() > self.capacity {
                 pending.overflowed = true;
                 let _ = std::mem::take(&mut pending.opened);
                 let _ = std::mem::take(&mut pending.opened_ids);
@@ -231,7 +230,7 @@ impl ConnSub {
                 pending
                     .counters
                     .insert(delta.seq, (delta.upload, delta.download));
-                if pending.len() > CONN_CAPACITY {
+                if pending.len() > self.capacity {
                     break;
                 }
             }
@@ -332,10 +331,15 @@ pub struct EventBus {
     events: Arc<Topic<QueueSub<CoreEvent>>>,
     conn: Arc<Topic<ConnSub>>,
     engine: Arc<OnceLock<Weak<EngineCore>>>,
+    capacities: EventCapacities,
 }
 
 impl EventBus {
     pub fn new() -> Arc<Self> {
+        Self::with_capacities(EventCapacities::default())
+    }
+
+    pub fn with_capacities(capacities: EventCapacities) -> Arc<Self> {
         let any = Arc::new(AtomicUsize::new(0));
         let conn_counters = Arc::new(AtomicUsize::new(0));
         let gate = LogGate::new();
@@ -362,6 +366,7 @@ impl EventBus {
             conn_counters,
             gate,
             engine,
+            capacities,
         })
     }
 
@@ -412,14 +417,19 @@ impl EventBus {
         Self::queue_stream(
             &self.log,
             policy_of("log.watch"),
-            LOG_CAPACITY,
+            self.capacities.log.get(),
             Some(accept),
         )
         .holding(hold)
     }
 
     pub fn watch_dns(&self) -> QueueStream<DnsEntry, Membership<QueueSub<DnsEntry>>> {
-        Self::queue_stream(&self.dns, policy_of("dns.watch"), DNS_CAPACITY, None)
+        Self::queue_stream(
+            &self.dns,
+            policy_of("dns.watch"),
+            self.capacities.dns.get(),
+            None,
+        )
     }
 
     pub fn watch_route(&self) -> QueueStream<RouteStamp, Membership<QueueSub<RouteStamp>>> {
@@ -434,7 +444,7 @@ impl EventBus {
         Self::queue_stream(
             &self.events,
             policy_of("events.watch"),
-            EVENT_CAPACITY,
+            self.capacities.events.get(),
             Some(Box::new(move |event: &CoreEvent| match event {
                 CoreEvent::Delay { .. } => delays,
                 CoreEvent::StateChanged { .. } => state,
@@ -444,7 +454,7 @@ impl EventBus {
     }
 
     pub fn watch_connections(&self, counters: bool) -> ConnStream {
-        let sub = ConnSub::new(counters);
+        let sub = ConnSub::new(counters, self.capacities.connections.get());
         let membership = self.conn.join(&sub);
         let counter_interest = counters.then(|| {
             self.conn_counters.fetch_add(1, Ordering::SeqCst);
@@ -978,7 +988,7 @@ mod tests {
     fn too_many_pending_changes_end_in_a_resync_and_nothing_is_dropped_silently() {
         let bus = EventBus::new();
         let mut stream = bus.watch_connections(true);
-        for _ in 0..=CONN_CAPACITY {
+        for _ in 0..=EventCapacities::default().connections.get() {
             bus.closed(&record());
         }
         assert!(matches!(pull(&mut stream), Some(Delivery::Resync)));
@@ -987,6 +997,23 @@ mod tests {
             pull(&mut stream).is_none(),
             "the stream ends after the resync"
         );
+    }
+
+    #[test]
+    fn a_subscription_holds_as_many_connection_changes_as_the_bus_was_given() {
+        let bus = EventBus::with_capacities(EventCapacities {
+            connections: std::num::NonZeroUsize::new(2).unwrap(),
+            ..EventCapacities::default()
+        });
+        let mut stream = bus.watch_connections(true);
+        for _ in 0..2 {
+            bus.closed(&record());
+        }
+        assert_eq!(pull_event(&mut stream).closed.len(), 2);
+        for _ in 0..3 {
+            bus.closed(&record());
+        }
+        assert!(matches!(pull(&mut stream), Some(Delivery::Resync)));
     }
 
     #[test]
@@ -1188,11 +1215,14 @@ mod tests {
         {
             let bus = EventBus::new();
             let mut stream = bus.watch_connections(true);
-            for _ in 0..CONN_CAPACITY {
+            for _ in 0..EventCapacities::default().connections.get() {
                 bus.publish(EngineEvent::Request(record()));
             }
-            assert_eq!(pull_event(&mut stream).opened.len(), CONN_CAPACITY);
-            for _ in 0..=CONN_CAPACITY {
+            assert_eq!(
+                pull_event(&mut stream).opened.len(),
+                EventCapacities::default().connections.get()
+            );
+            for _ in 0..=EventCapacities::default().connections.get() {
                 bus.publish(EngineEvent::Request(record()));
             }
             assert!(matches!(pull(&mut stream), Some(Delivery::Resync)));
@@ -1203,11 +1233,14 @@ mod tests {
         {
             let bus = EventBus::new();
             let mut stream = bus.watch_connections(true);
-            for _ in 0..CONN_CAPACITY {
+            for _ in 0..EventCapacities::default().connections.get() {
                 bus.closed(&record());
             }
-            assert_eq!(pull_event(&mut stream).closed.len(), CONN_CAPACITY);
-            for _ in 0..=CONN_CAPACITY {
+            assert_eq!(
+                pull_event(&mut stream).closed.len(),
+                EventCapacities::default().connections.get()
+            );
+            for _ in 0..=EventCapacities::default().connections.get() {
                 bus.closed(&record());
             }
             assert!(matches!(pull(&mut stream), Some(Delivery::Resync)));
@@ -1218,8 +1251,8 @@ mod tests {
         {
             let bus = EventBus::new();
             let mut stream = bus.watch_connections(true);
-            let mut records = Vec::with_capacity(CONN_CAPACITY);
-            for _ in 0..CONN_CAPACITY {
+            let mut records = Vec::with_capacity(EventCapacities::default().connections.get());
+            for _ in 0..EventCapacities::default().connections.get() {
                 records.push(record());
             }
             let batch: Vec<_> = records.iter().map(|rec| delta(rec.seq, 1)).collect();
@@ -1227,7 +1260,10 @@ mod tests {
             records[0].upload.store(9, Ordering::Relaxed);
             bus.closed(&records[0]);
             let data = pull_event(&mut stream);
-            assert_eq!(data.counters.len(), CONN_CAPACITY);
+            assert_eq!(
+                data.counters.len(),
+                EventCapacities::default().connections.get()
+            );
             assert_eq!(data.closed, [records[0].seq]);
             assert_eq!(
                 data.counters
@@ -1237,7 +1273,7 @@ mod tests {
                 Some(9)
             );
 
-            let overflow: Vec<_> = (0..=CONN_CAPACITY)
+            let overflow: Vec<_> = (0..=EventCapacities::default().connections.get())
                 .map(|i| delta(i as u64 + 1, 1))
                 .collect();
             bus.publish(EngineEvent::RequestTraffic(overflow));
@@ -1247,7 +1283,11 @@ mod tests {
 
         // Short-lived connections with open + counter + close take 2 slots each:
         // 2,730, 2,731, and 4,096 all fit without Resync; 4,097 overflows.
-        for count in [2_730usize, 2_731, CONN_CAPACITY / 2] {
+        for count in [
+            2_730usize,
+            2_731,
+            EventCapacities::default().connections.get() / 2,
+        ] {
             let bus = EventBus::new();
             let mut stream = bus.watch_connections(true);
             let mut seqs = Vec::with_capacity(count);
@@ -1279,7 +1319,7 @@ mod tests {
         {
             let bus = EventBus::new();
             let mut stream = bus.watch_connections(true);
-            for _ in 0..=(CONN_CAPACITY / 2) {
+            for _ in 0..=(EventCapacities::default().connections.get() / 2) {
                 let rec = record();
                 bus.publish(EngineEvent::Request(rec.clone()));
                 bus.publish(EngineEvent::RequestTraffic(vec![delta(rec.seq, 1)]));

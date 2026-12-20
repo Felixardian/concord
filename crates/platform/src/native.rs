@@ -12,7 +12,7 @@ use crate::{InterfaceInfo, Platform, netinfo, owner};
 #[derive(Default)]
 pub struct NativePlatform {
     excluded: RwLock<Vec<String>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_host)]
     tun_dns: RwLock<Vec<IpAddr>>,
     tables: netinfo::Cache,
 }
@@ -32,8 +32,8 @@ impl NativePlatform {
 
 #[async_trait]
 impl Platform for NativePlatform {
-    fn protect(&self, _socket: RawSocket) -> bool {
-        true
+    fn protect(&self, _socket: RawSocket) -> crate::Protection {
+        crate::Protection::Protected
     }
 
     async fn find_owner(&self, flow: &FlowKey) -> Option<ProcessInfo> {
@@ -58,9 +58,9 @@ impl Platform for NativePlatform {
     }
 
     fn system_dns(&self) -> Option<Vec<SocketAddr>> {
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_host)]
         return netinfo::system_upstreams(&sync::read(&self.tun_dns).clone());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(linux_host))]
         Some(netinfo::system_dns())
     }
 
@@ -72,7 +72,7 @@ impl Platform for NativePlatform {
         self.tables().local_prefixes()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_host)]
     fn set_tun_dns_servers(&self, servers: Vec<IpAddr>) {
         *sync::write(&self.tun_dns) = servers;
     }
@@ -116,7 +116,7 @@ mod tests {
             dst: addr,
         };
         let platform: Box<dyn Platform> = Box::new(NativePlatform::new());
-        if cfg!(any(target_os = "macos", target_os = "linux", windows)) {
+        if cfg!(any(target_os = "macos", linux_host, windows)) {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

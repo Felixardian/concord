@@ -94,7 +94,10 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | quinn-proto | Probe Application Data only once the handshake is confirmed, and confirm it on an ACK of a 1-RTT packet | None | Propose with the PTO contracts in `crates/quic/tests/quinn_rfc.rs` (RFC 9002 §6.2.1, RFC 9001 §4.1.2) |
 | quinn-proto | Take the assembler's unique-byte bound in `u64` before narrowing | None | Small bug-fix PR for 32-bit targets |
 | quinn-proto | Read-only `Incoming::initial_src_cid` | None as of 0.11.19 (`quinn-proto/src/endpoint.rs:1224-1228` exposes only `orig_dst_cid`) | Propose to quinn-rs/quinn alongside `quinn::Incoming::initial_src_cid` |
+| quinn-proto | Handshake error hook on the client config | None | PR keeping the TLS backend's error as the source of the crypto `TransportError`; withdraw the hook with it |
 | rustls | Check that a buffered client can be exported to the record engine | None | PR adding the eligibility check next to rustls's kernel-TLS export |
+| rustls | Verifier entry for the handshake of a rejected ECH offer | None | PR adding the defaulted method to `ServerCertVerifier` |
+| rustls | Test-only server option that answers an ECH offer with `retry_configs` | None | Dropped once rustls servers support ECH; a test fixture is not proposed on its own |
 | shadowsocks | Zero AEAD-2022 UDP padding in both directions | None | Local patch for the UDP interop fixtures |
 | shadowsocks | Zero the AEAD-2022 request padding | None | Small bug-fix PR first: the padding was uninitialized memory |
 | shadowsocks | Send the first write over as many chunks as it needs | None | Bug-fix PR |
@@ -128,6 +131,7 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | None | PR to tun-rs |
 | tun-rs | `AsyncDevice::poll_read_with` on macOS runs a caller's read under the device's readiness | None | PR to tun-rs |
 | tun-rs | wintun reads wait on tokio's I/O driver instead of a blocking thread | None | PR to tun-rs after the tokio row is released |
+| tun-rs | A wintun adapter's requested GUID follows the name of each create attempt | None | PR to tun-rs |
 
 ### Need and proof
 
@@ -209,7 +213,10 @@ and a row that holds several fixes says which fix each revert or mutation took a
 | quinn-proto | Probe Application Data only once the handshake is confirmed, and confirm it on an ACK of a 1-RTT packet | F164: a client armed an Application Data PTO as soon as its TLS finished, before the server was known to read 1-RTT | No Application Data probes the server cannot yet read. Not measured | none | Reverted, fix by fix: probing Application Data only once the handshake is confirmed (m-hs-probe) turned `crates/quic/tests/quinn_rfc.rs::client_application_pto_waits_for_handshake_done` red; confirming on an ACK of a 1-RTT packet (its hunk reverted) turned `crates/quic/tests/quinn_rfc.rs::client_one_rtt_ack_confirms_the_handshake` red |
 | quinn-proto | Take the assembler's unique-byte bound in `u64` before narrowing | F165: on a 32-bit target with a window above 4 GiB the span was narrowed before the minimum, defragmenting early | Nothing on 64-bit targets | none | none: only a 32-bit target with a stream or connection window above 4 GiB can tell the two orders apart, and Concord's windows are far smaller (F165) |
 | quinn-proto | Read-only `Incoming::initial_src_cid` | The quinn accessor of the same name needs it | As the quinn `Incoming::initial_src_cid` row | none | none: a type-level accessor; the quinn accessor and its caller, `crates/proxy/src/server/shadowquic/mod.rs`, do not compile without it |
+| quinn-proto | Handshake error hook on the client config | A failed handshake reaches the caller as a `TransportError` holding only the text of the rustls error, so the `retry_configs` of an ECH rejection are lost. No finding number | A QUIC node whose server rotated its ECH keys connects with the server's list instead of failing until its HTTPS record or configuration changes | none | API: `crates/proxy/src/quic/ech_retry_tests.rs::a_rejected_offer_is_retried_once_with_the_servers_list`, `crates/proxy/src/quic/ech_retry_tests.rs::later_dials_offer_the_servers_list` |
 | rustls | Check that a buffered client can be exported to the record engine | A buffered client handed to the record engine could drop retained data, a partial handshake message, pending output or a queued KeyUpdate answer; the last sent the first native record under the new key at sequence zero | TLS nodes on the record engine do not fail after a server KeyUpdate | none | Reverted, in part: refusing a handoff with a queued KeyUpdate answer (m-keyupdate) turned `crates/tls/src/tests/split.rs::a_queued_key_update_answer_rules_out_a_handoff` red; the checks for retained data, a partial handshake message and pending output were not reverted on their own |
+| rustls | Verifier entry for the handshake of a rejected ECH offer | A verifier that accepts a server by a pin, another name or no check at all for ordinary handshakes also accepted the server of a rejected ECH offer, whose `retry_configs` then became the node's ECH list. No finding number | A node takes retry configs only from a server verified for the ECH config's public name | none | Reverted: `crates/proxy/src/quic/ech_retry_tests.rs::skip_cert_verify_does_not_admit_a_retry_list`, `crates/proxy/src/quic/ech_retry_tests.rs::name_cert_verify_does_not_admit_a_retry_list`, `crates/proxy/src/quic/ech_retry_tests.rs::a_certificate_pin_does_not_admit_a_retry_list`, `crates/tls/src/tests/ech_retry.rs::rustls_takes_no_retry_list_from_a_server_skip_cert_verify_let_through` |
+| rustls | Test-only server option that answers an ECH offer with `retry_configs` | rustls servers never send `retry_configs`, so nothing in process could reject a QUIC client's ECH offer with a new list | Nothing in a shipped build: the feature is enabled only by a dev-dependency | none | API: `crates/proxy/src/quic/ech_retry_tests.rs::a_rejected_offer_is_retried_once_with_the_servers_list` |
 | shadowsocks | Zero AEAD-2022 UDP padding in both directions | An encoder advanced over unwritten bytes before sealing the packet | The UDP interop fixtures can use nonzero backing storage without transmitting its contents | none | Reverted: `crates/proxy/src/ss/udp/mod.rs::vendor_2022_client_zeroes_udp_padding` and `crates/proxy/src/ss/udp/mod.rs::vendor_2022_server_zeroes_udp_padding` |
 | shadowsocks | Zero the AEAD-2022 request padding | The request padding was sent as uninitialised memory | No heap bytes on the wire in SS2022 TCP requests | none | none: `a_2022_request_under_900_bytes_carries_1_to_900_bytes_of_zero_padding` in `crates/proxy/src/ss/crypto.rs` reads the padding and requires zeros, but with the change reverted the freshly allocated bytes still came out zero, so it passes; uninitialised memory has no content a test can count on |
 | shadowsocks | Send the first write over as many chunks as it needs | A first write longer than one chunk reported itself written after one chunk, losing the rest | No data loss when a chained protocol's first write exceeds a chunk; the relay's 4 KiB first write never did | Chunk limits 0x3FFF and 0xFFFF are SIP004 and SIP022 maxima (A) | Reverted: `crates/proxy/src/ss/crypto.rs::a_first_write_longer_than_a_chunk_reaches_the_server_whole` |
@@ -243,6 +250,7 @@ and a row that holds several fixes says which fix each revert or mutation took a
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | Handing a TUN device to Concord's queue reactor by adopting its raw fd reset VNET and offload state and dropped queued packets | Linux and Android TUN queue owner, which the TUN throughput gain needs; not measured alone | none | none: a type-level accessor; `crates/tun/src/device/queued.rs` does not compile on Linux or Android without it, and no test opens a real TUN device |
 | tun-rs | `AsyncDevice::poll_read_with` on macOS runs a caller's read under the device's readiness | The macOS utun batch read ran without asking whether the device was readable, so each driver pass called `recvmsg_x` on an empty queue and then `readv` only to clear the readiness: 8.25 empty reads per TUN `tcp-rr` transaction | Less CPU on macOS TUN: a diagnostic build of this change on `abad2278f` took 22% off the CPU per `tcp-rr` transaction (macOS VM, five paired rounds) | none | API: `crates/tun/src/device/apple.rs::an_unreadable_utun_is_not_read`, `crates/tun/src/device/apple.rs::a_packet_after_a_drained_utun_wakes_the_reader` |
 | tun-rs | wintun reads wait on tokio's I/O driver instead of a blocking thread | An empty wintun ring handed the wait to a `blocking` thread, which allocated and zeroed a 65,546-byte buffer, waited, read one packet and woke a tokio worker to copy it again: 23–27% of Concord's CPU in TUN `tcp-rr` and SS-2022 `tcp-down` on the Windows VM | Less CPU on Windows TUN. Against the base on the Windows 11 ARM64 VM, median change over five rounds [95% interval] (runs wtx_m1, wtx_m2): CPU per `tcp-rr` transaction -30.8% [-45.8, -13.1] DIRECT, -24.9% [-30.2, -11.6] SOCKS5, -27.4% [-38.7, -6.6] SS-2022; CPU per GB of SS-2022 `tcp-down` -29.5% [-41.2, +2.3], which the interval does not settle; `udp-stream` showed no change | none: no spin before the wait, as sing-tun's Go stack (`95b95fdbf4fc` `stack_go_io_windows.go:120-206`) | Reverted on the Windows 11 ARM64 VM: sending the wait back to the blocking thread (m7-blocking-thread, run wtx-wintest-4) turned `crates/tun/tests/wintun.rs::a_waiting_read_is_woken_by_the_runtime_thread` red; arming a wait that is still armed (m8-armed-twice in mio, wtx-wintest-2) turned `crates/tun/tests/wintun.rs::a_cancelled_read_leaves_the_device_readable` red; delivering no event on a signal (m10-no-wake in mio, wtx-wintest-3) turned `crates/tun/tests/wintun.rs::removing_the_adapter_ends_a_waiting_read` and `crates/tun/tests/wintun.rs::disabling_the_device_ends_a_waiting_read` red. Taking away the signal sent before the session ends (m6-disable-silent) left the latter green, because the driver signals the event too as the session ends, so no test tells that line apart |
+| tun-rs | A wintun adapter's requested GUID follows the name of each create attempt | wintun takes a random GUID unless one is requested, so Windows filed every TUN start as a new network. The name of an unnamed adapter is chosen inside the create loop, which tries the next `tun<N>` after a failure, so a GUID set before the loop cannot follow it | One Windows network profile and interface identity across TUN restarts, and an unnamed TUN that still starts when its first name cannot be created | none: the derivation is Concord's, as sing-tun `611d83b7` `tun_windows.go:763-769` | API: `crates/tun/tests/wintun.rs::an_adapter_keeps_the_guid_of_its_name_across_recreation`. Reverted on the Windows 11 ARM64 VM (run wguid-wintest-5): choosing the name and its GUID before the loop turned `crates/tun/tests/wintun.rs::an_unnamed_adapter_that_cannot_be_created_takes_the_next_name` red |
 
 ## boring 5.4.0
 
@@ -851,6 +859,9 @@ behavior change. ShadowQUIC uses it when claiming an authenticating capture.
 - `src/connection/assembler.rs`: the bound on unique buffered bytes takes its minimum in `u64`; narrowing the span
   first truncates it on 32-bit targets.
 - `src/tests/mod.rs`: the exact anti-amplification credit of a first and of a migrating coalesced datagram.
+- `src/crypto/rustls.rs`: `QuicClientConfig::on_handshake_error` calls a hook with the `rustls::Error` that fails a
+  client session's `read_hs`. The `TransportError` built from it keeps only the error's text, and an ECH rejection
+  carries the server's `retry_configs` in the error. A config without a hook, and every server session, is unchanged.
 
 Upstream comparison: [quinn main `765abecf`](https://github.com/quinn-rs/quinn/blob/765abecf7b5e18e5eeb8aa46e30e2174c54547d7/quinn-proto/src/connection/spaces.rs)
 still queues only control retransmits in `maybe_queue_probe`, with no equivalent STREAM requeue or ACK-copy
@@ -875,6 +886,15 @@ The package archive checksum is `48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac
   output, a queued KeyUpdate answer or a pending key refresh, errors and close state; successful export keeps
   traffic sequences and the KeyUpdate schedule. The caller can check eligibility without consuming the connection
   and retain upstream I/O when it is not quiescent.
+- `src/verify.rs`, `src/client/tls13.rs`: a client whose ECH offer was rejected verifies the server through
+  `ServerCertVerifier::verify_ech_rejection`, which by default calls `verify_server_cert`. rustls already passes the
+  public name there, but a verifier cannot tell that call from an ordinary one, and only this one decides whether the
+  server's `retry_configs` reach the caller.
+- `Cargo.toml`, `src/lib.rs`, `src/server/builder.rs`, `src/server/server_conn.rs`, `src/server/tls13.rs`: behind the
+  `concord-test-ech-retry` feature, off by default and enabled only by a dev-dependency, `ServerConfig` takes an
+  `EchRetryConfigs` that is told the `config_id` of each client's outer ECH extension and may answer with the
+  `retry_configs` for that handshake's `EncryptedExtensions`. rustls servers cannot decrypt ECH, so every offer stays
+  rejected; this is what lets a QUIC test server reject one the way a server with rotated keys does.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 
 ## shadowsocks 1.25.0
@@ -1028,6 +1048,10 @@ The package archive checksum is `280a6cc03289f9254d9268eadd5712c476dbd7a47ef51aa
   wintun's API does not promise. A removed adapter signals the same event and the read returns an error. TAP, `async_io`, `readable()` and a full send ring keep the
   blocking thread; a wintun read whose wait cannot be made returns the error. Contracts:
   `crates/tun/tests/wintun.rs`.
+- `src/builder.rs`, `src/platform/windows/device.rs`: `DeviceBuilder::device_guid_of` takes a function from an adapter
+  name to the GUID to request, called in the wintun create loop with the name of each attempt. An unnamed adapter
+  keeps upstream's move to the next `tun<N>` after a failed create, and requests that name's GUID. A fixed
+  `device_guid` takes precedence; opening an existing adapter by name requests none.
 
 
 ## h3 0.0.8

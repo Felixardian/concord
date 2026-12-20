@@ -878,19 +878,15 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
- "concord-api",
  "concord-common",
- "concord-controller",
+ "concord-embed",
  "concord-engine",
  "concord-ffi",
  "concord-platform",
- "concord-rpc",
  "log",
  "serde_json",
  "tokio",
- "tokio-util",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1090,6 +1086,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "concord-embed"
+version = "0.1.0"
+dependencies = [
+ "concord-api",
+ "concord-common",
+ "concord-controller",
+ "concord-engine",
+ "concord-ffi",
+ "concord-platform",
+ "concord-rpc",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "concord-engine"
 version = "0.1.0"
 dependencies = [
@@ -1101,6 +1115,7 @@ dependencies = [
  "concord-config",
  "concord-dns",
  "concord-download",
+ "concord-engine",
  "concord-group",
  "concord-inbound",
  "concord-mesh",
@@ -1148,11 +1163,16 @@ dependencies = [
  "concord-api",
  "concord-common",
  "concord-engine",
+ "concord-ffi",
+ "concord-inbound",
+ "concord-ipc",
  "concord-platform",
  "concord-rpc",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -1197,10 +1217,28 @@ dependencies = [
  "concord-test-support",
  "futures-util",
  "httparse",
+ "libc",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "concord-ios"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "concord-common",
+ "concord-embed",
+ "concord-engine",
+ "concord-ffi",
+ "concord-platform",
+ "libc",
+ "log",
+ "serde_json",
  "tracing",
 ]
 
@@ -1324,14 +1362,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "concord-ohos"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "concord-common",
+ "concord-embed",
+ "concord-engine",
+ "concord-ffi",
+ "concord-platform",
+ "log",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "concord-platform"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "concord-common",
  "concord-test-support",
+ "http",
  "libc",
  "mio",
+ "percent-encoding",
  "rustls-native-certs",
  "rustls-pki-types",
  "serde_json",
@@ -1339,7 +1397,9 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tikv-jemalloc-sys",
+ "time",
  "tokio",
+ "tokio-util",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -1594,6 +1654,7 @@ dependencies = [
  "core-foundation",
  "futures-util",
  "libc",
+ "md-5",
  "mio",
  "route_manager",
  "rtnetlink",
@@ -1630,6 +1691,7 @@ dependencies = [
  "hex",
  "rand",
  "serde_json",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -3560,9 +3622,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.3"
+version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",

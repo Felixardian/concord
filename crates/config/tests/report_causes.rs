@@ -6,9 +6,9 @@ use std::net::SocketAddr;
 use concord_config::listener::{ClientAuth, ListenerKind, TcpSecurity};
 use concord_config::{Cause, Level, LoadOptions, Platform, Profile, Warning, load_str};
 
-use Platform::{Android, Linux, Macos, Windows};
+use Platform::{Android, Ios, Linux, Macos, Ohos, Windows};
 
-const EVERYWHERE: &[Platform] = &[Linux, Android, Macos, Windows];
+const EVERYWHERE: &[Platform] = &[Linux, Android, Macos, Windows, Ios, Ohos];
 const DESKTOP: &[Platform] = &[Linux, Macos, Windows];
 const LINUX: &[Platform] = &[Linux];
 const NOWHERE: &[Platform] = &[];
@@ -694,5 +694,19 @@ fn android_leaves_alone_what_it_can_open_and_what_is_off() {
     for listen in [":53", "localhost:53", "[::]:53"] {
         let text = format!("dns: {{enable: true, listen: '{listen}'}}\n");
         assert_eq!(loaded(&text, Android).dns.listen, "", "{listen}");
+    }
+}
+
+#[test]
+fn platforms_are_grouped_by_kernel_and_by_who_owns_the_tun() {
+    for platform in Platform::ALL {
+        let (linux_kernel, host_owns_tun) = match platform {
+            Linux => (true, false),
+            Android | Ohos => (true, true),
+            Ios => (false, true),
+            Macos | Windows => (false, false),
+        };
+        assert_eq!(platform.linux_kernel(), linux_kernel, "{platform:?}");
+        assert_eq!(platform.host_owns_tun(), host_owns_tun, "{platform:?}");
     }
 }

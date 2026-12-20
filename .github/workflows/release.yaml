@@ -119,6 +119,23 @@ jobs:
           if [[ "$EASYTIER" == true ]]; then flags+=(--easytier); fi
           cargo run --locked -p xtask -- dist --target "$TARGET" --out dist "${flags[@]}"
 
+      # The userland comes from 24.04: ubuntu-latest's own glibc and libstdc++ may need AVX2.
+      - name: Start on a CPU without AVX
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" \
+            ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 bash -euc '
+            apt-get update -qq
+            apt-get install -qq -y qemu-user-static > /dev/null
+            printf "rules:\n  - MATCH,DIRECT\n" > /tmp/config.yaml
+            qemu-x86_64-static -cpu Westmere /dist/concord -t -c /tmp/config.yaml
+            # ld.so only warns about a library it cannot preload.
+            said=$(qemu-x86_64-static -cpu Westmere -E LD_PRELOAD=/dist/libconcord_tsnet.so /usr/bin/sleep 2 2>&1) ||
+              { echo "$said"; exit 1; }
+            if [ -n "$said" ]; then echo "$said"; exit 1; fi
+          '
+
       - name: Package
         shell: bash
         run: |

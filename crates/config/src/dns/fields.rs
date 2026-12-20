@@ -247,7 +247,7 @@ fn default_nameservers(texts: &[String], notes: &mut Vec<Ignored>) -> Result<Vec
     for (index, text) in texts.iter().enumerate().filter(asked) {
         if !parse_upstream(text)?.is_pure_ip() {
             return Err(ConfigError::new(format!(
-                "dns.default-nameserver[{index}]: default nameserver should be pure IP"
+                "dns.default-nameserver[{index}]: default nameserver should be pure IP: {text}"
             )));
         }
     }

@@ -18,9 +18,7 @@ mod usage;
 use concord_common::intercept;
 
 pub use dns_upstream::DnsUpstreams;
-pub use runtime::{
-    DEFAULT_UDP_TIMEOUT, ExplainFlow, LiveOptions, RouteExplanation, Runtime, Tunnel, TunnelStatus,
-};
+pub use runtime::{DEFAULT_UDP_TIMEOUT, LiveOptions, Runtime, Tunnel, TunnelStatus};
 pub use runtime::{NetworkSlot, Parts as RuntimeParts};
 pub use table::{ConnTable, Registration, Tracked};
 pub use udp::ConnectionMemory;
