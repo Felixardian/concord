@@ -536,6 +536,7 @@ mod tests {
             memory_limit: None,
             memory_safety_margin: None,
             memory_report_only: None,
+            network: None,
         }
     }
 
