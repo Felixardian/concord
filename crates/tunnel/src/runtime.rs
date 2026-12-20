@@ -14,8 +14,7 @@ use concord_common::scripts::ScriptHooks;
 use concord_common::{
     Address, Answer, BoxStream, DialEnv, FindProcessMode, FlowHandler, FlowKey, FlowMeta,
     HostResolver, InboundKind, Initiator, IpVersion, LookupIps, NetworkIdentity, ProcessInfo,
-    Tasks, TunnelMode,
-    UdpFlow, UdpPayload, UdpReply,
+    Tasks, TunnelMode, UdpFlow, UdpPayload, UdpReply,
 };
 use concord_dns::Resolver;
 use concord_group::{Outbounds, Touch};
