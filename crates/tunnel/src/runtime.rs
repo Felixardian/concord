@@ -35,8 +35,6 @@ use crate::tcp;
 use crate::udp::UdpNat;
 use crate::upstream::TunnelUpstream;
 
-pub const DEFAULT_UDP_TIMEOUT: Duration = Duration::from_secs(60);
-
 /// The host-reported current network, shared by every runtime the engine
 /// installs: it outlives any one config, as selections do.
 pub type NetworkSlot = Arc<ArcSwapOption<NetworkIdentity>>;
