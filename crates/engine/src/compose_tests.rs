@@ -99,7 +99,11 @@ fn a_failure_names_the_step_and_where() {
 fn a_script_runs_once_per_source_and_script_and_what_it_adds_is_restricted() {
     let (dir, home) = home();
     std::fs::write(dir.path().join("source.yaml"), SOURCE).unwrap();
-    let script = "function main(c) { c.mode = 'direct'; c.listeners = [{name: 'x'}]; return c }";
+    let script = "function main(c) {
+        c.mode = c.listeners[0].name === 'in' ? 'direct' : 'global';
+        c.listeners = [{name: 'x'}];
+        return c
+    }";
     std::fs::write(dir.path().join("s.js"), script).unwrap();
     let wanted =
         recipe(json!({"source": {"path": "source.yaml", "inbounds": false}, "script": "s.js"}));
@@ -107,7 +111,7 @@ fn a_script_runs_once_per_source_and_script_and_what_it_adds_is_restricted() {
     assert_eq!(document.root["mode"], json!("direct"));
     assert_eq!(document.root["listeners"], json!([]));
     assert_eq!(document.rules.as_ref().unwrap(), &["MATCH,a"]);
-    assert_eq!(report.inbounds, 2);
+    assert_eq!(report.inbounds, 1);
     let slot = home.join(cache_slot(&home.join("source.yaml").to_string_lossy()));
     #[cfg(unix)]
     {
@@ -121,6 +125,12 @@ fn a_script_runs_once_per_source_and_script_and_what_it_adds_is_restricted() {
         made(&home, &wanted).unwrap().0.root["mode"],
         json!("global")
     );
+    let mut trusted = wanted.clone();
+    trusted.source.inbounds = true;
+    let (cached, report) = made(&home, &trusted).unwrap();
+    assert_eq!(cached.root["mode"], json!("global"));
+    assert_eq!(cached.root["listeners"], json!([{"name": "x"}]));
+    assert_eq!(report.inbounds, 0);
     std::fs::write(dir.path().join("s.js"), script.replace("direct", "rule")).unwrap();
     assert_eq!(made(&home, &wanted).unwrap().0.root["mode"], json!("rule"));
     std::fs::write(dir.path().join("s.js"), "function main(c) {}").unwrap();

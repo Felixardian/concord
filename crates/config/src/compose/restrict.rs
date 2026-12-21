@@ -1,157 +1,137 @@
 use serde_json::{Value, json};
 
-use super::{Report, Source, note};
+use super::{Losses, Report, Source, note, text_of};
 use crate::Map;
 
-/// What a source may not do, turned off in what it wrote or its script returned. A key the
-/// source did not write stays unwritten.
-pub fn restrict_source(root: &mut Map, source: &Source, report: &mut Report) {
-    if !source.inbounds {
-        let list = &mut report.removed;
-        report.inbounds += turn_off_inbounds(root, list) + turn_off_ports(root, list);
-    }
-    if !source.system {
-        turn_off_system(root, &mut report.removed);
-        drop_trusted_certificates(root, &mut report.removed);
-    }
+#[derive(Clone, Copy)]
+enum Scope {
+    Inbound,
+    System,
+    Certificate,
+    Host,
 }
 
-/// What `host-effects: false` keeps from the host, whoever wrote it. The plain proxy ports stay,
-/// as they serve only the apps sent to them, and so do the certificates TLS trusts, which reach
-/// no further than the core.
+#[derive(Clone, Copy)]
+enum Action {
+    List,
+    Server,
+    Tailnet,
+    Address,
+    Flag,
+    Remove,
+}
+
+use Action::*;
+use Scope::*;
+
+type Path = &'static [&'static str];
+
+const RULES: &[(Scope, Path, Action)] = &[
+    (Host, &["tun", "enable"], Flag),
+    (Host, &["external-controller"], Address),
+    (Host, &["external-controller-tls"], Address),
+    (Host, &["external-controller-unix"], Address),
+    (Host, &["external-controller-pipe"], Address),
+    (Inbound, &["listeners"], List),
+    (Inbound, &["tunnels"], List),
+    (Inbound, &["ss-config"], Address),
+    (Inbound, &["vmess-config"], Address),
+    (Inbound, &["tuic-server", "enable"], Server),
+    (Inbound, &["mesh", "tailscale", "inbound"], Tailnet),
+    (Host, &["dns", "listen"], Address),
+    (System, &["iptables", "enable"], Server),
+    (System, &["ntp", "write-to-system"], Flag),
+    (Certificate, &["tls", "custom-certificates"], Remove),
+    (Certificate, &["tls", "custom-certifactes"], Remove),
+];
+
+pub fn restrict_source(root: &mut Map, source: &Source, report: &mut Report) -> Losses {
+    restrict(root, Some(source), report)
+}
+
 pub fn withhold_host_effects(root: &mut Map, report: &mut Report) {
-    let list = &mut report.host_effects;
-    if let Some(Value::Object(tun)) = root.get_mut("tun")
-        && tun.insert("enable".into(), Value::Bool(false)) == Some(Value::Bool(true))
+    restrict(root, None, report);
+}
+
+fn restrict(root: &mut Map, source: Option<&Source>, report: &mut Report) -> Losses {
+    let mut losses = Losses::new();
+    for &(scope, at, action) in RULES {
+        let allowed = match (source, scope) {
+            (None, _) => matches!(scope, Certificate),
+            (Some(s), Inbound) => s.inbounds,
+            (Some(s), System | Certificate) => s.system,
+            (Some(_), Host) => true,
+        };
+        if allowed {
+            continue;
+        }
+        let path = match (action, at) {
+            (Server, [parent @ .., "enable"]) => parent,
+            _ => at,
+        };
+        let Some((key, parents)) = path.split_last() else {
+            continue;
+        };
+        let Some(map) = parents
+            .iter()
+            .try_fold(&mut *root, |m, k| m.get_mut(*k)?.as_object_mut())
+        else {
+            continue;
+        };
+        let value = match (scope, action) {
+            (Host, Flag) => map.entry(*key).or_insert(Value::Bool(false)),
+            _ => match map.get_mut(*key) {
+                Some(value) => value,
+                None => continue,
+            },
+        };
+        let count = match action {
+            List => std::mem::replace(value, json!([]))
+                .as_array()
+                .map_or(0, Vec::len),
+            Address => {
+                let old = std::mem::replace(value, json!(""));
+                usize::from(old.as_str().is_some_and(|s| !s.is_empty()))
+            }
+            Server => {
+                let old = std::mem::replace(value, json!({"enable": false}));
+                usize::from(old.get("enable") == Some(&Value::Bool(true)))
+            }
+            Flag => usize::from(std::mem::replace(value, Value::Bool(false)) == Value::Bool(true)),
+            Tailnet => {
+                let open = ["tcp", "udp"].iter().any(|k| {
+                    value
+                        .get(*k)
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                });
+                map.shift_remove(*key);
+                usize::from(open && map.get("enable") == Some(&Value::Bool(true)))
+            }
+            Remove => {
+                map.remove(*key);
+                1
+            }
+        };
+        if count == 0 && !matches!(action, Tailnet) {
+            continue;
+        }
+        if source.is_some() {
+            note(&mut report.removed, text_of(path));
+            if matches!(scope, Inbound) && count != 0 {
+                losses.push((at, count));
+            }
+        } else {
+            note(&mut report.host_effects, text_of(path));
+        }
+    }
+    if source.is_some_and(|s| !s.system)
+        && root
+            .get("tls")
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
     {
-        note(list, "/tun/enable".into());
-    }
-    for key in [
-        "external-controller",
-        "external-controller-tls",
-        "external-controller-unix",
-        "external-controller-pipe",
-    ] {
-        if root.get(key).is_some_and(on) {
-            root.insert(key.into(), Value::String(String::new()));
-            note(list, format!("/{key}"));
-        }
-    }
-    turn_off_inbounds(root, list);
-    turn_off_system(root, list);
-}
-
-fn on(value: &Value) -> bool {
-    match value {
-        Value::Null | Value::Bool(false) => false,
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        _ => true,
-    }
-}
-
-fn turn_off(root: &mut Map, key: &str, off: Value, list: &mut Vec<String>) -> bool {
-    let Some(value) = root.get_mut(key) else {
-        return false;
-    };
-    let was_on = on(value);
-    *value = off;
-    if was_on {
-        note(list, format!("/{key}"));
-    }
-    was_on
-}
-
-fn turn_off_inbounds(root: &mut Map, list: &mut Vec<String>) -> usize {
-    let entries = |value: Option<&Value>| value.and_then(Value::as_array).map_or(0, Vec::len);
-    let tuic_on = root
-        .get("tuic-server")
-        .and_then(|tuic| tuic.get("enable"))
-        .and_then(Value::as_bool)
-        == Some(true);
-    let mut count = entries(root.get("listeners")) + entries(root.get("tunnels"));
-    turn_off(root, "listeners", json!([]), list);
-    turn_off(root, "tunnels", json!([]), list);
-    for key in ["ss-config", "vmess-config"] {
-        let opened = matches!(root.get(key), Some(Value::String(url)) if !url.is_empty());
-        if turn_off(root, key, json!(""), list) && opened {
-            count += 1;
-        }
-    }
-    if root.contains_key("tuic-server") {
-        root.insert("tuic-server".into(), json!({"enable": false}));
-        if tuic_on {
-            count += 1;
-            note(list, "/tuic-server".into());
-        }
-    }
-    if let Some(Value::Object(mesh)) = root.get_mut("mesh")
-        && let Some(Value::Object(tailscale)) = mesh.get_mut("tailscale")
-        && tailscale.shift_remove("inbound").is_some()
-    {
-        count += 1;
-        note(list, "/mesh/tailscale/inbound".into());
-    }
-    if let Some(Value::Object(dns)) = root.get_mut("dns")
-        && let Some(listen) = dns.get_mut("listen")
-    {
-        if on(listen) {
-            count += 1;
-            note(list, "/dns/listen".into());
-        }
-        *listen = json!("");
-    }
-    count
-}
-
-fn turn_off_ports(root: &mut Map, list: &mut Vec<String>) -> usize {
-    let mut count = 0;
-    for key in [
-        "port",
-        "socks-port",
-        "mixed-port",
-        "redir-port",
-        "tproxy-port",
-    ] {
-        let open = root.get(key).is_some_and(|port| {
-            !matches!(port, Value::Number(n) if n.as_u64() == Some(0)) && on(port)
-        });
-        if open {
-            root.insert(key.into(), json!(0));
-            note(list, format!("/{key}"));
-            count += 1;
-        }
-    }
-    count
-}
-
-fn turn_off_system(root: &mut Map, list: &mut Vec<String>) {
-    if let Some(iptables) = root.get_mut("iptables") {
-        if iptables.get("enable").and_then(Value::as_bool) == Some(true) {
-            note(list, "/iptables".into());
-        }
-        *iptables = json!({"enable": false});
-    }
-    if let Some(Value::Object(ntp)) = root.get_mut("ntp")
-        && let Some(write) = ntp.get_mut("write-to-system")
-    {
-        if *write == Value::Bool(true) {
-            note(list, "/ntp/write-to-system".into());
-        }
-        *write = Value::Bool(false);
-    }
-}
-
-fn drop_trusted_certificates(root: &mut Map, list: &mut Vec<String>) {
-    let Some(Value::Object(tls)) = root.get_mut("tls") else {
-        return;
-    };
-    for key in ["custom-certificates", "custom-certifactes"] {
-        if tls.remove(key).is_some() {
-            note(list, format!("/tls/{key}"));
-        }
-    }
-    if tls.is_empty() {
         root.remove("tls");
     }
+    losses
 }

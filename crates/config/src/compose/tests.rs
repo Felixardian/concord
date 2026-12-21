@@ -21,7 +21,7 @@ fn patch(entries: Value) -> Vec<PatchEntry> {
 fn patched(yaml: &str, entries: Value) -> Result<(ParsedDocument, Report)> {
     let mut doc = document(yaml);
     let mut report = Report::default();
-    apply_patch(&mut doc, &patch(entries), &mut report)?;
+    apply_patch(&mut doc, &patch(entries), Vec::new(), &mut report)?;
     Ok((doc, report))
 }
 
@@ -188,47 +188,205 @@ fn delete_leaves_a_missing_key_alone_and_entries_apply_in_order() {
 }
 
 #[test]
-fn an_untrusted_source_opens_no_inbound_and_the_count_says_how_many() {
-    let mut doc = document(
-        "listeners: [{name: a}, {name: b}]\ntunnels: [x]\nss-config: ss://a\nvmess-config: ''\n\
-         tuic-server: {enable: true}\ndns: {listen: ':53'}\niptables: {enable: true}\n\
-         ntp: {write-to-system: true}\ntls: {custom-certificates: [c]}\nmixed-port: 7890\n\
-         socks-port: 0\nmesh: {tailscale: {enable: true, inbound: {tcp: [22]}}}\n",
-    );
+fn source_permissions_leave_proxy_ports_and_dns_to_the_host() {
+    let yaml = "port: 1\nsocks-port: 2\nmixed-port: 3\nredir-port: 4\ntproxy-port: 5\n\
+                dns: {listen: '127.0.0.1:1053'}\ntun: {enable: true}\nexternal-controller: ':9090'\n\
+                external-controller-tls: ':9091'\nexternal-controller-unix: sock\nexternal-controller-pipe: pipe\n";
+    let mut doc = document(yaml);
     let mut report = Report::default();
-    let source = Source {
+    restrict_source(&mut doc.root, &untrusted(), &mut report);
+    assert_eq!(root_of(&doc), root_of(&document(yaml)));
+    assert_eq!(report, Report::default());
+    withhold_host_effects(&mut doc.root, &mut report);
+    assert_eq!(
+        report.host_effects,
+        [
+            "/tun/enable",
+            "/external-controller",
+            "/external-controller-tls",
+            "/external-controller-unix",
+            "/external-controller-pipe",
+            "/dns/listen"
+        ]
+    );
+    assert_eq!(
+        root_of(&doc),
+        json!({
+            "port":1, "socks-port":2, "mixed-port":3, "redir-port":4, "tproxy-port":5,
+            "dns":{"listen":""}, "tun":{"enable":false}, "external-controller":"",
+            "external-controller-tls":"", "external-controller-unix":"", "external-controller-pipe":""
+        })
+    );
+    assert_eq!(report.inbounds, 0);
+}
+
+fn untrusted() -> Source {
+    Source {
         path: String::new(),
         inbounds: false,
-        system: true,
-    };
-    restrict_source(&mut doc.root, &source, &mut report);
-    assert_eq!(report.inbounds, 8);
-    let root = root_of(&doc);
-    assert_eq!(root["listeners"], json!([]));
-    assert_eq!(root["mixed-port"], json!(0));
-    assert_eq!(root["socks-port"], json!(0));
-    assert_eq!(root["mesh"], json!({"tailscale": {"enable": true}}));
-    assert!(report.removed.contains(&"/mixed-port".to_string()));
-    assert!(!report.removed.contains(&"/socks-port".to_string()));
-    assert_eq!(root["tuic-server"], json!({"enable": false}));
-    assert_eq!(root["dns"]["listen"], json!(""));
-    assert_eq!(root["iptables"], json!({"enable": true}));
-    let source = Source {
-        path: String::new(),
-        inbounds: true,
         system: false,
-    };
-    restrict_source(&mut doc.root, &source, &mut report);
-    let root = root_of(&doc);
-    assert_eq!(root["iptables"], json!({"enable": false}));
-    assert_eq!(root["ntp"]["write-to-system"], json!(false));
-    assert!(root.get("tls").is_none());
-    assert!(report.removed.contains(&"/dns/listen".to_string()));
-    assert!(
-        report
-            .removed
-            .contains(&"/tls/custom-certificates".to_string())
-    );
+    }
+}
+
+// FlClash v0.9.7-pre.1 task.dart: sanitizeSubscriptionConfig and _disableHostEffects.
+#[test]
+fn subscription_and_safe_mode_match_the_host_for_each_service() {
+    for (key, value, off, count) in [
+        (
+            "listeners",
+            json!([{"name":"a"},{"name":"b"}]),
+            json!([]),
+            2,
+        ),
+        ("tunnels", json!(["a", "b"]), json!([]), 2),
+        ("ss-config", json!("ss://a"), json!(""), 1),
+        ("vmess-config", json!("vmess://a"), json!(""), 1),
+        ("vmess-config", json!(""), json!(""), 0),
+        (
+            "tuic-server",
+            json!({"enable":true,"token":"x"}),
+            json!({"enable":false}),
+            1,
+        ),
+        (
+            "tuic-server",
+            json!({"enable":false}),
+            json!({"enable":false}),
+            0,
+        ),
+        (
+            "iptables",
+            json!({"enable":true}),
+            json!({"enable":false}),
+            0,
+        ),
+        (
+            "ntp",
+            json!({"write-to-system":true}),
+            json!({"write-to-system":false}),
+            0,
+        ),
+    ] {
+        for safe in [false, true] {
+            let mut doc = document("{}");
+            doc.root.insert(key.into(), value.clone());
+            let mut report = Report::default();
+            let source = Source {
+                inbounds: safe,
+                system: safe,
+                ..untrusted()
+            };
+            let losses = restrict_source(&mut doc.root, &source, &mut report);
+            apply_patch(&mut doc, &[], losses, &mut report).unwrap();
+            if safe {
+                withhold_host_effects(&mut doc.root, &mut report);
+            }
+            assert_eq!(doc.root[key], off, "{key}");
+            assert_eq!(report.inbounds, if safe { 0 } else { count }, "{key}");
+        }
+    }
+}
+
+#[test]
+fn system_and_inbound_permissions_are_independent() {
+    let yaml = "listeners: [x]\ntls: {custom-certificates: [c], custom-certifactes: [d]}\n\
+                iptables: {enable: true}\nntp: {write-to-system: true}\n";
+    for system in [false, true] {
+        let mut doc = document(yaml);
+        let mut report = Report::default();
+        restrict_source(
+            &mut doc.root,
+            &Source {
+                system,
+                inbounds: !system,
+                ..untrusted()
+            },
+            &mut report,
+        );
+        assert_eq!(
+            doc.root["listeners"],
+            if system { json!([]) } else { json!(["x"]) }
+        );
+        assert_eq!(doc.root.contains_key("tls"), system);
+        assert_eq!(doc.root["iptables"]["enable"], system);
+        assert_eq!(doc.root["ntp"]["write-to-system"], system);
+        if !system {
+            assert_eq!(
+                report.removed,
+                [
+                    "/iptables",
+                    "/ntp/write-to-system",
+                    "/tls/custom-certificates",
+                    "/tls/custom-certifactes"
+                ]
+            );
+        }
+    }
+}
+
+fn restricted(yaml: &str, entries: Value) -> Report {
+    let mut doc = document(yaml);
+    let mut report = Report::default();
+    let losses = restrict_source(&mut doc.root, &untrusted(), &mut report);
+    apply_patch(&mut doc, &patch(entries), losses, &mut report).unwrap();
+    report
+}
+
+#[test]
+fn only_settings_taken_over_by_the_patch_leave_the_count() {
+    let yaml = "listeners: [x,y]\ntuic-server: {enable: true}\nss-config: ss://a\n";
+    for (entry, count) in [
+        (json!({"op":"replace","path":"","value":{}}), 0),
+        (json!({"op":"replace","path":"/listeners","value":[]}), 2),
+        (json!({"op":"delete","path":"/listeners"}), 2),
+        (
+            json!({"op":"merge","path":"","value":{"listeners":null,"ss-config":""}}),
+            1,
+        ),
+        (
+            json!({"op":"merge","path":"/tuic-server","value":{"enable":false}}),
+            3,
+        ),
+        (
+            json!({"op":"merge","path":"/tuic-server","value":{"port":123}}),
+            4,
+        ),
+        (
+            json!({"op":"replace","path":"/listeners","value":[],"if":{"path":"/mode","is":"global"}}),
+            4,
+        ),
+        (json!({"op":"append","path":"/listeners","value":["z"]}), 4),
+    ] {
+        let report = restricted(yaml, json!([entry]));
+        assert_eq!(report.inbounds, count, "{entry}");
+        assert_eq!(report.removed, ["/listeners", "/ss-config", "/tuic-server"]);
+    }
+}
+
+#[test]
+fn a_host_that_supplies_the_mesh_and_ports_loses_no_inbounds() {
+    let yaml = "mixed-port: 7890\ndns: {listen: ':53'}\nmesh: {tailscale: {enable: true, inbound: {tcp: [22]}}}\n";
+    assert_eq!(restricted(yaml, json!([])).inbounds, 1);
+    for mesh in [
+        json!({"op":"delete","path":"/mesh"}),
+        json!({"op":"replace","path":"/mesh","value":{"tailscale":{"enable":true}}}),
+    ] {
+        let mut doc = document(yaml);
+        let mut report = Report::default();
+        let losses = restrict_source(&mut doc.root, &untrusted(), &mut report);
+        assert_eq!(doc.root["mesh"], json!({"tailscale":{"enable":true}}));
+        apply_patch(
+            &mut doc,
+            &patch(json!([mesh,{"op":"replace","path":"/mixed-port","value":0}])),
+            losses,
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(report.removed, ["/mesh/tailscale/inbound"]);
+        assert_eq!(report.inbounds, 0);
+        assert_eq!(doc.root["dns"]["listen"], ":53");
+        assert_eq!(doc.root["mixed-port"], 0);
+    }
 }
 
 #[test]
@@ -775,4 +933,93 @@ fn a_reference_at_the_top_of_the_document_resolves_as_one_inside() {
     let (doc, report) = patched(source, gone).unwrap();
     assert_eq!(root_of(&doc).get("x"), None);
     assert_eq!(report.unresolved, ["/x"]);
+}
+
+#[test]
+fn fill_uses_only_declared_defaults_and_preserves_present_values() {
+    let entries = json!([
+        {"op":"fill","path":"/mixed-port"},
+        {"op":"fill","path":"/dns/fallback-filter/geoip"},
+        {"op":"fill","path":"/dns/nameserver"},
+        {"op":"fill","path":"/dns/fallback"},
+    ]);
+    assert_eq!(
+        serde_json::to_value(patch(entries.clone())).unwrap(),
+        entries
+    );
+    let (made, _) = patched("dns: {nameserver: null, fallback: []}", entries).unwrap();
+    let root = root_of(&made);
+    assert_eq!(
+        root["mixed-port"],
+        crate::keys::general_defaults()["mixed-port"]
+    );
+    assert_eq!(
+        root["dns"],
+        json!({"fallback-filter":{"geoip":false},"nameserver":null,"fallback":[]})
+    );
+    assert!(
+        patched("unknown: 1", json!([{"op":"fill","path":"/unknown"}]))
+            .unwrap_err()
+            .to_string()
+            .contains("no default")
+    );
+    assert!(
+        serde_json::from_value::<PatchEntry>(json!({"op":"fill","path":"/dns","value":null}))
+            .is_err()
+    );
+}
+
+#[test]
+fn fill_then_append_keeps_dns_overrides_and_precedes_module_replacement() {
+    let servers = |dns: Value, replace: bool, module: bool| {
+        let mut entries = vec![];
+        if replace {
+            entries.push(json!({"op":"replace","path":"/dns/nameserver","value":["1.1.1.1"]}));
+        } else {
+            entries.push(json!({"op":"fill","path":"/dns/nameserver"}));
+        }
+        entries.push(json!({"op":"append","path":"/dns/nameserver","value":["system://"]}));
+        let mut source = json!({"dns":dns,"rules":["MATCH,DIRECT"]});
+        if module {
+            source["mitm"] = json!({"enable":true,"modules":[{"name":"dns","text":"[General]\ndns-server = 8.8.8.8\n"}]});
+        }
+        let (doc, _) = patched(&source.to_string(), Value::Array(entries)).unwrap();
+        let raw = RawConfig::from_document(doc).unwrap();
+        let profile = crate::load_raw(raw, &crate::LoadOptions::default()).unwrap();
+        profile
+            .dns
+            .nameserver
+            .into_iter()
+            .map(|server| server.text)
+            .collect::<Vec<_>>()
+    };
+    let enabled = json!({"enable":true});
+    let mut expected = crate::keys::dns_defaults()["nameserver"]
+        .as_array()
+        .unwrap()
+        .clone();
+    expected.push(json!("system://"));
+    assert_eq!(
+        json!(servers(enabled.clone(), false, false)),
+        Value::Array(expected)
+    );
+    for empty in [json!(null), json!([])] {
+        assert_eq!(
+            servers(json!({"enable":true,"nameserver":empty}), false, false),
+            ["system://"]
+        );
+    }
+    assert_eq!(
+        servers(
+            json!({"enable":true,"nameserver":["9.9.9.9"]}),
+            false,
+            false
+        ),
+        ["9.9.9.9", "system://"]
+    );
+    assert_eq!(
+        servers(enabled.clone(), true, false),
+        ["1.1.1.1", "system://"]
+    );
+    assert_eq!(servers(enabled, false, true), ["8.8.8.8"]);
 }

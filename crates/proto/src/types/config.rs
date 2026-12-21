@@ -212,6 +212,7 @@ dto! {
 
     #[derive(Default)]
     pub struct ComposeReport {
+        /// Inbounds suppressed after the script whose settings the patch did not replace or delete.
         pub inbounds: u64,
         pub removed: Vec<String>,
         pub host_effects: Vec<String>,

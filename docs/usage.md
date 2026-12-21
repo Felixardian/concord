@@ -10,7 +10,8 @@ cargo build --release -p concord-desktop
 ```
 
 The executable is written to `target/release/concord` (`concord.exe` on Windows). A release build uses link-time
-optimisation and takes several minutes.
+optimisation and takes several minutes. Run `concord --version` to print the product version. To set it,
+export `CONCORD_VERSION` as `X.Y.Z` before building. Local builds default to the Cargo package version.
 
 On Windows the build compiles BoringSSL from source and also needs:
 
@@ -118,8 +119,8 @@ the source may set, a script that rewrites it and a patch laid over the result. 
 compose:
   source:
     path: subscription.yaml   # relative paths are read from the recipe file's directory
-    inbounds: false           # the source opens no port, listener, tunnel or DNS server of its own
-    system: false             # nor turns on iptables, writes the system clock or adds trusted certificates
+    inbounds: false           # disable extra inbound services after the script
+    system: false             # block firewall and clock changes and extra trusted certificates
   script: rename.js
   providers: providers/subscription
   patch:
@@ -130,14 +131,18 @@ compose:
 
 The steps run in this order, and a step that fails names itself and the place at fault:
 
-1. The source is read; an empty one fails. `inbounds: false` turns off what would accept connections: `port`,
-   `socks-port`, `mixed-port`, `redir-port`, `tproxy-port`, `listeners`, `tunnels`, `ss-config`, `vmess-config`,
-   `tuic-server`, the tailnet inbound and `dns.listen`. `system: false` turns off `iptables` and
-   `ntp.write-to-system` and drops `tls.custom-certificates`. Both default to `true`, for a source you wrote yourself.
-   What the patch sets later is yours and stays.
-2. `script` runs, if there is one: its `main(config)` takes the source as JSON, with its rules as a list and the
-   sections it left out as empty ones, and returns the profile, or nothing to keep the source as it was. It has
-   `console` and no access to files or the network. What it returns is held to the source's rules again.
+1. The core reads the source. An empty source fails.
+2. If there is a script, its `main(config)` sees the source before restrictions, as JSON with rules as a list and
+   missing sections as empty ones. It returns a profile or nothing to keep the original. It has `console` and no
+   access to files or the network. The core then applies the source permissions once to the resulting profile.
+
+   - `inbounds: false` turns off `listeners`, `tunnels`, `ss-config`, `vmess-config`, `tuic-server` and the tailnet
+     inbound. It leaves `port`, `socks-port`, `mixed-port`, `redir-port`, `tproxy-port` and `dns.listen` in place.
+   - `system: false` turns off `iptables` and `ntp.write-to-system` and drops `tls.custom-certificates`.
+   - Both permissions default to `true`. The patch can set its own values. The inbound count covers suppressed
+     listeners and tunnels by entry, each nonempty server URL, an enabled TUIC server and an active tailnet
+     inbound. Replacing or deleting a setting or its parent in the patch removes its count. Appending new entries
+     leaves the count of suppressed entries intact. Safe mode reports its changes separately.
 3. `providers` gives each proxy and rule provider read from a URL or a file a file of its own in that directory, so the
    source cannot choose where the core writes.
 4. The patch is applied, entry by entry, each at a JSON Pointer (RFC 6901: `/dns/nameserver-policy/+.lan`, with
@@ -149,6 +154,7 @@ The steps run in this order, and a step that fails names itself and the place at
    |---|---|
    | `replace` | sets the value, making the mappings on the way |
    | `merge` | takes a mapping and merges it as RFC 7386 does: `null` removes a key, a mapping merges, anything else replaces, an outbound reference included |
+   | `fill` | takes no value and supplies the Core default only for a missing key. An explicit `null` or empty list stays. A path with no default is an error |
    | `delete` | removes the value; a missing one is left alone |
    | `prepend`, `append` | adds the items of `value` before or after those of a list |
 

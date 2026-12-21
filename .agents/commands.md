@@ -256,3 +256,22 @@ Run nothing else on the machine while a bench measures, and a full run only on a
 - Errors that name a symbol the source plainly has (stale metadata after parallel edits in one target): confirm the
   tree is clean, `find crates -name '*.rs' -exec touch {} +`, and rebuild. `cargo clean -p` on one crate is not enough.
   Any test or bench result taken in that state is rerun.
+
+### Preparing A Release
+
+Use Python 3.11 or newer and a clean checkout of the public `main` branch. Rehearse in a separate clone
+with its own tags and the candidate checked out as `main`. Keep development history on `dev` separate.
+Review the handwritten `## Unreleased` section, then run `tool/release.sh 0.1.2` with the next version.
+It archives those notes in CHANGELOG.md, commits that file and creates an annotated local tag. Inspect
+the commit and tag before using the printed atomic push command. If a Git operation fails, inspect the
+worktree and refs before retrying. The script never resets changes. Carry the changelog back to dev.
+
+A push of `vX.Y.Z` publishes after all builds and checksums pass. Each version needs its own nonempty
+changelog section. For a rebuild, create an annotated tag such as `v0.1.1+2` on a commit with the
+same notes. The product and title keep the base version. The attachment names add `.2` and the body
+adds `Build 2.`. Manual dispatch requires
+`X.Y.Z` and only builds. Both set `CONCORD_VERSION` for the build. With it unset the core uses the
+fixed Cargo package version. Leave the manifests and locks alone when preparing a release.
+Rerun a failed publish job to resume its draft. A public release is left alone. Run
+`python3 tool/test_release.py` with Bash, jq and tar available for offline simulations and `actionlint .github/workflows/release.yaml`
+to check the workflow.

@@ -476,12 +476,16 @@ async fn start_redirect(
     generation: &mut Generation,
     start: redirect::Start<'_>,
 ) -> Result<(), StartError> {
+    let options = start.options;
     let iptables = *start.redirect == Redirect::Iptables;
     match AutoRedirect::start(start).await {
         Ok(redirect) => generation.redirect = Some(redirect),
         // The routes of an iptables generation are a plain TUN's, so it runs as one.
         Err(err) if iptables => {
             tracing::warn!("[TUN] auto-redirect is off: {err}; TCP goes through the TUN");
+            if let Some(message) = options.mac_filter_warning() {
+                tracing::warn!("{message}");
+            }
         }
         Err(err) => {
             let _ = generation.close().await;

@@ -199,6 +199,9 @@ fn build_command(
         .args(["-p", &format!("concord-{package}")])
         .arg("--message-format=json-render-diagnostics")
         .envs(changes.iter().map(|(name, value)| (name, value)));
+    if target.ends_with("-linux-musl") {
+        cargo.args(["--features", "jemalloc"]);
+    }
     cargo
 }
 
@@ -228,13 +231,18 @@ struct Artifacts {
 }
 
 fn artifacts(messages: &str, manifest: &Path) -> Result<Artifacts, String> {
-    let (mut core, mut library) = (None, None);
+    let (mut core, mut library, mut version) = (None, None, None);
     for line in messages.lines() {
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
         let id = text(&message["package_id"]);
+        let value = |name: &str| {
+            let pairs = message["env"].as_array()?;
+            let found = pairs.iter().find(|pair| pair[0] == name)?;
+            found[1].as_str().map(str::to_string)
+        };
         match message["reason"].as_str() {
             Some("compiler-artifact")
                 if message["target"]["name"] == "concord"
@@ -249,16 +257,13 @@ fn artifacts(messages: &str, manifest: &Path) -> Result<Artifacts, String> {
                         .find(|file| file.ends_with(".so"))
                 });
                 if let Some(path) = path {
-                    let version = id.rsplit(['#', '@']).next().unwrap_or_default();
-                    core = Some((PathBuf::from(path), version.to_string()));
+                    core = Some(PathBuf::from(path));
                 }
             }
+            Some("build-script-executed") if id.contains("#concord-engine@") => {
+                version = value("CONCORD_VERSION");
+            }
             Some("build-script-executed") if id.contains("#concord-tsnet@") => {
-                let value = |name: &str| {
-                    let pairs = message["env"].as_array()?;
-                    let found = pairs.iter().find(|pair| pair[0] == name)?;
-                    found[1].as_str().map(str::to_string)
-                };
                 if let Some(file) = value("CONCORD_TSNET_LIBRARY") {
                     let path = Path::new(&text(&message["out_dir"])).join(file);
                     library = Some((path, value("CONCORD_TSNET_SHA256")));
@@ -267,7 +272,8 @@ fn artifacts(messages: &str, manifest: &Path) -> Result<Artifacts, String> {
             _ => {}
         }
     }
-    let (core, version) = core.ok_or("cargo reported no core")?;
+    let core = core.ok_or("cargo reported no core")?;
+    let version = version.ok_or("the engine build script reported no version")?;
     let (library, pin) = library.ok_or("cargo reported no Tailscale library")?;
     let pin = pin.ok_or("the Tailscale build script reported no pin")?;
     Ok(Artifacts {

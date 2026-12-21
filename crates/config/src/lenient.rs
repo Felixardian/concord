@@ -118,8 +118,6 @@ pub(crate) enum MihomoType {
     Prefixes,
     /// A name from a fixed set, in any case; the function says whether it is one.
     Name(fn(&str) -> bool),
-    /// Not a key of mihomo's.
-    Absent,
 }
 
 impl MihomoType {
@@ -310,7 +308,6 @@ impl<'a> Fields<'a> {
         };
         match expected {
             MihomoType::Plain => true,
-            MihomoType::Absent => false,
             MihomoType::Int(min, max) => !may_read_as_int(value, min, max),
             MihomoType::Ints(min, max) => list(&|item| may_read_as_int(item, min, max)),
             MihomoType::Prefixes => list(&reads_as_prefix),

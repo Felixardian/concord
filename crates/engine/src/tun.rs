@@ -185,6 +185,8 @@ pub(crate) fn options_of(
         route_exclude_address: prefixes(&config.route_exclude_address),
         include_interface: config.include_interface.clone(),
         exclude_interface: config.exclude_interface.clone(),
+        include_mac_address: config.include_mac_address.clone(),
+        exclude_mac_address: config.exclude_mac_address.clone(),
         include_uid: ids(&config.include_uid),
         exclude_uid: ids(&config.exclude_uid),
         exclude_src_port: ids(&config.exclude_src_port),
@@ -435,6 +437,18 @@ mod tests {
         assert_eq!(on(&["127.0.0.1", "::1"]), !cfg!(windows));
         assert!(on(&["::1", "fe80::1"]));
         assert!(on(&["::1", "2001:db8::2"]));
+    }
+
+    #[test]
+    fn mac_filters_reach_the_redirect_options() {
+        let config = TunConfig {
+            include_mac_address: vec![[1; 6]],
+            exclude_mac_address: vec![[2; 6]],
+            ..TunConfig::default()
+        };
+        let options = options_of(&config, None, true, &ResourceProfile::default());
+        assert_eq!(options.include_mac_address, config.include_mac_address);
+        assert_eq!(options.exclude_mac_address, config.exclude_mac_address);
     }
 
     #[test]

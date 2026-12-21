@@ -1197,17 +1197,26 @@ impl concord_platform::Platform for OnlyTheTun {
 }
 
 #[tokio::test]
-async fn proxy_servers_are_resolved_by_the_default_nameserver_when_system_names_only_the_tun() {
-    for system in ["system", "dhcp://en0"] {
+async fn direct_and_proxy_lookups_use_default_nameservers_when_system_names_only_the_tun() {
+    for (system, initiator) in [
+        ("system", Initiator::Direct),
+        ("system", Initiator::Proxy),
+        ("dhcp://en0", Initiator::Proxy),
+    ] {
         let main = serve_udp(answer_with(Ipv4Addr::new(10, 0, 60, 1)), Duration::ZERO).await;
         let bootstrap = serve_udp(answer_with(Ipv4Addr::new(10, 0, 60, 2)), Duration::ZERO).await;
         let mut cfg = config(&[main.udp_url()]);
-        cfg.proxy_server_nameserver = vec![up(system)];
+        if matches!(initiator, Initiator::Direct) {
+            cfg.direct_nameserver = vec![up(system)];
+            cfg.direct_nameserver_follow_policy = true;
+        } else {
+            cfg.proxy_server_nameserver = vec![up(system)];
+        }
         cfg.default_nameserver = vec![up("system"), up(&bootstrap.udp_url())];
         let resolver = resolver_on(&cfg, Arc::new(OnlyTheTun));
 
         let answer = resolver
-            .lookup("node.test", IpVersion::Ipv4, Initiator::Proxy)
+            .lookup("node.test", IpVersion::Ipv4, initiator)
             .await
             .unwrap();
         assert_eq!(answer.v4, [Ipv4Addr::new(10, 0, 60, 2)]);

@@ -202,7 +202,7 @@ fn the_fallback_filter_is_judged_only_beside_a_fallback_that_is_asked() {
             "dns.fallback-filter.ipcidr",
         ),
         (
-            "dns: {nameserver: ['ts://n'], append-system: true, fallback: [8.8.8.8], fallback-filter: {geoip: []}}",
+            "dns: {nameserver: ['ts://n', 'system://'], fallback: [8.8.8.8], fallback-filter: {geoip: []}}",
             "dns.fallback-filter.geoip",
         ),
     ]);

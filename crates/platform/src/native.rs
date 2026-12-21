@@ -12,7 +12,7 @@ use crate::{InterfaceInfo, Platform, netinfo, owner};
 #[derive(Default)]
 pub struct NativePlatform {
     excluded: RwLock<Vec<String>>,
-    #[cfg(linux_host)]
+    #[cfg(any(linux_host, target_os = "macos"))]
     tun_dns: RwLock<Vec<IpAddr>>,
     tables: netinfo::Cache,
 }
@@ -20,6 +20,11 @@ pub struct NativePlatform {
 impl NativePlatform {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn system_upstreams(&self, servers: Vec<SocketAddr>) -> Option<Vec<SocketAddr>> {
+        netinfo::without_tun(servers, &sync::read(&self.tun_dns))
     }
 
     fn tables(&self) -> Arc<netinfo::Tables> {
@@ -60,7 +65,9 @@ impl Platform for NativePlatform {
     fn system_dns(&self) -> Option<Vec<SocketAddr>> {
         #[cfg(linux_host)]
         return netinfo::system_upstreams(&sync::read(&self.tun_dns).clone());
-        #[cfg(not(linux_host))]
+        #[cfg(target_os = "macos")]
+        return self.system_upstreams(netinfo::system_dns());
+        #[cfg(not(any(linux_host, target_os = "macos")))]
         Some(netinfo::system_dns())
     }
 
@@ -72,7 +79,7 @@ impl Platform for NativePlatform {
         self.tables().local_prefixes()
     }
 
-    #[cfg(linux_host)]
+    #[cfg(any(linux_host, target_os = "macos"))]
     fn set_tun_dns_servers(&self, servers: Vec<IpAddr>) {
         *sync::write(&self.tun_dns) = servers;
     }
@@ -98,6 +105,40 @@ mod tests {
     use concord_common::Network;
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_excludes_only_published_dns_until_withdrawal() {
+        let platform = NativePlatform::new();
+        let servers = netinfo::parse_resolv_conf("nameserver 10.8.0.6\nnameserver fd00::9");
+        assert_eq!(
+            platform.system_upstreams(servers.clone()),
+            Some(servers.clone())
+        );
+        platform.set_tun_dns_servers(servers.iter().map(SocketAddr::ip).collect());
+        assert_eq!(platform.system_upstreams(servers.clone()), None);
+        assert_eq!(platform.system_upstreams(Vec::new()), Some(Vec::new()));
+        platform.network_changed();
+        assert_eq!(platform.system_upstreams(servers.clone()), None);
+        platform.set_tun_dns_servers(Vec::new());
+        assert_eq!(platform.system_upstreams(servers.clone()), Some(servers));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keeps_other_dns_in_file_order() {
+        let platform = NativePlatform::new();
+        platform.set_tun_dns_servers(vec![
+            "10.8.0.6".parse().unwrap(),
+            "fd00::9".parse().unwrap(),
+        ]);
+        let servers = netinfo::parse_resolv_conf(
+            "nameserver 10.8.0.7\nnameserver fd00::9\nnameserver fe80::1%7\n\
+             nameserver 10.8.0.6\nnameserver 127.0.0.53\nnameserver 10.8.0.7",
+        );
+        let expected = vec![servers[0], servers[2], servers[4], servers[5]];
+        assert_eq!(platform.system_upstreams(servers), Some(expected));
+    }
 
     #[test]
     #[allow(

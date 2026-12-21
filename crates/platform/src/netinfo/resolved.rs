@@ -31,9 +31,7 @@ fn servers(
             servers = uplinks;
         }
     }
-    let named = !servers.is_empty();
-    servers.retain(|server| !owned(server));
-    (!named || !servers.is_empty()).then_some(servers)
+    super::without_tun(servers, tun)
 }
 
 #[cfg(test)]

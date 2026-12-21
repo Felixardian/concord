@@ -67,6 +67,13 @@ fn read_servers(file: &str) -> Vec<SocketAddr> {
         .unwrap_or_default()
 }
 
+#[cfg(any(linux_host, target_os = "macos", test))]
+pub(super) fn without_tun(mut servers: Vec<SocketAddr>, tun: &[IpAddr]) -> Option<Vec<SocketAddr>> {
+    let named = !servers.is_empty();
+    servers.retain(|server| !tun.contains(&server.ip()));
+    (!named || !servers.is_empty()).then_some(servers)
+}
+
 #[cfg(linux_host)]
 pub use resolved::system_upstreams;
 

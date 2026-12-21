@@ -28,7 +28,7 @@ pub(super) fn file_name(def: &RuleProviderDef, source: &[u8; 32]) -> Option<Stri
         format => format.map_or("auto", |format| Format::from(format).name()),
     };
     let source: String = source.iter().map(|byte| format!("{byte:02x}")).collect();
-    let version = env!("CARGO_PKG_VERSION");
+    let version = crate::VERSION;
     let name = format!("{source}-{behavior}-{format}-{version}-{REVISION}{SUFFIX}");
     cache_key(&name)?;
     Some(name)
@@ -38,7 +38,7 @@ fn cache_key(name: &str) -> Option<&str> {
     static KEY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
             r"^[0-9a-f]{{64}}-(auto|domain)-(auto|text|yaml|domain-set)-{}-([1-9][0-9]*)\.mrs$",
-            regex::escape(env!("CARGO_PKG_VERSION"))
+            regex::escape(crate::VERSION)
         ))
         .unwrap()
     });
@@ -463,7 +463,7 @@ mod tests {
             b.replace("domain-set", "unknown"),
             b.replace("auto", "other"),
             b[1..].to_owned(),
-            b.replace(env!("CARGO_PKG_VERSION"), "invalid"),
+            b.replace(crate::VERSION, "invalid"),
             b.replace(&format!("-{REVISION}.mrs"), "-bad.mrs"),
         ];
         let unused = [

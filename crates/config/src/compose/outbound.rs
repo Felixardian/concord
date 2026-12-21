@@ -89,30 +89,39 @@ pub(super) fn target_of(map: &Map, site: Site) -> Result<Option<Target>> {
     }))
 }
 
-/// The references a patch wrote, by where they stand, each read once when it was written.
+/// Only an overwrite cancels a source loss. Rechecking a reference in its parent does not.
 #[derive(Default)]
-pub(super) struct Marks(Vec<(Vec<String>, Target)>);
+pub(super) struct Marks {
+    targets: Vec<(Vec<String>, Target)>,
+    pub(super) losses: super::Losses,
+}
 
 impl Marks {
+    pub(super) fn overwrite(&mut self, at: &[String]) {
+        self.losses
+            .retain(|(path, _)| !path.get(..at.len()).is_some_and(|prefix| prefix == at));
+        self.clear(at);
+    }
+
     pub(super) fn clear(&mut self, at: &[String]) {
-        self.0.retain(|(path, _)| !path.starts_with(at));
+        self.targets.retain(|(path, _)| !path.starts_with(at));
     }
 
     pub(super) fn holds(&self, at: &[String]) -> bool {
-        self.0.iter().any(|(path, _)| path == at)
+        self.targets.iter().any(|(path, _)| path == at)
     }
 
     /// Records what the mapping at `at` makes now, replacing what it made before.
     pub(super) fn set(&mut self, at: &[String], target: Option<Target>) {
-        self.0.retain(|(path, _)| path != at);
+        self.targets.retain(|(path, _)| path != at);
         if let Some(target) = target {
-            self.0.push((at.to_vec(), target));
+            self.targets.push((at.to_vec(), target));
         }
     }
 
     /// Moves the references below the items of `list` from `from` on by `by` places.
     pub(super) fn shift(&mut self, list: &[String], from: usize, by: isize) {
-        for (path, _) in &mut self.0 {
+        for (path, _) in &mut self.targets {
             if !path.starts_with(list) {
                 continue;
             }
@@ -237,7 +246,7 @@ pub(super) fn resolve_outbounds(
         matched,
     };
     let (mut rules, keys): (Vec<_>, Vec<_>) =
-        (marks.0.into_iter()).partition(|(_, target)| target.line.is_some());
+        (marks.targets.into_iter()).partition(|(_, target)| target.line.is_some());
     rules.sort_by_key(|(at, _)| std::cmp::Reverse(rule_index(at).unwrap_or(0)));
     let mut dropped = Vec::new();
     if let Some(Value::Array(items)) = document.root.get_mut("rules") {

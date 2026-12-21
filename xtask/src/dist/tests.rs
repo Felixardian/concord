@@ -263,14 +263,28 @@ fn the_core_and_library_are_taken_from_cargo_messages() {
         "executable": null,
     }));
     let manifest = Path::new("/w/bins/android/Cargo.toml");
-    let found = artifacts(&[script(""), core.clone()].join("\n"), manifest).unwrap();
+    assert!(artifacts(&[script(""), core.clone()].join("\n"), manifest).is_err());
+    let engine = message(json!({
+        "reason": "build-script-executed",
+        "package_id": "path+file:///w/crates/engine#concord-engine@0.2.0",
+        "env": [["CONCORD_VERSION", "1.2.3"]],
+    }));
+    let found = artifacts(
+        &[engine.clone(), script(""), core.clone()].join("\n"),
+        manifest,
+    )
+    .unwrap();
     assert_eq!(found.core, Path::new("/t/release/libconcord.so"));
     assert_eq!(
         found.library,
         Path::new("/t/build/tsnet/out/libconcord_tsnet.so")
     );
-    assert_eq!((found.version.as_str(), found.pin), ("0.2.0", None));
-    let pinned = artifacts(&[script("ab12"), core.clone()].join("\n"), manifest).unwrap();
+    assert_eq!((found.version.as_str(), found.pin), ("1.2.3", None));
+    let pinned = artifacts(
+        &[engine.clone(), script("ab12"), core.clone()].join("\n"),
+        manifest,
+    )
+    .unwrap();
     assert_eq!(pinned.pin.as_deref(), Some("ab12"));
     let silent = json!({
         "reason": "build-script-executed",
@@ -278,7 +292,7 @@ fn the_core_and_library_are_taken_from_cargo_messages() {
         "out_dir": "/t/build/tsnet/out",
         "env": [["CONCORD_TSNET_LIBRARY", "libconcord_tsnet.so"]],
     });
-    assert!(artifacts(&[silent.to_string(), core].join("\n"), manifest).is_err());
+    assert!(artifacts(&[engine, silent.to_string(), core].join("\n"), manifest).is_err());
     assert!(artifacts("", manifest).is_err());
 }
 
@@ -464,4 +478,23 @@ fn arguments_are_read_and_unknown_ones_refused() {
     assert!(args(&["--target", "t", "--out", "o", "--what", "x"]).is_err());
     assert!(args(&["--target", "t", "--out", "o", "--remap", "/a=b c"]).is_err());
     assert!(args(&["--target", "t", "--out", "o", "--remap", "/a\u{1f}=b"]).is_err());
+}
+
+#[test]
+fn only_linux_musl_distributions_select_jemalloc() {
+    for (target, expected) in [
+        ("aarch64-unknown-linux-musl", true),
+        ("x86_64-unknown-linux-musl", true),
+        ("aarch64-unknown-linux-gnu", false),
+        ("x86_64-unknown-linux-gnu", false),
+    ] {
+        let command = build_command(Path::new("."), target, "desktop", &[], None);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args.windows(2)
+                .any(|pair| pair == ["--features", "jemalloc"]),
+            expected,
+            "{target}"
+        );
+    }
 }

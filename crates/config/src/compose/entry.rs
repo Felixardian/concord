@@ -13,6 +13,7 @@ pub enum Edit {
     Replace(Value),
     Merge(Value),
     Delete,
+    Fill,
     Prepend(Vec<Value>),
     Append(Vec<Value>),
 }
@@ -46,6 +47,7 @@ enum Op {
     Replace,
     Merge,
     Delete,
+    Fill,
     Prepend,
     Append,
 }
@@ -95,6 +97,8 @@ impl TryFrom<WireEntry> for PatchEntry {
 
     fn try_from(wire: WireEntry) -> Result<Self, ConfigError> {
         let edit = match (wire.op, wire.value) {
+            (Op::Fill, None) => Edit::Fill,
+            (Op::Fill, Some(_)) => return Err(ConfigError::new("fill takes no value")),
             (Op::Delete, None) => Edit::Delete,
             (Op::Delete, Some(_)) => return Err(ConfigError::new("delete takes no value")),
             (_, None) => return Err(ConfigError::new("the entry needs its value")),
@@ -116,6 +120,7 @@ impl From<PatchEntry> for WireEntry {
         let (op, value) = match entry.edit {
             Edit::Replace(value) => (Op::Replace, Some(value)),
             Edit::Merge(value) => (Op::Merge, Some(value)),
+            Edit::Fill => (Op::Fill, None),
             Edit::Delete => (Op::Delete, None),
             Edit::Prepend(items) => (Op::Prepend, Some(Value::Array(items))),
             Edit::Append(items) => (Op::Append, Some(Value::Array(items))),

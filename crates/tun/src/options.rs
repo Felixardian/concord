@@ -152,6 +152,8 @@ pub struct TunOptions {
     pub route_exclude_address: Vec<Prefix>,
     pub include_interface: Vec<String>,
     pub exclude_interface: Vec<String>,
+    pub include_mac_address: Vec<[u8; 6]>,
+    pub exclude_mac_address: Vec<[u8; 6]>,
     pub include_uid: Vec<IdRange>,
     pub exclude_uid: Vec<IdRange>,
     pub exclude_src_port: Vec<IdRange>,
@@ -204,6 +206,8 @@ impl Default for TunOptions {
             route_exclude_address: Vec::new(),
             include_interface: Vec::new(),
             exclude_interface: Vec::new(),
+            include_mac_address: Vec::new(),
+            exclude_mac_address: Vec::new(),
             include_uid: Vec::new(),
             exclude_uid: Vec::new(),
             exclude_src_port: Vec::new(),
@@ -222,6 +226,18 @@ impl Default for TunOptions {
 }
 
 impl TunOptions {
+    pub fn mac_filter_warning(&self) -> Option<&'static str> {
+        if !self.include_mac_address.is_empty() {
+            Some(
+                "[TUN] include-mac-address is inactive without auto-redirect, so capture is wider than configured",
+            )
+        } else if !self.exclude_mac_address.is_empty() {
+            Some("[TUN] exclude-mac-address is inactive without auto-redirect")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn effective_mtu(&self) -> usize {
         (self.mtu as usize).clamp(576, 65_535)
     }
@@ -249,6 +265,16 @@ impl TunOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_warning_on_redirect_failure_names_wider_capture_for_include() {
+        let mut options = TunOptions::default();
+        assert_eq!(options.mac_filter_warning(), None);
+        options.exclude_mac_address.push([1; 6]);
+        assert!(options.mac_filter_warning().unwrap().contains("exclude"));
+        options.include_mac_address.push([2; 6]);
+        assert!(options.mac_filter_warning().unwrap().contains("wider"));
+    }
 
     #[test]
     fn parse_and_mask() {

@@ -171,9 +171,6 @@ impl Engine {
         slot.close().await;
         self.faults.set_tun(None);
         let asked = concord_tun::AUTO_REDIRECT && applied.tun.enable && applied.tun.auto_redirect;
-        if asked && desired.redirect == Ok(None) {
-            tracing::warn!("{}", concord_tun::REDIRECT_OFF);
-        }
         let options = TunOptions {
             auto_redirect: desired.redirect.clone().unwrap_or_default(),
             ..options_of(
@@ -183,6 +180,12 @@ impl Engine {
                 &self.shared.host.resources,
             )
         };
+        if asked && desired.redirect == Ok(None) {
+            tracing::warn!("{}", concord_tun::REDIRECT_OFF);
+            if let Some(message) = options.mac_filter_warning() {
+                tracing::warn!("{message}");
+            }
+        }
         let providers = self.shared.rule_providers.load();
         let sets = RouteSets::of(&desired.config, providers.as_deref());
         drop(providers);

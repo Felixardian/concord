@@ -19,6 +19,15 @@ const BINARY: &str = env!("CARGO_BIN_EXE_concord");
 const TOKEN: &str = "00112233445566778899aabbccddeeff";
 const OTHER: &str = "ffeeddccbbaa99887766554433221100";
 
+#[test]
+fn product_version_matches_the_build() {
+    let output = Command::new(BINARY).arg("--version").output().unwrap();
+    assert!(output.status.success());
+    let version = option_env!("CONCORD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), version);
+    println!("concord --version {version}");
+}
+
 fn token(text: &str) -> Token {
     Token::parse(text).unwrap()
 }
@@ -125,9 +134,12 @@ async fn an_all_digit_address_is_a_loopback_tcp_port_the_core_dials() {
 
     let answer = hello(&mut stream).await;
 
+    kill_and_reap(&mut child);
+    let version = option_env!("CONCORD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    assert_eq!(answer["result"]["server"]["version"], version);
+    assert_eq!(answer["result"]["server"]["build"], version);
     assert_eq!(answer["result"]["protocol"], 1);
     assert_eq!(answer["result"]["engine"]["state"], "created");
-    kill_and_reap(&mut child);
 }
 
 #[tokio::test]

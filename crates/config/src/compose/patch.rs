@@ -13,12 +13,14 @@ use crate::yaml::ParsedDocument;
 pub fn apply_patch(
     document: &mut ParsedDocument,
     patch: &[PatchEntry],
+    losses: super::Losses,
     report: &mut Report,
 ) -> Result<()> {
     let matched = (!patch.is_empty())
         .then(|| match_target(document))
         .flatten();
     let mut marks = Marks::default();
+    marks.losses = losses;
     for entry in patch {
         if entry
             .condition
@@ -30,6 +32,7 @@ pub fn apply_patch(
         let applied = apply(document, entry, &mut marks);
         applied.map_err(|err| err.with_path(entry.path.as_str()))?;
     }
+    report.inbounds = marks.losses.iter().map(|(_, n)| n).sum();
     resolve_outbounds(document, matched, marks, report);
     fold_rules(document);
     Ok(())
@@ -71,7 +74,7 @@ fn whole(document: &mut ParsedDocument, edit: &Edit, marks: &mut Marks) -> Resul
     if let Edit::Merge(_) = edit {
         return merge_into(&mut document.root, map, &mut at, marks).map(drop);
     }
-    marks.clear(&[]);
+    marks.overwrite(&[]);
     document.root = map.clone();
     for (key, value) in map {
         at.push(key.clone());
@@ -89,9 +92,17 @@ fn apply_value(
 ) -> Result<()> {
     let mut at = segments.to_vec();
     match edit {
+        Edit::Fill => {
+            let value = crate::keys::default_at(segments.iter().map(String::as_str))
+                .ok_or_else(|| ConfigError::new("the path has no default"))?;
+            if get(root, segments).is_some() {
+                return Ok(());
+            }
+            return apply_value(root, segments, &Edit::Replace(value), marks);
+        }
         Edit::Replace(value) => {
             *walk(root, segments, true)?.ok_or_else(unreachable)? = value.clone();
-            marks.clear(segments);
+            marks.overwrite(segments);
             marks.written(&mut at, value, site(root, segments))?;
         }
         Edit::Merge(value) => {
@@ -102,7 +113,7 @@ fn apply_value(
             let mut changed = !slot.is_object();
             if changed {
                 *slot = Value::Object(Map::new());
-                marks.clear(segments);
+                marks.overwrite(segments);
             }
             if let Value::Object(target) = slot {
                 changed |= merge_into(target, patch, &mut at, marks)?;
@@ -115,6 +126,7 @@ fn apply_value(
             }
         }
         Edit::Delete => {
+            marks.overwrite(segments);
             if !delete(root, segments, marks)? {
                 return Ok(());
             }
@@ -247,13 +259,11 @@ fn delete(root: &mut Value, segments: &[String], marks: &mut Marks) -> Result<bo
         Some(Value::Array(items)) => {
             let index = index_in(last, items.len())?;
             items.remove(index);
-            marks.clear(segments);
             marks.shift(parent, index + 1, -1);
             return Ok(true);
         }
         _ => return Ok(false),
     }
-    marks.clear(segments);
     Ok(true)
 }
 
@@ -272,14 +282,14 @@ fn merge_into(
         match value {
             Value::Null => {
                 changed |= target.shift_remove(key).is_some();
-                marks.clear(at);
+                marks.overwrite(at);
             }
             Value::Object(inner) => {
                 let slot = target.entry(key.clone()).or_insert(Value::Null);
                 let mut moved = !slot.is_object();
                 if moved {
                     *slot = Value::Object(Map::new());
-                    marks.clear(at);
+                    marks.overwrite(at);
                 }
                 if let Value::Object(slot) = slot {
                     moved |= merge_into(slot, inner, at, marks)?;
@@ -291,7 +301,7 @@ fn merge_into(
             }
             value => {
                 changed |= target.insert(key.clone(), value.clone()).as_ref() != Some(value);
-                marks.clear(at);
+                marks.overwrite(at);
                 marks.written(at, value, Site::Key)?;
             }
         }
@@ -327,6 +337,7 @@ fn rules_entry(document: &mut ParsedDocument, edit: &Edit, marks: &mut Marks) ->
             marks.clear(&rules);
             return Ok(());
         }
+        Edit::Fill => return Err(ConfigError::new("the path has no default")),
         Edit::Merge(_) => return Err(ConfigError::new("rules is a list; merge takes a mapping")),
         Edit::Replace(Value::Null) => &[][..],
         Edit::Replace(Value::Array(items)) => &items[..],

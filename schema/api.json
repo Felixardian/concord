@@ -2504,7 +2504,8 @@
         "inbounds": {
           "type": "integer",
           "format": "uint64",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Inbounds suppressed after the script whose settings the patch did not replace or delete."
         },
         "removed": {
           "type": "array",

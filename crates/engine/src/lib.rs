@@ -1,5 +1,7 @@
 //! Composition root: lifecycle, apply, and the state that outlives a config.
 
+pub const VERSION: &str = env!("CONCORD_VERSION");
+
 mod accepted;
 mod apply;
 pub mod compose;
@@ -56,7 +58,7 @@ pub use host::{
 };
 pub use oom::WatchdogConfig;
 pub use probe::{OutboundIpResult, ServiceItem};
-pub use route::RouteCounters;
+pub use route::{RouteCounters, RouteWatch};
 pub use tun::TunStartError;
 #[cfg(unix)]
 pub use tun::{InheritedTun, InheritedTunError};

@@ -78,7 +78,7 @@ impl Core {
                     .iter()
                     .map(ToString::to_string)
                     .collect(),
-                build: env!("CARGO_PKG_VERSION").to_owned(),
+                build: concord_engine::VERSION.to_owned(),
                 profile_controller: false,
             },
         );

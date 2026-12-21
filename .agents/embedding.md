@@ -170,9 +170,9 @@ answers `conflict` `host_effects`. A recipe the core does not make, or whose pro
 place at fault as the issue's `path`; under a host the built-in default runs, and a core running on its own keeps the config in force, or runs the
 default when it has none. The result of an apply gives `compose`, what the recipe turned off and the references it
 dropped, and under a host `digest`, the SHA-256 of the profile it saved, the same for the same profile. A script's
-output is kept under `<home>/cache/compose/`, one file per source, and used again while the source, the script, the
-source's rules and the core's build are the same; a build sets `CONCORD_BUILD_ID` to tell its builds of one version
-apart. `profile.preview` gives the `digest` an apply of the recipe would answer while its files stay as they are, and
+output is kept under `<home>/cache/compose/`, one file per source, and used again while the source, the script and
+the core's build are the same. Each apply enforces the current source permissions on that output.
+A build sets `CONCORD_BUILD_ID` to tell its builds of one version apart. `profile.preview` gives the `digest` an apply of the recipe would answer while its files stay as they are, and
 none while the profile it makes does not read; with `document: true` it also returns the whole profile as YAML, and
 refuses one that does not read with `reason` `compose_load`. The digest covers the profile's text only, not the recipe,
 the apply's settings or the files the profile names, so a host that skips an apply on an equal digest also compares

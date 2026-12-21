@@ -82,7 +82,7 @@ impl Engine {
         let config = apply::capabilities();
         Capabilities {
             implementation: concord_common::CORE_NAME,
-            version: env!("CARGO_PKG_VERSION"),
+            version: crate::VERSION,
             proxy_types: config.proxy_types,
             transports: config.transports,
             rule_types: config.rule_types,

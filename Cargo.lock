@@ -220,7 +220,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "api-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-api",
  "concord-common",
@@ -423,7 +423,7 @@ checksum = "efbd3e1070bbdf4cd88a75264e18e8a26f7cb5c6949eadf0ceb85fb159cf08f8"
 
 [[package]]
 name = "bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "clap",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "concord-android"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "concord-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "concord-common"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "concord-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "age",
  "base64 0.23.1",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "concord-controller"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "concord-api",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "concord-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-api",
  "concord-controller",
@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "concord-dns"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "concord-download"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "concord-dylib"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-platform",
  "libc",
@@ -1071,11 +1071,11 @@ dependencies = [
 
 [[package]]
 name = "concord-easytier-abi"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "concord-easytier-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-dylib",
  "concord-easytier-abi",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "concord-embed"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-api",
  "concord-common",
@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "concord-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "concord-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-api",
  "concord-common",
@@ -1178,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "concord-group"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "concord-inbound"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "concord-ios"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "concord-common",
@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "concord-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-api",
  "concord-engine",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "concord-mesh"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "concord-mitm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "concord-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "concord-common",
@@ -1351,7 +1351,7 @@ dependencies = [
 
 [[package]]
 name = "concord-netstack"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-common",
  "concord-platform",
@@ -1363,7 +1363,7 @@ dependencies = [
 
 [[package]]
 name = "concord-ohos"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1380,7 +1380,7 @@ dependencies = [
 
 [[package]]
 name = "concord-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "concord-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "schemars",
  "serde",
@@ -1415,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "concord-proxy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "arc-swap",
@@ -1487,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "concord-quic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake2",
  "bytes",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "concord-rpc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-api",
  "concord-common",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "concord-rules"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "concord-test-support"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rcgen",
  "rustls",
@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "concord-tls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -1596,7 +1596,7 @@ dependencies = [
 
 [[package]]
 name = "concord-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1626,7 +1626,7 @@ dependencies = [
 
 [[package]]
 name = "concord-tsnet"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-common",
  "concord-dylib",
@@ -1643,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "concord-tun"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "concord-common",
@@ -1670,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "concord-tunnel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -6270,7 +6270,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "concord-config",
  "concord-proto",
