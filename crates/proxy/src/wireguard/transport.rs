@@ -646,7 +646,7 @@ mod tests {
         theirs.send_to(&[4, 0, 0, 0, 9], to).await.unwrap();
         // One batch receive can take both datagrams, so keep the whole batch
         // instead of taking the first packet and dropping the rest.
-        let mut packets = Vec::new();
+        let mut packets: Vec<(Packet, SocketAddr)> = Vec::new();
         let mut pool = PacketBufPool::new(1);
         let mut batch = RecvBatch::default();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
