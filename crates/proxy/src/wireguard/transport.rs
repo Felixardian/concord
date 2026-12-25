@@ -650,7 +650,10 @@ mod tests {
         let mut pool = PacketBufPool::new(1);
         let mut batch = RecvBatch::default();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while !packets.iter().any(|(packet, _)| packet[..] == [4, 0, 0, 0, 9]) {
+            while !packets
+                .iter()
+                .any(|(packet, _)| packet[..] == [4, 0, 0, 0, 9])
+            {
                 recv.recv_many_from(&mut batch, &mut pool, &mut packets)
                     .await
                     .unwrap();
