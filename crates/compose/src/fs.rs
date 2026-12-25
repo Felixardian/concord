@@ -156,6 +156,7 @@ pub fn compose_json(request: &Value) -> Value {
         "ok": true,
         "digest": hex::encode(Sha256::digest(text.as_bytes())),
         "inbounds": made.inbounds,
+        "report": {"inbounds": made.inbounds},
         "proxies": outbounds(&projection.proxies),
         "proxyGroups": outbounds(&projection.proxy_groups),
         "rules": projection.rules,
