@@ -1,5 +1,4 @@
 use std::io;
-use std::sync::{Arc, OnceLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -7,7 +6,10 @@ use bytes::{Buf, BytesMut};
 use concord_common::PacketBuf;
 
 use super::cipher::kdf;
-use super::protocol::{Auth, Base, encrypted_auth, first_chunk_len, hmac_md5, le32, rand_bytes};
+use super::protocol::{
+    Base, Session, UserData, encrypted_auth, first_chunk_len, hmac_md5, le32, rand_bytes,
+};
+use super::stream::{Decode, Encode};
 use crate::util::invalid_data;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,234 +192,166 @@ pub(super) fn rc4_for(user_key: &[u8], hash: &[u8]) -> Rc4 {
 }
 
 /// One direction of a chain connection: its running hash, length generator, counter and keystream.
-#[derive(Clone)]
 pub(super) struct Half {
-    pub(super) hash: [u8; 16],
-    pub(super) rng: XorShift,
-    pub(super) id: u32,
-    pub(super) rc4: Rc4,
+    kind: ChainKind,
+    sizes: Option<(Vec<usize>, Vec<usize>)>,
+    overhead: usize,
+    user_key: Vec<u8>,
+    hash: [u8; 16],
+    rng: XorShift,
+    id: u32,
+    rc4: Rc4,
 }
 
 impl Half {
-    fn new() -> Self {
-        Half {
-            hash: [0; 16],
-            rng: XorShift::default(),
-            id: 1,
-            rc4: Rc4::new(&[]),
-        }
-    }
-}
-
-/// What the first write seeds the read direction with.
-struct RxSeed {
-    hash: [u8; 16],
-    rc4_hash: [u8; 16],
-}
-
-#[derive(Clone)]
-pub(super) struct Chain {
-    pub(super) kind: ChainKind,
-    pub(super) sizes: Option<(Vec<usize>, Vec<usize>)>,
-    pub(super) key: Vec<u8>,
-    pub(super) overhead: usize,
-    pub(super) user_key: Vec<u8>,
-    pub(super) user_id: [u8; 4],
-    pub(super) iv: Vec<u8>,
-    pub(super) auth: Auth,
-    pub(super) now: u32,
-    pub(super) salt: &'static str,
-    pub(super) sent_header: bool,
-    pub(super) raw: bool,
-    pub(super) tx: Half,
-    pub(super) rx: Half,
-    /// The server's first frame carries two bytes in front of its payload.
-    pub(super) server: bool,
-    /// Set on a split stream until the read half has taken the seed the write half derives.
-    seed: Option<Arc<OnceLock<RxSeed>>>,
-}
-
-impl Chain {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "every field comes from a different source"
-    )]
     pub(super) fn new(
         kind: ChainKind,
-        base: &Base,
+        overhead: usize,
         user_key: &[u8],
-        user_id: [u8; 4],
-        iv: Vec<u8>,
-        auth: Auth,
-        now: u32,
         sizes: Option<(Vec<usize>, Vec<usize>)>,
+        hash: [u8; 16],
+        rc4: Rc4,
     ) -> Self {
-        Chain {
+        Half {
             kind,
             sizes,
-            key: base.key.clone(),
-            overhead: base.overhead,
+            overhead,
             user_key: user_key.to_vec(),
-            user_id,
-            iv,
-            auth,
-            now,
-            salt: if kind == ChainKind::A {
-                "auth_chain_a"
-            } else {
-                "auth_chain_b"
-            },
-            sent_header: false,
-            raw: false,
-            tx: Half::new(),
-            rx: Half::new(),
-            server: false,
-            seed: None,
+            hash,
+            rng: XorShift::default(),
+            id: 1,
+            rc4,
         }
     }
 
-    pub(super) fn split_decoder(&mut self) -> Box<Chain> {
-        let mut decode = self.clone();
-        if !self.sent_header {
-            let seed = Arc::new(OnceLock::new());
-            decode.seed = Some(seed.clone());
-            self.seed = Some(seed);
-        }
-        Box::new(decode)
+    fn mac_key(&self) -> Vec<u8> {
+        let mut key = self.user_key.clone();
+        key.extend_from_slice(&self.id.to_le_bytes());
+        key
     }
 
-    fn rand_len(
-        kind: ChainKind,
-        sizes: Option<&(Vec<usize>, Vec<usize>)>,
-        overhead: usize,
-        length: usize,
-        half: &mut Half,
-    ) -> usize {
-        match (kind, sizes) {
+    fn rand_len(&mut self, length: usize) -> usize {
+        match (self.kind, &self.sizes) {
             (ChainKind::B, Some(sizes)) => {
-                rand_len_b(sizes, overhead, length, &half.hash, &mut half.rng)
+                rand_len_b(sizes, self.overhead, length, &self.hash, &mut self.rng)
             }
-            _ => rand_len_a(length, &half.hash, &mut half.rng),
+            _ => rand_len_a(length, &self.hash, &mut self.rng),
         }
     }
+}
 
-    pub(super) fn encode(&mut self, out: &mut Vec<u8>, mut data: &[u8]) {
-        if !self.sent_header {
-            let take = first_chunk_len(data);
-            let (head, rest) = data.split_at(take);
-            self.pack_auth_data(out, head);
+pub(super) struct ChainEncoder {
+    /// Goes in front of the first frame.
+    pub(super) head: Vec<u8>,
+    pub(super) half: Half,
+}
+
+pub(super) struct ChainDecoder {
+    pub(super) half: Half,
+    /// What the next frame carries in front of its payload: two bytes in the server's first.
+    pub(super) skip: usize,
+}
+
+pub(super) fn codecs(
+    kind: ChainKind,
+    base: &Base,
+    user: &UserData,
+    sizes: Option<(Vec<usize>, Vec<usize>)>,
+    session: &Session,
+) -> (ChainEncoder, ChainDecoder) {
+    let salt = match kind {
+        ChainKind::A => "auth_chain_a",
+        ChainKind::B => "auth_chain_b",
+    };
+    let mut head = Vec::new();
+    rand_bytes(&mut head, 4);
+    let client_hash = hmac_md5(&session.mac_key(&base.key), &head);
+    head.extend_from_slice(client_hash.get(..8).unwrap_or_default());
+    let uid = le32(&user.id) ^ le32(client_hash.get(8..12).unwrap_or_default());
+    head.extend_from_slice(&uid.to_le_bytes());
+    head.extend_from_slice(&encrypted_auth(
+        &user.key,
+        session.auth,
+        session.now,
+        (base.overhead, 0),
+        salt,
+    ));
+    let server_hash = hmac_md5(&user.key, head.get(12..).unwrap_or_default());
+    head.extend_from_slice(server_hash.get(..4).unwrap_or_default());
+    let rc4 = rc4_for(&user.key, &client_hash);
+    let half = |hash, rc4| Half::new(kind, base.overhead, &user.key, sizes.clone(), hash, rc4);
+    let encoder = ChainEncoder {
+        head,
+        half: half(client_hash, rc4.clone()),
+    };
+    let decoder = ChainDecoder {
+        half: half(server_hash, rc4),
+        skip: 2,
+    };
+    (encoder, decoder)
+}
+
+impl Encode for ChainEncoder {
+    fn encode(&mut self, out: &mut Vec<u8>, mut data: &[u8]) -> io::Result<()> {
+        if !self.head.is_empty() {
+            out.append(&mut self.head);
+            let (first, rest) = data.split_at(first_chunk_len(data));
+            self.half.pack_data(out, first);
             data = rest;
-            self.sent_header = true;
         }
         while data.len() > 2800 {
             let (chunk, rest) = data.split_at(2800);
-            self.pack_data(out, chunk);
+            self.half.pack_data(out, chunk);
             data = rest;
         }
         if !data.is_empty() {
-            self.pack_data(out, data);
+            self.half.pack_data(out, data);
         }
+        Ok(())
     }
+}
 
-    fn pack_auth_data(&mut self, out: &mut Vec<u8>, data: &[u8]) {
-        let mut mac_key = self.iv.clone();
-        mac_key.extend_from_slice(&self.key);
-        let start = out.len();
-        rand_bytes(out, 4);
-        self.tx.hash = hmac_md5(&mac_key, out.get(start..).unwrap_or_default());
-        self.tx.rc4 = rc4_for(&self.user_key, &self.tx.hash);
-        self.rx.rc4 = rc4_for(&self.user_key, &self.tx.hash);
-        out.extend_from_slice(self.tx.hash.get(..8).unwrap_or_default());
-        let uid = le32(&self.user_id) ^ le32(self.tx.hash.get(8..12).unwrap_or_default());
-        out.extend_from_slice(&uid.to_le_bytes());
-        out.extend_from_slice(&encrypted_auth(
-            &self.user_key,
-            self.auth,
-            self.now,
-            (self.overhead, 0),
-            self.salt,
-        ));
-        self.rx.hash = hmac_md5(&self.user_key, out.get(start + 12..).unwrap_or_default());
-        out.extend_from_slice(self.rx.hash.get(..4).unwrap_or_default());
-        if let Some(seed) = &self.seed {
-            let _ = seed.set(RxSeed {
-                hash: self.rx.hash,
-                rc4_hash: self.tx.hash,
-            });
-        }
-        self.pack_data(out, data);
-    }
-
+impl Half {
     fn pack_data(&mut self, out: &mut Vec<u8>, data: &[u8]) {
-        let mut sealed = Vec::with_capacity(data.len() + 2);
-        if self.server && self.tx.id == 1 {
-            sealed.extend_from_slice(&[0, 0]);
-        }
-        sealed.extend_from_slice(data);
-        self.tx.rc4.apply(&mut sealed);
-        let mut mac_key = self.user_key.clone();
-        mac_key.extend_from_slice(&self.tx.id.to_le_bytes());
-        self.tx.id = self.tx.id.wrapping_add(1);
+        let mut sealed = data.to_vec();
+        self.rc4.apply(&mut sealed);
+        let mac_key = self.mac_key();
+        self.id = self.id.wrapping_add(1);
         let masked = u16::try_from(sealed.len()).unwrap_or(u16::MAX)
-            ^ u16::from_le_bytes([self.tx.hash[14], self.tx.hash[15]]);
+            ^ u16::from_le_bytes([self.hash[14], self.hash[15]]);
         let start = out.len();
         out.extend_from_slice(&masked.to_le_bytes());
-        let rand_len = Self::rand_len(
-            self.kind,
-            self.sizes.as_ref(),
-            self.overhead,
-            sealed.len(),
-            &mut self.tx,
-        );
+        let rand_len = self.rand_len(sealed.len());
         if sealed.is_empty() {
             rand_bytes(out, rand_len);
         } else if rand_len > 0 {
-            let before = start_pos(rand_len, &mut self.tx.rng);
+            let before = start_pos(rand_len, &mut self.rng);
             rand_bytes(out, before);
             out.extend_from_slice(&sealed);
             rand_bytes(out, rand_len - before);
         } else {
             out.extend_from_slice(&sealed);
         }
-        self.tx.hash = hmac_md5(&mac_key, out.get(start..).unwrap_or_default());
-        out.extend_from_slice(self.tx.hash.get(..2).unwrap_or_default());
+        self.hash = hmac_md5(&mac_key, out.get(start..).unwrap_or_default());
+        out.extend_from_slice(self.hash.get(..2).unwrap_or_default());
     }
+}
 
-    pub(super) fn decode(
-        &mut self,
-        input: &mut BytesMut,
-        decoded: &mut BytesMut,
-    ) -> io::Result<()> {
-        if self.raw {
-            decoded.extend_from_slice(input);
-            input.clear();
-            return Ok(());
-        }
-        if let Some(seed) = self.seed.as_ref().and_then(|seed| seed.get()) {
-            self.rx.hash = seed.hash;
-            self.rx.rc4 = rc4_for(&self.user_key, &seed.rc4_hash);
-            self.seed = None;
-        }
+impl Decode for ChainDecoder {
+    fn decode(&mut self, input: &mut BytesMut, decoded: &mut BytesMut) -> io::Result<()> {
+        let half = &mut self.half;
         while input.len() > 4 {
-            let mut mac_key = self.user_key.clone();
-            mac_key.extend_from_slice(&self.rx.id.to_le_bytes());
-            let mask = u16::from_le_bytes([self.rx.hash[14], self.rx.hash[15]]);
+            let mac_key = half.mac_key();
+            let mask = u16::from_le_bytes([half.hash[14], half.hash[15]]);
             let data_len = usize::from(
                 u16::from_le_bytes([
                     input.first().copied().unwrap_or(0),
                     input.get(1).copied().unwrap_or(0),
                 ]) ^ mask,
             );
-            let rand_len = Self::rand_len(
-                self.kind,
-                self.sizes.as_ref(),
-                self.overhead,
-                data_len,
-                &mut self.rx,
-            );
+            let rand_len = half.rand_len(data_len);
             let length = data_len + rand_len;
             if length >= 4096 {
-                self.raw = true;
                 input.clear();
                 return Err(invalid_data("auth_chain decode data wrong length"));
             }
@@ -426,27 +360,22 @@ impl Chain {
             }
             let hash = hmac_md5(&mac_key, input.get(..length + 2).unwrap_or_default());
             if hash.get(..2) != input.get(length + 2..length + 4) {
-                self.raw = true;
                 input.clear();
                 return Err(invalid_data("auth_chain decode data wrong checksum"));
             }
-            self.rx.hash = hash;
+            half.hash = hash;
             let mut pos = 2;
             if data_len > 0 && rand_len > 0 {
-                pos += start_pos(rand_len, &mut self.rx.rng);
+                pos += start_pos(rand_len, &mut half.rng);
             }
             let Some(wanted) = input.get_mut(pos..pos + data_len) else {
                 input.clear();
                 return Err(invalid_data("auth_chain decode data wrong length"));
             };
-            self.rx.rc4.apply(wanted);
-            let payload = if self.rx.id == 1 && !self.server {
-                wanted.get(2..).unwrap_or_default()
-            } else {
-                &*wanted
-            };
-            decoded.extend_from_slice(payload);
-            self.rx.id = self.rx.id.wrapping_add(1);
+            half.rc4.apply(wanted);
+            let skip = std::mem::take(&mut self.skip);
+            decoded.extend_from_slice(wanted.get(skip..).unwrap_or_default());
+            half.id = half.id.wrapping_add(1);
             input.advance(length + 4);
         }
         Ok(())

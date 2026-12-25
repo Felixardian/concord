@@ -583,19 +583,9 @@ async fn reusable_session_offer_does_not_wait_on_a_dial() {
 
 struct OneStream(std::sync::Mutex<Option<BoxStream>>);
 
-impl super::MuxSession for OneStream {
+impl crate::session_pool::Pooled for OneStream {
     fn reserve(&self) -> crate::h2io::StreamGuard {
         crate::h2io::reserve_stream(&std::sync::Arc::default())
-    }
-
-    fn open_reserved(
-        &self,
-        _: crate::h2io::StreamGuard,
-    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
-        let stream = lock(&self.0)
-            .take()
-            .ok_or_else(|| io::Error::other("opened twice"));
-        Box::pin(async move { stream })
     }
 
     fn streams(&self) -> usize {
@@ -607,6 +597,18 @@ impl super::MuxSession for OneStream {
     }
 
     fn close(&self) {}
+}
+
+impl super::MuxSession for OneStream {
+    fn open_reserved(
+        &self,
+        _: crate::h2io::StreamGuard,
+    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
+        let stream = lock(&self.0)
+            .take()
+            .ok_or_else(|| io::Error::other("opened twice"));
+        Box::pin(async move { stream })
+    }
 }
 
 fn uvarint(mut value: u64) -> Vec<u8> {

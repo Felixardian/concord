@@ -328,7 +328,7 @@ fn the_bandwidth_filter_forgets_a_peak_after_its_window() {
 fn recovery_conserves_packets_then_restores_the_window() {
     let mut link = steady();
     let cwnd = link.window.cwnd;
-    link.bbr.on_loss(&link.window);
+    link.bbr.on_loss(link.window.cwnd);
     link.state = CaState::Recovery;
     let lost = link.pipe.len() / 2;
     link.pipe.truncate(link.pipe.len() - lost);

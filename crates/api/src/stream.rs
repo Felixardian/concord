@@ -6,6 +6,7 @@ use std::task::{Context, Poll, Waker};
 use concord_common::sync::lock;
 use concord_proto::StreamPolicy;
 use futures_util::stream::{BoxStream, Stream};
+use tokio::sync::Notify;
 
 /// One step of a subscription as the RPC layer consumes it.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,11 +25,17 @@ pub type EventStream<E> = BoxStream<'static, Delivery<E>>;
 pub struct Subscription<S, E> {
     pub snapshot: Option<S>,
     pub events: EventStream<E>,
+    /// Notified when the stream wants to be read before its batch window is over.
+    pub due: Arc<Notify>,
 }
 
 impl<S, E> Subscription<S, E> {
     pub fn new(snapshot: Option<S>, events: EventStream<E>) -> Self {
-        Subscription { snapshot, events }
+        Subscription {
+            snapshot,
+            events,
+            due: Arc::default(),
+        }
     }
 }
 

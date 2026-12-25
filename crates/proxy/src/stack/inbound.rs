@@ -14,8 +14,7 @@ use concord_common::{
     Address, FlowHandler, FlowMeta, InboundInfo, InboundKind, Network, UdpAssoc, UdpFlow,
     UdpPayload, UdpReply,
 };
-use concord_netstack::wire::{BuildError, L4Checksum, build_udp};
-use concord_netstack::{Accepted, Admit, Egress as _, NetStream};
+use concord_netstack::{Accepted, Admit, NetStream};
 use tokio_util::sync::CancellationToken;
 
 use super::{Inner, Stack};
@@ -231,19 +230,7 @@ impl Stack {
             inner.send_wakers.register(ticket, cx.waker());
             return Poll::Pending;
         }
-        let mut result = Ok(());
-        inner.tx.out().send(
-            &mut |buf| match build_udp(buf, src, dst, data, L4Checksum::Full) {
-                Ok(len) => Some(len),
-                Err(BuildError::TooLarge | BuildError::Family) => {
-                    result = Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "datagram larger than the tunnel MTU",
-                    ));
-                    None
-                }
-            },
-        );
+        let result = inner.tx.send_udp(src, dst, data);
         drop(guard);
         self.poke();
         Poll::Ready(result)

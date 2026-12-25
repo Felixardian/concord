@@ -208,8 +208,25 @@ struct ReadPart {
     events: mpsc::Receiver<Event>,
     pending: Bytes,
     response: Response,
-    deadline: Option<Pin<Box<Sleep>>>,
-    deadline_spent: bool,
+    wait: ReplyWait,
+}
+
+enum ReplyWait {
+    Unstarted,
+    Running(Pin<Box<Sleep>>),
+    Over,
+}
+
+enum Next {
+    /// In `pending`.
+    Data,
+    Closed,
+    /// The session ended without a close.
+    Reset,
+}
+
+fn reset() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionReset, "mieru connection closed")
 }
 
 struct WritePart {
@@ -294,8 +311,7 @@ impl MieruStream {
                 events,
                 pending: Bytes::new(),
                 response: Response::new(),
-                deadline: None,
-                deadline_spent: false,
+                wait: ReplyWait::Unstarted,
             },
             write: WritePart { shared, fragment },
         }
@@ -319,31 +335,28 @@ impl ReadPart {
             if self.response.done {
                 return Poll::Ready(Ok(()));
             }
-            ready!(self.poll_event(cx))?;
+            match ready!(self.poll_next(cx)) {
+                Next::Data => {}
+                Next::Closed => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
+                Next::Reset => return Poll::Ready(Err(reset())),
+            }
         }
     }
 
-    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Next> {
         if self.shared.ended.load(Ordering::Acquire) {
-            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            return Poll::Ready(Next::Closed);
         }
-        match ready!(self.events.poll_recv(cx)) {
+        let next = match ready!(self.events.poll_recv(cx)) {
             Some(Event::Data(bytes)) => {
                 self.pending = bytes;
-                Poll::Ready(Ok(()))
+                return Poll::Ready(Next::Data);
             }
-            Some(Event::Closed) => {
-                self.shared.ended.store(true, Ordering::Release);
-                Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
-            }
-            None => {
-                self.shared.ended.store(true, Ordering::Release);
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    "mieru connection closed",
-                )))
-            }
-        }
+            Some(Event::Closed) => Next::Closed,
+            None => Next::Reset,
+        };
+        self.shared.ended.store(true, Ordering::Release);
+        Poll::Ready(next)
     }
 
     fn poll_open(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Instant>> {
@@ -381,41 +394,28 @@ impl AsyncRead for ReadPart {
                 return Poll::Ready(Ok(()));
             }
             if this.response.done {
-                this.deadline = None;
-                this.deadline_spent = true;
+                this.wait = ReplyWait::Over;
+            } else if matches!(this.wait, ReplyWait::Unstarted) {
+                let limit = sleep_until(started + RESPONSE_TIMEOUT);
+                this.wait = ReplyWait::Running(Box::pin(limit));
             }
-            if this.deadline.is_none() && !this.deadline_spent {
-                this.deadline = Some(Box::pin(sleep_until(started + RESPONSE_TIMEOUT)));
-            }
-            if let Some(deadline) = this.deadline.as_mut()
-                && deadline.as_mut().poll(cx).is_ready()
+            if let ReplyWait::Running(limit) = &mut this.wait
+                && limit.as_mut().poll(cx).is_ready()
             {
-                this.deadline = None;
-                this.deadline_spent = true;
+                this.wait = ReplyWait::Over;
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "mieru handshake timed out",
                 )));
             }
-            if this.shared.ended.load(Ordering::Acquire) {
-                return if this.response.done {
-                    Poll::Ready(Ok(()))
-                } else {
-                    Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
-                };
-            }
-            match ready!(this.events.poll_recv(cx)) {
-                Some(Event::Data(bytes)) => this.pending = bytes,
-                Some(Event::Closed) => this.shared.ended.store(true, Ordering::Release),
-                None => {
-                    this.shared.ended.store(true, Ordering::Release);
-                    if matches!(this.shared.sending().stage, Stage::ShutDown(_)) {
-                        continue;
-                    }
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "mieru connection closed",
-                    )));
+            match ready!(this.poll_next(cx)) {
+                Next::Data => {}
+                Next::Reset if !matches!(this.shared.sending().stage, Stage::ShutDown(_)) => {
+                    return Poll::Ready(Err(reset()));
+                }
+                Next::Closed | Next::Reset if this.response.done => return Poll::Ready(Ok(())),
+                Next::Closed | Next::Reset => {
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
                 }
             }
         }

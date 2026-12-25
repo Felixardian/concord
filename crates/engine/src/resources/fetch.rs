@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bytes::{Buf as _, Bytes};
 use concord_common::budget::{BudgetExceeded, read_chunks_bounded};
 use concord_common::redirect::{MAX_REDIRECTS, is_redirect_status, strip_cross_origin};
@@ -17,6 +18,7 @@ use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use concord_tunnel::Tunnel;
 use flate2::write::MultiGzDecoder;
+use percent_encoding::percent_decode_str;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
@@ -58,7 +60,7 @@ fn dial_error(err: io::Error) -> FetchError {
 fn http_error(err: HttpError) -> FetchError {
     match err {
         HttpError::Budget(exceeded) => FetchError::with_source(FetchErrorKind::Other, exceeded),
-        HttpError::Tls(msg) => FetchError::new(FetchErrorKind::Tls, msg),
+        HttpError::Tls(err) => FetchError::with_source(FetchErrorKind::Tls, err),
         HttpError::Protocol(msg) => FetchError::new(FetchErrorKind::Connection, msg),
         HttpError::Url(msg) => FetchError::new(FetchErrorKind::Other, msg),
     }
@@ -135,6 +137,20 @@ fn request_headers(
     (headers, encoding)
 }
 
+const AUTHORIZATION: &str = "Authorization";
+
+/// A URL's user and password, as mihomo's `HttpRequest` sends them (`component/http/http.go:58-61`).
+fn basic_authorization(url: &url::Url) -> Option<String> {
+    let password = url.password();
+    if url.username().is_empty() && password.is_none() {
+        return None;
+    }
+    let mut pair: Vec<u8> = percent_decode_str(url.username()).collect();
+    pair.push(b':');
+    pair.extend(percent_decode_str(password.unwrap_or_default()));
+    Some(format!("Basic {}", BASE64_STANDARD.encode(pair)))
+}
+
 /// Streams the body into `sink`. Each decoder write inflates at most the 32 KiB flate2 buffers,
 /// so a compressed frame is never held inflated.
 async fn pump(
@@ -191,9 +207,14 @@ impl Fetcher for FetchAs<'_> {
         let deadline = Instant::now() + request.timeout;
         let mut hop = FetchHop::parse(&request.url)?;
         let (mut headers, encoding) = request_headers(&request.headers, &self.identity.user_agent);
+        if let Some(authorization) = basic_authorization(&hop.url) {
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case(AUTHORIZATION));
+            headers.push((AUTHORIZATION.to_string(), authorization));
+        }
         let tls = TlsSettings {
             trust: self.identity.trust.clone(),
             skip_cert_verify: self.skip_cert_verify,
+            alpn: Vec::new(),
         };
         let mut hops = Vec::new();
         let exchange = async {
@@ -222,6 +243,12 @@ impl Fetcher for FetchAs<'_> {
                     let next = hop.follow(location)?;
                     strip_cross_origin(&mut headers, &hop.target.origin(), &next.target.origin());
                     hop = next;
+                    let mut names = headers.iter().map(|(name, _)| name);
+                    if !names.any(|name| name.eq_ignore_ascii_case(AUTHORIZATION))
+                        && let Some(authorization) = basic_authorization(&hop.url)
+                    {
+                        headers.push((AUTHORIZATION.to_string(), authorization));
+                    }
                     continue;
                 }
                 let gunzip = encoding == ResponseEncoding::AutoGunzip
@@ -244,12 +271,10 @@ impl Fetcher for FetchAs<'_> {
                         })
                         .collect(),
                 };
-                // RFC 9110 §15.4.5: a 304 has no content, whatever encoding its headers name.
-                if head.status != http::StatusCode::NOT_MODIFIED.as_u16() {
+                if head.is_success() {
                     pump(&mut response, gunzip, sink).await?;
-                    if !head.is_success() {
-                        tracing::warn!("fetch answered {}", hops.join(" -> "));
-                    }
+                } else if head.status != http::StatusCode::NOT_MODIFIED.as_u16() {
+                    tracing::warn!("fetch answered {}", hops.join(" -> "));
                 }
                 drop(connection);
                 return Ok(head);

@@ -4,35 +4,18 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use concord_common::{CoreEvent, CoreOptions, Origin};
-use concord_platform::NativePlatform;
+use concord_common::{CoreOptions, Origin};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use super::tests::{running_as, setup_request};
+use super::commit_tests::held_once_in_force;
+use super::tests::{running, running_as, setup_request};
 use super::*;
 
 const GROUPS: &str =
     "proxy-groups:\n  - {name: G, type: select, proxies: [DIRECT, REJECT]}\nrules:\n  - MATCH,G\n";
 
 const PATIENCE: Duration = Duration::from_secs(20);
-
-/// Counts the applies announced.
-struct Announced(tokio::sync::watch::Sender<usize>);
-
-impl concord_common::EventSink for Announced {
-    fn enabled(&self) -> bool {
-        true
-    }
-
-    fn publish(&self, event: CoreEvent) {
-        if let CoreEvent::State(state) = event
-            && matches!(state.change, concord_common::Change::Applied)
-        {
-            self.0.send_modify(|count| *count += 1);
-        }
-    }
-}
 
 fn replay_request() -> SetupRequest {
     SetupRequest {
@@ -45,7 +28,7 @@ fn replay_request() -> SetupRequest {
 /// The pick of `G` in force, in the target the engine holds, and in the header on disk.
 async fn picks(engine: &Engine, home: &std::path::Path) -> [Option<String>; 3] {
     let live = engine.selections().get("G").cloned();
-    let held = engine.accepted.lock().await;
+    let held = engine.config.target.lock().await;
     let target = held
         .as_ref()
         .and_then(|target| target.header.selection.get("G").cloned());
@@ -75,7 +58,7 @@ async fn paused_replay(
     let (reached, resume) = engine.pause_next_setup();
     let replaying = tokio::spawn({
         let engine = engine.clone();
-        async move { engine.setup(replay_request()).await }
+        async move { engine.host_setup(replay_request()).await }
     });
     tokio::time::timeout(PATIENCE, reached)
         .await
@@ -131,7 +114,7 @@ async fn a_pick_whose_caller_goes_once_it_is_handed_over_is_still_made_whole() {
 async fn a_pick_made_before_a_replay_is_what_it_installs() {
     let (engine, _, home) = running_as(super::tests::bare_engine(), GROUPS).await;
     engine.select("G", "REJECT").await.unwrap();
-    engine.setup(replay_request()).await.unwrap();
+    engine.host_setup(replay_request()).await.unwrap();
     let reject = Some("REJECT".to_string());
     assert_eq!(
         picks(&engine, home.path()).await,
@@ -202,27 +185,26 @@ async fn admits(port: u16, user: &str, pass: &str) -> bool {
 /// Replays with `new` as the host's login, empty as a replay without one passes it, a login
 /// begun before the replay finishing after it is announced, and asks who gets in then.
 async fn after_a_replay_that_gives(new: &str) {
-    let (announced, mut applied) = tokio::sync::watch::channel(0);
-    let engine = Engine::new(EngineConfig {
-        sink: Arc::new(Announced(announced)),
-        host: crate::HostProfile::native(),
-        platform: Arc::new(NativePlatform::new()),
-    });
     let profile = "authentication: [\"user:pass\"]\nrules:\n  - MATCH,DIRECT\n";
-    let (engine, port, _home) = running_as(engine, profile).await;
+    let (engine, port, _home) = running(profile).await;
     let ticket = engine.life_ticket().unwrap();
     let old = Some("host:old".to_string());
     engine
-        .setup_with(ticket, Origin::Host, setup_request(), old, None)
+        .setup(
+            ticket,
+            Origin::Host,
+            setup_request(),
+            old,
+            None,
+            crate::PeerAdmission::default(),
+        )
         .await
         .unwrap();
     assert!(admits(port, "host", "old").await);
     assert!(!admits(port, "host", "guess").await);
     let begun = greeted(port).await.expect("the listener asks for a login");
 
-    let seen = *applied.borrow_and_update();
-    // The commit waits here once it is announced, before its listeners are moved.
-    let held = engine.dns_server.lock().await;
+    let (hold, in_force, held) = held_once_in_force();
     let replaying = tokio::spawn({
         let engine = engine.clone();
         let new = Some(new.to_string());
@@ -230,13 +212,20 @@ async fn after_a_replay_that_gives(new: &str) {
             let ticket = engine.life_ticket().unwrap();
             let request = replay_request();
             engine
-                .setup_with(ticket, Origin::Host, request, new, None)
+                .setup(
+                    ticket,
+                    Origin::Host,
+                    request,
+                    new,
+                    Some(hold),
+                    crate::PeerAdmission::default(),
+                )
                 .await
         }
     });
-    tokio::time::timeout(PATIENCE, applied.wait_for(|count| *count > seen))
+    tokio::time::timeout(PATIENCE, in_force)
         .await
-        .expect("the replay was never announced")
+        .expect("the replay was never in force")
         .unwrap();
     assert!(
         !logs_in(begun, "host", "old").await,
@@ -265,47 +254,37 @@ async fn a_login_a_replay_leaves_out_admits_no_one_once_the_replay_is_announced(
     after_a_replay_that_gives("").await;
 }
 
-/// An engine running `old`, with the applies it announces counted.
-async fn counted(
-    old: &str,
-) -> (
-    Arc<Engine>,
-    u16,
-    tempfile::TempDir,
-    tokio::sync::watch::Receiver<usize>,
-) {
-    let (announced, applied) = tokio::sync::watch::channel(0);
-    let engine = Engine::new(EngineConfig {
-        sink: Arc::new(Announced(announced)),
-        host: crate::HostProfile::native(),
-        platform: Arc::new(NativePlatform::new()),
-    });
-    let (engine, port, home) = running_as(engine, old).await;
-    (engine, port, home, applied)
-}
-
-/// Applies `new` on `port` and returns once it is announced, its commit held there until the
-/// guard goes, before the DNS and what follows are moved.
-async fn announced<'a>(
-    engine: &'a Arc<Engine>,
+/// Applies `new` on `port`; its commit is held as [`held_once_in_force`] holds one.
+async fn announced(
+    engine: &Arc<Engine>,
     (home, port): (&std::path::Path, u16),
-    applied: &mut tokio::sync::watch::Receiver<usize>,
     new: &str,
 ) -> (
-    tokio::task::JoinHandle<Result<(), Failure>>,
-    tokio::sync::MutexGuard<'a, Option<crate::dns_server::DnsServer>>,
+    tokio::task::JoinHandle<Result<crate::Installed, Failure>>,
+    std::sync::mpsc::Sender<()>,
 ) {
     let config = format!("mixed-port: {port}\n{new}");
     std::fs::write(home.join("config.yaml"), config).unwrap();
-    let seen = *applied.borrow_and_update();
-    let held = engine.dns_server.lock().await;
+    let (hold, in_force, held) = held_once_in_force();
     let applying = tokio::spawn({
         let engine = engine.clone();
-        async move { engine.setup(setup_request()).await }
+        async move {
+            let ticket = engine.life_ticket().unwrap();
+            engine
+                .setup(
+                    ticket,
+                    Origin::Host,
+                    setup_request(),
+                    None,
+                    Some(hold),
+                    crate::PeerAdmission::default(),
+                )
+                .await
+        }
     });
-    tokio::time::timeout(PATIENCE, applied.wait_for(|count| *count > seen))
+    tokio::time::timeout(PATIENCE, in_force)
         .await
-        .expect("the apply was never announced")
+        .expect("the apply was never in force")
         .unwrap();
     (applying, held)
 }
@@ -319,21 +298,26 @@ async fn lets_in_anonymously(port: u16) -> bool {
     client.read_exact(&mut chosen).await.is_ok() && chosen == [5, 0]
 }
 
+/// Whether `port` is open on `::1`, which a listener on every address serves and one on
+/// `127.0.0.1` does not.
+#[expect(clippy::disallowed_methods, reason = "a client outside the core")]
+async fn answers_on_ipv6(port: u16) -> bool {
+    TcpStream::connect(("::1", port)).await.is_ok()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_port_a_config_drops_lets_no_one_in_once_it_is_announced() {
     let old = "allow-lan: true\nbind-address: '*'\nauthentication: [\"user:pass\"]\n";
-    let (engine, port, home, mut applied) = counted(old).await;
-    let bound = engine.listeners.bound().await;
-    assert!(bound.iter().any(|bound| bound.addr.ip().is_unspecified()));
+    let (engine, port, home) = running(old).await;
+    assert!(answers_on_ipv6(port).await, "`*` is every address");
     let begun = greeted(port).await.expect("the listener asks for a login");
     let guessing = greeted(port).await.expect("the listener asks for a login");
 
     let new = "allow-lan: false\n";
-    let (applying, held) = announced(&engine, (home.path(), port), &mut applied, new).await;
-    let bound = engine.listeners.bound().await;
+    let (applying, held) = announced(&engine, (home.path(), port), new).await;
     assert!(
-        bound.iter().all(|bound| bound.addr.ip().is_loopback()),
-        "a port the config dropped still listened once it was announced: {bound:?}"
+        !answers_on_ipv6(port).await,
+        "a port the config dropped still listened once it was announced"
     );
     assert!(
         !logs_in(begun, "user", "pass").await,
@@ -351,11 +335,11 @@ async fn a_port_a_config_drops_lets_no_one_in_once_it_is_announced() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_port_that_comes_to_ask_for_a_login_asks_once_it_is_announced() {
-    let (engine, port, home, mut applied) = counted("").await;
+    let (engine, port, home) = running("").await;
     assert!(lets_in_anonymously(port).await);
 
     let new = "authentication: [\"user:pass\"]\n";
-    let (applying, held) = announced(&engine, (home.path(), port), &mut applied, new).await;
+    let (applying, held) = announced(&engine, (home.path(), port), new).await;
     assert!(!lets_in_anonymously(port).await);
     assert!(admits(port, "user", "pass").await);
     drop(held);
@@ -372,12 +356,12 @@ async fn a_named_listener_checks_the_users_it_has_once_they_are_announced() {
              users: [{{username: {user}, password: pass}}]}}\n"
         )
     };
-    let (engine, port, home, mut applied) = counted(&listener("old")).await;
+    let (engine, port, home) = running(&listener("old")).await;
     assert!(admits(named, "old", "pass").await);
     let begun = greeted(named).await.expect("the listener asks for a login");
 
     let new = listener("new");
-    let (applying, held) = announced(&engine, (home.path(), port), &mut applied, &new).await;
+    let (applying, held) = announced(&engine, (home.path(), port), &new).await;
     assert!(
         !logs_in(begun, "old", "pass").await,
         "a login begun before the apply finished with the users it dropped"
@@ -428,16 +412,14 @@ async fn core_on(home: &std::path::Path) -> Arc<Engine> {
     engine
 }
 
-/// Patches the country database's URL to `served` under three spellings of its key, the last
-/// left empty.
+/// Patches the country database's URL to `served`, then with a patch that leaves it alone.
 async fn patch_mmdb(engine: &Arc<Engine>, served: &str) {
-    for (kind, link) in [
-        ("mmdb", "http://127.0.0.1:1/old.mmdb"),
-        ("MMDB", served),
-        ("Mmdb", ""),
-    ] {
+    for mmdb in [Some("http://127.0.0.1:1/old.mmdb"), Some(served), None] {
         let request = GeneralPatch {
-            geox_url: BTreeMap::from([(kind.to_owned(), link.to_owned())]),
+            geox_url: crate::GeoPatch {
+                mmdb: mmdb.map(str::to_owned),
+                ..Default::default()
+            },
             ..GeneralPatch::default()
         }
         .into();
@@ -465,18 +447,21 @@ async fn the_next_core_builds_with_the_geo_urls_the_patches_left_in_force() {
     .unwrap();
     std::fs::write(home.path().join("Country.mmdb"), &mmdb).unwrap();
     let engine = core_on(home.path()).await;
-    engine.setup(super::tests::setup_request()).await.unwrap();
+    engine
+        .host_setup(super::tests::setup_request())
+        .await
+        .unwrap();
     patch_mmdb(&engine, &served).await;
-    assert_eq!(engine.shared.geo.urls.load().mmdb, served);
+    assert_eq!(engine.resources.geo().urls.load().mmdb_url, served);
     engine.shutdown().await;
     assert_eq!(saved_geox(home.path()), serde_json::json!({"mmdb": served}));
 
     std::fs::remove_file(home.path().join("Country.mmdb")).unwrap();
     let next = core_on(home.path()).await;
-    next.setup(replay_request()).await.unwrap();
+    next.host_setup(replay_request()).await.unwrap();
     assert!(!next.general().await.unwrap().fell_back);
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(next.shared.geo.urls.load().mmdb, served);
+    assert_eq!(next.resources.geo().urls.load().mmdb_url, served);
     next.shutdown().await;
 }
 
@@ -485,7 +470,7 @@ async fn the_built_in_default_is_replayed_with_the_geo_urls_the_patches_left_in_
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("config.yaml"), "rules:\n  - NOT-A-RULE\n").unwrap();
     let engine = core_on(home.path()).await;
-    let rejected = engine.setup(super::tests::setup_request()).await;
+    let rejected = engine.host_setup(super::tests::setup_request()).await;
     assert!(matches!(
         rejected,
         Err(Failure::ConfigRejected {
@@ -498,8 +483,8 @@ async fn the_built_in_default_is_replayed_with_the_geo_urls_the_patches_left_in_
     engine.shutdown().await;
 
     let next = core_on(home.path()).await;
-    next.setup(replay_request()).await.unwrap();
+    next.host_setup(replay_request()).await.unwrap();
     assert!(next.general().await.unwrap().fell_back);
-    assert_eq!(next.shared.geo.urls.load().mmdb, served);
+    assert_eq!(next.resources.geo().urls.load().mmdb_url, served);
     next.shutdown().await;
 }

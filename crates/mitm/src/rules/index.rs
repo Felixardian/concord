@@ -353,14 +353,13 @@ fn required(hir: &Hir) -> Option<(Vec<Vec<u8>>, bool)> {
             (found.len() <= MOST && usable(&found)).then_some((found, at_start))
         }
         HirKind::Concat(parts) => {
-            let mut best: Option<(Vec<Vec<u8>>, bool)> = None;
+            let mut best = None;
+            let mut best_strength = 0;
             let mut keep = |found: Vec<Vec<u8>>, at_start: bool| {
-                if usable(&found)
-                    && best
-                        .as_ref()
-                        .is_none_or(|(kept, _)| strength(&found) > strength(kept))
-                {
+                let strength = strength(&found);
+                if usable(&found) && strength > best_strength {
                     best = Some((found, at_start));
+                    best_strength = strength;
                 }
             };
             let mut run: Vec<Vec<u8>> = vec![Vec::new()];

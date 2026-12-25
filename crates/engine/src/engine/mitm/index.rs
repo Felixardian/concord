@@ -171,7 +171,7 @@ pub(super) fn managed_rel(file: &str) -> String {
     format!("{MANAGED_SUBDIR}/{file}")
 }
 
-/// Where downloads spill; emptied when a store opens.
+/// Where downloads spill; emptied before a store's first apply.
 pub(super) fn staging_dir() -> String {
     format!("{RESOURCES_DIR}/.staging")
 }

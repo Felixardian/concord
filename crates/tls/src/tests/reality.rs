@@ -96,17 +96,16 @@ async fn round_trips_for_every_fingerprint_and_key_exchange() {
             };
             let (_, got) = tokio::join!(writing, reading);
             assert_eq!(got, payload, "{fp}");
-            if let TlsConn::Tls13(inner) = &conn {
-                let offered = fp.resolve_random().spec().is_none_or(|s| s.offers_mlkem());
-                let expect_hybrid = client_mlkem && server_hybrid && offered;
-                if fp != ClientFingerprint::Random {
-                    let want = if expect_hybrid && fp.spec().is_some_and(|s| s.offers_mlkem()) {
-                        0x11ec
-                    } else {
-                        0x001d
-                    };
-                    assert_eq!(inner.key_exchange_group(), want, "{fp}");
-                }
+            assert!(matches!(conn, TlsConn::Tls13(_)));
+            if fp != ClientFingerprint::Random {
+                let offered = fp.spec().is_some_and(|s| s.offers_mlkem());
+                let want = if client_mlkem && server_hybrid && offered {
+                    0x11ec
+                } else {
+                    0x001d
+                };
+                let group = server.group.load(std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(group, want, "{fp}");
             }
         }
     }

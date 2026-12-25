@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::sync::{LazyLock, OnceLock};
 
-use concord_config::mitm::text::quote;
+use concord_config::mitm::text::{quote, shown_start};
 use concord_config::mitm::{IssueKind, LineError};
 use jaq_core::compile;
 use jaq_core::load::parse::Def;
@@ -10,6 +10,7 @@ use jaq_core::{Compiler, Ctx, Native, Vars, data, native, unwrap_valr};
 use jaq_json::{Val, read};
 
 use crate::body::{BoundedText, Charge};
+use crate::shortage::Shortage;
 
 /// Maximum JSON container nesting depth counter aligned with `serde_json 1.0.154`
 /// `src/de.rs:63,1375-1378` (`remaining_depth: 128`, decrementing before checking `== 0`, so up to
@@ -50,7 +51,7 @@ pub(crate) struct JqError(String);
 
 impl From<JqError> for LineError {
     fn from(err: JqError) -> LineError {
-        LineError::new(IssueKind::Jq, err.to_string())
+        LineError::new(IssueKind::Jq, shown_start(&err.to_string()))
     }
 }
 
@@ -60,7 +61,7 @@ pub(crate) enum JqOutcome {
     NotJson,
     /// Surge keeps the body as it was when the filter gives nothing.
     Empty,
-    Overflow,
+    Overflow(Shortage),
     Failed(&'static str),
 }
 
@@ -113,15 +114,17 @@ impl Jq {
         match filter.id.run((ctx, input)).map(unwrap_valr).next() {
             None => JqOutcome::Empty,
             Some(Ok(value)) => {
-                let Ok(mut out) = BoundedText::new(0, max_bytes, lease) else {
-                    return JqOutcome::Overflow;
+                let mut out = match BoundedText::new(0, max_bytes, lease) {
+                    Ok(out) => out,
+                    Err(why) => return JqOutcome::Overflow(why),
                 };
                 let mut shallow = Shallow {
                     out: &mut out,
                     depth: JsonDepth::default(),
+                    refused: Shortage::Depth,
                 };
                 if write!(shallow, "{value}").is_err() {
-                    return JqOutcome::Overflow;
+                    return JqOutcome::Overflow(shallow.refused);
                 }
                 JqOutcome::Rewritten(out.into_string())
             }
@@ -212,6 +215,8 @@ pub(crate) async fn tree_estimate(body: &[u8]) -> usize {
 struct Shallow<'a, 'b> {
     out: &'a mut BoundedText<'b>,
     depth: JsonDepth,
+    /// Why a write was refused, which `fmt::Error` cannot say.
+    refused: Shortage,
 }
 
 impl std::fmt::Write for Shallow<'_, '_> {
@@ -219,7 +224,10 @@ impl std::fmt::Write for Shallow<'_, '_> {
         if self.depth.reaches(s.as_bytes(), MAX_PARSE_DEPTH) {
             return Err(std::fmt::Error);
         }
-        self.out.write_str(s)
+        self.out.push_str(s).map_err(|why| {
+            self.refused = why;
+            std::fmt::Error
+        })
     }
 }
 
@@ -304,10 +312,10 @@ fn jq_defs() -> impl Iterator<Item = Def<&'static str>> {
 
 fn near(code: &str, rest: &str) -> String {
     let at = code.len().saturating_sub(rest.len());
-    match code.get(at..).map(str::trim) {
+    match code.get(at..).map(str::trim_start) {
         Some(tail) if !tail.is_empty() => {
             let shown: String = tail.chars().take(24).collect();
-            format!(" near {}", quote(&shown))
+            format!(" near {}", quote(shown.trim_end()))
         }
         _ => " at the end".to_string(),
     }
@@ -657,7 +665,7 @@ mod tests {
         let jq = Jq::compile(".").unwrap();
         for (limit, expected) in [
             (64, rewritten(r#"{"a":[1234567890123456789012345]}"#)),
-            (16, JqOutcome::Overflow),
+            (16, JqOutcome::Overflow(Shortage::Size)),
         ] {
             let mut lease = crate::body_pool::BodyLease::for_test(256);
             let charge = Charge {
@@ -673,7 +681,8 @@ mod tests {
         let want = format!("{}0{}", "[".repeat(deepest), "]".repeat(deepest));
         assert_eq!(rewrite(&nest(deepest), "null"), rewritten(&want));
         for levels in [MAX_PARSE_DEPTH, 10_000] {
-            assert_eq!(rewrite(&nest(levels), "null"), JqOutcome::Overflow);
+            let refused = JqOutcome::Overflow(Shortage::Depth);
+            assert_eq!(rewrite(&nest(levels), "null"), refused);
         }
         assert_eq!(
             rewrite(r#""[" * 300"#, "null"),

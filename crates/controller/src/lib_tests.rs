@@ -114,3 +114,19 @@ async fn a_kept_connection_needs_the_secret_in_force_for_each_request() {
     assert_eq!(status(&mut connection, Some("old")).await, 401);
     assert_eq!(status(&mut connection, Some("new")).await, 200);
 }
+
+#[tokio::test]
+async fn a_port_alone_is_served_on_both_families_and_an_ipv4_wildcard_on_ipv4() {
+    for address in [":0", "[::]:0", "[0:0:0:0:0:0:0:0]:0"] {
+        let listener = super::listen(address).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for ip in ["127.0.0.1", "::1"] {
+            let connected = TcpStream::connect((ip, port)).await;
+            assert!(connected.is_ok(), "{address} at {ip}");
+        }
+    }
+    let listener = super::listen("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+    assert!(TcpStream::connect(("::1", port)).await.is_err());
+}

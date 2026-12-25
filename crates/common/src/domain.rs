@@ -22,6 +22,17 @@ pub fn lowercase(text: &str) -> Cow<'_, str> {
     )
 }
 
+/// Whether `host` is `suffix` or a name under it.
+#[inline]
+pub fn has_suffix(host: &str, suffix: &str) -> bool {
+    if host == suffix {
+        return true;
+    }
+    host.len() > suffix.len()
+        && host.ends_with(suffix)
+        && host.as_bytes().get(host.len() - suffix.len() - 1) == Some(&b'.')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -31,5 +42,14 @@ mod tests {
         assert_eq!(lowercase("ΟΔΟΣ"), "οδοσ");
         assert_eq!(lowercase("İSTANBUL"), "istanbul");
         assert!(matches!(lowercase("a.com"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn suffix_follows_label_boundaries() {
+        assert!(has_suffix("example.com", "example.com"));
+        assert!(has_suffix("a.example.com", "example.com"));
+        assert!(!has_suffix("badexample.com", "example.com"));
+        assert!(!has_suffix("example.com.cn", "example.com"));
+        assert!(!has_suffix("", "example.com"));
     }
 }

@@ -33,7 +33,7 @@ impl Target {
         }
         if let Kept::Saved(home) = &self.kept {
             let (home, saved) = (home.clone(), header.clone());
-            crate::ops::on_parse_stack(move || save_header(&home, &saved)).await??;
+            crate::ops::blocking(move || save_header(&home, &saved)).await??;
         }
         self.header = header;
         Ok(())

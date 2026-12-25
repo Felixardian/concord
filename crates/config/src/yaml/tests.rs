@@ -4,6 +4,15 @@ fn parse(text: &str) -> Map {
     parse_document(text).unwrap().root
 }
 
+fn marked(templates: &Templates) -> Vec<String> {
+    let mut paths = Vec::new();
+    for (key, inside) in &templates.0 {
+        paths.push(key.clone());
+        paths.extend(marked(inside).iter().map(|path| format!("{key}/{path}")));
+    }
+    paths
+}
+
 #[test]
 fn plain_scalars_keep_their_spelling_when_ambiguous() {
     let root = parse("a: 443\nb: 0x1BB\nc: 000000\nd: yes\ne: 1.5\nf: ~\ng: true\nh: \"443\"\n");
@@ -91,6 +100,34 @@ fn aliasing_is_held_to_go_yaml_ratio() {
     let many = format!("a: &a {list}\nb: [{}]\n", refs(150));
     let err = parse_document(&many).unwrap_err().to_string();
     assert!(err.contains("excessive aliasing"), "{err}");
+}
+
+#[test]
+fn anchors_around_anchors_are_held_to_the_alias_ratio() {
+    let list = vec!["x"; 2000].join(", ");
+    let nested = |levels: usize| {
+        let open: String = (0..levels).map(|at| format!("&a{at} [")).collect();
+        format!("a: {open}{list}{}\n", "]".repeat(levels))
+    };
+    assert!(parse_document(&nested(20)).is_ok());
+    let err = parse_document(&nested(200)).unwrap_err().to_string();
+    assert!(err.contains("excessive aliasing"), "{err}");
+}
+
+#[test]
+fn aliases_nest_no_deeper_than_the_text_may() {
+    let chain = |links: usize| {
+        let mut text = String::from("a0: &a0 [x]\n");
+        for at in 1..=links {
+            let inner = format!("{}*a{}{}", "[".repeat(50), at - 1, "]".repeat(50));
+            text.push_str(&format!("a{at}: &a{at} {inner}\n"));
+        }
+        text
+    };
+    assert!(parse_document(&chain(5)).is_ok());
+    let err = parse_document(&chain(300)).unwrap_err();
+    assert_eq!(err.line, Some(7));
+    assert!(err.to_string().contains("too deep"), "{err}");
 }
 
 #[test]
@@ -289,13 +326,10 @@ fn emitted_yaml_uses_the_same_layout_in_each_container() {
         Map::new(),
         serde_json::from_value(serde_json::json!({"nested":[[1], {}, []]})).unwrap(),
     ];
-    let mut typed = String::new();
-    write_map_list(&mut typed, "items", &items);
     assert_eq!(
-        typed,
+        to_yaml(&serde_json::json!({"items": items})),
         "items:\n  - {}\n  - nested:\n      - - 1\n      - {}\n      - []\n"
     );
-    assert_eq!(typed, to_yaml(&serde_json::json!({"items": items})));
     assert_eq!(to_yaml(&serde_json::json!({})), "");
     assert_eq!(to_yaml(&serde_json::json!([[], [{}]])), "- []\n- - {}\n");
     assert_eq!(to_yaml(&Value::Null), "null\n");
@@ -319,22 +353,9 @@ fn keys_whose_value_defines_an_anchor_are_marked_by_path() {
         "a: &a {x: 1}\nb:\n  c: {d: &d [1]}\n  e: *a\nf: [&f 1]\ng: *a\nh: {<<: *a}\nrules:\n  - MATCH,DIRECT\n",
     )
     .unwrap();
-    let mut marked: Vec<Vec<&str>> = parsed
-        .anchored
-        .iter()
-        .map(|p| p.iter().map(String::as_str).collect())
-        .collect();
-    marked.sort_unstable();
     assert_eq!(
-        marked,
-        vec![
-            vec!["a"],
-            vec!["b"],
-            vec!["b", "c"],
-            vec!["b", "c", "d"],
-            vec!["f"],
-            vec!["f", "0"],
-        ]
+        marked(&parsed.anchored),
+        ["a", "b", "b/c", "b/c/d", "f", "f/0"]
     );
 }
 
@@ -348,9 +369,10 @@ n: {<<: [{}, *x]}
 ",
     )
     .unwrap();
-    let mut marked: Vec<String> = parsed.anchored.iter().map(|p| p.join("/")).collect();
-    marked.sort_unstable();
-    assert_eq!(marked, ["l", "l/0", "l/0/t", "m", "n", "n/t", "x", "x/t"]);
+    assert_eq!(
+        marked(&parsed.anchored),
+        ["l", "l/0", "l/0/t", "m", "n", "n/t", "x", "x/t"]
+    );
 }
 
 #[test]
@@ -372,4 +394,18 @@ fn yaml_emission_round_trips_control_chars_del_and_long_keys() {
     assert!(text.contains("? \"c\\rd\"\n:"), "{text}");
     let parsed = parse_document_plain(&text).unwrap();
     assert_eq!(parsed.root, root, "{text}");
+}
+
+#[test]
+fn an_override_keeps_each_key_once() {
+    let top = "t".repeat(1_000);
+    let keys: String = (0..100).map(|at| format!("  k{at}: [a, b]\n")).collect();
+    let text = format!("{top}:\n{keys}");
+    let lines = parse_override(&text).unwrap().lines;
+    let top = &lines.keys[&top];
+    assert_eq!((top.line, top.keys.len()), (1, 100));
+    let last = &top.keys["k99"];
+    assert_eq!((last.line, last.items.as_slice()), (101, &[101, 101][..]));
+    let kept: usize = top.keys.keys().map(String::len).sum();
+    assert!(kept < 400, "{kept}");
 }

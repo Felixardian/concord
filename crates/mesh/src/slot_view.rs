@@ -9,10 +9,9 @@ use concord_proxy::stack::Retired;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::attempt::Teardown;
 use crate::claims::{Claims, under_any};
 use crate::launch::{Attempt, Launch};
-#[cfg(any(test, feature = "test-support"))]
-pub use crate::receipts::WaitDrainingHook;
 #[cfg(test)]
 pub(crate) use crate::receipts::wait_stopped;
 pub(crate) use crate::receipts::{
@@ -24,7 +23,7 @@ use crate::tailnet::Snapshot;
 use crate::tunnel::Tunnel;
 
 /// Immutable set of prior-generation snapshots and remembered suffixes held across handover,
-/// restart, sealing, or retirement (`§13.7 ① / ③.2`). Never touches disk.
+/// restart, sealing, or retirement. Never touches disk.
 #[derive(Debug, Default)]
 pub(crate) struct FrozenClaims {
     pub(crate) layers: Vec<Arc<Snapshot>>,
@@ -36,7 +35,7 @@ impl FrozenClaims {
         self.layers.iter().any(|snap| snap.claims.name(host)) || under_any(host, &self.names)
     }
 
-    fn holds_by(&self, ip: IpAddr, held: Held) -> Option<Arc<str>> {
+    fn holds_by(&self, ip: IpAddr, held: Held) -> Option<&Arc<str>> {
         self.layers.iter().find_map(|snap| held(&snap.claims, ip))
     }
 
@@ -51,7 +50,6 @@ pub(crate) enum GuardOrigin {
     Restart,
 }
 
-/// Sole claim authority of a slot (`§13.7 ③.2`).
 /// The published authority for a sealed or retired slot is frozen.
 #[derive(Clone, Debug)]
 pub(crate) enum Authority {
@@ -78,7 +76,6 @@ pub(crate) enum SlotPhase {
     },
     Stopped {
         authority: Authority,
-        claims: LiveClaims,
     },
     Active {
         authority: Authority,
@@ -88,7 +85,6 @@ pub(crate) enum SlotPhase {
         gen_env: GenerationEnv,
         tunnel_ver: u64,
         tunnel: TunnelState,
-        claims: LiveClaims,
     },
     Closing {
         authority: Authority,
@@ -96,12 +92,10 @@ pub(crate) enum SlotPhase {
         launch: Option<Arc<Launch>>,
         plan: ClosePlan,
         reason: Option<ExitReason>,
-        claims: LiveClaims,
     },
     Failed {
         authority: Authority,
         reason: String,
-        claims: FailedClaims,
     },
     Sealed {
         frozen: Arc<FrozenClaims>,
@@ -116,7 +110,7 @@ impl SlotPhase {
     pub(crate) fn authority(&self) -> Authority {
         match self {
             Self::Staged { authority }
-            | Self::Stopped { authority, .. }
+            | Self::Stopped { authority }
             | Self::Active { authority, .. }
             | Self::Closing { authority, .. }
             | Self::Failed { authority, .. } => authority.clone(),
@@ -161,23 +155,6 @@ impl SlotPhase {
         }
     }
 
-    pub(crate) fn claims_state(&self) -> ClaimsState {
-        match self {
-            Self::Staged { .. } => ClaimsState::Unsettled,
-            Self::Stopped { claims, .. }
-            | Self::Active { claims, .. }
-            | Self::Closing { claims, .. } => match claims {
-                LiveClaims::Unsettled => ClaimsState::Unsettled,
-                LiveClaims::Settled => ClaimsState::Settled,
-            },
-            Self::Failed { claims, .. } => match claims {
-                FailedClaims::PendingRestart => ClaimsState::PendingRestart,
-                FailedClaims::Settled => ClaimsState::Settled,
-            },
-            Self::Sealed { .. } | Self::Retired { .. } => ClaimsState::Frozen,
-        }
-    }
-
     pub(crate) fn is_unhealthy(&self) -> bool {
         matches!(
             self,
@@ -202,13 +179,6 @@ impl SlotPhase {
         matches!(self, Self::Closing { .. })
     }
 
-    pub(crate) fn claims_mut(&mut self) -> Option<&mut LiveClaims> {
-        match self {
-            Self::Active { claims, .. } => Some(claims),
-            _ => None,
-        }
-    }
-
     pub(crate) fn allows_entry(&self) -> bool {
         matches!(
             self,
@@ -224,18 +194,6 @@ impl SlotPhase {
             _ => None,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LiveClaims {
-    Unsettled,
-    Settled,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FailedClaims {
-    PendingRestart,
-    Settled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,18 +417,13 @@ pub(crate) enum SlotEvent<'a> {
 pub(crate) enum ApplyResult {
     Applied,
     LeaseAcquired,
-    Started { generation: u64 },
+    Started {
+        generation: u64,
+    },
     Rejected,
+    /// A commit asked for it, and this is the fault the commit reports.
+    Refused(&'static str),
     BadDigest(serde_json::Error),
-}
-
-/// Projected DNS ownership state derived purely from `SlotPhase` for lock-free reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaimsState {
-    Unsettled,
-    Settled,
-    PendingRestart,
-    Frozen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -511,12 +464,11 @@ pub(crate) enum ViewStatus {
     Login(MeshLogin),
 }
 
-/// Lock-free atomic snapshot read by `ScopedClaims`, `TailscaleOutbound`, and `Mesh::status`.
+/// Lock-free atomic snapshot read by `MeshClaims`, `TailscaleOutbound`, and `Mesh::status`.
 pub(crate) struct PublishedView {
     pub(crate) generation: u64,
     pub(crate) rev: u64,
     pub(crate) ready_stack_id: Option<u64>,
-    pub(crate) claims: ClaimsState,
     pub(crate) authority: Authority,
     pub(crate) waiting_guarded: bool,
     pub(crate) needs_login: bool,
@@ -576,7 +528,7 @@ impl PublishedView {
                 }
             }
             Authority::Own => {
-                if direct && self.claims != ClaimsState::PendingRestart {
+                if direct {
                     NameVerdict::Answer
                 } else if remembered && self.awaits_netmap() {
                     NameVerdict::Wait {
@@ -591,10 +543,7 @@ impl PublishedView {
     }
 
     fn awaits_netmap(&self) -> bool {
-        let unsaid = matches!(
-            self.claims,
-            ClaimsState::Unsettled | ClaimsState::PendingRestart
-        );
+        let unsaid = self.snapshot.is_unsettled();
         match self.authority {
             Authority::Own => unsaid,
             Authority::Guarded { .. } => unsaid && !self.needs_login,
@@ -602,9 +551,10 @@ impl PublishedView {
         }
     }
 
-    fn addr_owner(&self, ip: IpAddr, held: Held) -> Option<(AddrOwner, Arc<str>)> {
+    fn addr_owner<'a>(&'a self, ip: IpAddr, held: Held) -> Option<(AddrOwner, &'a Arc<str>)> {
         let live = || Some((AddrOwner::Live, held(&self.snapshot.claims, ip)?));
-        let frozen = |claims: &FrozenClaims| Some((AddrOwner::Frozen, claims.holds_by(ip, held)?));
+        let frozen =
+            |claims: &'a FrozenClaims| Some((AddrOwner::Frozen, claims.holds_by(ip, held)?));
         match &self.authority {
             Authority::Frozen(claims) => frozen(claims),
             Authority::Guarded { frozen: claims, .. } => live().or_else(|| frozen(claims)),
@@ -631,11 +581,13 @@ impl PublishedView {
     }
 
     pub(crate) fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
-        self.addr_owner(ip, Claims::addr).map(|(_, name)| name)
+        self.addr_owner(ip, Claims::addr)
+            .map(|(_, name)| name.clone())
     }
 
     pub(crate) fn subnet(&self, ip: IpAddr) -> Option<Arc<str>> {
-        self.addr_owner(ip, Claims::subnet).map(|(_, name)| name)
+        self.addr_owner(ip, Claims::subnet)
+            .map(|(_, name)| name.clone())
     }
 
     pub(crate) fn has_subnets(&self) -> bool {
@@ -654,7 +606,6 @@ impl PublishedView {
     }
 }
 
-/// Typed teardown trigger replacing dual-`Option` arguments (`§13.7 ③.3`).
 pub(crate) enum TeardownEvent {
     /// Administrative teardown (`Halt`, `Clear`, `Retire`, `ConfigureStopped`).
     Admin {
@@ -674,30 +625,32 @@ enum AddrOwner {
     Frozen,
 }
 
-type Held = fn(&Claims, IpAddr) -> Option<Arc<str>>;
+type Held = fn(&Claims, IpAddr) -> Option<&Arc<str>>;
 
-/// Desired target phase for a candidate commit (`ConfigureStopped` vs `EnsureRunning`).
+/// What a committed candidate's node is left doing.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommitTarget {
+pub enum CommitTarget {
+    /// A running node is stopped.
     Stopped,
+    /// A node that already runs the same configuration is kept.
     Running,
 }
 
-/// Atomic single-slot-lock decision for `StartCurrent` and same-slot candidate commits.
+/// Atomic single-slot-lock decision for `start_current` and same-slot candidate commits.
 pub(crate) enum SameSlotDecision {
     /// Slot was kept alive (or already quiescently stopped for `ConfigureStopped`).
     Kept,
-    /// Slot is `Retired` (or `Sealed` for `StartCurrent`) and cannot proceed.
+    /// Slot is `Retired` (or `Sealed` for `start_current`) and cannot proceed.
     Terminal,
     /// Slot has an active (just declared `Closing`) or already-`Closing` attempt whose teardown
     /// must finish via Step 2 (`revoke`) + Step 3 (`finish_close`) before any new start/reopen.
-    AssistTeardown(Attempt),
+    AssistTeardown(Teardown),
     /// Slot is quiescent (`Staged`/`Stopped`/`Failed`, or `Sealed` for candidate `reopen`).
     Ready,
 }
 
-/// RAII lease held from `Mesh::stage` until `Mesh::reconcile` completes (or the staged build
-/// drops on error), keeping failures in `PendingRestart` (`Unsettled`) during handoff.
+/// RAII lease held from `Mesh::stage` until its commit completes (or the staged build
+/// drops on error): until then a slot whose node failed waits for the restart.
 pub struct StagedGuard {
     slot: TailnetSlot,
     active: AtomicBool,
@@ -748,15 +701,12 @@ mod tests {
             },
             Authority::Frozen(frozen),
         ];
-        let claims = [
-            ClaimsState::Unsettled,
-            ClaimsState::Settled,
-            ClaimsState::PendingRestart,
-            ClaimsState::Frozen,
-        ];
+        let mut settled = crate::tailnet::Tailnet::ephemeral();
+        settled.settle();
+        let snapshots = [Arc::default(), settled.snapshot()];
         let mut waited = 0;
         for authority in &authorities {
-            for claims in claims {
+            for snapshot in &snapshots {
                 for (active, needs_login) in
                     [(false, false), (false, true), (true, false), (true, true)]
                 {
@@ -765,12 +715,11 @@ mod tests {
                         generation: 1,
                         rev: 1,
                         ready_stack_id: None,
-                        claims,
                         authority: authority.clone(),
                         waiting_guarded: active && guarded && !needs_login,
                         needs_login,
                         status: ViewStatus::Digest,
-                        snapshot: Arc::default(),
+                        snapshot: snapshot.clone(),
                         remembered_suffixes: Arc::new(vec!["remembered.test".into()]),
                     };
                     let told = ["a.remembered.test", "before.test", "other.test"]
@@ -779,7 +728,8 @@ mod tests {
                     assert_eq!(
                         view.is_waiting(),
                         told,
-                        "{authority:?} {claims:?} active={active} needs_login={needs_login}"
+                        "{authority:?} unsettled={} active={active} needs_login={needs_login}",
+                        snapshot.is_unsettled(),
                     );
                     waited += usize::from(told);
                 }

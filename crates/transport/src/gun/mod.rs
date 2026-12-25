@@ -77,7 +77,7 @@ impl GunClient {
     pub(crate) fn reset_sessions(&self) {
         let pooled = std::mem::take(&mut *lock(&self.pool));
         for slot in pooled {
-            slot.close();
+            slot.reset();
         }
     }
 
@@ -105,7 +105,7 @@ impl GunClient {
             }
         });
         let slot = reuse.unwrap_or_else(|| {
-            let fresh = Arc::new(ClientSlot::new());
+            let fresh = Arc::<ClientSlot>::default();
             pool.push(fresh.clone());
             fresh
         });
@@ -131,7 +131,7 @@ impl GunClient {
 
     pub async fn dial(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
         let (slot, guard) = if scope.is_barred() {
-            let fresh = Arc::new(ClientSlot::new());
+            let fresh = Arc::<ClientSlot>::default();
             let guard = fresh.reserve();
             (fresh, guard)
         } else {

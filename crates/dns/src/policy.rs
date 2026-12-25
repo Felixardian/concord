@@ -13,10 +13,10 @@ use hickory_proto::rr::RecordType;
 
 use crate::client::ClientRef;
 use crate::dialer::Cx;
-use crate::matchers::{CidrSet, DomainCond, GeoIpIs, NoCountry};
+use crate::matchers::{CidrSet, DomainCond};
 use crate::resolver::{Batch, batch_exchange};
 use crate::trie::DomainTrie;
-use crate::{DnsError, DomainMatch, GeoIpLookup, IpMatch, RuleEnv, msg};
+use crate::{DnsError, DomainMatch, IpMatch, RuleEnv, msg};
 
 pub(crate) enum PolicyItem {
     Trie(DomainTrie<Vec<ClientRef>>),
@@ -134,15 +134,7 @@ impl PolicyCond {
             Cond::GeoSite(name) => {
                 PolicyCond::Domain(DomainCond::Set(env.geosite(name).map_err(rule)?))
             }
-            Cond::GeoIp(code) => {
-                let code = code.to_ascii_lowercase();
-                let lookup = if code == "lan" {
-                    Arc::new(NoCountry) as Arc<dyn GeoIpLookup>
-                } else {
-                    env.geoip().map_err(rule)?
-                };
-                PolicyCond::Ip(Arc::new(GeoIpIs::new(lookup, code)))
-            }
+            Cond::GeoIp(code) => PolicyCond::Ip(env.geoip(code).map_err(rule)?),
             Cond::IpCidr(cidr) | Cond::IpCidr6(cidr) => {
                 PolicyCond::Ip(Arc::new(CidrSet::new(vec![*cidr])))
             }

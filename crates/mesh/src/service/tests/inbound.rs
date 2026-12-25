@@ -1,7 +1,7 @@
 use std::sync::atomic::AtomicU64;
 
 use super::*;
-use crate::launch::tests::{MockNode, MockState};
+use crate::test_node::{TestNode, TestState};
 use crate::testing::{AdmissionProbe, Tracked};
 use crate::tunnel::Bridge;
 
@@ -26,7 +26,7 @@ impl Rig {
             let (seen, asked) = (seen.clone(), asked.clone());
             Box::pin(async move {
                 let (launch, bridge) = Launch::spawn_with(start, &tasks, |_bridge| {
-                    let state = Arc::new(MockState::default());
+                    let state = Arc::new(TestState::default());
                     *lock(&state.on_control) = Some(Box::new(move |id, req| {
                         if req.contains("logout") {
                             assert!(req.contains("timeout_ms"), "{req}");
@@ -34,10 +34,7 @@ impl Rig {
                         }
                         true
                     }));
-                    Ok(ManagedNode::Mock(MockNode {
-                        state,
-                        rx_taken: false,
-                    }))
+                    Ok(ManagedNode::Test(TestNode::new(state)))
                 })?;
                 lock(&seen).push(bridge);
                 Ok(launch)
@@ -63,9 +60,17 @@ impl Rig {
         stage_spec(&self.mesh, config, dir, Vec::new(), None).await
     }
 
+    fn candidate(&self, spec: TailscaleSpec, udp: &[u16]) -> Candidate {
+        Candidate {
+            spec,
+            target: CommitTarget::Running,
+            inbound: self.probe.inbound(udp),
+        }
+    }
+
     async fn apply(&self, spec: TailscaleSpec, udp: &[u16]) {
-        let plan = self.mesh.prepare(ReconcileGoal::EnsureRunning(spec)).await;
-        let committed = plan.unwrap().with_inbound(self.probe.inbound(udp)).apply();
+        let plan = self.mesh.prepare(self.candidate(spec, udp)).await;
+        let committed = plan.unwrap().apply();
         assert_eq!(committed, Committed::Applied);
     }
 
@@ -199,7 +204,7 @@ async fn a_logout_revokes_before_the_node_is_asked_and_holds_plans_until_it_answ
 
     let spec = rig.spec("first").await;
     let mesh = rig.mesh.clone();
-    let waiting = mesh.prepare(ReconcileGoal::EnsureRunning(spec));
+    let waiting = mesh.prepare(rig.candidate(spec, &[53]));
     let mut waiting = std::pin::pin!(waiting);
     let early = tokio::time::timeout(Duration::from_millis(200), waiting.as_mut()).await;
     assert!(early.is_err(), "a plan was admitted during the logout");
@@ -207,7 +212,7 @@ async fn a_logout_revokes_before_the_node_is_asked_and_holds_plans_until_it_answ
     node.control_reply(id, Ok("{}"));
     logout.await.unwrap().unwrap();
     let plan = waiting.await.unwrap();
-    plan.with_inbound(rig.probe.inbound(&[53])).apply();
+    plan.apply();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         rig.probe.opened(),
@@ -252,7 +257,7 @@ async fn a_logout_the_node_has_not_answered_holds_plans_past_the_callers_deadlin
 
     let spec = rig.spec("first").await;
     let mesh = rig.mesh.clone();
-    let waiting = mesh.prepare(ReconcileGoal::EnsureRunning(spec));
+    let waiting = mesh.prepare(rig.candidate(spec, &[53]));
     let mut waiting = std::pin::pin!(waiting);
     let early = tokio::time::timeout(Duration::from_millis(200), waiting.as_mut()).await;
     assert!(
@@ -262,7 +267,7 @@ async fn a_logout_the_node_has_not_answered_holds_plans_past_the_callers_deadlin
 
     node.control_reply(id, Ok("{}"));
     let plan = waiting.await.unwrap();
-    plan.with_inbound(rig.probe.inbound(&[53])).apply();
+    plan.apply();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         rig.probe.opened(),

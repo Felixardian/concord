@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use concord_common::Tasks;
 use concord_common::sync::lock;
+use concord_config::mitm::modules::MITM_DIR;
 use concord_config::mitm::{BodyActionDef, MitmDef};
 use serde_json::json;
 
@@ -644,8 +645,9 @@ async fn commit_installs_the_ca_prepare_read_without_the_files() {
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let prepared = prepare(&rig, MitmDef::read(&raw), &tasks).await;
 
+    let authority = rig.mitm.authority().home().join(MITM_DIR);
     for name in ["ca.crt", "ca.key"] {
-        std::fs::remove_file(rig.mitm.authority().dir().join(name)).unwrap();
+        std::fs::remove_file(authority.join(name)).unwrap();
     }
     let outcome = rig.mitm.commit(prepared, tasks);
     assert!(outcome.errors.is_empty());
@@ -681,9 +683,9 @@ async fn prepared_ca_does_not_revert_concurrent_certificate_rotation() {
     let outcome = rig.mitm.commit(prepared, tasks.clone());
     assert!(outcome.errors.is_empty());
 
-    let current_info = rig.mitm.certificate().unwrap().expect("CA B still active");
     assert_eq!(
-        current_info.fingerprint, ca_b.fingerprint,
+        rig.mitm.authority().current().unwrap().fingerprint(),
+        ca_b.fingerprint,
         "host certificate must stay B after committing stale PreparedCa"
     );
     assert!(
@@ -692,10 +694,6 @@ async fn prepared_ca_does_not_revert_concurrent_certificate_rotation() {
     );
     let issued_pem = rig.mitm.issue_certificate("example.test").unwrap();
     assert!(issued_pem.contains("BEGIN CERTIFICATE"));
-    assert_eq!(
-        rig.mitm.authority().current().unwrap().fingerprint(),
-        ca_b.fingerprint
-    );
 
     // Re-apply without pinned fingerprint and confirm MitmEngine::authority() serves CA B.
     let raw_unpinned: RawConfig = serde_json::from_value(json!({
@@ -754,14 +752,17 @@ async fn jq_slots_shared_across_production_reloads_and_enforces_tightened_limit(
             gen1_rules,
             1024,
             crate::body_pool::BodyLease::empty(pool),
+            crate::rewrite::RewriteEnv {
+                jq: &engine1.core.shared.jq,
+                room: &engine1.core.shared.room,
+                tasks: &tasks,
+            },
             Duration::from_millis(1),
-            engine1.core.shared.jq.clone(),
-            &tasks,
         ),
     )
     .await
     .expect("the caller stops waiting at its budget");
-    assert!(timed.is_none());
+    assert_eq!(timed.err(), Some(crate::shortage::Shortage::Time));
     tokio::time::timeout(Duration::from_secs(10), entered)
         .await
         .expect("gen 1's jq thread reached its work")
@@ -975,6 +976,7 @@ async fn a_load_compiles_each_script_once_together_and_every_line_says_why_one_f
     let environment = Environment {
         system: String::new(),
         language: String::new(),
+        system_version: String::new(),
     };
     let module = AppliedModule {
         spec: ModuleSpec::default(),
@@ -985,8 +987,10 @@ async fn a_load_compiles_each_script_once_together_and_every_line_says_why_one_f
                 arguments: &none,
                 attachments: &none,
                 environment: &environment,
+                limit: concord_config::mitm::module::ModuleLimit::default(),
             },
-        ),
+        )
+        .unwrap(),
         problem: None,
         refused_rules: Vec::new(),
     };

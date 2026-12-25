@@ -2,18 +2,45 @@
 //!
 //! All sequenced `StateChange` events (`Applied`, `Selected`, `General`, and background selection
 //! changes) and MITM `ResourceUpdate` events flow through this single FIFO queue and are delivered
-//! by one consumer task outside all engine, intent, and store locks.
+//! by one consumer task outside all engine and store locks.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use concord_common::sync::lock;
 use concord_common::{Change, CoreEvent, EventSink, Origin, ResourceUpdate, StateChange, Tasks};
+use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Default)]
 struct QueueState {
     queue: VecDeque<CoreEvent>,
     running: bool,
+}
+
+pub(crate) type Changes = Arc<AsyncMutex<Numbering>>;
+
+pub(crate) struct Numbering {
+    last: u64,
+    events: OrderedEvents,
+}
+
+impl Numbering {
+    pub(super) fn new(events: OrderedEvents) -> Self {
+        Self { last: 0, events }
+    }
+
+    pub(super) fn last(&self) -> u64 {
+        self.last
+    }
+
+    pub(super) fn publish(&mut self, origin: Origin, change: Change) {
+        self.last += 1;
+        self.events.enqueue(CoreEvent::State(StateChange {
+            seq: self.last,
+            origin,
+            change,
+        }));
+    }
 }
 
 #[derive(Clone)]
@@ -34,17 +61,6 @@ impl OrderedEvents {
 
     pub(crate) fn sink(&self) -> &Arc<dyn EventSink> {
         &self.sink
-    }
-
-    /// Allocates the next `seq` (caller must hold `Engine.intent`) and enqueues the state change
-    /// for FIFO delivery by the single consumer without waiting for drain.
-    pub(crate) fn enqueue_state(&self, seq: &mut u64, origin: Origin, change: Change) {
-        *seq += 1;
-        self.enqueue(CoreEvent::State(StateChange {
-            seq: *seq,
-            origin,
-            change,
-        }));
     }
 
     pub(crate) fn enqueue_mitm_resource(&self, update: ResourceUpdate) {

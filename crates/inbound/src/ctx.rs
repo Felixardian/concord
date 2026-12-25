@@ -8,8 +8,10 @@ use concord_common::serve::InboundCx;
 pub(crate) use concord_common::serve::{HANDSHAKE_TIMEOUT, Peer};
 use concord_common::sync;
 use concord_common::{
-    Address, Answer, BoxStream, FlowHandler, FlowMeta, InboundInfo, InboundKind, Network, Special,
+    Address, Answer, BoxStream, FlowHandler, FlowKey, FlowMeta, InboundInfo, InboundKind, Network,
+    Special,
 };
+use concord_platform::Platform;
 use tokio_util::sync::CancellationToken;
 
 use crate::listener::Service;
@@ -38,6 +40,7 @@ pub(crate) struct ListenCtx {
     pub(crate) snapshot: Arc<Snapshot>,
     pub(crate) name: Arc<str>,
     pub(crate) special: Option<Arc<Special>>,
+    pub(crate) shown: Option<SocketAddr>,
 }
 
 #[derive(Clone, Copy)]
@@ -61,13 +64,14 @@ pub(crate) enum Auth {
     Global,
     Open,
     Own(Authenticator),
+    ByApp(Arc<dyn Platform>),
 }
 
 impl Auth {
     pub(crate) fn lan_check(&self) -> LanCheck {
         match self {
             Self::Global => LanCheck::Global,
-            Self::Open | Self::Own(_) => LanCheck::Bypass,
+            Self::Open | Self::Own(_) | Self::ByApp(_) => LanCheck::Bypass,
         }
     }
 
@@ -80,8 +84,21 @@ impl Auth {
             Auth::Global => (policy.authenticator(ip), policy.host(ip)),
             Auth::Open => (None, None),
             Auth::Own(own) => (Some(own), None),
+            Auth::ByApp(_) => (None, policy.host(ip)),
         };
         CredentialPolicy::from_parts(auth, host)
+    }
+
+    pub(crate) async fn serves(&self, peer: &Peer) -> bool {
+        let flow = FlowKey {
+            network: Network::Tcp,
+            src: peer.src,
+            dst: peer.local,
+        };
+        match self {
+            Self::ByApp(platform) => platform.find_owner(&flow).await.is_some(),
+            Self::Global | Self::Open | Self::Own(_) => true,
+        }
     }
 }
 
@@ -220,7 +237,8 @@ impl ListenCtx {
         InboundInfo {
             kind,
             name: self.name.clone(),
-            addr: local,
+            addr: self.shown.or(local),
+            arrived: self.shown.and(local),
             user,
             host: false,
             user_agent: None,

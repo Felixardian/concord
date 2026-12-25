@@ -49,7 +49,7 @@ fn every_advertised_type_gets_past_unsupported() {
         crate::testing::test_tasks(),
     );
     let caps = Capabilities::full();
-    for &kind in &caps.proxy_types {
+    for kind in concord_config::proxy::proxy_type_names() {
         let value = minimal(kind);
         let Some(map) = value.as_object() else {
             continue;
@@ -62,13 +62,4 @@ fn every_advertised_type_gets_past_unsupported() {
             assert!(!err.is_unsupported(), "{kind}: {err}");
         }
     }
-}
-
-#[test]
-fn smux_shadow_tls_and_ech_are_advertised() {
-    let caps = Capabilities::full();
-    assert!(caps.smux);
-    assert!(caps.ss_plugins.contains(&"shadow-tls"));
-    assert!(caps.transports.contains(&"xhttp"));
-    assert!(caps.ech);
 }

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use concord_common::xhttp::XhttpServerOptions;
 
-use super::config::{PlacementRole, normalize_path};
+use super::config::{id_key, normalize_path, padding_names};
 use crate::server::AuthHandle;
 pub(crate) use session::{ConnectError, HttpSession, PacketPushError, PacketUpload, SessionStore};
 pub(crate) use stream::XhttpServerStream;
@@ -41,18 +41,11 @@ impl XhttpServer {
         mut config: XhttpServerOptions,
         max_pre_auth_bytes: usize,
     ) -> Arc<Self> {
-        config.session_placement = PlacementRole::Session.or_default(&config.session_placement);
-        config.seq_placement = PlacementRole::Seq.or_default(&config.seq_placement);
-        config.uplink_data_placement =
-            PlacementRole::UplinkData.or_default(&config.uplink_data_placement);
-        config.session_key =
-            PlacementRole::Session.key(&config.session_key, &config.session_placement);
-        config.seq_key = PlacementRole::Seq.key(&config.seq_key, &config.seq_placement);
-        config.path = normalize_path(
-            &config.path,
-            &config.session_placement,
-            &config.seq_placement,
-        );
+        (config.x_padding_key, config.x_padding_header) =
+            padding_names(&config.x_padding_key, &config.x_padding_header);
+        config.session_key = id_key(&config.session_key, config.session_placement, "Session");
+        config.seq_key = id_key(&config.seq_key, config.seq_placement, "Seq");
+        config.path = normalize_path(&config.path, config.session_placement, config.seq_placement);
         let store = SessionStore::new(config.sc_max_buffered_posts.max(), max_pre_auth_bytes);
         Arc::new(XhttpServer { config, store })
     }

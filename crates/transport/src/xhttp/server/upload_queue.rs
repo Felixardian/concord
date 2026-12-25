@@ -105,7 +105,9 @@ impl UploadQueue {
         Ok(())
     }
 
-    /// Inserts `payload` at `seq`, returning the byte length of any replaced packet at `seq`.
+    /// Inserts `payload` at `seq` and returns how many bytes that let go of: a packet already
+    /// waiting at `seq`, or `payload` itself where a retry repeats one already read, as Xray
+    /// drops it.
     pub(crate) async fn push_packet(&self, seq: u64, payload: Bytes) -> Result<usize, PushError> {
         loop {
             let notified = self.inner.popped.notified();
@@ -113,6 +115,9 @@ impl UploadQueue {
             {
                 let mut state = lock(&self.inner.state);
                 self.check_upload(&state)?;
+                if seq < state.next_seq {
+                    return Ok(payload.len());
+                }
                 if !state.past_window() {
                     let prev = state.packets.insert(seq, payload).map_or(0, |b| b.len());
                     let waker = state.reader_waker.take();

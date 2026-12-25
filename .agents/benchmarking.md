@@ -79,6 +79,19 @@ stream-one `tcp-crr` read flat, while separate calls showed -22% CPU per connect
 Concord arm in its own call, every call with the Go reference, the calls alternating order from round to round, and
 check that `main` still shows the gap against Go of its own calls before reading candidate against `main`.
 
+`--server NAME=concord:PATH --server NAME=mihomo:PATH` compares servers instead of clients. Give exactly one `--core`,
+the client of every arm; `--mihomo` is not needed. Each arm's server runs its binary on the same
+`server/config.yaml`, so only cases with a `listeners:` entry apply. The arms run one after another on the same port
+in rotating order, with client and server started afresh for each round, so they never share the kernel. Read
+`gbps`, `cps`, `server_cpu_s_per_gb`, `server_cores`, `server_peak_mib` and, for `idle`, `server_kib_per_conn`; the
+`core` figures are the client's. The figures describe the server only when it is the limit: check that `server_cores`
+is near the server's CPU count and that the client, origin and load generator are not at theirs. `startup`, `quiet`
+and `large` measure only the core and are refused.
+
+`vless-reality-vision` uses the origin's HTTPS port as REALITY's `dest`, so both servers borrow the same handshake and
+each new connection costs the origin one. Its payload is not TLS, so Vision never hands the connection over to a raw
+copy. The case is in no tier.
+
 The control connection is a Unix socket on macOS and Linux and a named pipe on Windows. On Android it is a loopback TCP
 port, because SELinux does not let the shell user create socket files.
 
@@ -646,12 +659,12 @@ CI's interop job runs both tests against gost v2.12.0 and v3.3.3, the releases t
 
 ## EasyTier peer
 
-The `easytier` case joins a network served by an official `easytier-core` (`--easytier` or `CONCORD_EASYTIER`, a binary
-for the measurement platform) listening on the case port on every device and announcing the origin's address as its
-proxy network, so every client arm reaches the origin through the same overlay path and the server's kernel TUN. It
-needs Linux, root and `--link`, and is excluded from both tiers. A Concord arm loads `libconcord_easytier.so` from beside its binary, so
-build that arm with `CONCORD_EASYTIER_SHA256` set to the library's hash, or take both files from `xtask dist --easytier`. Use a
-mihomo whose `go.mod` pins the easytier-go of Concord's easytier-core revision.
+The `easytier` (TCP) and `easytier-udp` cases join a network served by an official `easytier-core` (`--easytier` or
+`CONCORD_EASYTIER`, a binary for the measurement platform) listening on the case port on every device and announcing the
+origin's address as its proxy network, so every client arm reaches the origin through the same overlay path and the
+server's kernel TUN. It needs Linux, root and `--link`, and is excluded from both tiers. Run one of the two at a time:
+their servers take the same overlay address and route. Use a mihomo whose `go.mod` pins the easytier-go of Concord's
+easytier-core revision.
 
 ## OpenVPN peers
 

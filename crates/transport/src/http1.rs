@@ -299,11 +299,12 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
 struct HeadScan {
     line_start: usize,
     line_index: usize,
+    scanned: usize,
 }
 
 impl HeadScan {
     fn advance(&mut self, buf: &[u8], check: Option<LineCheck>) -> io::Result<Option<usize>> {
-        let from = self.line_start;
+        let from = self.scanned;
         let Some(slice) = buf.get(from..) else {
             return Ok(None);
         };
@@ -321,12 +322,14 @@ impl HeadScan {
                 let next = buf.get(idx + 1).copied();
                 check(self.line_index, line, next)?;
                 if next.is_none() {
+                    self.scanned = idx;
                     return Ok(None);
                 }
             }
             self.line_index += 1;
             self.line_start = idx + 1;
         }
+        self.scanned = buf.len();
         Ok(None)
     }
 }
@@ -337,12 +340,11 @@ pub(crate) fn percent_decode(input: &(impl AsRef<[u8]> + ?Sized)) -> io::Result<
     let mut idx = 0;
     while let Some(&byte) = bytes.get(idx) {
         if byte == b'%' {
-            let hi = bytes.get(idx + 1).and_then(|b| hex_val(*b));
-            let lo = bytes.get(idx + 2).and_then(|b| hex_val(*b));
-            let (Some(hi), Some(lo)) = (hi, lo) else {
+            let digit = |at| char::from(*bytes.get(at)?).to_digit(16);
+            let (Some(hi), Some(lo)) = (digit(idx + 1), digit(idx + 2)) else {
                 return Err(invalid("invalid URL escape"));
             };
-            out.push((hi << 4) | lo);
+            out.push((hi << 4 | lo) as u8);
             idx += 3;
         } else {
             out.push(byte);
@@ -350,15 +352,6 @@ pub(crate) fn percent_decode(input: &(impl AsRef<[u8]> + ?Sized)) -> io::Result<
         }
     }
     Ok(out)
-}
-
-fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn push_escaped(out: &mut String, byte: u8) {
@@ -443,6 +436,36 @@ mod tests {
         );
         assert_eq!(find_head_end(b"HTTP/1.1 200 OK\nA: b\n\nrest"), Some(22));
         assert_eq!(find_head_end(b"HTTP/1.1 200 OK\r\nA: b\r\n"), None);
+    }
+
+    #[test]
+    fn a_line_that_arrives_byte_by_byte_is_scanned_once() {
+        let mut scan = HeadScan::default();
+        let mut buf = Vec::new();
+        for _ in 0..MAX_HEAD {
+            buf.push(b'a');
+            assert_eq!(scan.advance(&buf, None).unwrap(), None);
+            // A second look at this byte would end the line here.
+            *buf.last_mut().unwrap() = b'\n';
+        }
+        assert_eq!((scan.line_index, scan.scanned), (0, MAX_HEAD));
+        buf.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(scan.advance(&buf, None).unwrap(), Some(buf.len()));
+    }
+
+    #[test]
+    fn a_line_that_ends_a_read_is_judged_again_with_the_byte_that_follows() {
+        let unfolded: LineCheck = |_, _, next| match next {
+            Some(b' ') => Err(invalid("folded")),
+            _ => Ok(()),
+        };
+        let fed = |head: &[u8]| {
+            let mut scan = HeadScan::default();
+            let mut ends = (1..=head.len()).map(|end| scan.advance(&head[..end], Some(unfolded)));
+            ends.find(|end| !matches!(end, Ok(None)))
+        };
+        assert!(matches!(fed(b"A: b\r\nC: d\r\n\r\n"), Some(Ok(Some(14)))));
+        assert!(matches!(fed(b"A: b\r\n c\r\n\r\n"), Some(Err(_))));
     }
 
     #[test]

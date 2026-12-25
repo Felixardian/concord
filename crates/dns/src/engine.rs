@@ -106,54 +106,38 @@ pub struct DnsMemory {
 
 impl Resolver {
     pub fn memory_usage(&self) -> DnsMemory {
-        let (used, limit, bytes) = self.main.cache_usage();
+        let (used_main, limit, bytes) = self.main.cache_usage();
         let mut groups = std::collections::HashSet::from([Arc::as_ptr(&self.main)]);
-        let resolvers = std::iter::once(self).chain(self.own.as_deref());
-        let cache = resolvers
-            .clone()
+        let cache = self
+            .with_own()
             .flat_map(Self::groups)
             .filter(|group| groups.insert(Arc::as_ptr(group)))
-            .try_fold((used, bytes), |(entries, bytes), group| {
+            .try_fold((used_main, bytes), |(entries, bytes), group| {
                 let (n, _, size) = group.try_cache_usage()?;
                 Some((entries.checked_add(n)?, bytes.checked_add(size)?))
             });
-        let mut pools = std::collections::HashSet::new();
-        let mut storage = Some(0u64);
-        let mut family = |v6| {
-            let mut total = None;
-            for resolver in resolvers.clone() {
-                let enhancer = &resolver.enhancer;
-                let pool = if v6 { &enhancer.pool6 } else { &enhancer.pool4 };
-                let Some(pool) = pool else { continue };
-                if !pools.insert(Arc::as_ptr(pool)) {
-                    continue;
-                }
-                let Some((n, limit, size)) = pool.memory_usage() else {
-                    storage = None;
-                    return None;
-                };
-                storage = storage.and_then(|bytes| bytes.checked_add(size));
-                let (used, capacity) = total.unwrap_or((0u64, 0u64));
-                total = Some((used.checked_add(n)?, capacity.checked_add(limit)?));
-            }
-            total
-        };
-        let fake_ip_v4 = family(false);
-        let fake_ip_v6 = family(true);
+        let family = |pool: &Option<Arc<FakeIpPool>>| pool.as_ref().map(|p| p.memory_usage());
+        let v4 = family(&self.enhancer.pool4);
+        let v6 = family(&self.enhancer.pool6);
+        let storage = [v4, v6]
+            .into_iter()
+            .flatten()
+            .map(|usage| usage.map(|(_, _, size)| size))
+            .reduce(|one, other| one?.checked_add(other?));
+        let used = |(used, limit, _)| (used, limit);
         DnsMemory {
-            main_cache: (used, limit),
+            main_cache: (used_main, limit),
             cache_entries: cache.map(|(entries, _)| entries),
             cache_storage_bytes: cache.map(|(_, bytes)| bytes),
-            fake_ip_v4,
-            fake_ip_v6,
-            fake_ip_storage_bytes: storage.filter(|_| !pools.is_empty()),
+            fake_ip_v4: v4.flatten().map(used),
+            fake_ip_v6: v6.flatten().map(used),
+            fake_ip_storage_bytes: storage.flatten(),
         }
     }
 
     pub fn set_ipv6(&self, enabled: bool) {
-        self.ipv6.store(enabled, Ordering::Relaxed);
-        if let Some(own) = &self.own {
-            own.set_ipv6(enabled);
+        for resolver in self.with_own() {
+            resolver.ipv6.store(enabled, Ordering::Relaxed);
         }
     }
 
@@ -256,9 +240,11 @@ impl Resolver {
         self.clear_groups();
     }
 
+    /// Queries still in flight went out on the old network, so no later one may join them.
     pub fn reset_connections(&self) {
         self.system.flush();
         self.reset_clients();
+        self.forget_flights();
     }
 
     pub fn reset_connections_and_clear_cache(&self) {
@@ -268,26 +254,30 @@ impl Resolver {
     }
 
     fn clear_groups(&self) {
-        for group in self.groups() {
+        for group in self.with_own().flat_map(Self::groups) {
             group.clear_cache();
         }
-        if let Some(own) = &self.own {
-            own.clear_groups();
+    }
+
+    fn forget_flights(&self) {
+        for group in self.with_own().flat_map(Self::groups) {
+            group.forget_flights();
         }
     }
 
     fn reset_clients(&self) {
-        for client in &self.clients {
+        for client in self.with_own().flat_map(|resolver| &resolver.clients) {
             client.reset();
-        }
-        if let Some(own) = &self.own {
-            own.reset_clients();
         }
     }
 
     pub fn set_system_servers(&self, servers: Vec<SocketAddr>) {
         self.system.set(servers);
         self.reset_connections_and_clear_cache();
+    }
+
+    fn with_own(&self) -> impl Iterator<Item = &Resolver> {
+        std::iter::once(self).chain(self.own.as_deref())
     }
 
     fn groups(&self) -> impl Iterator<Item = &Arc<Group>> {

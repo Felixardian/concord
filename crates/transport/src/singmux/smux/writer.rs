@@ -18,7 +18,7 @@ use super::VERSION;
 /// Data frames waiting for the connection, as many as a stream may leave behind its own
 /// write; the frame being written comes on top.
 pub(super) const DEPTH: usize = 64;
-/// SYN and FIN frames waiting beside them; one more ends the session.
+/// Control frames waiting beside them; one more ends the session.
 pub(super) const MAX_CONTROL: usize = 3072;
 
 pub(super) fn put_frame(out: &mut Vec<u8>, cmd: u8, sid: u32, payload: &[u8]) {
@@ -38,7 +38,7 @@ fn broken() -> io::Error {
 pub(super) enum Item {
     /// Holds its place in the queue until the connection's writer takes it.
     Data(Vec<u8>, OwnedSemaphorePermit),
-    /// A SYN or FIN, counted by the queue while it waits.
+    /// A SYN, FIN or NOP, counted by the queue while it waits.
     Control(Vec<u8>),
     /// Answered once everything queued before it has been flushed.
     Flush(oneshot::Sender<()>),
@@ -206,7 +206,7 @@ impl FrameWriter {
         }
     }
 
-    /// Queues a SYN or FIN at once, behind what is queued; an error ends the session.
+    /// Queues a control frame at once, behind what is queued; an error ends the session.
     pub(super) fn send_control(&self, make: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
         let mut frame = Vec::new();
         make(&mut frame);

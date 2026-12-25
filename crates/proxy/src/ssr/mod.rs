@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketBuf, PacketSession,
+    Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketBuf, PacketSession,
 };
 use concord_config::proxy::{ProxyDef, SsrOpts};
 use tokio::io::AsyncWriteExt;
@@ -21,7 +21,6 @@ use tokio::io::AsyncWriteExt;
 pub(crate) use self::cipher::SsrCipher;
 use self::obfs::ObfsFactory;
 use self::protocol::{PacketProtocol, ProtocolFactory};
-use self::stream::CodecStream;
 use crate::addr_codec::{MAX_ADDR_LEN, SOCKS};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::{Encoder, Opener, UdpRelay};
@@ -47,15 +46,13 @@ impl Outbound for ShadowsocksR {
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let raw = self.link.open(cx).await?;
-        let obfs = CodecStream::new(raw, self.obfs.layer());
-        let cipher = CodecStream::new(obfs, self.cipher.layer()?);
-        let iv = cipher.layer().iv.clone();
-        let mut stream = CodecStream::new(cipher, self.protocol.stream(iv));
+        let (io, iv) = self.cipher.wrap(self.obfs.open(raw).await?)?;
+        let mut stream = self.protocol.wrap(io, iv);
         let mut head = Vec::new();
         SOCKS.write(dst, &mut head)?;
         stream.write_all(&head).await?;
         stream.flush().await?;
-        Ok(Box::new(stream))
+        Ok(stream)
     }
 
     async fn associate(
@@ -82,7 +79,7 @@ pub(crate) struct SsrUdp {
 /// then everything after it under the cipher. Shadowsocks and trojan's `ss-opts` run djb ChaCha20
 /// and XChaCha20, which the `shadowsocks` crate lacks, through this layer.
 pub(crate) fn stream_cipher(raw: BoxStream, cipher: &SsrCipher) -> io::Result<BoxStream> {
-    Ok(Box::new(CodecStream::new(raw, cipher.layer()?)))
+    Ok(cipher.wrap(raw)?.0)
 }
 
 pub(crate) fn stream_udp(cipher: SsrCipher) -> SsrUdp {
@@ -122,12 +119,7 @@ pub(crate) fn build(
     opts: &SsrOpts,
     ctx: &BuildCtx,
 ) -> Result<Arc<dyn Outbound>, BuildError> {
-    let cipher_name = if opts.cipher == "none" {
-        "dummy"
-    } else {
-        opts.cipher.as_str()
-    };
-    let cipher = SsrCipher::pick(cipher_name, &opts.password)?;
+    let cipher = SsrCipher::pick(&opts.cipher, &opts.password)?;
     let (obfs, obfs_overhead) = ObfsFactory::pick(
         &opts.obfs,
         &opts.server,
@@ -147,7 +139,7 @@ pub(crate) fn build(
     let link = Link::plain(def, &opts.server, opts.port, &ctx.tasks);
     Ok(Arc::new(ShadowsocksR {
         info: link.egress.info(
-            OutboundKind::ShadowsocksR,
+            def.kind.outbound_kind(),
             &opts.server,
             opts.port,
             def.common.udp,

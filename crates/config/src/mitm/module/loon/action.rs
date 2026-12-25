@@ -1,13 +1,14 @@
 //! A new-syntax rewrite's actions as Concord's definitions.
 
 use http::StatusCode;
-use http::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use http::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::Value;
 
 use super::condition::{Match, scoped};
 use super::lexer::Token;
 use super::{Cursor, Out, Refusal, Scope, condition, unreadable};
-use crate::mitm::text::{canonical_header, decode_base64, quote};
+use crate::mitm::rules::{mock_status, rewritable_header};
+use crate::mitm::text::{decode_base64, quote};
 use crate::mitm::{
     BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef,
     MapLocalBody, MapLocalDef, UrlAction, UrlRewriteDef,
@@ -163,6 +164,19 @@ struct Action<'a> {
 }
 
 impl Action<'_> {
+    /// Every definition but a line's first carries another copy of the line's match.
+    fn push(
+        &self,
+        out: &mut Vec<Out>,
+        each: impl FnOnce() -> Result<Out, Refusal>,
+    ) -> Result<(), Refusal> {
+        if !out.is_empty() {
+            self.scope.arguments.expansion.charge(self.matched.len())?;
+        }
+        out.push(each()?);
+        Ok(())
+    }
+
     fn check_phase(&self) -> Result<(), Refusal> {
         let (side, _) = self.name.split_once('.').unwrap_or_default();
         let phase_bound = match side {
@@ -220,15 +234,13 @@ impl Action<'_> {
                     .collect::<Result<Vec<_>, _>>()?
                     .join(" | ")
             };
-            out.push(self.body(BodyActionDef::Jq(expression)));
-            return Ok(());
+            return self.push(out, || Ok(self.body(BodyActionDef::Jq(expression))));
         }
         if self.name.ends_with(".body.replace") {
             let pairs = (0..count)
                 .map(|at| self.replacement(&row(at)))
                 .collect::<Result<Vec<_>, _>>()?;
-            out.push(self.body(BodyActionDef::Replace(pairs)));
-            return Ok(());
+            return self.push(out, || Ok(self.body(BodyActionDef::Replace(pairs))));
         }
         if !self.name.contains(".header.") {
             return Err(unreadable(format!("{} takes no arrays", self.name)));
@@ -240,37 +252,38 @@ impl Action<'_> {
         let name = self.name;
         let verb = name.rsplit('.').next().unwrap_or_default();
         match (name, args) {
-            ("url.replace", [target]) => out.push(self.url(UrlAction::Header, target)?),
+            ("url.replace", [target]) => self.push(out, || self.url(UrlAction::Header, target)),
             ("redirect", [Token::Number(status), target]) => {
                 let action = match status.as_str() {
                     "302" => UrlAction::Redirect302,
                     "307" => UrlAction::Redirect307,
                     _ => return Err(unreadable("redirect takes 302 or 307")),
                 };
-                out.push(self.url(action, target)?);
+                self.push(out, || self.url(action, target))
             }
             ("reject" | "reject_img" | "reject_dict" | "reject_array" | "reject_video", _) => {
-                out.push(self.reject(args)?);
+                self.push(out, || self.reject(args))
             }
-            (_, _) if name.contains(".header.") => self.header(verb, args, out)?,
+            (_, _) if name.contains(".header.") => self.header(verb, args, out),
             (_, _) if name.ends_with(".body.replace") => {
                 let pair = self.replacement(args)?;
-                out.push(self.body(BodyActionDef::Replace(vec![pair])));
+                self.push(out, || Ok(self.body(BodyActionDef::Replace(vec![pair]))))
             }
             (_, [path]) if name.ends_with(".json.jq_file") => {
-                out.push(self.body(BodyActionDef::JqFile(self.scope.string(path)?)));
+                let path = self.scope.string(path)?;
+                self.push(out, || Ok(self.body(BodyActionDef::JqFile(path))))
             }
             (_, [expression]) if name.ends_with(".json.jq") => {
-                out.push(self.body(BodyActionDef::Jq(self.scope.string(expression)?)));
+                let expression = self.scope.string(expression)?;
+                self.push(out, || Ok(self.body(BodyActionDef::Jq(expression))))
             }
             (_, _) if name.contains(".json.") => {
                 let edit = self.json_edit(verb, args)?;
-                out.push(self.body(BodyActionDef::Jq(edit)));
+                self.push(out, || Ok(self.body(BodyActionDef::Jq(edit))))
             }
-            (_, _) if name.contains(".body.mock") => out.push(self.mock(args)?),
-            _ => return Err(unreadable(format!("{name} with these arguments"))),
+            (_, _) if name.contains(".body.mock") => self.push(out, || self.mock(args)),
+            _ => Err(unreadable(format!("{name} with these arguments"))),
         }
-        Ok(())
     }
 
     fn url(&self, action: UrlAction, target: &Token) -> Result<Out, Refusal> {
@@ -299,11 +312,7 @@ impl Action<'_> {
             }
             _ => return Err(unreadable(format!("{} takes a status", self.name))),
         };
-        let status: u16 = status
-            .parse()
-            .ok()
-            .filter(|code| (100..=599).contains(code))
-            .ok_or_else(|| unreadable(format!("invalid status {status}")))?;
+        let status = mock_status(status).map_err(|err| unreadable(err.to_string()))?;
         let quick = match self.name {
             "reject" => UrlAction::Reject200,
             "reject_img" => UrlAction::RejectImg,
@@ -311,16 +320,13 @@ impl Action<'_> {
             "reject_array" => UrlAction::RejectArray,
             _ => UrlAction::Header,
         };
-        if status == 200 && body.is_none() && quick != UrlAction::Header {
+        if status == StatusCode::OK && body.is_none() && quick != UrlAction::Header {
             return Ok(Out::Url(Ok(UrlRewriteDef {
                 pattern: self.matched.url.clone(),
                 head: self.matched.request.clone(),
                 replacement: String::new(),
                 action: quick,
             })));
-        }
-        if status < 200 {
-            return Err(condition("an informational status ends no exchange"));
         }
         let (body, data, content_type) = match self.name {
             "reject_img" => (MapLocalBody::TinyGif, String::new(), "image/gif"),
@@ -337,19 +343,20 @@ impl Action<'_> {
             self.matched,
             body,
             data,
-            status_code(status)?,
+            status,
             content_type,
             false,
         ))))
     }
 
     fn header(&self, verb: &str, args: &[Token], out: &mut Vec<Out>) -> Result<(), Refusal> {
-        let name = header_name(
+        let name = rewritable_header(
             &self.scope.string(
                 args.first()
                     .ok_or_else(|| unreadable("expected a header name"))?,
             )?,
-        )?;
+        )
+        .map_err(|err| unreadable(err.to_string()))?;
         let value = |at: usize| -> Result<HeaderValue, Refusal> {
             let text = self.scope.string(
                 args.get(at)
@@ -372,12 +379,14 @@ impl Action<'_> {
             _ => return Err(unreadable(format!("{} with these arguments", self.name))),
         };
         for edit in edits {
-            out.push(Out::Header(Ok(HeaderRewriteDef {
-                response: self.response,
-                pattern: self.matched.url.clone(),
-                conditions: self.conditions(),
-                edit,
-            })));
+            self.push(out, || {
+                Ok(Out::Header(Ok(HeaderRewriteDef {
+                    response: self.response,
+                    pattern: self.matched.url.clone(),
+                    conditions: self.conditions(),
+                    edit,
+                })))
+            })?;
         }
         Ok(())
     }
@@ -445,11 +454,12 @@ impl Action<'_> {
         };
         let content_type = content_type(&kind)
             .ok_or_else(|| unreadable(format!("unknown content type {kind:?}")))?;
+        let mock_status = |text: &str| mock_status(text).map_err(|err| unreadable(err.to_string()));
         let (status, base64) = match (request, args.get(2..).unwrap_or_default()) {
-            (_, []) => (200, None),
-            (true, [flag]) => (200, Some(flag)),
-            (false, [Token::Number(status)]) => (parse_status(status)?, None),
-            (false, [Token::Number(status), flag]) => (parse_status(status)?, Some(flag)),
+            (_, []) => (StatusCode::OK, None),
+            (true, [flag]) => (StatusCode::OK, Some(flag)),
+            (false, [Token::Number(status)]) => (mock_status(status)?, None),
+            (false, [Token::Number(status), flag]) => (mock_status(status)?, Some(flag)),
             _ => return Err(unreadable(format!("{} with these arguments", self.name))),
         };
         let base64 = match base64 {
@@ -469,31 +479,13 @@ impl Action<'_> {
         } else {
             data
         };
-        let def = local(
-            self.matched,
-            body,
-            data,
-            status_code(status)?,
-            content_type,
-            request,
-        );
+        let def = local(self.matched, body, data, status, content_type, request);
         Ok(if request {
             Out::RequestBodyMock(Ok(def))
         } else {
             Out::MapLocal(Ok(def))
         })
     }
-}
-
-fn parse_status(text: &str) -> Result<u16, Refusal> {
-    text.parse::<u16>()
-        .ok()
-        .filter(|code| (200..=599).contains(code))
-        .ok_or_else(|| unreadable(format!("invalid status {text}")))
-}
-
-fn status_code(status: u16) -> Result<StatusCode, Refusal> {
-    StatusCode::from_u16(status).map_err(|_| unreadable(format!("invalid status {status}")))
 }
 
 pub(super) fn local(
@@ -519,17 +511,6 @@ pub(super) fn local(
         content_type,
         request,
     }
-}
-
-pub(super) fn header_name(text: &str) -> Result<HeaderName, Refusal> {
-    let name = canonical_header(text);
-    if matches!(name.as_str(), "Content-Length" | "Transfer-Encoding") {
-        return Err(condition(format!(
-            "{name} frames the message and cannot be rewritten"
-        )));
-    }
-    HeaderName::from_bytes(name.as_bytes())
-        .map_err(|_| unreadable(format!("invalid header name {name:?}")))
 }
 
 /// Loon and Stash write a JSON key path dotted, `[n]` for an array's item: `data.apps[0].name`.

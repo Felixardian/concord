@@ -254,12 +254,6 @@ pub fn remove_file(base: BorrowedFd<'_>, names: &[OsString]) -> io::Result<()> {
     unlinkat(dir.as_fd(), name)
 }
 
-pub fn remove_dir(base: BorrowedFd<'_>, names: &[OsString]) -> io::Result<()> {
-    let (parents, name) = split_name(names)?;
-    let dir = open_dir(base, parents, None)?;
-    unlinkat_flags(dir.as_fd(), name, libc::AT_REMOVEDIR)
-}
-
 fn clear_errno() {
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
     // SAFETY: `__error` returns a valid thread-local pointer to `errno`.
@@ -719,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_dir_all_and_remove_dir_never_follow_symlink_parent_or_child() {
+    fn remove_dir_all_never_follows_symlink_parent_or_child() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let outside_sub = outside.path().join("3");
@@ -733,7 +727,6 @@ mod tests {
         assert!(
             remove_dir_all(held(&dir).as_fd(), &names(&["profiles", "providers", "3"])).is_err()
         );
-        assert!(remove_dir(held(&dir).as_fd(), &names(&["profiles", "providers", "3"])).is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
 
         let real_tree = dir.path().join("cleanme");
@@ -744,9 +737,5 @@ mod tests {
         remove_dir_all(held(&dir).as_fd(), &names(&["cleanme"])).unwrap();
         assert!(!real_tree.exists());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
-
-        std::fs::create_dir(dir.path().join("empty")).unwrap();
-        remove_dir(held(&dir).as_fd(), &names(&["empty"])).unwrap();
-        assert!(!dir.path().join("empty").exists());
     }
 }

@@ -10,11 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use concord_api::{Control, ControlOptions, EventBus};
-use concord_common::CoreOptions;
-use concord_engine::{Engine, EngineConfig, SetupRequest};
+use concord_common::{CoreOptions, Origin};
+use concord_engine::{Engine, EngineConfig, PeerAdmission, SetupRequest};
 use concord_ipc::{FramedChannel, Token, dial, initiate, respond};
+use concord_message::{Incoming, MessageChannel, MessageReader, MessageWriter};
 use concord_platform::NativePlatform;
-use concord_rpc::{Incoming, MessageChannel, MessageReader, MessageWriter, Server};
+use concord_rpc::Server;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
@@ -86,12 +87,14 @@ async fn boot() -> Rig {
         .init_async(home.path().to_str().unwrap(), 0)
         .await
         .unwrap();
+    let request = SetupRequest {
+        source: concord_engine::ProfileSource::Working,
+        selected: Default::default(),
+        options: CoreOptions::default(),
+    };
+    let (ticket, admission) = (engine.life_ticket().unwrap(), PeerAdmission::default());
     engine
-        .setup(SetupRequest {
-            source: concord_engine::ProfileSource::Working,
-            selected: Default::default(),
-            options: CoreOptions::default(),
-        })
+        .setup(ticket, Origin::Host, request, None, None, admission)
         .await
         .unwrap();
     engine.start_listeners().await;

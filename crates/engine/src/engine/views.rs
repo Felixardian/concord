@@ -7,7 +7,6 @@ use concord_common::sync::lock;
 use concord_tun::Congestion;
 
 use super::{Applied, Engine};
-use crate::apply;
 use crate::faults::ServiceFault;
 use crate::lan;
 use crate::probe::{OutboundIpResult, ServiceItem};
@@ -32,12 +31,12 @@ impl Engine {
         let stats = self
             .own
             .spawn_blocking(move || {
-                engine.lifetime.still(ticket).ok()?;
+                engine.life.still(ticket).ok()?;
                 Some(engine.sample_memory(detail))
             })
             .await
             .ok()??;
-        self.lifetime.still(ticket).ok()?;
+        self.life.still(ticket).ok()?;
         Some(stats)
     }
 
@@ -68,8 +67,8 @@ impl Engine {
                         .map(|r| r.geo.memory_usage())
                         .filter(|geo| *geo != Default::default()),
                     dns: runtime.as_ref().map(|r| r.dns.memory_usage()),
-                    connections: self.shared.tunnel.connection_memory(),
-                    tun: self.tun.try_lock().ok().and_then(|slot| slot.stats()),
+                    connections: self.env.tunnel.connection_memory(),
+                    tun: self.tun_stats(),
                     workers: metrics.num_workers(),
                     alive_tasks: metrics.num_alive_tasks(),
                     global_queue_depth: metrics.global_queue_depth(),
@@ -79,27 +78,28 @@ impl Engine {
     }
 
     pub fn capabilities(&self) -> Capabilities {
-        let config = apply::capabilities();
+        let config = concord_config::Capabilities::of_build(self.env.host.platform);
         Capabilities {
             implementation: concord_common::CORE_NAME,
             version: crate::VERSION,
-            proxy_types: config.proxy_types,
-            transports: config.transports,
+            proxy_types: concord_config::proxy::proxy_type_names().collect(),
+            transports: concord_config::proxy::TRANSPORTS.to_vec(),
             rule_types: config.rule_types,
-            ss_plugins: config.ss_plugins,
+            ss_plugins: concord_config::proxy::SS_PLUGINS.to_vec(),
             congestion_controllers: Congestion::NAMES.to_vec(),
             features: Features {
-                mitm: self.shared.host.mitm,
-                ech: config.ech,
+                mitm: true,
+                ech: true,
                 system_stack: false,
+                checks_profile_sha256: true,
             },
         }
     }
 
     pub async fn general(&self) -> Option<GeneralView> {
-        let state = self.state.lock().await;
-        let applied = state.as_ref()?;
-        let seq = *self.intent.lock().await;
+        let state = self.config.turn.lock().await;
+        let applied = state.applied.as_ref()?;
+        let seq = self.config.changes.lock().await.last();
         Some(self.general_view(applied, seq))
     }
 
@@ -118,20 +118,21 @@ impl Engine {
     /// change without it.
     pub(super) fn settings(&self, applied: &Applied) -> GeneralView {
         let general = &applied.general;
-        let urls = self.shared.geo.urls.load();
+        let urls = self.resources.geo().urls.load();
         GeneralView {
             seq: 0,
-            port: general.port,
-            socks_port: general.socks_port,
-            redir_port: general.redir_port,
-            tproxy_port: general.tproxy_port,
-            mixed_port: general.mixed_port,
-            allow_lan: general.allow_lan,
-            bind_address: general.bind_address.clone(),
-            lan_allowed_ips: lan::texts(&general.lan_allowed_ips),
-            lan_disallowed_ips: lan::texts(&general.lan_disallowed_ips),
+            port: general.listen.port,
+            socks_port: general.listen.socks_port,
+            redir_port: general.listen.redir_port,
+            tproxy_port: general.listen.tproxy_port,
+            mixed_port: general.listen.mixed_port,
+            allow_lan: general.listen.allow_lan,
+            bind_address: general.listen.bind_address.clone(),
+            lan_allowed_ips: lan::texts(&general.listen.lan_allowed_ips),
+            lan_disallowed_ips: lan::texts(&general.listen.lan_disallowed_ips),
             users: users_of(general),
             skip_auth_prefixes: general
+                .listen
                 .skip_auth_prefixes
                 .iter()
                 .map(ToString::to_string)
@@ -211,7 +212,7 @@ impl Engine {
     }
 
     pub fn warnings(&self) -> Vec<WarningView> {
-        self.warnings.load().read()
+        self.config.warnings().read()
     }
 
     pub fn route_view(&self) -> RouteView {
@@ -221,13 +222,11 @@ impl Engine {
     /// Services asked to run that did not start, as of the last apply, update, start or stop,
     /// and the mesh node in service while it has failed.
     pub fn faults(&self) -> Vec<ServiceFault> {
-        let mut faults = self.faults.list();
-        faults.extend(self.shared.mesh.error().map(ServiceFault::mesh));
-        faults
+        self.status.faults()
     }
 
     pub fn tun_fault(&self) -> Option<ServiceFault> {
-        self.faults.tun()
+        self.status.services.tun()
     }
 
     pub async fn probe_outbound_ip(

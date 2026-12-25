@@ -47,8 +47,8 @@ impl EngineWatchdogHost {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.watchdog.stop();
-        self.pressure.clear();
+        self.memory.stop();
+        self.memory.pressure().clear();
     }
 }
 
@@ -59,11 +59,6 @@ impl Engine {
     }
 
     pub fn set_pressure(&self, level: i32) {
-        self.pressure.set_host_with_actions(level, || {
-            release_shared_pools();
-            self.own
-                .spawn_blocking(concord_platform::release_free_memory);
-            self.watchdog.notify_external_pressure();
-        });
+        self.memory.set_host_level(level);
     }
 }

@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 use concord_common::sync::lock;
 use tokio::sync::oneshot;
 
+use crate::shortage::Shortage;
+
 /// Gives `buf` room for `need` bytes: its capacity, doubled up to `cap` when it is short,
 /// is put to `charge` first, and nothing is reserved if that refuses.
 pub(crate) fn reserve_charged(
@@ -117,6 +119,21 @@ impl BodyLease {
         self.held.clear();
     }
 
+    /// Gives back what this lease alone holds past `needed`.
+    pub(crate) fn shrink(&mut self, needed: usize) {
+        let mut spare = self.accounted().saturating_sub(needed);
+        while let Some(whole) = self.held.pop_if(|last| last.bytes <= spare) {
+            spare -= whole.bytes;
+        }
+        if let Some(own) = self.held.last_mut().and_then(Arc::get_mut) {
+            own.bytes -= spare;
+            drop(BodyPermit {
+                pool: self.pool.clone(),
+                bytes: spare,
+            });
+        }
+    }
+
     pub(crate) fn add_permit(&mut self, permit: BodyPermit) {
         assert!(
             Arc::ptr_eq(&self.pool, &permit.pool),
@@ -138,6 +155,11 @@ impl BodyLease {
         };
         self.add_permit(acquired);
         true
+    }
+
+    /// [`Self::ensure`], for a caller that leaves its work undone when there is no room.
+    pub(crate) fn cover(&mut self, needed: usize) -> Result<(), Shortage> {
+        self.ensure(needed).then_some(()).ok_or(Shortage::Bodies)
     }
 }
 

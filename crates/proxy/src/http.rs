@@ -6,8 +6,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::{Bytes, BytesMut};
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
-    PeekedStream,
+    Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, PacketSession, PeekedStream,
 };
 use concord_config::proxy::{HttpProxyOpts, ProxyDef};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -153,7 +152,7 @@ pub(crate) fn build(
     Ok(Arc::new(HttpProxy {
         info: link
             .egress
-            .info(OutboundKind::Http, &opts.server, opts.port, false),
+            .info(def.kind.outbound_kind(), &opts.server, opts.port, false),
         link,
         auth,
         headers: opts

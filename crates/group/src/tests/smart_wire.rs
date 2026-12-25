@@ -228,7 +228,7 @@ async fn a_network_change_makes_the_next_pick_of_a_site_start_fresh() {
 async fn a_redial_skips_what_was_tried_and_keeps_the_outer_part_of_the_chain() {
     let rig = Rig::new(&config());
     delays(&rig, &[("a", 50), ("b", 20), ("c", 100)]).await;
-    let Resolved::Route { chain: first, .. } = rig.resolve("o") else {
+    let Resolved::Route(Route { chain: first, .. }) = rig.resolve("o") else {
         panic!("o does not resolve to a route");
     };
     assert_eq!(
@@ -246,15 +246,12 @@ async fn a_redial_skips_what_was_tried_and_keeps_the_outer_part_of_the_chain() {
         .out
         .smart_retry(&first, &meta, None, std::slice::from_ref(&member))
         .expect("two members are left");
-    let Resolved::Route {
+    let Route {
         leaf,
         chain: retried,
         provider_chain,
         ..
-    } = resolved
-    else {
-        panic!("a retry resolves to a route");
-    };
+    } = resolved;
     assert_eq!(&*chosen, "a");
     assert_eq!(&*leaf.info().name, "a");
     assert_eq!(

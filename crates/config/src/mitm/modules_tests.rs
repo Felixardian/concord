@@ -274,7 +274,7 @@ fn the_section_in_force_follows_the_profiles_lines_with_stored_files() {
         section
             .hostname
             .iter()
-            .map(|line| line.text.clone())
+            .map(|line| line.text.to_string())
             .collect()
     };
     let stored = |url: &str| (url == "https://cdn.test/s.js").then(|| "abc.js".to_string());
@@ -384,6 +384,45 @@ fn later_modules_go_over_earlier_ones() {
             after: Vec::new(),
         })
     );
+}
+
+#[test]
+fn an_empty_module_policy_or_language_leaves_the_modules_on() {
+    let text = format!(
+        "{BASE}mitm:\n  enable: true\n  module-policy:\n  module-language:\n  modules:\n{}",
+        inline("m", "[Rule]\nDOMAIN,ad.test,REJECT\n")
+    );
+    let loaded = load_str(&text, &LoadOptions::default()).unwrap();
+    assert_eq!(loaded.rules.iter().next(), Some("DOMAIN,ad.test,REJECT"));
+}
+
+#[test]
+fn a_module_s_logical_rule_keeps_no_resolve() {
+    let rule = "AND,((IP-CIDR,10.0.0.0/8,no-resolve),(DST-PORT,80)),REJECT";
+    let loaded = profile(&inline("m", &format!("[Rule]\n{rule}\n")), BTreeMap::new());
+    assert_eq!(loaded.rules.iter().next(), Some(rule));
+}
+
+#[test]
+fn a_module_leaves_a_dns_server_written_as_one_value() {
+    let base = BASE.replace("[1.1.1.1]", "1.1.1.1");
+    for (line, want) in [
+        ("dns-server = %APPEND% 8.8.8.8", vec!["1.1.1.1", "8.8.8.8"]),
+        ("dns-server =", vec!["1.1.1.1"]),
+    ] {
+        let text = format!(
+            "{base}mitm:\n  enable: true\n  modules:\n{}",
+            inline("dns", &format!("[General]\n{line}\n"))
+        );
+        let loaded = load_str(&text, &LoadOptions::default()).unwrap();
+        let servers: Vec<&str> = loaded
+            .dns
+            .nameserver
+            .iter()
+            .map(|server| server.text.as_str())
+            .collect();
+        assert_eq!(servers, want, "{line}");
+    }
 }
 
 #[test]
@@ -514,4 +553,12 @@ fn a_module_s_rule_sets_become_providers_of_their_own_behavior_and_format() {
             (Some(RuleBehavior::Domain), Some(RuleFormat::DomainSet)),
         ]
     );
+}
+
+#[test]
+fn logs_name_a_module_by_the_start_of_a_long_name() {
+    let mut module = AppliedModule::default();
+    module.spec.name = "7".to_string();
+    module.def.meta.name = Some("名".repeat(1000));
+    assert_eq!(*module.origin(), format!("{}… (7)", "名".repeat(200)));
 }

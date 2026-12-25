@@ -40,7 +40,8 @@ pub use script::{
 
 use crate::Map;
 use crate::report::{Cause, LoadReport};
-use text::quote;
+use crate::yaml::KeyLines;
+use text::{quote, shown_start};
 
 fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -118,6 +119,18 @@ pub struct MitmSection {
         skip_serializing_if = "String::is_empty"
     )]
     pub module_language: String,
+    /// As `Version 17.4.1 (Build 21E236)`.
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub module_system_version: String,
+}
+
+impl MitmSection {
+    pub(crate) fn read(section: &Map) -> serde_json::Result<Self> {
+        serde_json::from_value(serde_json::Value::Object(section.clone()))
+    }
 }
 
 /// Limits as written; zero or less keeps the engine's default.
@@ -150,7 +163,8 @@ fn is_zero(value: &i64) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MitmLine<T> {
     pub index: usize,
-    pub text: String,
+    /// Only its start.
+    pub text: Arc<str>,
     pub read: T,
     /// The module whose line it is; none for the profile's own.
     pub origin: Option<Arc<str>>,
@@ -199,16 +213,36 @@ impl MitmDef {
                 line.origin = Some(origin.clone());
             }
         }
-        mark(&mut self.hostname, origin);
-        mark(&mut self.hostname_disabled, origin);
-        mark(&mut self.skip_server_cert_verify_hostname, origin);
-        mark(&mut self.client_source_address, origin);
-        mark(&mut self.url_rewrite, origin);
-        mark(&mut self.header_rewrite, origin);
-        mark(&mut self.body_rewrite, origin);
-        mark(&mut self.map_local, origin);
-        mark(&mut self.request_body_mock, origin);
-        mark(&mut self.script, origin);
+        let MitmDef {
+            enable: _,
+            skip_server_cert_verify: _,
+            auto_quic_block: _,
+            decrypt_tls: _,
+            ca_fingerprint: _,
+            h2: _,
+            limits: _,
+            modules_listed: _,
+            hostname,
+            hostname_disabled,
+            skip_server_cert_verify_hostname,
+            client_source_address,
+            url_rewrite,
+            header_rewrite,
+            body_rewrite,
+            map_local,
+            request_body_mock,
+            script,
+        } = self;
+        mark(hostname, origin);
+        mark(hostname_disabled, origin);
+        mark(skip_server_cert_verify_hostname, origin);
+        mark(client_source_address, origin);
+        mark(url_rewrite, origin);
+        mark(header_rewrite, origin);
+        mark(body_rewrite, origin);
+        mark(map_local, origin);
+        mark(request_body_mock, origin);
+        mark(script, origin);
     }
 }
 
@@ -228,7 +262,7 @@ fn each_line<T>(lines: &[String], read: impl Fn(&str) -> T) -> Vec<MitmLine<T>> 
             let line = line.trim();
             (!line.is_empty() && !line.starts_with('#')).then(|| MitmLine {
                 index,
-                text: line.to_string(),
+                text: shown_start(line).into(),
                 read: read(line),
                 origin: None,
             })
@@ -272,7 +306,7 @@ fn same_reads<T: PartialEq>(lines: &[MitmLine<T>], other: &[MitmLine<T>]) -> boo
 
 fn same_text<T>(lines: &[MitmLine<T>], other: &[MitmLine<T>]) -> bool {
     fn written<T>(line: &MitmLine<T>) -> (&str, Option<&str>) {
-        (&line.text, line.origin.as_deref())
+        (&*line.text, line.origin.as_deref())
     }
     lines.iter().map(written).eq(other.iter().map(written))
 }
@@ -431,21 +465,20 @@ fn failed<T>(read: &Read<T>) -> Option<&LineError> {
 
 /// The profile's section, with what of it cannot be read in `report`; `lines` holds the
 /// YAML line of each list item by list. An unreadable section leaves MITM off.
-pub(crate) fn load(
-    section: &Map,
-    lines: &BTreeMap<String, Vec<u32>>,
-    report: &mut LoadReport,
-) -> MitmDef {
+pub(crate) fn load(section: &Map, lines: Option<&KeyLines>, report: &mut LoadReport) -> MitmDef {
     let listed = section
         .get("modules")
         .is_some_and(|modules| !modules.is_null());
-    let section = match serde_json::from_value(serde_json::Value::Object(section.clone())) {
+    let section = match MitmSection::read(section) {
         Ok(section) => section,
         Err(err) => {
             report.warn(
                 Cause::MitmSection,
                 "mitm",
-                format!("the section cannot be read: {err}"),
+                format!(
+                    "the section cannot be read, so MITM is off and no module applies, nor the rules, \
+                     hosts and DNS in it: {err}"
+                ),
             );
             return MitmDef::default();
         }
@@ -455,8 +488,7 @@ pub(crate) fn load(
     if def.enable {
         for line in def.bad_lines() {
             let at = lines
-                .get(line.list)
-                .and_then(|lines| lines.get(line.index))
+                .and_then(|lines| lines.keys.get(line.list)?.items.get(line.index))
                 .map(|number| format!("line {number}: "))
                 .unwrap_or_default();
             report.warn(

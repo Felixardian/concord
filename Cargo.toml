@@ -3,11 +3,9 @@ resolver = "3"
 members = [
     "crates/common",
     "crates/config",
+    "crates/compose",
     "crates/rules",
     "crates/platform",
-    "crates/dylib",
-    "crates/easytier-abi",
-    "crates/easytier-host",
     "crates/tsnet",
     "crates/net",
     "crates/tls",
@@ -27,6 +25,7 @@ members = [
     "crates/proto",
     "crates/api",
     "crates/controller",
+    "crates/message",
     "crates/rpc",
     "crates/ipc",
     "crates/ffi",
@@ -40,7 +39,7 @@ members = [
     "tools/bench",
     "xtask",
 ]
-exclude = ["vendor/boring", "vendor/cpufeatures", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/tun-rs"]
+exclude = ["vendor/boring", "vendor/cpufeatures", "vendor/easytier-proto", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/tun-rs"]
 
 [workspace.package]
 version = "0.1.1"
@@ -54,9 +53,6 @@ repository = "https://github.com/concord-net/concord"
 concord-common = { path = "crates/common", default-features = false }
 concord-config = { path = "crates/config" }
 concord-rules = { path = "crates/rules" }
-concord-dylib = { path = "crates/dylib" }
-concord-easytier-abi = { path = "crates/easytier-abi" }
-concord-easytier-host = { path = "crates/easytier-host" }
 concord-tsnet = { path = "crates/tsnet" }
 concord-platform = { path = "crates/platform" }
 concord-net = { path = "crates/net" }
@@ -77,6 +73,7 @@ concord-engine = { path = "crates/engine", default-features = false }
 concord-proto = { path = "crates/proto" }
 concord-api = { path = "crates/api" }
 concord-controller = { path = "crates/controller" }
+concord-message = { path = "crates/message" }
 concord-rpc = { path = "crates/rpc" }
 concord-ipc = { path = "crates/ipc" }
 concord-ffi = { path = "crates/ffi" }
@@ -90,6 +87,7 @@ tokio = { version = "1.54.1", default-features = false }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 pin-project-lite = "0.2"
+anyhow = "1"
 async-trait = "0.1"
 bytes = "1"
 arc-swap = "1.9.3"
@@ -195,13 +193,17 @@ time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry", "fmt"] }
 url = "2"
+# EasyTier is not on crates.io; this is the revision mihomo's easytier-go embeds. `ring-crypto` serves every cipher; the
+# `aes-gcm` feature would run in software on aarch64.
+easytier-core = { git = "https://github.com/EasyTier/EasyTier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, features = ["dhcp-ipv4", "proxy-smoltcp-stack", "ring-crypto", "tcp-hole-punch"] }
+easytier-proto = { git = "https://github.com/EasyTier/EasyTier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, features = ["core"] }
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 brotli-decompressor = "6.2"
 x509-parser = { version = "0.18", default-features = false }
-rquickjs = { version = "0.14", default-features = false }
+rquickjs = { version = "0.15", default-features = false }
 jaq-core = { version = "3.1", default-features = false, features = ["std"] }
 jaq-std = { version = "3.0", default-features = false, features = ["std", "format", "log", "math", "regex", "time"] }
 jaq-json = { version = "2.0", default-features = false, features = ["std", "sync"] }
@@ -246,6 +248,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.bytes]
+opt-level = 3
+
+# EasyTier's data path was measured level with or ahead of mihomo's at 3.
+[profile.release.package.easytier-core]
 opt-level = 3
 
 # `z` everywhere else costs these twice the apply time on a large profile.
@@ -352,3 +358,6 @@ mio = { path = "vendor/mio" }
 tokio = { path = "vendor/tokio" }
 
 rustls = { path = "vendor/rustls" }
+
+[patch."https://github.com/EasyTier/EasyTier"]
+easytier-proto = { path = "vendor/easytier-proto" }

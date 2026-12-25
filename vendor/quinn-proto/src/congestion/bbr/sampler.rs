@@ -1,4 +1,4 @@
-// Concord: delivery-rate sampling follows mihomo `3c0d10a5`
+// Concord: delivery-rate sampling follows mihomo `d46a8e8b`
 // `transport/tuic/congestion_v2/bandwidth_sampler.go` and sing-quic `7e0a5869a5f4`
 // `congestion_meta2/bandwidth_sampler.go`.
 

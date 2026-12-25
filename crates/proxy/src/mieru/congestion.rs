@@ -26,6 +26,10 @@ impl Rtt {
         }
     }
 
+    pub(crate) fn is_measured(&self) -> bool {
+        self.smoothed.is_some()
+    }
+
     pub(crate) fn rto(&self) -> Duration {
         let Some(smoothed) = self.smoothed else {
             return INITIAL_RTO;

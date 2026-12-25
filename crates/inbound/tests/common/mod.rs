@@ -14,7 +14,10 @@ use concord_common::sync::lock;
 use concord_common::{
     Answer, BoxStream, FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply,
 };
-use concord_inbound::{ListenError, ListenSpec, ListenerId, ListenerKind, Listeners};
+use concord_inbound::{
+    ListenError, ListenSpec, ListenerId, ListenerKind, Listeners, PlatformTransparent, Transparent,
+};
+use concord_platform::NativePlatform;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -135,6 +138,14 @@ pub async fn open_with_tasks(
     errors
 }
 
+pub fn listeners() -> Listeners {
+    listeners_on(Arc::new(PlatformTransparent))
+}
+
+pub fn listeners_on(transparent: Arc<dyn Transparent>) -> Listeners {
+    Listeners::new(Arc::new(NativePlatform::new()), transparent)
+}
+
 pub async fn open(
     listeners: &Listeners,
     spec: &ListenSpec,
@@ -150,7 +161,7 @@ pub async fn open(
 }
 
 pub async fn start(spec: ListenSpec, fake: Arc<Fake>) -> Running {
-    let listeners = Listeners::new();
+    let listeners = listeners();
     let errors = open(&listeners, &spec, fake.clone()).await;
     assert!(errors.is_empty(), "{errors:?}");
     Running {

@@ -111,7 +111,8 @@ pub fn parse_hosts(map: &Map, report: &mut LoadReport) -> Result<HostsConfig> {
     };
     let mut index: Option<HashMap<String, usize>> = None;
     for (domain, value) in map {
-        let items = value_to_strings(value);
+        let invalid = || ConfigError::new(format!("hosts[{domain}]: {value} is not a valid value"));
+        let items = value_to_strings(value).ok_or_else(invalid)?;
         let script = items
             .first()
             .and_then(|item| item.strip_prefix(SCRIPT_PREFIX));
@@ -128,14 +129,10 @@ pub fn parse_hosts(map: &Map, report: &mut LoadReport) -> Result<HostsConfig> {
         } else {
             let mut ips = Vec::with_capacity(items.len());
             for item in &items {
-                ips.push(item.parse::<IpAddr>().map_err(|_| {
-                    ConfigError::new(format!("hosts[{domain}]: {value} is not a valid value"))
-                })?);
+                ips.push(item.parse::<IpAddr>().map_err(|_| invalid())?);
             }
             if ips.is_empty() {
-                return Err(ConfigError::new(format!(
-                    "hosts[{domain}]: {value} is not a valid value"
-                )));
+                return Err(invalid());
             }
             HostValue::Ips(ips)
         };

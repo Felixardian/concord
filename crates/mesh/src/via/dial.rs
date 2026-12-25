@@ -1,4 +1,4 @@
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -73,8 +73,8 @@ impl Dial {
                 let Address::Socket(dst) = self.dst else {
                     return Err(io::ErrorKind::InvalidInput.into());
                 };
-                let mut conn = tunnel.stack.connect_tcp(dst, Congestion::default())?;
-                poll_fn(|cx| conn.poll_established(cx)).await?;
+                let stack = &tunnel.stack;
+                let conn = stack.connect(dst, Congestion::default(), None).await?;
                 Carrier::Stream(Box::new(conn))
             }
             Carry::TailnetSession(tunnel) => Carrier::Packets(Arc::new(StackSession::new(

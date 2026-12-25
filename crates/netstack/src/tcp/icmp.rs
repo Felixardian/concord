@@ -1,4 +1,5 @@
-use super::{Phase, State, Tcb, Wakes};
+use super::{State, Tcb, Wakes};
+use crate::bbr::CaState;
 use crate::icmp::{IcmpError, MIN_PATH_MTU_V4, MIN_PATH_MTU_V6};
 use crate::seq::Seq;
 use crate::stream::SharedState;
@@ -55,7 +56,7 @@ impl Tcb {
                 lost = true;
             }
         }
-        if lost && self.phase == Phase::Open {
+        if lost && self.phase == CaState::Open {
             self.enter_recovery(prior_inflight);
         }
     }

@@ -1,14 +1,14 @@
-use concord_common::exchange_query::{ExchangeQuery, StatusClass};
+use concord_engine::mitm_types::{ExchangeQuery, StatusClass};
 
 use super::*;
 
 /// A bare hostname covers 443 and 80 only, and the origins here are on free ports.
-fn mitm_section(port: u16, lines: &str) -> String {
+pub(super) fn mitm_section(port: u16, lines: &str) -> String {
     format!("mitm:\n  enable: true\n  hostname: ['mitm.test:{port}']\n{lines}")
 }
 
 /// An HTTP/1.1 exchange through the core over SOCKS, as a client that names the host.
-async fn http_through(mixed: u16, target: SocketAddr, host: &str, path: &str) -> String {
+pub(super) async fn http_through(mixed: u16, target: SocketAddr, host: &str, path: &str) -> String {
     let SocketAddr::V4(v4) = target else {
         panic!("IPv4 expected")
     };
@@ -49,7 +49,7 @@ async fn mitm_rewrites_plain_http_on_the_way_through() {
         ("/after", "rewritten target".to_string()),
     ]))
     .await;
-    let rig = Rig::new();
+    let rig = rig();
     let config = format!(
         "hosts:\n  mitm.test: 127.0.0.1\n{}rules:\n  - MATCH,DIRECT\n",
         mitm_section(
@@ -100,7 +100,7 @@ async fn http_proxy(mixed: u16, target: SocketAddr, path: &str, auth: &str) -> S
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mitm_leaves_the_hosts_own_requests_alone() {
     let (server, _) = http_server(HashMap::from([("/kept", "from the server".to_string())])).await;
-    let rig = Rig::new();
+    let rig = rig();
     let config = format!(
         "hosts:\n  mitm.test: 127.0.0.1\n{}rules:\n  - MATCH,DIRECT\n",
         mitm_section(
@@ -153,7 +153,7 @@ async fn an_intercepted_request_still_dialing_when_every_connection_closes_gets_
             .unwrap();
         let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
     });
-    let rig = Rig::new();
+    let rig = rig();
     let config = format!(
         "proxies:\n  - {{name: up, type: socks5, server: 127.0.0.1, port: {gated}}}\n\
          mitm:\n  enable: true\n  hostname: ['localhost:{}']\n\
@@ -247,7 +247,7 @@ async fn mitm_decrypts_a_listed_host_under_its_own_certificate() {
     use tokio_rustls::rustls::RootCertStore;
 
     let server = tls_server("over tls").await;
-    let rig = Rig::new();
+    let rig = rig();
     let info = rig.engine.mitm().generate_certificate().unwrap();
     let fingerprint = info.fingerprint;
     let certificate_pem = info.pem;
@@ -473,7 +473,7 @@ fn verify_leaf(ca_pem: &str, leaf_pem: &str, host: &str) -> Result<(), String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mitm_makes_its_certificate_on_request_and_its_leaves_verify() {
-    let rig = Rig::new();
+    let rig = rig();
     assert!(rig.engine.mitm().certificate().unwrap().is_none());
     assert!(
         rig.engine.mitm().issue_certificate("check.test").is_err(),
@@ -507,7 +507,7 @@ async fn mitm_makes_its_certificate_on_request_and_its_leaves_verify() {
 
 async fn decrypting_rig(rules: &str, lines: &str, capture: bool) -> (Rig, SocketAddr, String) {
     let server = tls_echo_server().await;
-    let rig = Rig::new();
+    let rig = rig();
     let info = rig.engine.mitm().generate_certificate().unwrap();
     let config = format!(
         "hosts:\n  mitm.test: 127.0.0.1\n{}rules:\n{rules}",
@@ -720,35 +720,40 @@ async fn mitm_leaves_a_listed_connection_the_rules_reject() {
     rig.engine.shutdown().await;
 }
 
-impl Association {
-    /// Whether a datagram to `host:port`, named as a SOCKS5 domain address or
-    /// given as an address, comes back from the echo server behind it.
-    async fn echoes_to(&self, host: &str, port: u16) -> bool {
-        let mut packet = match host.parse::<Ipv4Addr>() {
-            Ok(ip) => {
-                let mut packet = vec![0, 0, 0, 1];
-                packet.extend_from_slice(&ip.octets());
-                packet
-            }
-            Err(_) => {
-                let mut packet = vec![0, 0, 0, 3, u8::try_from(host.len()).unwrap()];
-                packet.extend_from_slice(host.as_bytes());
-                packet
-            }
-        };
-        packet.extend_from_slice(&port.to_be_bytes());
-        packet.extend_from_slice(b"datagram");
-        let mut buf = [0u8; 256];
-        for _ in 0..3 {
-            self.socket.send_to(&packet, self.relay).await.unwrap();
-            if let Ok(Ok((len, _))) =
-                timeout(Duration::from_millis(500), self.socket.recv_from(&mut buf)).await
-            {
-                return buf[..len].ends_with(b"datagram");
-            }
+/// Whether a datagram to `host:port`, named as a SOCKS5 domain address or
+/// given as an address, comes back from the echo server behind it.
+async fn echoes_to(association: &Association, host: &str, port: u16) -> bool {
+    let mut packet = match host.parse::<Ipv4Addr>() {
+        Ok(ip) => {
+            let mut packet = vec![0, 0, 0, 1];
+            packet.extend_from_slice(&ip.octets());
+            packet
         }
-        false
+        Err(_) => {
+            let mut packet = vec![0, 0, 0, 3, u8::try_from(host.len()).unwrap()];
+            packet.extend_from_slice(host.as_bytes());
+            packet
+        }
+    };
+    packet.extend_from_slice(&port.to_be_bytes());
+    packet.extend_from_slice(b"datagram");
+    let mut buf = [0u8; 256];
+    for _ in 0..3 {
+        association
+            .socket
+            .send_to(&packet, association.relay)
+            .await
+            .unwrap();
+        if let Ok(Ok((len, _))) = timeout(
+            Duration::from_millis(500),
+            association.socket.recv_from(&mut buf),
+        )
+        .await
+        {
+            return buf[..len].ends_with(b"datagram");
+        }
     }
+    false
 }
 
 /// A nameserver that answers every A query with the loopback address.
@@ -785,7 +790,7 @@ async fn mitm_drops_quic_to_a_listed_host_by_name_or_fake_ip() {
     let port = echo.port();
     let nameserver = nameserver_answering([127, 0, 0, 1]).await;
     let dns = port_to_bind_later();
-    let rig = Rig::new();
+    let rig = rig();
     let info = rig.engine.mitm().generate_certificate().unwrap();
     let config = format!(
         "dns:\n  enable: true\n  listen: 127.0.0.1:{dns}\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver:\n    - {nameserver}\n\
@@ -800,24 +805,20 @@ async fn mitm_drops_quic_to_a_listed_host_by_name_or_fake_ip() {
     assert_eq!(listed_fake.octets()[..2], [198, 18], "{listed_fake}");
 
     assert!(
-        associate(rig.mixed)
-            .await
-            .echoes_to(&unlisted_fake.to_string(), port)
-            .await,
+        echoes_to(
+            &associate(rig.mixed).await,
+            &unlisted_fake.to_string(),
+            port
+        )
+        .await,
         "UDP to an unlisted host was dropped"
     );
     assert!(
-        !associate(rig.mixed)
-            .await
-            .echoes_to("quic.test", port)
-            .await,
+        !echoes_to(&associate(rig.mixed).await, "quic.test", port).await,
         "QUIC to a listed host went out"
     );
     assert!(
-        !associate(rig.mixed)
-            .await
-            .echoes_to(&listed_fake.to_string(), port)
-            .await,
+        !echoes_to(&associate(rig.mixed).await, &listed_fake.to_string(), port).await,
         "QUIC to the fake IP of a listed host went out"
     );
     rig.engine.shutdown().await;
@@ -832,7 +833,7 @@ async fn mitm_tasks_follow_the_core_and_reach_the_network() {
         ("/network-changed", "ok".to_string()),
     ]))
     .await;
-    let rig = Rig::new();
+    let rig = rig();
     let resources = rig.home.path().join("mitm/resources");
     std::fs::create_dir_all(&resources).unwrap();
     std::fs::write(

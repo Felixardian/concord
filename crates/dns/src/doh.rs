@@ -7,6 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use concord_common::BoxStream;
+use concord_common::resets::{Resets, Ticket, overtaken};
 use concord_common::sync::lock;
 use concord_tls::TlsConnector;
 use hickory_proto::op::Message;
@@ -20,7 +21,6 @@ use crate::client::{Client, Params, by_deadline, checked_with_id, decode, encode
 use crate::dialer::{Connector, Cx};
 use crate::dot::tls_connector;
 use crate::msg::MAX_MESSAGE_BYTES;
-use crate::resets::{Resets, Ticket, overtaken};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -145,13 +145,13 @@ impl DohClient {
             pool: Mutex::new(SenderPool {
                 h2: None,
                 h1: Vec::new(),
-                resets: Resets::new(),
+                resets: Resets::default(),
             }),
         })
     }
 
     /// A sender from the pool, or what to dial one under.
-    async fn pooled(&self) -> Result<(Sender, Ticket), (Resets, Ticket)> {
+    async fn pooled(&self) -> Result<(Sender, Ticket), Ticket> {
         loop {
             let (mut sender, ticket) = {
                 let mut pool = lock(&self.pool);
@@ -161,7 +161,7 @@ impl DohClient {
                 } else if let Some(sender) = pool.live_h2() {
                     return Ok((Sender::H2(sender.clone()), ticket));
                 } else {
-                    return Err((pool.resets.clone(), ticket));
+                    return Err(ticket);
                 }
             };
             if sender.ready().await.is_ok() {
@@ -170,11 +170,11 @@ impl DohClient {
         }
     }
 
-    async fn dial_into_pool(&self, resets: Resets, ticket: Ticket, cx: Cx) -> io::Result<Sender> {
-        Ok(match resets.dial(ticket, self.dial(cx)).await? {
+    async fn dial_into_pool(&self, ticket: &Ticket, cx: Cx) -> io::Result<Sender> {
+        Ok(match ticket.dial(self.dial(cx)).await? {
             Sender::H2(sender) => {
                 let mut pool = lock(&self.pool);
-                if !pool.resets.none_since(ticket) {
+                if !ticket.current() {
                     return Err(overtaken());
                 }
                 Sender::H2(pool.live_h2().get_or_insert(sender).clone())
@@ -258,8 +258,7 @@ impl DohClient {
                     .map_err(|err| Failure::Unanswered(io::Error::other(err)))?;
                 let answer = self.read(response, query).await.map_err(Failure::Final)?;
                 let mut pool = lock(&self.pool);
-                if !sender.is_closed() && pool.h1.len() < MAX_IDLE && pool.resets.none_since(ticket)
-                {
+                if !sender.is_closed() && pool.h1.len() < MAX_IDLE && ticket.current() {
                     pool.h1.push(sender);
                 }
                 Ok(answer)
@@ -312,7 +311,7 @@ impl Client for DohClient {
             }
             let (sender, ticket) = match found {
                 Ok(pooled) => pooled,
-                Err((resets, ticket)) => (self.dial_into_pool(resets, ticket, cx).await?, ticket),
+                Err(ticket) => (self.dial_into_pool(&ticket, cx).await?, ticket),
             };
             self.attempt(sender, ticket, &query, &bytes)
                 .await

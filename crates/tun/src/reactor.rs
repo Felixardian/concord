@@ -21,18 +21,42 @@ struct Entry {
     source: Source,
     ready: Weak<SocketReady>,
     local: bool,
-    socket: bool,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Device,
+    Stream,
     /// Watched for reads only, as sing-tun registers a UDP flow's socket
     /// (`stack_go_splice.go:617`, `stack_go_io_linux.go:230`). A socket registered for writes
     /// reports every freed send buffer to whoever waits on the poller.
-    read_only: bool,
+    Datagram,
 }
 
-fn interest(read_only: bool) -> Interest {
-    if read_only {
-        Interest::READABLE
-    } else {
-        Interest::READABLE | Interest::WRITABLE
+impl Kind {
+    fn is_socket(self) -> bool {
+        self != Kind::Device
+    }
+
+    fn interest(self) -> Interest {
+        match self {
+            Kind::Device | Kind::Stream => Interest::READABLE | Interest::WRITABLE,
+            Kind::Datagram => Interest::READABLE,
+        }
+    }
+
+    fn observe(self, source: &Source) -> io::Result<SocketObserver> {
+        use tokio::io::Interest;
+
+        let source = Arc::clone(source);
+        match self {
+            Kind::Device => SocketObserver::register_tun(source),
+            Kind::Stream => {
+                SocketObserver::register(source, Interest::READABLE | Interest::WRITABLE)
+            }
+            Kind::Datagram => SocketObserver::register(source, Interest::READABLE),
+        }
     }
 }
 
@@ -75,7 +99,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let mut state = lock(&self.owner.state);
         if let Some(entry) = state.entries.remove(&self.token) {
-            state.sockets -= usize::from(entry.socket);
+            state.sockets -= usize::from(entry.kind.is_socket());
             if entry.local {
                 let fd = entry.source.as_raw_fd();
                 let _ = self.owner.registry.deregister(&mut SourceFd(&fd));
@@ -106,15 +130,6 @@ impl Reactor {
         })
     }
 
-    fn native(source: &Source, read_only: bool) -> io::Result<SocketObserver> {
-        let interest = if read_only {
-            tokio::io::Interest::READABLE
-        } else {
-            tokio::io::Interest::READABLE | tokio::io::Interest::WRITABLE
-        };
-        SocketObserver::register(Arc::clone(source), interest)
-    }
-
     #[allow(
         unsafe_code,
         reason = "registering the owned Linux poll descriptor with Tokio"
@@ -135,24 +150,14 @@ impl Reactor {
         source: Arc<T>,
         ready: Arc<SocketReady>,
     ) -> io::Result<Box<dyn Send + Sync>> {
-        self.register_source(source, ready, false)
-    }
-
-    fn register_source<T: AsRawFd + Send + Sync + 'static>(
-        &self,
-        source: Arc<T>,
-        ready: Arc<SocketReady>,
-        socket: bool,
-    ) -> io::Result<Box<dyn Send + Sync>> {
-        Ok(Box::new(self.lease(source, ready, socket, false)?))
+        Ok(Box::new(self.lease(source, ready, Kind::Device)?))
     }
 
     fn lease<T: AsRawFd + Send + Sync + 'static>(
         &self,
         source: Arc<T>,
         ready: Arc<SocketReady>,
-        socket: bool,
-        read_only: bool,
+        kind: Kind,
     ) -> io::Result<Lease> {
         let source: Source = source;
         let mut state = lock(&self.inner.state);
@@ -161,20 +166,19 @@ impl Reactor {
             let fd = source.as_raw_fd();
             self.inner
                 .registry
-                .register(&mut SourceFd(&fd), Token(token), interest(read_only))?;
+                .register(&mut SourceFd(&fd), Token(token), kind.interest())?;
         } else {
-            ready.set_native(Some(Self::native(&source, read_only)?));
+            ready.set_native(Some(kind.observe(&source)?));
         }
         let local = state.local;
-        state.sockets += usize::from(socket);
+        state.sockets += usize::from(kind.is_socket());
         state.entries.insert(
             token,
             Entry {
                 source,
                 ready: Arc::downgrade(&ready),
                 local,
-                socket,
-                read_only,
+                kind,
             },
         );
         Ok(Lease {
@@ -215,14 +219,14 @@ impl Reactor {
                 self.inner.registry.register(
                     &mut SourceFd(&fd),
                     Token(*token),
-                    interest(entry.read_only),
+                    entry.kind.interest(),
                 )?;
                 entry.local = true;
                 ready.set_native(None);
             } else {
                 // Register the new observer before removing the old one, so an edge between
                 // the two cannot be lost. The driver re-polls to install its native waiters.
-                let native = Self::native(&entry.source, entry.read_only)?;
+                let native = entry.kind.observe(&entry.source)?;
                 self.inner.registry.deregister(&mut SourceFd(&fd))?;
                 entry.local = false;
                 ready.set_native(Some(native));
@@ -332,7 +336,7 @@ impl concord_common::SocketWatcher for Reactor {
         socket: Arc<std::net::UdpSocket>,
     ) -> io::Result<Arc<dyn concord_common::SocketWatch>> {
         let ready = Arc::new(SocketReady::default());
-        let lease = self.lease(socket, Arc::clone(&ready), true, true)?;
+        let lease = self.lease(socket, Arc::clone(&ready), Kind::Datagram)?;
         // Assume readable, as a fresh registration does: the first WouldBlock corrects it.
         ready.set(true, false);
         Ok(Arc::new(Watched {
@@ -348,7 +352,7 @@ impl SocketOwner for Reactor {
         socket: Arc<std::net::TcpStream>,
         ready: Arc<SocketReady>,
     ) -> io::Result<Box<dyn Send + Sync>> {
-        self.register_source(socket, ready, true)
+        Ok(Box::new(self.lease(socket, ready, Kind::Stream)?))
     }
 }
 
@@ -418,6 +422,25 @@ mod tests {
             tokio::runtime::Handle::current().runtime_flavor(),
             tokio::runtime::RuntimeFlavor::MultiThread
         );
+    }
+
+    #[tokio::test]
+    async fn an_idle_device_that_reports_only_an_error_is_read_once() {
+        let reactor = Reactor::new().unwrap();
+        // The write end of a pipe without a reader reports an error and nothing to read.
+        let (far, near) = std::io::pipe().unwrap();
+        let ready = Arc::new(SocketReady::default());
+        let _lease = reactor
+            .register(Arc::new(near), Arc::clone(&ready))
+            .unwrap();
+        let heard = |within| tokio::time::timeout(within, poll_fn(|cx| ready.poll_read_ready(cx)));
+        assert!(heard(Duration::from_millis(50)).await.is_err());
+        drop(far);
+        heard(Duration::from_secs(2)).await.unwrap().unwrap();
+        assert_eq!(ready.try_read(|| Ok(7)).unwrap(), 7);
+        let nothing = ready.try_read(|| Err::<(), _>(io::ErrorKind::WouldBlock.into()));
+        assert_eq!(nothing.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(heard(Duration::from_millis(50)).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -618,10 +641,11 @@ mod tests {
             }
         }
         let dropped = Arc::new(AtomicBool::new(false));
-        let result = crate::NetStack::new(crate::StackOptions::new(
-            concord_common::Tasks::current(Default::default(), Default::default()),
-        ))
-        .prepare(
+        let result = crate::stack::prepare(
+            crate::StackOptions::new(concord_common::Tasks::current(
+                Default::default(),
+                Default::default(),
+            )),
             Failing(Arc::clone(&dropped)),
             Arc::new(Idle),
             tokio_util::sync::CancellationToken::new(),
@@ -696,7 +720,12 @@ mod tests {
         {
             let state = lock(&reactor.inner.state);
             assert_eq!(state.sockets, 1);
-            assert!(state.entries.values().all(|entry| entry.read_only));
+            assert!(
+                state
+                    .entries
+                    .values()
+                    .all(|entry| entry.kind == Kind::Datagram)
+            );
         }
         far.send(b"data").unwrap();
         receive_datagram(&reactor, &*watch, &near, b"data").await;

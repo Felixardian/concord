@@ -7,15 +7,15 @@ use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::{Buf, BytesMut};
-use concord_common::PacketBuf;
 use concord_common::sync::lock;
+use concord_common::{BoxStream, PacketBuf};
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use sha1::Sha1;
 
-use super::chain::{Chain, ChainKind, chain_open_packet, chain_seal_packet};
+use super::chain::{self, ChainKind, chain_open_packet, chain_seal_packet};
 use super::cipher::kdf;
-use super::stream::{BoxLayer, Layer};
+use super::stream::{Decode, Encode, codec};
 use crate::ctx::{BuildError, Clock};
 use crate::util::invalid_data;
 
@@ -147,6 +147,19 @@ impl AuthData {
     }
 }
 
+/// What the first write of a connection proves itself with.
+pub(super) struct Session {
+    pub(super) iv: Vec<u8>,
+    pub(super) auth: Auth,
+    pub(super) now: u32,
+}
+
+impl Session {
+    pub(super) fn mac_key(&self, key: &[u8]) -> Vec<u8> {
+        [&self.iv, key].concat()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Origin,
@@ -244,48 +257,43 @@ impl ProtocolFactory {
             })
     }
 
-    pub(super) fn stream(&self, iv: Vec<u8>) -> ProtocolLayer {
-        let auth = lock(&self.auth).next();
-        let now = self.now();
+    pub(super) fn wrap(&self, io: BoxStream, iv: Vec<u8>) -> BoxStream {
+        let session = Session {
+            iv,
+            auth: lock(&self.auth).next(),
+            now: self.now(),
+        };
         match self.kind {
-            Kind::Origin => ProtocolLayer::Origin,
-            Kind::Sha1V4 => ProtocolLayer::Sha1V4(Sha1V4 {
-                key: self.base.key.clone(),
-                iv,
-                auth,
-                now,
-                sent_header: false,
-                raw: false,
-            }),
-            Kind::Aes(hash) => ProtocolLayer::Aes(Box::new(Aes {
-                hash,
-                salt: if hash == Hash::Md5 {
-                    "auth_aes128_md5"
-                } else {
-                    "auth_aes128_sha1"
-                },
-                key: self.base.key.clone(),
-                overhead: self.base.overhead,
-                user_key: self.user.key.clone(),
-                user_id: self.user.id,
-                iv,
-                auth,
-                now,
-                sent_header: false,
-                raw: false,
-                pack_id: 1,
-                recv_id: 1,
-            })),
-            Kind::Chain(kind) => ProtocolLayer::Chain(Box::new(Chain::new(
-                kind,
-                &self.base,
-                &self.user.key,
-                self.user.id,
-                iv,
-                auth,
-                now,
-                self.sizes.clone(),
-            ))),
+            Kind::Origin => io,
+            Kind::Sha1V4 => {
+                let head = Sha1V4Head {
+                    key: self.base.key.clone(),
+                    session,
+                };
+                Box::new(codec(io, Sha1V4Encoder(Some(head)), Sha1V4Decoder))
+            }
+            Kind::Aes(hash) => {
+                let head = AesHead {
+                    key: self.base.key.clone(),
+                    user_id: self.user.id,
+                    session,
+                };
+                Box::new(codec(
+                    io,
+                    AesEncoder {
+                        keys: AesKeys::new(hash, &self.user.key),
+                        overhead: self.base.overhead,
+                        head: Some(head),
+                    },
+                    AesDecoder(AesKeys::new(hash, &self.user.key)),
+                ))
+            }
+            Kind::Chain(kind) => {
+                let sizes = self.sizes.clone();
+                let (encoder, decoder) =
+                    chain::codecs(kind, &self.base, &self.user, sizes, &session);
+                Box::new(codec(io, encoder, decoder))
+            }
         }
     }
 
@@ -369,52 +377,6 @@ impl PacketProtocol {
     }
 }
 
-pub(super) enum ProtocolLayer {
-    Origin,
-    Sha1V4(Sha1V4),
-    Aes(Box<Aes>),
-    Chain(Box<Chain>),
-}
-
-impl Layer for ProtocolLayer {
-    fn encode(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
-        match self {
-            ProtocolLayer::Origin => out.extend_from_slice(data),
-            ProtocolLayer::Sha1V4(layer) => layer.encode(out, data),
-            ProtocolLayer::Aes(layer) => layer.encode(out, data),
-            ProtocolLayer::Chain(layer) => layer.encode(out, data),
-        }
-        Ok(())
-    }
-
-    fn decode(
-        &mut self,
-        input: &mut BytesMut,
-        decoded: &mut BytesMut,
-        _reply: &mut Vec<u8>,
-    ) -> io::Result<()> {
-        match self {
-            ProtocolLayer::Origin => {
-                decoded.extend_from_slice(input);
-                input.clear();
-                Ok(())
-            }
-            ProtocolLayer::Sha1V4(layer) => layer.decode(input, decoded),
-            ProtocolLayer::Aes(layer) => layer.decode(input, decoded),
-            ProtocolLayer::Chain(layer) => layer.decode(input, decoded),
-        }
-    }
-
-    fn split_decoder(&mut self) -> BoxLayer {
-        match self {
-            ProtocolLayer::Origin => Box::new(ProtocolLayer::Origin),
-            ProtocolLayer::Sha1V4(layer) => Box::new(ProtocolLayer::Sha1V4(layer.clone())),
-            ProtocolLayer::Aes(layer) => Box::new(ProtocolLayer::Aes(layer.clone())),
-            ProtocolLayer::Chain(layer) => Box::new(ProtocolLayer::Chain(layer.split_decoder())),
-        }
-    }
-}
-
 pub(super) fn head_size(data: &[u8], default: usize) -> usize {
     let (Some(&kind), Some(&len)) = (data.first(), data.get(1)) else {
         return default;
@@ -481,38 +443,58 @@ fn payload_start(frame: &[u8], big_endian: bool) -> usize {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Aes {
-    pub(super) hash: Hash,
-    pub(super) salt: &'static str,
-    pub(super) key: Vec<u8>,
-    pub(super) overhead: usize,
-    pub(super) user_key: Vec<u8>,
-    pub(super) user_id: [u8; 4],
-    pub(super) iv: Vec<u8>,
-    pub(super) auth: Auth,
-    pub(super) now: u32,
-    pub(super) sent_header: bool,
-    pub(super) raw: bool,
-    pub(super) pack_id: u32,
-    pub(super) recv_id: u32,
+/// One direction's key and the number of its next frame.
+pub(super) struct AesKeys {
+    hash: Hash,
+    user_key: Vec<u8>,
+    id: u32,
 }
 
-impl Aes {
-    fn mac_key(&self, id: u32) -> Vec<u8> {
-        let mut key = self.user_key.clone();
-        key.extend_from_slice(&id.to_le_bytes());
-        key
+impl AesKeys {
+    pub(super) fn new(hash: Hash, user_key: &[u8]) -> Self {
+        AesKeys {
+            hash,
+            user_key: user_key.to_vec(),
+            id: 1,
+        }
     }
 
-    fn encode(&mut self, out: &mut Vec<u8>, mut data: &[u8]) {
+    fn mac_key(&self) -> Vec<u8> {
+        let mut key = self.user_key.clone();
+        key.extend_from_slice(&self.id.to_le_bytes());
+        key
+    }
+}
+
+pub(super) struct AesHead {
+    key: Vec<u8>,
+    user_id: [u8; 4],
+    session: Session,
+}
+
+pub(super) struct AesEncoder {
+    pub(super) keys: AesKeys,
+    pub(super) overhead: usize,
+    /// Goes out around the first bytes written.
+    pub(super) head: Option<AesHead>,
+}
+
+pub(super) struct AesDecoder(pub(super) AesKeys);
+
+pub(super) fn aes_salt(hash: Hash) -> &'static str {
+    match hash {
+        Hash::Md5 => "auth_aes128_md5",
+        Hash::Sha1 => "auth_aes128_sha1",
+    }
+}
+
+impl Encode for AesEncoder {
+    fn encode(&mut self, out: &mut Vec<u8>, mut data: &[u8]) -> io::Result<()> {
         let full = data.len();
-        if !self.sent_header {
-            let take = first_chunk_len(data);
-            let (head, rest) = data.split_at(take);
-            self.pack_auth_data(out, head);
+        if let Some(head) = self.head.take() {
+            let (first, rest) = data.split_at(first_chunk_len(data));
+            head.pack(&self.keys, out, first);
             data = rest;
-            self.sent_header = true;
         }
         while data.len() > 8100 {
             let (chunk, rest) = data.split_at(8100);
@@ -522,8 +504,11 @@ impl Aes {
         if !data.is_empty() {
             self.pack_data(out, data, full);
         }
+        Ok(())
     }
+}
 
+impl AesEncoder {
     fn rand_len_for_data(&self, data_len: usize, full: usize) -> usize {
         if full >= 32 * 1024 - self.overhead {
             return 0;
@@ -548,45 +533,44 @@ impl Aes {
         if rand_len < 128 {
             packed -= 2;
         }
-        let mac_key = self.mac_key(self.pack_id);
-        self.pack_id = self.pack_id.wrapping_add(1);
+        let hash = self.keys.hash;
+        let mac_key = self.keys.mac_key();
+        self.keys.id = self.keys.id.wrapping_add(1);
         let start = out.len();
         put16le(out, packed);
-        let mac = hmac(self.hash, &mac_key, out.get(start..).unwrap_or_default());
+        let mac = hmac(hash, &mac_key, out.get(start..).unwrap_or_default());
         out.extend_from_slice(mac.get(..2).unwrap_or_default());
         pack_rand_data(out, rand_len, false);
         out.extend_from_slice(data);
-        let tail = hmac(self.hash, &mac_key, out.get(start..).unwrap_or_default());
+        let tail = hmac(hash, &mac_key, out.get(start..).unwrap_or_default());
         out.extend_from_slice(tail.get(..4).unwrap_or_default());
     }
+}
 
-    fn pack_auth_data(&mut self, out: &mut Vec<u8>, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
+impl AesHead {
+    fn pack(&self, keys: &AesKeys, out: &mut Vec<u8>, data: &[u8]) {
         let rand_len = if data.len() > 400 {
             rand_below(512)
         } else {
             rand_below(1024)
         };
         let packed = 7 + 4 + 16 + 4 + rand_len + data.len() + 4;
-        let mut mac_key = self.iv.clone();
-        mac_key.extend_from_slice(&self.key);
+        let mac_key = self.session.mac_key(&self.key);
 
         let start = out.len();
         out.push(u8::try_from(rand_below(256)).unwrap_or(0));
-        let head = hmac(self.hash, &mac_key, out.get(start..).unwrap_or_default());
+        let head = hmac(keys.hash, &mac_key, out.get(start..).unwrap_or_default());
         out.extend_from_slice(head.get(..6).unwrap_or_default());
         out.extend_from_slice(&self.user_id);
         out.extend_from_slice(&encrypted_auth(
-            &self.user_key,
-            self.auth,
-            self.now,
+            &keys.user_key,
+            self.session.auth,
+            self.session.now,
             (packed, rand_len),
-            self.salt,
+            aes_salt(keys.hash),
         ));
         let check = hmac(
-            self.hash,
+            keys.hash,
             &mac_key,
             out.get(start + 7..).unwrap_or_default(),
         );
@@ -594,29 +578,26 @@ impl Aes {
         rand_bytes(out, rand_len);
         out.extend_from_slice(data);
         let tail = hmac(
-            self.hash,
-            &self.user_key,
+            keys.hash,
+            &keys.user_key,
             out.get(start..).unwrap_or_default(),
         );
         out.extend_from_slice(tail.get(..4).unwrap_or_default());
     }
+}
 
+impl Decode for AesDecoder {
     fn decode(&mut self, input: &mut BytesMut, decoded: &mut BytesMut) -> io::Result<()> {
-        if self.raw {
-            decoded.extend_from_slice(input);
-            input.clear();
-            return Ok(());
-        }
+        let keys = &mut self.0;
         while input.len() > 4 {
-            let mac_key = self.mac_key(self.recv_id);
-            let mac = hmac(self.hash, &mac_key, input.get(..2).unwrap_or_default());
+            let mac_key = keys.mac_key();
+            let mac = hmac(keys.hash, &mac_key, input.get(..2).unwrap_or_default());
             if mac.get(..2) != input.get(2..4) {
                 input.clear();
                 return Err(invalid_data("auth_aes128 decode data wrong mac"));
             }
             let length = le16(input);
             if !(7..8192).contains(&length) {
-                self.raw = true;
                 input.clear();
                 return Err(invalid_data("auth_aes128 decode data wrong length"));
             }
@@ -625,16 +606,15 @@ impl Aes {
             }
             let frame = input.get(..length).unwrap_or_default();
             let check = hmac(
-                self.hash,
+                keys.hash,
                 &mac_key,
                 frame.get(..length - 4).unwrap_or_default(),
             );
             if check.get(..4) != frame.get(length - 4..) {
-                self.raw = true;
                 input.clear();
                 return Err(invalid_data("auth_aes128 decode data wrong checksum"));
             }
-            self.recv_id = self.recv_id.wrapping_add(1);
+            keys.id = keys.id.wrapping_add(1);
             let start = payload_start(frame, false);
             let Some(payload) = frame.get(start..length - 4) else {
                 input.clear();
@@ -647,34 +627,22 @@ impl Aes {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Sha1V4 {
-    pub(super) key: Vec<u8>,
-    pub(super) iv: Vec<u8>,
-    pub(super) auth: Auth,
-    pub(super) now: u32,
-    pub(super) sent_header: bool,
-    pub(super) raw: bool,
+pub(super) struct Sha1V4Head {
+    key: Vec<u8>,
+    session: Session,
 }
 
-impl Sha1V4 {
-    fn rand_len(size: usize) -> usize {
-        if size > 1200 {
-            0
-        } else if size > 400 {
-            rand_below(256)
-        } else {
-            rand_below(512)
-        }
-    }
+/// The head goes out around the first bytes written.
+pub(super) struct Sha1V4Encoder(pub(super) Option<Sha1V4Head>);
 
-    fn encode(&mut self, out: &mut Vec<u8>, mut data: &[u8]) {
-        if !self.sent_header {
-            let take = first_chunk_len(data);
-            let (head, rest) = data.split_at(take);
-            self.pack_auth_data(out, head);
+pub(super) struct Sha1V4Decoder;
+
+impl Encode for Sha1V4Encoder {
+    fn encode(&mut self, out: &mut Vec<u8>, mut data: &[u8]) -> io::Result<()> {
+        if let Some(head) = self.0.take() {
+            let (first, rest) = data.split_at(first_chunk_len(data));
+            head.pack(out, first);
             data = rest;
-            self.sent_header = true;
         }
         while data.len() > 8100 {
             let (chunk, rest) = data.split_at(8100);
@@ -683,6 +651,19 @@ impl Sha1V4 {
         }
         if !data.is_empty() {
             Self::pack_data(out, data);
+        }
+        Ok(())
+    }
+}
+
+impl Sha1V4Encoder {
+    fn rand_len(size: usize) -> usize {
+        if size > 1200 {
+            0
+        } else if size > 400 {
+            rand_below(256)
+        } else {
+            rand_below(512)
         }
     }
 
@@ -701,9 +682,11 @@ impl Sha1V4 {
         let sum = adler32(out.get(start..).unwrap_or_default());
         out.extend_from_slice(&sum.to_le_bytes());
     }
+}
 
-    fn pack_auth_data(&mut self, out: &mut Vec<u8>, data: &[u8]) {
-        let rand_len = Self::rand_len(12 + data.len());
+impl Sha1V4Head {
+    fn pack(&self, out: &mut Vec<u8>, data: &[u8]) {
+        let rand_len = Sha1V4Encoder::rand_len(12 + data.len());
         let mut packed = 2 + 4 + 3 + rand_len + 12 + data.len() + 10;
         if rand_len < 128 {
             packed -= 2;
@@ -712,27 +695,24 @@ impl Sha1V4 {
         put16be(&mut crc_data, packed);
         crc_data.extend_from_slice(b"auth_sha1_v4");
         crc_data.extend_from_slice(&self.key);
-        let mut mac_key = self.iv.clone();
-        mac_key.extend_from_slice(&self.key);
+        let mac_key = self.session.mac_key(&self.key);
+        let auth = self.session.auth;
 
         let start = out.len();
         out.extend_from_slice(crc_data.get(..2).unwrap_or_default());
         out.extend_from_slice(&crc32fast::hash(&crc_data).to_le_bytes());
         pack_rand_data(out, rand_len, true);
-        out.extend_from_slice(&self.now.to_le_bytes());
-        out.extend_from_slice(&self.auth.client_id);
-        out.extend_from_slice(&self.auth.connection_id.to_le_bytes());
+        out.extend_from_slice(&self.session.now.to_le_bytes());
+        out.extend_from_slice(&auth.client_id);
+        out.extend_from_slice(&auth.connection_id.to_le_bytes());
         out.extend_from_slice(data);
         let tail = hmac(Hash::Sha1, &mac_key, out.get(start..).unwrap_or_default());
         out.extend_from_slice(tail.get(..10).unwrap_or_default());
     }
+}
 
+impl Decode for Sha1V4Decoder {
     fn decode(&mut self, input: &mut BytesMut, decoded: &mut BytesMut) -> io::Result<()> {
-        if self.raw {
-            decoded.extend_from_slice(input);
-            input.clear();
-            return Ok(());
-        }
         while input.len() > 4 {
             let crc = crc32fast::hash(input.get(..2).unwrap_or_default()) & 0xffff;
             if crc as usize != le16(input.get(2..).unwrap_or_default()) {
@@ -741,7 +721,6 @@ impl Sha1V4 {
             }
             let length = be16(input);
             if !(7..8192).contains(&length) {
-                self.raw = true;
                 input.clear();
                 return Err(invalid_data("auth_sha1_v4 decode data wrong length"));
             }
@@ -751,7 +730,6 @@ impl Sha1V4 {
             let frame = input.get(..length).unwrap_or_default();
             let sum = adler32(frame.get(..length - 4).unwrap_or_default());
             if sum != le32(frame.get(length - 4..).unwrap_or_default()) {
-                self.raw = true;
                 input.clear();
                 return Err(invalid_data("auth_sha1_v4 decode data wrong adler32"));
             }

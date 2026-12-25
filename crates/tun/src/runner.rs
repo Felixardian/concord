@@ -19,7 +19,7 @@ use crate::redirect::{self, AutoRedirect};
 use crate::route::{
     self, IfaceInfo, Op, Os, Plan, RouteBackend, RouteSession, RuleRange, Step, Swept,
 };
-use crate::stack::{Congestion, DnsConfig, FlowSink, NetStack, StackOptions, StackStats};
+use crate::stack::{Congestion, DnsConfig, FlowSink, StackOptions, StackStats};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartStep {
@@ -184,10 +184,6 @@ impl StackExit {
             Some((kind, message)) => io::Error::new(*kind, message.clone()),
             None => io::Error::other("the tun stack ended"),
         }
-    }
-
-    pub fn belongs_to(&self, runner: &TunRunner) -> bool {
-        self.0.same_channel(&runner.stack_ended)
     }
 }
 
@@ -398,7 +394,7 @@ async fn bring_up<D: Device>(
     };
     #[cfg(linux_host)]
     let redirected = Arc::clone(&sink);
-    let (work, ready) = match NetStack::new(stack_options).prepare(device, sink, stop) {
+    let (work, ready) = match crate::stack::prepare(stack_options, device, sink, stop) {
         Ok(prepared) => prepared,
         Err(err) => return Err(failed(StartStep::Device, &err)),
     };
@@ -1286,7 +1282,7 @@ mod tests {
         for given in [marked, Redirect::Iptables] {
             o.auto_redirect = Some(given.clone());
             assert_eq!(redirect_of(&o, Os::Linux), Some(given));
-            for os in [Os::Other, Os::MacOs, Os::Windows] {
+            for os in [Os::Other, Os::Mac, Os::Windows] {
                 assert_eq!(redirect_of(&o, os), None, "{os:?}");
             }
         }

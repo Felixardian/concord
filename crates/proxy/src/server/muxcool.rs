@@ -12,6 +12,9 @@ use std::task::{Context, Poll, ready};
 
 use concord_common::serve::{InboundCx, Peer};
 use concord_common::{Address, BoxStream, InboundInfo, Stream};
+use concord_transport::mux_cool::{
+    META_MIN_LEN, OPTION_DATA, STATUS_END, STATUS_KEEP, STATUS_KEEP_ALIVE, STATUS_NEW, frame_header,
+};
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream, ReadBuf, ReadHalf,
     WriteHalf, split,
@@ -25,10 +28,7 @@ use super::packets;
 use crate::addr_codec::{MAX_ADDR_LEN, VMESS};
 use crate::uot::AddrFrames;
 use crate::util::{invalid_data, lock};
-use crate::v2ray::{
-    MUX_META_MIN_LEN, NETWORK_UDP, OPTION_DATA, OPTION_ERROR, STATUS_END, STATUS_KEEP,
-    STATUS_KEEP_ALIVE, STATUS_NEW, mux_min_frame_header, udp_meta_len,
-};
+use crate::v2ray::{NETWORK_UDP, OPTION_ERROR, udp_meta_len};
 
 const NETWORK_TCP: u8 = 1;
 /// One frame's data each way between the connection and a session's flow.
@@ -137,13 +137,13 @@ impl Conn {
                 Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(err) => return Err(err),
             };
-            if len < MUX_META_MIN_LEN {
+            if len < META_MIN_LEN {
                 return Err(invalid_data("short mux.cool frame"));
             }
             let id = self.reader.read_u16().await?;
             let status = self.reader.read_u8().await?;
             let option = self.reader.read_u8().await?;
-            meta.resize(len - MUX_META_MIN_LEN, 0);
+            meta.resize(len - META_MIN_LEN, 0);
             self.reader.read_exact(&mut meta).await?;
             let (network, destination) = match meta.split_first() {
                 None => (0, None),
@@ -398,7 +398,7 @@ impl Pump {
                 _ = &mut ended => return,
             };
             frame.clear();
-            frame.extend_from_slice(&mux_min_frame_header(id, STATUS_KEEP, OPTION_DATA));
+            frame.extend_from_slice(&frame_header(id, STATUS_KEEP, OPTION_DATA));
             frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
             frame.extend_from_slice(data);
             let Some(mut connection) = turn(&writer, &mut ended).await else {
@@ -515,12 +515,12 @@ enum CloseKind {
 }
 
 /// `writeCloseFrame` (`mux.go:368-387`).
-fn close_frame(id: u16, kind: CloseKind) -> [u8; 2 + MUX_META_MIN_LEN] {
+fn close_frame(id: u16, kind: CloseKind) -> [u8; 2 + META_MIN_LEN] {
     let option = match kind {
         CloseKind::Normal => 0,
         CloseKind::Error => OPTION_ERROR,
     };
-    mux_min_frame_header(id, STATUS_END, option)
+    frame_header(id, STATUS_END, option)
 }
 
 #[cfg(test)]

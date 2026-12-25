@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::dns_upstream::DnsUpstreams;
 use crate::flow::{FlowState, MeshUse};
+use crate::inner;
 use crate::intercept::{ConnInterceptor, UpstreamDialer};
 use crate::route::route;
 use crate::sniff::Dispatcher;
@@ -313,9 +314,14 @@ impl Inner {
         }
     }
 
-    /// The runtime the core's own connections are made in.
-    pub(crate) fn own_runtime(&self) -> io::Result<Arc<Runtime>> {
-        self.runtime_for(InboundKind::Inner)
+    /// The token is read first, or a flow set up in a replaced runtime outlives the `close_all`.
+    pub(crate) fn enter(&self, kind: InboundKind) -> Option<(Arc<Runtime>, CancellationToken)> {
+        let closing = self.table.closing();
+        Some((self.runtime_for(kind)?, closing))
+    }
+
+    pub(crate) fn enter_own(&self) -> io::Result<(Arc<Runtime>, CancellationToken)> {
+        self.enter(InboundKind::Inner)
             .ok_or_else(|| concord_common::io_error("the core is not running"))
     }
 
@@ -446,9 +452,9 @@ impl Tunnel {
     }
 
     pub async fn dial_inner(&self, target: &Address, proxy: Option<&str>) -> io::Result<BoxStream> {
-        let runtime = self.inner.own_runtime()?;
-        let own = Self::own(&runtime, target, proxy);
-        let (stream, _) = tcp::dial_inner(&self.inner, &runtime, own).await?;
+        let (runtime, closing) = self.inner.enter_own()?;
+        let own = Self::own(&runtime, &closing, target, proxy);
+        let (stream, _) = inner::dial_inner(&self.inner, &runtime, own).await?;
         Ok(stream)
     }
 
@@ -459,14 +465,15 @@ impl Tunnel {
         target: &Address,
         proxy: Option<&str>,
     ) -> io::Result<(BoxStream, Box<[Arc<str>]>, Option<String>)> {
-        let runtime = self.inner.own_runtime()?;
-        tcp::dial_probe(&self.inner, &runtime, Self::own(&runtime, target, proxy)).await
+        let (runtime, closing) = self.inner.enter_own()?;
+        let own = Self::own(&runtime, &closing, target, proxy);
+        inner::dial_probe(&self.inner, &runtime, own).await
     }
 
     /// The route `dial_probe` would take now, with nothing dialled.
     pub async fn probe_route(&self, target: &Address, proxy: Option<&str>) -> Option<String> {
-        let runtime = self.inner.own_runtime().ok()?;
-        let own = Self::own(&runtime, target, proxy);
+        let (runtime, closing) = self.inner.enter_own().ok()?;
+        let own = Self::own(&runtime, &closing, target, proxy);
         let mut flow = own.flow(concord_common::Network::Tcp, &runtime).ok()?;
         flow.cached_only = true;
         let decision = route(&mut flow, &runtime, &own.live, Touch::No)
@@ -480,14 +487,21 @@ impl Tunnel {
         target: &Address,
         proxy: Option<&str>,
     ) -> io::Result<Arc<dyn PacketSession>> {
-        let runtime = self.inner.own_runtime()?;
-        tcp::associate_inner(&self.inner, &runtime, Self::own(&runtime, target, proxy)).await
+        let (runtime, closing) = self.inner.enter_own()?;
+        let own = Self::own(&runtime, &closing, target, proxy);
+        inner::associate_inner(&self.inner, &runtime, own).await
     }
 
-    fn own<'a>(runtime: &Runtime, target: &'a Address, proxy: Option<&'a str>) -> tcp::Own<'a> {
-        tcp::Own {
+    fn own<'a>(
+        runtime: &Runtime,
+        closing: &'a CancellationToken,
+        target: &'a Address,
+        proxy: Option<&'a str>,
+    ) -> inner::Own<'a> {
+        inner::Own {
             target,
             proxy,
+            closing,
             mesh_use: MeshUse::Allowed,
             live: runtime.live(),
             lookup: None,

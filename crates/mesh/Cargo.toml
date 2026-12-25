@@ -34,7 +34,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-concord-netstack = { workspace = true }
+concord-netstack = { workspace = true, features = ["testing"] }
 concord-proxy = { workspace = true, features = ["testing"] }
 concord-tsnet = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["full", "test-util"] }

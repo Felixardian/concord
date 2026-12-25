@@ -19,9 +19,8 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
-};
+use concord_common::resets::overtaken;
+use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
 use concord_config::proxy::{AnyTlsOpts, ProxyDef};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -33,7 +32,6 @@ use crate::addr_codec::SOCKS;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::simple_link;
 use crate::node::Link;
-use crate::session_slot::overtaken;
 use crate::uot;
 
 const MIN_INTERVAL: Duration = Duration::from_secs(5);
@@ -54,7 +52,28 @@ struct AnyTls {
 
 impl AnyTls {
     async fn connect_session(&self, cx: &DialCx<'_>) -> io::Result<ClientSession> {
-        let ticket = cx.barred().is_none().then(|| self.pool.ticket());
+        if cx.barred().is_some() {
+            let own = Pool::new(true, 0, self.pool.tasks.clone());
+            return Ok(self.start(self.authenticated(cx).await?, &own));
+        }
+        let ticket = self.pool.ticket();
+        let conn = ticket.dial(self.authenticated(cx)).await?;
+        let session = self.start(conn, &self.pool);
+        if !self.pool.register(session.clone(), ticket) {
+            session.close();
+            return Err(overtaken());
+        }
+        self.pool
+            .start_cleaner(self.check_interval, self.idle_timeout);
+        Ok(session)
+    }
+
+    fn start(&self, conn: BoxStream, pool: &Arc<Pool>) -> ClientSession {
+        let seq = self.sessions.fetch_add(1, Ordering::AcqRel) + 1;
+        Session::start(conn, seq, pool, self.padding.clone(), &self.metadata)
+    }
+
+    async fn authenticated(&self, cx: &DialCx<'_>) -> io::Result<BoxStream> {
         let mut conn = self.link.open(cx).await?;
         let planned = match self.padding.load().sizes(0).first() {
             Some(Size::Bytes(len)) => (*len).min(usize::from(u16::MAX)),
@@ -66,21 +85,7 @@ impl AnyTls {
         auth.resize(34 + planned, 0);
         conn.write_all(&auth).await?;
         conn.flush().await?;
-        let seq = self.sessions.fetch_add(1, Ordering::AcqRel) + 1;
-        let pool = if ticket.is_some() {
-            self.pool.clone()
-        } else {
-            Pool::new(true, 0, self.pool.tasks.clone())
-        };
-        let session = Session::start(conn, seq, &pool, self.padding.clone(), &self.metadata);
-        if let Some(ticket) = ticket {
-            if !pool.register(session.clone(), ticket) {
-                session.close();
-                return Err(overtaken());
-            }
-            pool.start_cleaner(self.check_interval, self.idle_timeout);
-        }
-        Ok(session)
+        Ok(conn)
     }
 
     async fn open_stream(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
@@ -179,7 +184,7 @@ fn build_node(
     password.copy_from_slice(&Sha256::digest(opts.password.as_bytes()));
     Ok(Arc::new(AnyTls {
         info: link.egress.info(
-            OutboundKind::AnyTls,
+            def.kind.outbound_kind(),
             &opts.server,
             opts.port,
             def.common.udp,

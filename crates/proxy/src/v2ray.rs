@@ -8,6 +8,9 @@ use std::net::SocketAddr;
 use std::sync::OnceLock;
 
 use concord_common::{Address, PacketBuf};
+use concord_transport::mux_cool::{
+    META_MIN_LEN, OPTION_DATA, STATUS_END, STATUS_KEEP, STATUS_KEEP_ALIVE, STATUS_NEW,
+};
 use sha1::Digest as _;
 
 use crate::addr_codec::{MAX_ADDR_LEN, VMESS};
@@ -16,17 +19,10 @@ use crate::util::invalid_data;
 
 pub(crate) const PACKET_ADDR_MAGIC: &str = "sp.packet-addr.v2fly.arpa";
 
-pub(crate) const STATUS_NEW: u8 = 1;
-pub(crate) const STATUS_KEEP: u8 = 2;
-pub(crate) const STATUS_END: u8 = 3;
-pub(crate) const STATUS_KEEP_ALIVE: u8 = 4;
-pub(crate) const OPTION_DATA: u8 = 1;
 pub(crate) const OPTION_ERROR: u8 = 2;
 pub(crate) const NETWORK_UDP: u8 = 2;
-/// Fixed Mux.Cool frame metadata bytes before optional network/address: id (2) + status (1) + option (1).
-pub(crate) const MUX_META_MIN_LEN: usize = 4;
 /// Fixed Mux.Cool/XUDP UDP metadata bytes before address: id (2) + status (1) + option (1) + network (1).
-pub(crate) const UDP_META_FIXED_LEN: usize = MUX_META_MIN_LEN + 1;
+pub(crate) const UDP_META_FIXED_LEN: usize = META_MIN_LEN + 1;
 
 pub(crate) fn udp_meta_len(addr_len: usize, extra_len: usize) -> Option<u16> {
     u16::try_from(
@@ -35,14 +31,6 @@ pub(crate) fn udp_meta_len(addr_len: usize, extra_len: usize) -> Option<u16> {
             .checked_add(extra_len)?,
     )
     .ok()
-}
-
-/// Encodes a minimal Mux.Cool frame header (length = [`MUX_META_MIN_LEN`], id, status, option).
-#[cfg(feature = "server")]
-pub(crate) fn mux_min_frame_header(id: u16, status: u8, option: u8) -> [u8; 2 + MUX_META_MIN_LEN] {
-    let [len_hi, len_lo] = (MUX_META_MIN_LEN as u16).to_be_bytes();
-    let [id_hi, id_lo] = id.to_be_bytes();
-    [len_hi, len_lo, id_hi, id_lo, status, option]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

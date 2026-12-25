@@ -289,25 +289,9 @@ impl Rule {
 }
 
 fn script(path: &str, kind: ScriptKind) -> ScriptDef {
-    let name = path
-        .split(['#', '?'])
-        .next()
-        .and_then(|path| path.rsplit('/').next())
-        .unwrap_or(path);
     ScriptDef {
-        name: name.to_string(),
-        path: path.to_string(),
-        kind,
-        pattern: None,
-        conditions: HeadConditionsDef::default(),
-        requires_body: false,
         body_mode: ScriptBodyMode::Quantumult,
-        full_header: false,
-        max_size: 0,
-        cronexp: String::new(),
-        event: String::new(),
-        timeout: None,
-        argument: None,
+        ..ScriptDef::new(String::new(), path.to_string(), kind)
     }
 }
 

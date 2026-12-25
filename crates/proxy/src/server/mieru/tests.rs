@@ -1350,6 +1350,30 @@ async fn send_data(
     from.send_to(&data, to).await.unwrap();
 }
 
+async fn send_ack(
+    from: &tokio::net::UdpSocket,
+    to: SocketAddr,
+    cipher: &PacketCipher,
+    id: u32,
+    unack: u32,
+) {
+    let mut ack = Vec::new();
+    let frame = DataFrame {
+        kind: meta::ACK_C2S,
+        id,
+        seq: 0,
+        unack,
+        window: 256,
+        fragment: 0,
+        prefix: &[],
+        suffix: &[],
+        payload: &[],
+        low: None,
+    };
+    frame::write_data(&mut cipher.sealer(), &frame, &mut ack).unwrap();
+    from.send_to(&ack, to).await.unwrap();
+}
+
 /// The next segment `cipher` opens for session `id`: its nonce, header and payload.
 async fn next_segment(
     peer: &tokio::net::UdpSocket,
@@ -1573,6 +1597,57 @@ async fn a_udp_session_is_answered_as_the_user_that_opened_it() {
 }
 
 #[tokio::test]
+async fn a_client_close_waits_for_the_data_it_overtook() {
+    let kept = Arc::new(Replays::default());
+    let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local = std_sock.local_addr().unwrap();
+    let tasks = crate::testing::test_tasks();
+    let (end, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    let cx = Arc::new(InboundCx {
+        name: "mieru-udp-close".into(),
+        special: None,
+        handler: Arc::new(ReadEnd(end)),
+        tasks: tasks.clone(),
+    });
+    let (running, serve) = udp_endpoint(&[("alice", "pw-alice")], "", &kept)
+        .start(std_sock, cx)
+        .unwrap();
+    let stopped = crate::server::spawn_udp(serve, &tasks);
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cipher = user_cipher("alice", "pw-alice");
+
+    for (id, late, want) in [
+        (7, true, None),
+        (8, false, Some(std::io::ErrorKind::ConnectionReset)),
+    ] {
+        send_open(&peer, local, &cipher, id).await;
+        next_segment(&peer, &cipher, id).await;
+        let mut close = Vec::new();
+        frame::write_session(
+            &mut cipher.sealer(),
+            meta::CLOSE_REQUEST,
+            id,
+            2,
+            &[],
+            &[],
+            &mut close,
+        )
+        .unwrap();
+        peer.send_to(&close, local).await.unwrap();
+        if late {
+            send_data(&peer, local, &cipher, id, b"late").await;
+        }
+        let end = tokio::time::timeout(Duration::from_secs(5), ended.recv())
+            .await
+            .expect("the session read ends");
+        assert_eq!(end, Some(want), "session {id}");
+    }
+
+    drop(running);
+    let _ = tokio::time::timeout(Duration::from_secs(2), stopped).await;
+}
+
+#[tokio::test]
 async fn a_dropped_udp_stream_closes_its_session() {
     let kept = Arc::new(Replays::default());
     let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1593,13 +1668,17 @@ async fn a_dropped_udp_stream_closes_its_session() {
 
     send_open(&peer, local, &cipher, 7).await;
     let told = async {
-        while !matches!(
-            next_segment(&peer, &cipher, 7).await.1,
-            Meta::Session {
-                kind: meta::CLOSE_REQUEST,
-                ..
+        loop {
+            match next_segment(&peer, &cipher, 7).await.1 {
+                Meta::Session {
+                    kind: meta::CLOSE_REQUEST,
+                    ..
+                } => break,
+                Meta::Session { seq, .. } | Meta::Data { seq, .. } => {
+                    send_ack(&peer, local, &cipher, 7, seq + 1).await;
+                }
             }
-        ) {}
+        }
     };
     tokio::time::timeout(Duration::from_secs(5), told)
         .await

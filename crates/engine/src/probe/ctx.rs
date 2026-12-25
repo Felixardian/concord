@@ -31,13 +31,6 @@ impl Stop {
             Stop::Deadline => ProbeError::Timeout,
         }
     }
-
-    pub fn message(self) -> &'static str {
-        match self {
-            Stop::Cancelled => "context canceled",
-            Stop::Deadline => "context deadline exceeded",
-        }
-    }
 }
 
 /// A cancellation token with a deadline, the two ways a probe is told to stop.

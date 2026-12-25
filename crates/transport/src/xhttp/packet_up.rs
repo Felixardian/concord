@@ -45,7 +45,7 @@ fn lock(shared: &Shared) -> MutexGuard<'_, State> {
 /// leave as numbered POSTs of at most `max_bytes`.
 ///
 /// The upload task starts lazily on the first non-empty write, matching mihomo's
-/// `DialPacketUp` / `PacketUpWriter.Write` (`transport/xhttp/client.go:595-607, 67-69`),
+/// `DialPacketUp` / `PacketUpWriter.Write` (`transport/xhttp/client.go:596-608, 67-69`),
 /// and `poll_shutdown` cancels any pending interval wait to flush buffered bytes
 /// immediately, matching `PacketUpWriter.Close` (`transport/xhttp/client.go:89-101, 143-156`).
 pub(crate) struct PacketUp {
@@ -246,7 +246,7 @@ mod tests {
     use super::*;
     use crate::DialFn;
     use crate::xhttp::browser::Browser;
-    use crate::xhttp::config::{Settings, XhttpOptions};
+    use crate::xhttp::config::{Settings, XhttpOptions, XhttpSide};
     use crate::xhttp::transport::Transport;
 
     fn test_packet_up(interval_ms: usize) -> PacketUp {
@@ -258,15 +258,18 @@ mod tests {
 
     fn dialing(interval_ms: usize, dial: DialFn) -> PacketUp {
         let opts = XhttpOptions {
-            host: "cdn.example.com".into(),
-            path: "/xh".into(),
+            side: XhttpSide {
+                host: "cdn.example.com".into(),
+                path: "/xh".into(),
+                ..XhttpSide::default()
+            },
             mode: "packet-up".into(),
             ..XhttpOptions::default()
         };
         let settings = Settings::resolve(&opts).unwrap();
         let factory = Arc::new(RequestFactory::new(opts, settings, Browser::new()));
         let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-        let transport = Lease::owned(Transport::within(false, dial, 0, tasks.clone(), None));
+        let transport = Lease::owned(Transport::within(false, dial, 0, tasks.clone(), None, 0));
         PacketUp::start(
             factory,
             transport,

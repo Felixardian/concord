@@ -94,7 +94,7 @@ async fn masque_initial_path_mtu_drops_large_udp_without_shrinking_the_ip_stack(
     let env = test_env();
     let cx = DialCx::new(&env, Initiator::Direct, None);
     let tunnel = Tunnel::connect(&config, &cx).await.unwrap();
-    let port = tunnel.stack.bind_udp().unwrap();
+    let port = tunnel.net().stack.bind_udp().unwrap();
     let target = "10.8.0.1:7".parse().unwrap();
     port.send_to(&[42; 1200], target).await.unwrap();
     port.send_to(b"after-large", target).await.unwrap();
@@ -123,6 +123,7 @@ async fn masque_initial_path_mtu_resends_a_tcp_upload_at_the_datagram_limit() {
     let cx = DialCx::new(&env, Initiator::Direct, None);
     let tunnel = Tunnel::connect(&config, &cx).await.unwrap();
     let mut conn = tunnel
+        .net()
         .stack
         .connect_tcp(
             "10.8.0.1:9".parse().unwrap(),
@@ -537,7 +538,7 @@ async fn masque_send_h3_answers_an_oversized_packet_with_the_clients_datagram_li
             .await
             .unwrap()
             .unwrap();
-        let view = concord_netstack::wire::parse_ip(&too_big).unwrap();
+        let view = concord_netstack::testing::parse_ip(&too_big).unwrap();
         let mtu = if target.is_ipv4() {
             usize::from(u16::from_be_bytes([view.l4[6], view.l4[7]]))
         } else {
@@ -610,7 +611,7 @@ async fn masque_send_h3_answers_a_datagram_quinn_refuses_after_the_limit_admitte
             .await
             .expect("the refused datagram got no Packet Too Big")
             .unwrap();
-        let view = concord_netstack::wire::parse_ip(&too_big).unwrap();
+        let view = concord_netstack::testing::parse_ip(&too_big).unwrap();
         let (kind, quoted_dst, expected) = match target.ip() {
             std::net::IpAddr::V4(ip) => (3, view.l4.get(24..28), ip.octets().to_vec()),
             std::net::IpAddr::V6(ip) => (2, view.l4.get(32..48), ip.octets().to_vec()),

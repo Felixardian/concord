@@ -7,7 +7,7 @@ use concord_common::addr::unmap_socket;
 use concord_common::quota::{OwnedQuotaGuard, Quota};
 use concord_common::serve::{HeldUdp, InboundCx, ReloadOutcome, RunningUdpEndpoint, UdpServe};
 use concord_common::{Address, FlowHandler, InboundKind, Special, Tasks};
-use concord_platform::FdPressure;
+use concord_platform::{FdPressure, Platform, accept_loop};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Mutex, oneshot};
@@ -15,7 +15,6 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::timeout;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::accept::accept_loop;
 use crate::bind::{BindHost, BindKey, bind_tcp, bind_udp, bind_udp_alone, resolve_host};
 use crate::ctx::{
     Auth, Client, Credentials, HANDSHAKE_TIMEOUT, ListenCtx, Live, Peer, Slot, Snapshot, TlsDialer,
@@ -139,17 +138,14 @@ struct Want {
     name: Arc<str>,
     udp_name: Arc<str>,
     special: Option<Arc<Special>>,
+    shown: Option<SocketAddr>,
     service: Arc<Service>,
     binds: Vec<BindKey>,
 }
 
-fn default_handshake_quota() -> Arc<Quota> {
-    let ceiling = concord_platform::fd_pressure_ceiling().unwrap_or(u64::MAX);
-    Arc::new(Quota::new(ceiling))
-}
-
 struct ListenerRuntime {
-    transparent: Option<Arc<dyn Transparent>>,
+    transparent: Arc<dyn Transparent>,
+    platform: Arc<dyn Platform>,
     assoc_gate: AssocGate,
     fd_pressure: Arc<FdPressure>,
     handshake_quota: Arc<Quota>,
@@ -163,32 +159,16 @@ pub struct Listeners {
     running: Arc<Mutex<HashMap<ListenerId, Vec<Port>>>>,
 }
 
-impl Default for Listeners {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Listeners {
-    pub fn new() -> Self {
-        Self::from_parts(None, default_handshake_quota())
-    }
-
-    pub fn native() -> Self {
-        Self::with_transparent(Arc::new(crate::transparent::PlatformTransparent))
-    }
-
-    pub fn with_transparent(transparent: Arc<dyn Transparent>) -> Self {
-        Self::from_parts(Some(transparent), default_handshake_quota())
-    }
-
-    fn from_parts(transparent: Option<Arc<dyn Transparent>>, handshake_quota: Arc<Quota>) -> Self {
+    pub fn new(platform: Arc<dyn Platform>, transparent: Arc<dyn Transparent>) -> Self {
+        let ceiling = concord_platform::fd_pressure_ceiling().unwrap_or(u64::MAX);
         Listeners {
             runtime: Arc::new(ListenerRuntime {
                 transparent,
+                platform,
                 assoc_gate: AssocGate::default(),
                 fd_pressure: Arc::new(FdPressure::new()),
-                handshake_quota,
+                handshake_quota: Arc::new(Quota::new(ceiling)),
             }),
             running: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -402,11 +382,13 @@ impl ListenerRuntime {
                 snapshot: snapshot.clone(),
                 name: name.clone(),
                 special: want.special.clone(),
+                shown: want.shown,
             })
         };
         let auth = match want.service.auth() {
             None | Some(ProxyAuth::Global) => Auth::Global,
             Some(ProxyAuth::Open) => Auth::Open,
+            Some(ProxyAuth::ByApp) => Auth::ByApp(self.platform.clone()),
             Some(ProxyAuth::Own(users)) => Authenticator::new(users).map_or(Auth::Open, Auth::Own),
         };
         Arc::new(Live {
@@ -433,16 +415,9 @@ impl ListenerRuntime {
         snapshot: &Arc<Snapshot>,
     ) -> io::Result<Port> {
         let PortKey { bind, sockets, .. } = key;
-        let transparent = if sockets.needs_transparent() {
-            Some(self.transparent.clone().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::Unsupported, "not supported on this platform")
-            })?)
-        } else {
-            None
-        };
         let tcp = match sockets.tcp {
             Tcp::None => None,
-            Tcp::TProxy => Some(bind_tcp(&bind, transparent.as_deref())?),
+            Tcp::TProxy => Some(bind_tcp(&bind, Some(self.transparent.as_ref()))?),
             Tcp::Plain | Tcp::Redirect => Some(bind_tcp(&bind, None)?),
         };
         let tcp_local = tcp.as_ref().map(|tcp| tcp.local_addr()).transpose()?;
@@ -452,21 +427,15 @@ impl ListenerRuntime {
             _ => None,
         };
         let local = bound_addr(tcp_local, udp.as_ref())?;
-        let transparent_udp = match transparent
-            .clone()
-            .filter(|_| sockets.udp == Udp::Transparent)
-        {
-            Some(transparent) => match bind_udp(local, Some(transparent.as_ref()), bind.mark) {
-                Ok(socket) => Some((transparent, socket)),
+        let transparent_udp = (sockets.udp == Udp::Transparent)
+            .then(|| bind_udp(local, Some(self.transparent.as_ref()), bind.mark))
+            .and_then(|bound| {
                 // The port serves TCP whatever its UDP does, as mihomo's `redir-port` and
                 // `tproxy-port` (`listener/listener.go:238-241,435-438`).
-                Err(err) => {
-                    tracing::warn!("{} UDP listener failed: {err}", want.label);
-                    None
-                }
-            },
-            None => None,
-        };
+                bound
+                    .inspect_err(|err| tracing::warn!("{} UDP listener failed: {err}", want.label))
+                    .ok()
+            });
 
         let live = self.live(want, bind.mark, tasks, snapshot);
         let cancel = tasks.child_token();
@@ -495,11 +464,11 @@ impl ListenerRuntime {
             handles.push(exit().spawn(tasks, run));
             released
         });
-        if let Some((transparent, socket)) = transparent_udp {
+        if let Some(socket) = transparent_udp {
             let run = crate::tproxy_udp::run(
                 slot.clone(),
                 socket,
-                transparent,
+                self.transparent.clone(),
                 self.fd_pressure.clone(),
                 cancel.clone(),
                 tasks.clone(),
@@ -509,9 +478,10 @@ impl ListenerRuntime {
         if let Some(listener) = tcp {
             let accept_slot = slot.clone();
             let connections = tasks.clone();
+            let transparent = self.transparent.clone();
             let fd_pressure = self.fd_pressure.clone();
             let handshake_quota = self.handshake_quota.clone();
-            let run = accept_loop(listener, cancel.clone(), move |stream, from| {
+            let on_accept = move |(stream, from)| {
                 if fd_pressure.should_block() {
                     drop(stream);
                     return;
@@ -529,8 +499,13 @@ impl ListenerRuntime {
                     permit,
                     handshake_quota.clone(),
                 ));
-            });
-            handles.push(exit().spawn(tasks, run));
+            };
+            let cancel = cancel.clone();
+            handles.push(exit().spawn(tasks, async move {
+                let name = format!("inbound {local}");
+                let accept = accept_loop(&name, || listener.accept(), on_accept);
+                cancel.run_until_cancelled(accept).await;
+            }));
         }
         Ok(Port {
             key,
@@ -576,6 +551,7 @@ fn global_wants(spec: &ListenSpec, errors: &mut Vec<ListenError>) -> Vec<Want> {
             name: Arc::from(kind.inbound_name()),
             udp_name: Arc::from(udp_name),
             special: None,
+            shown: None,
             service: Arc::new(Service::global(kind)),
             binds: vec![BindKey {
                 host,
@@ -612,6 +588,7 @@ fn named_want(spec: &ListenSpec, listener: NamedListener) -> Want {
         udp_name: listener.name.clone(),
         name: listener.name,
         special: listener.special,
+        shown: listener.shown,
         service,
         binds,
     }
@@ -673,7 +650,7 @@ async fn serve_conn(
     port: Arc<Slot>,
     stream: TcpStream,
     from: SocketAddr,
-    transparent: Option<Arc<dyn Transparent>>,
+    transparent: Arc<dyn Transparent>,
     listener: SocketAddr,
     permit: OwnedQuotaGuard,
     handshake_quota: Arc<Quota>,
@@ -693,6 +670,9 @@ async fn serve_conn(
     let ip = peer.src.ip();
     let proxy = live.service.auth().is_some();
     if proxy && !live.auth.lan_check().allows(policy, ip) {
+        return;
+    }
+    if !live.auth.serves(&peer).await {
         return;
     }
     configure(&stream, policy.keepalive);
@@ -715,9 +695,7 @@ async fn serve_conn(
             http::serve(ctx.clone(), stream, peer, creds, permit, handshake_quota).await
         }
         Service::Redir { .. } => {
-            if let Some(transparent) = transparent {
-                handle_redir(ctx, stream, peer, transparent.as_ref()).await;
-            }
+            handle_redir(ctx, stream, peer, transparent.as_ref()).await;
         }
         Service::TProxy { .. } => handle_tproxy(ctx, stream, peer, listener),
         Service::Tunnel { target, .. } => tunnel(ctx, stream, peer, target.clone()),
@@ -847,6 +825,17 @@ mod tests {
         }
     }
 
+    fn listeners() -> Listeners {
+        listeners_on(Arc::new(crate::PlatformTransparent))
+    }
+
+    fn listeners_on(transparent: Arc<dyn Transparent>) -> Listeners {
+        Listeners::new(
+            Arc::new(concord_platform::NativePlatform::new()),
+            transparent,
+        )
+    }
+
     fn named_endpoint(
         name: &str,
         bind: SocketAddr,
@@ -861,6 +850,7 @@ mod tests {
             binds: vec![bind],
             routing_mark: 0,
             special: None,
+            shown: None,
             service: Service::Protocol(Protocol {
                 kind: InboundKind::Hysteria2,
                 stream: None,
@@ -898,7 +888,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_pending_serve_future_keeps_its_handshake_permit() {
-        let listeners = Listeners::from_parts(None, Arc::new(Quota::new(1)));
+        let mut listeners = listeners();
+        Arc::get_mut(&mut listeners.runtime)
+            .unwrap()
+            .handshake_quota = Arc::new(Quota::new(1));
         let tasks = Tasks::current(Default::default(), Default::default());
         let handler = Arc::new(TaggedHandler {
             expected_user: "",
@@ -940,7 +933,7 @@ mod tests {
 
     #[tokio::test]
     async fn same_address_reload_waits_for_the_last_udp_holder() {
-        let listeners = Listeners::new();
+        let listeners = listeners();
         let tasks = Tasks::current(Default::default(), Default::default());
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
@@ -1005,7 +998,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_reload_and_stop_preserve_port_ownership() {
-        let listeners = Listeners::new();
+        let listeners = listeners();
         let tracker = tokio_util::task::TaskTracker::new();
         let stop = CancellationToken::new();
         let tasks = Tasks::current(tracker.clone(), stop.clone());
@@ -1150,7 +1143,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_reconcile_outside_runtime_commits_on_owner_handle() {
-        let listeners = Listeners::new();
+        let listeners = listeners();
         let tracker = tokio_util::task::TaskTracker::new();
         let stop = CancellationToken::new();
         let tasks = Tasks::current(tracker.clone(), stop);
@@ -1228,7 +1221,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let listeners = Listeners::new();
+        let listeners = listeners();
         let handler = Arc::new(TaggedHandler {
             expected_user: "",
             hits: AtomicUsize::new(0),
@@ -1259,7 +1252,7 @@ mod tests {
             CancellationToken::new(),
             runtime.handle().clone(),
         );
-        let listeners = Listeners::new();
+        let listeners = listeners();
         let handler = Arc::new(TaggedHandler {
             expected_user: "",
             hits: AtomicUsize::new(0),
@@ -1351,7 +1344,7 @@ mod tests {
         let _guard =
             tracing::subscriber::set_default(crate::log_capture::EventCapture(events.clone()));
         let reached = Arc::new(AtomicBool::new(false));
-        let listeners = Listeners::with_transparent(Arc::new(Panicking(reached.clone())));
+        let listeners = listeners_on(Arc::new(Panicking(reached.clone())));
         let tasks = Tasks::current(
             tokio_util::task::TaskTracker::new(),
             CancellationToken::new(),
@@ -1439,7 +1432,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let _guard =
             tracing::subscriber::set_default(crate::log_capture::EventCapture(events.clone()));
-        let listeners = Listeners::new();
+        let listeners = listeners();
         let tracker = tokio_util::task::TaskTracker::new();
         let tasks = Tasks::current(tracker.clone(), Default::default());
         let handler = Arc::new(TaggedHandler {
@@ -1497,7 +1490,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let _guard =
             tracing::subscriber::set_default(crate::log_capture::EventCapture(events.clone()));
-        let listeners = Listeners::new();
+        let listeners = listeners();
         let tracker = tokio_util::task::TaskTracker::new();
         let tasks = Tasks::current(tracker.clone(), Default::default());
         let handler = Arc::new(TaggedHandler {
@@ -1592,7 +1585,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_transparent_port_serves_tcp_when_its_transparent_udp_fails() {
-        let listeners = Listeners::with_transparent(Arc::new(FakeTransparent { fail_udp: true }));
+        let listeners = listeners_on(Arc::new(FakeTransparent { fail_udp: true }));
         let tasks = Tasks::current(Default::default(), Default::default());
         let handler = Arc::new(TaggedHandler {
             expected_user: "",
@@ -1623,7 +1616,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tproxy_port_holds_its_udp_socket_until_stopped() {
-        let listeners = Listeners::with_transparent(Arc::new(FakeTransparent { fail_udp: false }));
+        let listeners = listeners_on(Arc::new(FakeTransparent { fail_udp: false }));
         let tracker = tokio_util::task::TaskTracker::new();
         let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
         let handler = Arc::new(TaggedHandler {
@@ -1655,7 +1648,10 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_admission_quota_caps_concurrent_handshakes_and_readmits_after_release() {
-        let listeners = Listeners::from_parts(None, Arc::new(Quota::new(2)));
+        let mut listeners = listeners();
+        Arc::get_mut(&mut listeners.runtime)
+            .unwrap()
+            .handshake_quota = Arc::new(Quota::new(2));
         let tracker = tokio_util::task::TaskTracker::new();
         let stop = CancellationToken::new();
         let tasks = Tasks::current(tracker.clone(), stop.clone());
@@ -1743,7 +1739,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_reloads_between_two_logins_hand_on_only_their_users() {
-        let listeners = Arc::new(Listeners::new());
+        let listeners = Arc::new(listeners());
         let h1 = Arc::new(TaggedHandler {
             expected_user: "u1|u2",
             hits: AtomicUsize::new(0),
@@ -1879,7 +1875,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_login_is_checked_against_the_policy_in_force_when_it_is_presented() {
-        let listeners = Listeners::new();
+        let listeners = listeners();
         let tasks = Tasks::current(Default::default(), Default::default());
         let handler = Arc::new(TaggedHandler {
             expected_user: "",
@@ -1930,6 +1926,7 @@ mod tests {
                 proxy: Some(proxy.into()),
                 rules: None,
             })),
+            shown: None,
             service,
         }
     }
@@ -1967,7 +1964,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_listener_that_comes_to_speak_another_protocol_lets_no_old_login_through() {
-        let listeners = Listeners::new();
+        let listeners = listeners();
         let tasks = Tasks::current(Default::default(), Default::default());
         let handler = Arc::new(TaggedHandler {
             expected_user: "",
@@ -2018,7 +2015,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_socks5_connect_goes_where_the_listener_that_let_it_in_sends_it() {
-        let listeners = Listeners::new();
+        let listeners = listeners();
         let tasks = Tasks::current(Default::default(), Default::default());
         let (before, after) = (Arc::new(Routes::default()), Arc::new(Routes::default()));
         let socks = || socks_of(&[("user", "pass")]);
@@ -2059,13 +2056,13 @@ mod tests {
     #[test]
     fn the_default_handshake_quota_is_the_descriptor_ceiling() {
         let ceiling = concord_platform::fd_pressure_ceiling().unwrap_or(u64::MAX);
-        assert_eq!(default_handshake_quota().limit(), ceiling);
+        assert_eq!(listeners().runtime.handshake_quota.limit(), ceiling);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn an_accept_under_descriptor_pressure_is_closed() {
-        let mut listeners = Listeners::new();
+        let mut listeners = listeners();
         Arc::get_mut(&mut listeners.runtime).unwrap().fd_pressure =
             Arc::new(FdPressure::with_limit_source(Box::new(|| Some(1))));
         let spec = ListenSpec {

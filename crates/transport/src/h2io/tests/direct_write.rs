@@ -1113,9 +1113,11 @@ async fn split_connection_drop_closes_write_half_while_handles_live() {
 
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-    let (sender, activity) = checked_handshake(&client_builder_within(None), Box::new(tcp), &tasks)
-        .await
-        .unwrap();
+    let (sender, activity) = parts(
+        checked_handshake(&client_builder_within(None), Box::new(tcp), &tasks)
+            .await
+            .unwrap(),
+    );
     let (resp, send) = sender
         .clone()
         .ready()
@@ -1151,9 +1153,11 @@ async fn split_connection_drop_wakes_active_flush_and_queued_writers() {
     });
 
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-    let (sender, activity) = checked_handshake(&client_builder_within(None), client_io, &tasks)
-        .await
-        .unwrap();
+    let (sender, activity) = parts(
+        checked_handshake(&client_builder_within(None), client_io, &tasks)
+            .await
+            .unwrap(),
+    );
     let (r1, s1) = sender
         .clone()
         .ready()
@@ -1218,10 +1222,11 @@ async fn split_connection_drop_wakes_flow_control_window_waiter() {
     });
 
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-    let (sender, activity) =
+    let (sender, activity) = parts(
         checked_handshake(&client_builder_within(None), Box::new(client_io), &tasks)
             .await
-            .unwrap();
+            .unwrap(),
+    );
     let (resp, send) = sender
         .clone()
         .ready()

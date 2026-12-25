@@ -31,11 +31,12 @@ fn corpus_rules(resources: &Path) -> Rules {
         PathBuf::from,
     );
     let empty = BTreeMap::new();
-    let environment = Environment::current(String::new());
+    let environment = Environment::current(String::new(), String::new());
     let input = ModuleInput {
         arguments: &empty,
         attachments: &empty,
         environment: &environment,
+        limit: concord_config::mitm::module::ModuleLimit::default(),
     };
     std::fs::create_dir_all(resources).unwrap();
     let mut modules = Vec::new();
@@ -52,7 +53,7 @@ fn corpus_rules(resources: &Path) -> Rules {
         }
         let text = std::fs::read_to_string(&path).unwrap();
         let started = Instant::now();
-        let def = read_module(&text, &input);
+        let def = read_module(&text, &input).unwrap();
         reading += started.elapsed();
         for resource in &def.resources {
             let body = match resource.kind {
@@ -79,6 +80,7 @@ fn corpus_rules(resources: &Path) -> Rules {
     let env = ParseEnv {
         resources: crate::rules::ResourceDir::from_dir(resources),
         scripts: Arc::new(ScriptHost::default()),
+        ceilings: None,
     };
     let started = Instant::now();
     let config =

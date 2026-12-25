@@ -184,7 +184,18 @@ pub fn set_routing_mark(socket: &Socket, mark: u32) -> io::Result<()> {
     socket.set_mark(mark)
 }
 
-#[cfg(not(any(linux_host, target_os = "android")))]
+/// The config crate leaves marks out on these two, so one that arrives is an error to show.
+#[cfg(any(target_env = "ohos", target_os = "ios"))]
+pub fn set_routing_mark(_socket: &Socket, _mark: u32) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+#[cfg(not(any(
+    linux_host,
+    target_os = "android",
+    target_env = "ohos",
+    target_os = "ios"
+)))]
 pub fn set_routing_mark(_socket: &Socket, _mark: u32) -> io::Result<()> {
     Ok(())
 }

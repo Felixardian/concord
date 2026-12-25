@@ -32,9 +32,13 @@ use tokio_rustls::client::TlsStream;
 use crate::config::RawConfig;
 use crate::cron::UtcClock;
 use crate::facade::{Mitm, MitmEnv};
+use crate::limits::HostCeilings;
 use crate::script::ScriptRuntime;
 
+mod logs;
 mod origin;
+
+pub(crate) use logs::{Diagnostics, capture_warnings};
 
 pub(crate) use origin::{
     Handler, Reply, Service, TestServer, echo, full_body, start_server, start_service,
@@ -326,7 +330,7 @@ pub(crate) fn target_from_def(
     def: concord_config::mitm::MitmDef,
     trust: Arc<TrustStore>,
 ) -> crate::PrepareTarget {
-    let limits = crate::resolve_limits(def.limits).unwrap();
+    let limits = crate::resolve_limits(def.limits, None).unwrap().0;
     crate::PrepareTarget::from_def(
         def,
         limits,
@@ -334,6 +338,16 @@ pub(crate) fn target_from_def(
         std::collections::HashMap::new(),
         Default::default(),
     )
+}
+
+impl crate::config::Config {
+    pub(crate) fn script_names(&self) -> Vec<&str> {
+        self.rules
+            .scripts
+            .iter()
+            .map(|script| script.name.as_str())
+            .collect()
+    }
 }
 
 /// A section that decrypts `example.test`, with the keys of `extra` added.
@@ -352,6 +366,7 @@ pub(crate) struct Rig {
     pub mitm: Mitm,
     pub dialer: Arc<TestDialer>,
     pub notices: Arc<Notices>,
+    ceilings: Option<HostCeilings>,
     _home: tempfile::TempDir,
     pub root: CertificateDer<'static>,
 }
@@ -363,8 +378,12 @@ impl Rig {
         self.config_def(def).await
     }
 
+    fn limits(&self, raw: crate::RawLimits) -> Result<crate::Limits, crate::LimitError> {
+        crate::resolve_limits(raw, self.ceilings.as_ref()).map(|(limits, _)| limits)
+    }
+
     pub async fn config_def(&self, def: concord_config::mitm::MitmDef) -> Vec<String> {
-        let limits = match crate::resolve_limits(def.limits) {
+        let limits = match self.limits(def.limits) {
             Ok(limits) => limits,
             Err(err) => return vec![err.to_string()],
         };
@@ -397,7 +416,7 @@ impl Rig {
     ) -> Vec<String> {
         let raw: RawConfig = serde_json::from_value(value).unwrap();
         let def = concord_config::mitm::MitmDef::read(&raw);
-        let limits = match crate::resolve_limits(def.limits) {
+        let limits = match self.limits(def.limits) {
             Ok(limits) => limits,
             Err(err) => return vec![err.to_string()],
         };
@@ -452,7 +471,10 @@ impl Rig {
 }
 
 pub(crate) fn rig_for(server: &TestServer, runtime: Option<Arc<dyn ScriptRuntime>>) -> Rig {
-    let mut rig = rig_without_ca(server, runtime);
+    with_ca(rig_without_ca(server, runtime))
+}
+
+pub(crate) fn with_ca(mut rig: Rig) -> Rig {
     let info = rig.mitm.generate_certificate().unwrap();
     let (_, pem) = x509_parser::pem::parse_x509_pem(info.pem.as_bytes()).unwrap();
     rig.root = CertificateDer::from(pem.contents);
@@ -465,22 +487,37 @@ pub(crate) fn rig_without_ca(server: &TestServer, runtime: Option<Arc<dyn Script
 
 /// As `rig_without_ca`, for an origin the test serves itself.
 pub(crate) fn rig_dialing(origin: SocketAddr, runtime: Option<Arc<dyn ScriptRuntime>>) -> Rig {
+    rig_within(origin, runtime, None, None)
+}
+
+pub(crate) fn rig_within(
+    origin: SocketAddr,
+    runtime: Option<Arc<dyn ScriptRuntime>>,
+    ceilings: Option<HostCeilings>,
+    memory: Option<u64>,
+) -> Rig {
     let home = tempfile::tempdir().unwrap();
     let dialer = TestDialer::new(origin);
     let notices = Arc::new(Notices::default());
-    let mitm = Mitm::new(MitmEnv {
+    let env = MitmEnv {
+        ceilings,
+        memory,
         home: Arc::new(HomeDir::new(home.path())),
         trust: TrustStore::new(&[], Vec::new()),
         dialer: dialer.clone(),
         clock: Arc::new(UtcClock),
-        runtime,
         events: notices.clone(),
         tasks: concord_common::Tasks::current(Default::default(), Default::default()),
-    });
+    };
+    let mitm = match runtime {
+        Some(runtime) => Mitm::with_runtime(env, Some(runtime)),
+        None => Mitm::new(env),
+    };
     Rig {
         mitm,
         dialer,
         notices,
+        ceilings,
         _home: home,
         root: CertificateDer::from(Vec::new()),
     }
@@ -688,55 +725,6 @@ pub(crate) async fn leave_free(
 ) -> crate::body_pool::BodyPermit {
     assert!(concord_test_support::eventually(|| pool.used() == 0).await);
     pool.try_acquire(pool.limit() - free).unwrap()
-}
-
-/// What the engine's own diagnostics have said since a test first asked, on every thread, since a
-/// script speaks from its own. A test looks for markers that are its alone.
-#[derive(Clone, Default)]
-pub(crate) struct Diagnostics(Arc<Mutex<String>>);
-
-impl Diagnostics {
-    pub(crate) fn installed() -> Diagnostics {
-        static SAID: std::sync::LazyLock<Diagnostics> = std::sync::LazyLock::new(|| {
-            let said = Diagnostics::default();
-            tracing::subscriber::set_global_default(said.clone()).unwrap();
-            said
-        });
-        SAID.clone()
-    }
-
-    pub(crate) fn text(&self) -> String {
-        lock(&self.0).clone()
-    }
-}
-
-impl tracing::field::Visit for Diagnostics {
-    fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        use std::fmt::Write;
-        writeln!(lock(&self.0), "{value:?}").unwrap();
-    }
-}
-
-impl tracing::Subscriber for Diagnostics {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target().starts_with("concord_mitm")
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        event.record(&mut self.clone());
-    }
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 /// A body whose rewrite stops inside `apply_rules`, on the thread running it: the first rule

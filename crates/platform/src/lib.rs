@@ -3,17 +3,16 @@
     reason = "socket options, process tables, rlimits and ownership syscalls have no safe std wrapper"
 )]
 
-mod accept;
 mod certs;
 mod clock;
 mod connected_udp;
 mod cpus;
 mod exhaustion;
-pub mod file_server;
 mod home;
 mod icmp;
 mod identity;
 mod limits;
+mod listen;
 mod mem;
 pub mod mmap;
 #[cfg(target_os = "macos")]
@@ -51,10 +50,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use concord_common::{FlowKey, NetworkIdentity, ProcessInfo, RawSocket};
 
-pub use accept::is_lost_connection;
-pub use certs::{certs_from_dirs, system_root_certs};
+pub use certs::system_root_certs;
 pub use clock::{local_utc_offset, set_system_time};
-pub use connected_udp::{is_icmp_report, is_source_gone};
+pub use connected_udp::{is_icmp_report, is_source_gone, is_unconnected_icmp_report};
 pub use cpus::{assignable_cpus, available_cpus};
 pub use exhaustion::is_local_exhaustion;
 pub use home::{
@@ -63,13 +61,16 @@ pub use home::{
 };
 pub use icmp::{IcmpSocket, icmp_echo_socket};
 pub use identity::{SocketIdentity, with_same_socket};
-pub use limits::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
+pub use limits::{FdPressure, fd_pressure_ceiling, raise_fd_limit};
+pub use listen::{
+    LISTEN_BACKLOG, accept_loop, bind_wildcard, is_lost_datagram, listen_wildcard, next_backoff,
+};
 pub use mem::{
     ProcessMemory, available_memory, disable_thp, process_memory, process_memory_footprint,
-    release_free_memory, resident_memory,
+    process_memory_reach, release_free_memory, resident_memory,
 };
 pub use native::NativePlatform;
-pub use netinfo::{default_interface, interface_addrs, interface_by_name, parse_resolv_conf};
+pub use netinfo::{default_interface, interface_addrs, interface_by_name};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use nosplice::SplicePipe;
 pub use observer::SocketObserver;
@@ -126,7 +127,10 @@ pub trait Platform: Send + Sync + 'static {
 
     async fn find_owner(&self, flow: &FlowKey) -> Option<ProcessInfo>;
 
-    fn default_interface(&self) -> Option<InterfaceInfo>;
+    /// An app on a phone names none: its VPN service picks the network.
+    fn default_interface(&self) -> Option<InterfaceInfo> {
+        None
+    }
 
     /// What auto-detect binds a socket for `dest` to.
     fn interface_for(&self, _dest: IpAddr) -> Option<InterfaceInfo> {
@@ -137,8 +141,11 @@ pub trait Platform: Send + Sync + 'static {
         interface_by_name(name)
     }
 
-    /// `None` when every server the system names is the core's own TUN.
-    fn system_dns(&self) -> Option<Vec<SocketAddr>>;
+    /// `None` when every server the system names is the core's own TUN. An app on a phone names
+    /// none: the system's resolver is the TUN's while it is up, and the host sends the network's.
+    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
+        Some(Vec::new())
+    }
 
     fn fd_pressure(&self) -> bool {
         false

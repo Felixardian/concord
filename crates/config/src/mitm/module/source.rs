@@ -42,6 +42,8 @@ pub(super) fn is_comment(line: &str) -> bool {
 pub(super) enum LineRequirement<'a> {
     Expression(&'a str),
     System(&'static str),
+    /// A start-of-line form with no closed expression, or with no line after it.
+    Unreadable,
 }
 
 /// A line with its Surge requirement taken off, in the start-of-line form
@@ -49,10 +51,13 @@ pub(super) enum LineRequirement<'a> {
 pub(super) fn split_requirement(line: &str) -> (&str, Option<LineRequirement<'_>>) {
     if let Some(rest) = line.strip_prefix("#!REQUIREMENT")
         && rest.starts_with([' ', '\t'])
-        && let Some((expression, rest)) = expression(rest.trim_start())
-        && rest.starts_with([' ', '\t'])
     {
-        return (rest.trim(), Some(LineRequirement::Expression(expression)));
+        return match expression(rest.trim_start()) {
+            Some((expression, rest)) if rest.starts_with([' ', '\t']) => {
+                (rest.trim(), Some(LineRequirement::Expression(expression)))
+            }
+            _ => (line, Some(LineRequirement::Unreadable)),
+        };
     }
     for (at, mark) in line.rmatch_indices("!") {
         let Some((head, tail)) = line.split_at_checked(at + mark.len()) else {

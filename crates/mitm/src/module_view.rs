@@ -3,9 +3,10 @@
 
 use std::collections::BTreeMap;
 
+use concord_common::budget::BudgetExceeded;
 use concord_config::mitm::module::{
     ArgumentDef, IgnoreReason, ModuleFormat, ModuleInput, ModuleMeta, ModuleOff, ModuleRule,
-    NetworkDef, ResourceDef, RuleSetDef, lines, read_module_lines,
+    NetworkDef, ResourceDef, RuleSetDef, lines, read_module,
 };
 use concord_config::mitm::modules::name_stored_files;
 
@@ -51,13 +52,13 @@ pub(crate) fn view_module(
     input: &ModuleInput<'_>,
     env: &ParseEnv,
     stored: &impl Fn(&str) -> Option<String>,
-) -> ModuleView {
+) -> Result<ModuleView, BudgetExceeded> {
     let lines = lines(text);
-    let def = read_module_lines(text, &lines, input);
-    let mut section = def.section_from_lines(&lines);
+    let def = read_module(text, input)?;
+    let mut section = def.section(text);
     name_stored_files(&mut section, stored);
     let mut validation = check_def(&section, env);
-    let force_http = check_def(&def.force_http_section_from_lines(&lines), env);
+    let force_http = check_def(&def.force_http_section(text), env);
     if let Some(issues) = force_http.issues.into_values().next() {
         validation.issues.insert(FORCE_HTTP.to_string(), issues);
     }
@@ -72,7 +73,7 @@ pub(crate) fn view_module(
             .to_string()
     };
     let asks_consent = def.asks_consent();
-    ModuleView {
+    Ok(ModuleView {
         format: def.format,
         meta: def.meta,
         off: def.off,
@@ -102,5 +103,5 @@ pub(crate) fn view_module(
                 detail: ignored.detail,
             })
             .collect(),
-    }
+    })
 }

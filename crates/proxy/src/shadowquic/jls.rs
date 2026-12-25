@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn shared_jls_vector_matches_across_client_and_quic_server() {
-        // Go 1.27.3 / mihomo 3c0d10a5 ServerHello vector shared with concord-tls::jls::tests.
+        // Go 1.27.3 / mihomo d46a8e8b ServerHello vector shared with concord-tls::jls::tests.
         let auth = user();
         let mut auth_hello = vec![SERVER_HELLO, 0, 0, 38, 3, 3];
         auth_hello.extend_from_slice(&[0; RANDOM_LEN]);

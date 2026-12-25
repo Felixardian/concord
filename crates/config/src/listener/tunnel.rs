@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use concord_common::addr::split_host_port;
 use serde_json::Value;
 
 use super::Networks;
@@ -92,16 +93,11 @@ pub(super) fn bind_addr(text: &str) -> Result<SocketAddr> {
 }
 
 pub(super) fn host_port(text: &str) -> Result<HostPort> {
-    let invalid = || ConfigError::new(format!("invalid tunnel target or address {text}"));
-    let (host, port) = text.rsplit_once(':').ok_or_else(invalid)?;
-    let host = match host.strip_prefix('[') {
-        Some(inner) => inner.strip_suffix(']').ok_or_else(invalid)?,
-        None if host.contains(':') => return Err(invalid()),
-        None => host,
-    };
+    let (host, port) = split_host_port(text)
+        .ok_or_else(|| ConfigError::new(format!("invalid tunnel target or address {text}")))?;
     Ok(HostPort {
         host: host.to_owned(),
-        port: port.parse().map_err(|_| invalid())?,
+        port,
     })
 }
 

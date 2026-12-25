@@ -13,7 +13,7 @@ pub(crate) async fn apply(
 ) -> io::Result<BoxStream> {
     let stream = ws::apply(io, &opts.ws, &opts.host, tasks).await?;
     if opts.mux {
-        smux_stream(stream, tasks).await
+        smux_stream(stream, false, tasks).await
     } else {
         Ok(stream)
     }

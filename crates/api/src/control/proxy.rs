@@ -11,7 +11,7 @@ use crate::stream::{EventStream, Subscription};
 use crate::watch as streams;
 
 fn member((node, state): (NodeView, NodeStateView)) -> (NodeInfo, ProxyState) {
-    (convert::node_info(&node), convert::proxy_state(state))
+    ((&node).into(), convert::proxy_state(state))
 }
 
 fn expected_statuses(text: Option<&str>) -> Result<StatusRanges, ApiError> {

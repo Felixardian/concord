@@ -380,7 +380,7 @@ impl SmartState {
         })
     }
 
-    pub fn reset_network(&self, _now: Stamp) -> Actions {
+    pub fn reset_network(&self) -> Actions {
         let mut book = lock(&self.book);
         book.reset(self.flows.load(Ordering::Relaxed));
         Actions {

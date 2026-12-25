@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io;
 
 use bytes::{Buf, BytesMut};
@@ -296,15 +297,15 @@ pub(crate) fn strip_hop_by_hop(headers: &mut Headers) {
     ] {
         headers.remove(name);
     }
-    let named: Vec<String> = headers
+    let named: HashSet<Vec<u8>> = headers
         .get_all("Connection")
-        .flat_map(|v| v.split(|&b| b == b','))
-        .map(|p| String::from_utf8_lossy(p.trim_ascii()).into_owned())
+        .flat_map(|value| value.split(|&byte| byte == b','))
+        .map(|name| name.trim_ascii().to_ascii_lowercase())
         .collect();
-    headers.remove("Connection");
-    for name in named.iter().filter(|n| !n.is_empty()) {
-        headers.remove(name);
-    }
+    headers.0.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case("Connection")
+            && (named.is_empty() || !named.contains(&name.to_ascii_lowercase().into_bytes()))
+    });
 }
 
 #[cfg(test)]
@@ -334,6 +335,20 @@ mod tests {
         strip_hop_by_hop(&mut h);
         let names: Vec<&str> = h.iter().map(|(name, _)| name).collect();
         assert_eq!(names, ["Host", "Accept"]);
+    }
+
+    #[test]
+    fn every_header_connection_names_goes_however_many() {
+        let named: Vec<String> = (0..500).map(|index| format!("X-Hop-{index}")).collect();
+        let mut h = headers(&[("Host", "a"), ("Connection", &named.join(", "))]);
+        for name in &named {
+            h.push(&name.to_ascii_lowercase(), b"1");
+        }
+        h.push("Connection", b"x-last");
+        h.push("X-Last", b"1");
+        strip_hop_by_hop(&mut h);
+        let names: Vec<&str> = h.iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["Host"]);
     }
 
     #[test]

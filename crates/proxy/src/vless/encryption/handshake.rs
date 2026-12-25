@@ -8,7 +8,7 @@ use rand::RngExt;
 use tokio::io::AsyncReadExt;
 
 use super::crypto::{Aead, Ctr};
-use super::record::Session;
+use super::record::{Receive, Session};
 use super::wire::{
     GapFlush, HASH32_LEN, IV_LEN, MAX_NONCE, MIN_PFS_LEN, PFS_EXCHANGE_LEN, PfsOffer, PfsReply,
     SEALED_LEN_SIZE, SEALED_TICKET_SIZE, TICKET_LEN, TicketWire, X25519_KEY_LEN, append_sealed,
@@ -104,13 +104,11 @@ impl Client {
         Ok(Session {
             united,
             send,
-            recv: None,
-            aes,
+            receive: Receive::AfterRandom {
+                resume: (self.clone(), ticket.pfs),
+            },
             iv,
-            recv_iv: None,
-            padding: None,
             prewrite: hello,
-            resume: Some((self.clone(), ticket.pfs)),
             random: self.mode == Mode::Random,
         })
     }
@@ -166,13 +164,13 @@ impl Client {
         Ok(Session {
             united,
             send,
-            recv: Some(recv),
-            aes,
+            receive: Receive::Keyed {
+                aead: recv,
+                iv: bytes,
+                padding: Some(padding),
+            },
             iv,
-            recv_iv: Some(bytes),
-            padding: Some(padding),
             prewrite: Vec::new(),
-            resume: None,
             random: self.mode == Mode::Random,
         })
     }

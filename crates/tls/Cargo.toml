@@ -27,6 +27,7 @@ tokio-rustls = { workspace = true }
 aws-lc-rs = { workspace = true }
 rustls-pki-types = { workspace = true }
 webpki = { workspace = true }
+x509-parser = { workspace = true }
 boring = { workspace = true }
 boring-sys = { workspace = true }
 tokio-boring = { workspace = true }

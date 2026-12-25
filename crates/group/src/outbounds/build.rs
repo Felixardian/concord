@@ -8,13 +8,14 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use concord_common::{Address, BoxStream, CoreError, DialCx, NodeDialer, PacketSession};
 use concord_config::ConfigError;
-use concord_config::filter::{Matcher, compile_pattern};
+use concord_config::builtin::Builtin;
 use concord_config::group::{GroupDef, GroupKind, LbStrategy};
+use concord_config::members::Selection;
 use concord_config::profile::Profile;
 
 use super::{Entry, Outbounds, PickCache};
 use crate::check::{Check, CheckParams, Source};
-use crate::deps::{Builtin, DEFAULT_TEST_TIMEOUT, GroupDeps};
+use crate::deps::{DEFAULT_TEST_TIMEOUT, GroupDeps};
 use crate::error::GroupError;
 use crate::group::{Group, GroupParts, Policy};
 use crate::health::StatusRanges;
@@ -48,15 +49,6 @@ impl NodeDialer for WeakNodes {
             None => Err(CoreError::UnknownNode(name.to_string()).into()),
         }
     }
-}
-
-fn compile_parts(text: &str, sep: char) -> Result<Vec<Matcher>, ConfigError> {
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    text.split(sep)
-        .map(|part| compile_pattern(part, false))
-        .collect()
 }
 
 fn policy_of(def: &GroupDef) -> Policy {
@@ -158,22 +150,15 @@ impl Builder<'_> {
     }
 
     fn empty_fallback(&self, def: &GroupDef) -> Result<EmptyFallback, GroupError> {
-        let fallback_leaf = match self.table.get(def.empty_fallback.as_str()) {
-            Some(Entry::Leaf(leaf)) => Some(leaf.clone()),
-            _ => None,
-        };
-        let explicit_fallback = def.explicit_empty_fallback && fallback_leaf.is_some();
-        let empty_fallback = match fallback_leaf {
-            Some(leaf) => leaf,
-            None => match self.table.get("COMPATIBLE") {
-                Some(Entry::Leaf(leaf)) => leaf.clone(),
-                _ => return Err(ConfigError::new("COMPATIBLE is missing").into()),
-            },
-        };
-        Ok(EmptyFallback {
-            leaf: empty_fallback,
-            explicit: explicit_fallback,
-        })
+        let is_leaf = |name: &str| matches!(self.table.get(name), Some(Entry::Leaf(_)));
+        let (name, explicit) = def.fallback(is_leaf);
+        match self.table.get(name) {
+            Some(Entry::Leaf(leaf)) => Ok(EmptyFallback {
+                leaf: leaf.clone(),
+                explicit,
+            }),
+            _ => Err(ConfigError::new(format!("{name} is missing")).into()),
+        }
     }
 
     fn build_group(&mut self, def: &GroupDef) -> Result<Arc<Group>, GroupError> {
@@ -181,12 +166,8 @@ impl Builder<'_> {
         let uses = self.resolve_providers(def)?;
 
         let shared = self.shared.clone();
-        let url = def
-            .url
-            .as_ref()
-            .or_else(|| uses.iter().find_map(|provider| provider.health_check_url()))
-            .unwrap_or(&shared.default_url)
-            .clone();
+        let checked_at = uses.iter().filter_map(|used| used.health_check_url());
+        let url = def.test_url(checked_at, &shared.default_url).clone();
         let expected = StatusRanges::parse(&def.expected_status).unwrap_or_default();
 
         let empty_fallback = self.empty_fallback(def)?;
@@ -242,16 +223,7 @@ impl Builder<'_> {
             quarantined: self.quarantined.clone(),
             own,
             uses,
-            use_position: def.use_position.clone(),
-            filter: compile_parts(&def.filter, '`')
-                .map_err(|err| err.prefixed(&format!("{}: filter: ", def.name)))?,
-            exclude_filter: compile_parts(&def.exclude_filter, '`')
-                .map_err(|err| err.prefixed(&format!("{}: exclude-filter: ", def.name)))?,
-            exclude_type: if def.exclude_type.is_empty() {
-                Vec::new()
-            } else {
-                def.exclude_type.split('|').map(str::to_string).collect()
-            },
+            selection: Selection::of(def)?,
             own_check,
             test_timeout: if def.timeout > 0 {
                 Duration::from_millis(u64::from(def.timeout))
@@ -276,27 +248,13 @@ impl Outbounds {
         let factory = deps.factory.clone();
         let mut table: HashMap<Arc<str>, Entry> = HashMap::new();
         let mut node_order: Vec<Arc<str>> = Vec::new();
-        for (name, which) in [
-            ("DIRECT", Builtin::Direct),
-            ("REJECT", Builtin::Reject),
-            ("REJECT-DROP", Builtin::RejectDrop),
-            ("COMPATIBLE", Builtin::Compatible),
-            ("PASS", Builtin::Pass),
-            ("PASS-RULE", Builtin::PassRule),
-        ] {
-            let name: Arc<str> = Arc::from(name);
+        for which in Builtin::LISTED.into_iter().chain(Builtin::replies()) {
             table.insert(
-                name.clone(),
+                Arc::from(which.name()),
                 Entry::Leaf(Leaf::new(factory.builtin(which), None)),
             );
-            node_order.push(name);
         }
-        for name in concord_config::builtin::REJECT_REPLIES {
-            table.insert(
-                Arc::from(name),
-                Entry::Leaf(Leaf::new(factory.builtin(Builtin::RejectReply(name)), None)),
-            );
-        }
+        node_order.extend(Builtin::LISTED.map(|which| Arc::from(which.name())));
         for outbound in deps.extra_builtins {
             let name = outbound.info().name.clone();
             table.insert(name.clone(), Entry::Leaf(Leaf::new(outbound, None)));

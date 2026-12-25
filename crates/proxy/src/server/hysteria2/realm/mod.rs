@@ -31,7 +31,6 @@ use crate::server::{ServerEnv, ServerError};
 const EVENT_BUFFER: usize = 16;
 const MAX_PUNCH_ATTEMPTS: usize = 64;
 const MAX_PUNCH_ADDRESSES: usize = 8;
-const MAX_CONTROL_BODY: usize = 64 * 1024;
 const MAX_SSE_BUFFER: usize = 64 * 1024;
 const STUN_CACHE_TTL: Duration = Duration::from_secs(10);
 const SSE_BACKOFF_MIN: Duration = Duration::from_secs(1);

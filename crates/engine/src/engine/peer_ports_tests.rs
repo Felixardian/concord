@@ -44,7 +44,7 @@ impl Rig {
         std::fs::write(self.home.path().join("config.yaml"), profile).unwrap();
         let ticket = self.engine.life_ticket().unwrap();
         self.engine
-            .setup_admitting(ticket, Origin::Host, setup_request(), None, None, admission)
+            .setup(ticket, Origin::Host, setup_request(), None, None, admission)
             .await
             .map(drop)
     }
@@ -52,7 +52,7 @@ impl Rig {
     async fn standalone(&self, profile: &str) -> Result<(), Failure> {
         std::fs::write(self.home.path().join("config.yaml"), profile).unwrap();
         self.engine
-            .setup(SetupRequest {
+            .host_setup(SetupRequest {
                 source: ProfileSource::Started,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),
@@ -63,7 +63,10 @@ impl Rig {
     async fn committed(&self) -> Option<InboundPorts> {
         let ticket = self.engine.life_ticket().unwrap();
         let state = self.engine.admitted(ticket).await.unwrap();
-        state.as_ref().map(|applied| applied.peer_ports.clone())
+        state
+            .applied
+            .as_ref()
+            .map(|applied| applied.peer_ports.clone())
     }
 }
 
@@ -135,7 +138,7 @@ async fn a_hosts_core_warns_about_a_profile_table_and_does_not_read_it() {
     let rig = Rig::new(false).await;
     let profile = with_table("{tcp: not-even-a-list}", "");
     rig.apply(&profile, PeerAdmission::default()).await.unwrap();
-    let warnings = rig.engine.warnings.load_full();
+    let warnings = rig.engine.config.warnings();
     let warned = warnings
         .read()
         .iter()
@@ -224,6 +227,29 @@ async fn the_controllers_port_is_held_however_its_address_is_written() {
         assert_eq!(rig.committed().await, None, "{address}");
         rig.engine.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn the_system_proxys_port_is_refused_by_a_start_and_by_an_apply() {
+    let rig = Rig::new(false).await;
+    let listing = |port| PeerAdmission {
+        host_ports: ports(&[port], &[]),
+        ..PeerAdmission::default()
+    };
+    let start = |port| {
+        let ticket = rig.engine.life_ticket().unwrap();
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        rig.engine.start_listeners_with(ticket, Some(address))
+    };
+    let (listed, entry) = (17899, concord_test_support::port_to_bind_later());
+    rig.apply(JOINED, listing(listed)).await.unwrap();
+    refused(start(listed).await, "system proxy");
+    assert!(!rig.engine.is_running());
+
+    start(entry).await.unwrap();
+    refused(rig.apply(JOINED, listing(entry)).await, "system proxy");
+    assert_eq!(rig.committed().await, Some(ports(&[listed], &[])));
+    rig.engine.shutdown().await;
 }
 
 #[tokio::test]

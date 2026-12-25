@@ -7,12 +7,11 @@ use concord_engine::{
     DelayTarget, Engine, GroupView, NodeStateView, NodeView, ProxyView, ProxyViews, StatusRanges,
 };
 use concord_proto::types::{
-    ConnectionSnapshot, DelayRunEvent, EngineStatus, GroupInfo, MeshStatus, NodeInfo, ProxyDelta,
-    ProxyGroups, Traffic,
+    ConnectionSnapshot, DelayRunEvent, GroupInfo, MeshStatus, NodeInfo, ProxyDelta, ProxyGroups,
+    Traffic,
 };
 use futures_util::stream;
 use futures_util::{FutureExt, StreamExt};
-use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -80,6 +79,7 @@ pub fn connections(
     counters: bool,
 ) -> Subscription<ConnectionSnapshot, concord_proto::types::ConnectionDelta> {
     let live: ConnStream = bus.watch_connections(counters);
+    let due = live.due();
     let records = engine.connections();
     let mut known: Option<HashSet<u64>> = Some(records.iter().map(|record| record.seq).collect());
     let snapshot = snapshot_of(&records);
@@ -93,17 +93,10 @@ pub fn connections(
         };
         std::future::ready(keep.then_some(delivery))
     });
-    Subscription::new(Some(snapshot), events.boxed())
-}
-
-pub fn engine_state(rx: watch::Receiver<EngineStatus>) -> Subscription<EngineStatus, EngineStatus> {
-    let snapshot = rx.borrow().clone();
-    let events = stream::unfold(rx, |mut rx| async move {
-        rx.changed().await.ok()?;
-        let data = rx.borrow_and_update().clone();
-        Some((Delivery::Event { data, dropped: 0 }, rx))
-    });
-    Subscription::new(Some(snapshot), events.boxed())
+    Subscription {
+        due,
+        ..Subscription::new(Some(snapshot), events.boxed())
+    }
 }
 
 pub(crate) async fn mesh(mesh: MeshBinding) -> Subscription<MeshStatus, MeshStatus> {
@@ -126,22 +119,6 @@ pub(crate) async fn mesh(mesh: MeshBinding) -> Subscription<MeshStatus, MeshStat
     Subscription::new(Some(snapshot), events.boxed())
 }
 
-fn groups_of(views: &ProxyViews) -> ProxyGroups {
-    let mut groups = Vec::new();
-    let mut nodes = Vec::new();
-    for (_, view) in &views.proxies {
-        match view {
-            ProxyView::Group(group) => groups.push(convert::group_info(group)),
-            ProxyView::Node(node) => nodes.push(convert::node_info(node)),
-        }
-    }
-    ProxyGroups {
-        order: views.all.iter().map(ToString::to_string).collect(),
-        groups,
-        nodes,
-    }
-}
-
 pub fn profile_proxies(
     members: Vec<(ProxyView, NodeStateView)>,
 ) -> (ProxyGroups, Vec<NodeStateView>) {
@@ -153,8 +130,8 @@ pub fn profile_proxies(
     let mut states = Vec::with_capacity(members.len());
     for (view, state) in members {
         match &view {
-            ProxyView::Group(group) => proxies.groups.push(convert::group_info(group)),
-            ProxyView::Node(node) => proxies.nodes.push(convert::node_info(node)),
+            ProxyView::Group(group) => proxies.groups.push(group.into()),
+            ProxyView::Node(node) => proxies.nodes.push(node.into()),
         }
         states.push(state);
     }
@@ -162,7 +139,7 @@ pub fn profile_proxies(
 }
 
 pub fn proxy_groups(engine: &Engine) -> ProxyGroups {
-    groups_of(&engine.proxy_views())
+    ProxyGroups::from(&engine.proxy_views())
 }
 
 /// What the client holds, to send only what differs.
@@ -199,13 +176,13 @@ impl ProxyMemo {
             .groups
             .iter()
             .filter(|(name, group)| self.groups.get(*name) != Some(group))
-            .map(|(_, group)| convert::group_info(group))
+            .map(|(_, group)| group.into())
             .collect();
         let nodes: Vec<NodeInfo> = next
             .nodes
             .iter()
             .filter(|(name, node)| self.nodes.get(*name) != Some(node))
-            .map(|(_, node)| convert::node_info(node))
+            .map(|(_, node)| node.into())
             .collect();
         let mut removed: Vec<String> = self
             .groups
@@ -244,7 +221,7 @@ fn is_empty(delta: &ProxyDelta) -> bool {
 pub fn proxies(engine: Arc<Engine>, bus: &EventBus) -> Subscription<ProxyGroups, ProxyDelta> {
     let cues = bus.watch_route();
     let views = engine.proxy_views();
-    let snapshot = groups_of(&views);
+    let snapshot = ProxyGroups::from(&views);
     let memo = ProxyMemo::of(views);
     let events = stream::unfold(
         (engine, cues, memo),
@@ -335,7 +312,7 @@ mod tests {
             name.clone(),
             ProxyView::Group(GroupView {
                 name,
-                kind: "Selector",
+                kind: concord_engine::GroupKind::Select,
                 now: Some(now.to_string()),
                 all: Some(members),
                 test_url: String::new(),
@@ -417,7 +394,7 @@ mod tests {
                 group_view("G2", "n1", vec![Arc::from("n1")]),
             ],
         };
-        let initial = groups_of(&v0);
+        let initial = ProxyGroups::from(&v0);
         let mut fast = ProxyMemo::of(v0.clone());
         let mut slow = ProxyMemo::of(v0.clone());
 

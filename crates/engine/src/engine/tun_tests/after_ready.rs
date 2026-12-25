@@ -7,7 +7,7 @@ use std::time::Duration;
 use concord_tun::testing::{FakeDevice, fake_device, start_fake_device};
 use concord_tun::{Device, TunOptions};
 use futures_util::FutureExt;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use super::{android_initialized, setup_request};
@@ -76,7 +76,7 @@ const ECHO: [u8; 28] = [
 
 async fn after_ready(fault: Fault) {
     let (engine, _home) = android_initialized("rules:\n  - MATCH,DIRECT\n").await;
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     let (inner, net) = fake_device(8, 2048);
     let probe = Arc::new(Probe::default());
     let device = DeviceWithFault {
@@ -86,21 +86,28 @@ async fn after_ready(fault: Fault) {
     };
     let starting = start_fake_device(&TunOptions::default(), Default::default(), device).unwrap();
     let finished = starting.finished();
-    engine.tun.lock().await.admit(starting).await.unwrap();
+    engine
+        .config
+        .turn
+        .lock()
+        .await
+        .tun
+        .admit(starting)
+        .await
+        .unwrap();
 
-    let (tx, mut events) = mpsc::unbounded_channel();
-    engine.observe_lifecycle(move || tx.send(()).unwrap());
+    let mut standing = engine.standing();
     engine.start_listeners().await;
     assert!(engine.is_running());
     assert!(engine.tun_fault().is_none());
-    assert_eq!(events.try_recv(), Ok(()));
-    assert!(events.is_empty());
+    assert!(standing.has_changed().unwrap());
+    standing.mark_unchanged();
 
     let limit = Duration::from_secs(5);
     assert!(net.inject(&ECHO));
     let reply = timeout(limit, net.take_vec()).await.unwrap();
     assert_eq!(reply.get(20), Some(&0));
-    assert_eq!(engine.tun.lock().await.stats().unwrap().icmp_echo, 1);
+    assert_eq!(engine.tun_stats().unwrap().icmp_echo, 1);
 
     probe.armed.store(true, Ordering::SeqCst);
     assert!(net.inject(&ECHO));
@@ -117,14 +124,14 @@ async fn after_ready(fault: Fault) {
     .expect("neither an echo reply nor a device drop");
     let hits = probe.hits.load(Ordering::SeqCst);
     assert!(hits > 0, "fault never reached the driver");
-    let notified = matches!(timeout(limit, events.recv()).await, Ok(Some(())));
+    let notified = matches!(timeout(limit, standing.changed()).await, Ok(Ok(())));
     let detail = engine
         .extended_memory_stats(true)
         .await
         .unwrap()
         .detail
         .unwrap();
-    let stats = engine.tun.lock().await.stats();
+    let stats = engine.tun_stats();
     assert_eq!(detail.tun, stats);
     let ended = finished.wait().now_or_never().is_some();
     let running = engine.is_running();
@@ -140,7 +147,10 @@ async fn after_ready(fault: Fault) {
     assert!(finished.wait().now_or_never().is_some());
     assert!(!engine.is_running());
     if running {
-        assert_eq!(events.try_recv(), Ok(()), "explicit stop should notify");
+        assert!(
+            standing.has_changed().unwrap(),
+            "explicit stop should notify"
+        );
     }
     engine.shutdown().await;
 
@@ -188,10 +198,9 @@ async fn poller_failure_notifies_the_owner() {
 #[tokio::test(start_paused = true)]
 async fn a_late_failure_cannot_mark_a_replacement_tunnel() {
     let (engine, _home) = android_initialized("rules:\n  - MATCH,DIRECT\n").await;
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     engine.start_listeners().await;
-    let (tx, mut events) = mpsc::unbounded_channel();
-    engine.observe_lifecycle(move || tx.send(()).unwrap());
+    let mut standing = engine.standing();
     let (inner, old) = fake_device(8, 2048);
     let probe = Arc::new(Probe::default());
     let device = DeviceWithFault {
@@ -200,33 +209,46 @@ async fn a_late_failure_cannot_mark_a_replacement_tunnel() {
         probe: probe.clone(),
     };
     let start = |dev| start_fake_device(&TunOptions::default(), Default::default(), dev).unwrap();
-    let mut slot = engine.tun.lock().await;
-    slot.admit(start(device)).await.unwrap();
-    probe.armed.store(true, Ordering::SeqCst);
-    assert!(old.inject(&ECHO));
     let limit = Duration::from_secs(1);
-    timeout(limit, probe.dropped.notified()).await.unwrap();
-    slot.close().await;
+    let owner = engine.clone();
+    // The device wakes this task before its end wakes the one that reports the failure.
+    let closed = tokio::spawn(async move {
+        let mut state = owner.config.turn.lock().await;
+        state.tun.admit(start(device)).await.unwrap();
+        probe.armed.store(true, Ordering::SeqCst);
+        assert!(old.inject(&ECHO));
+        timeout(limit, probe.dropped.notified()).await.unwrap();
+        assert!(
+            owner.tun_stats().is_some(),
+            "the failure was reported before the close"
+        );
+        state.tun.close().await;
+    });
+    closed.await.unwrap();
     let (inner, fresh) = fake_device(8, 2048);
-    slot.admit(start(DeviceWithFault {
-        inner,
-        fault: Fault::Permanent,
-        probe: Arc::default(),
-    }))
-    .await
-    .unwrap();
-    drop(slot);
+    let mut state = engine.config.turn.lock().await;
+    state
+        .tun
+        .admit(start(DeviceWithFault {
+            inner,
+            fault: Fault::Permanent,
+            probe: Arc::default(),
+        }))
+        .await
+        .unwrap();
+    drop(state);
     assert!(fresh.inject(&ECHO));
     assert_eq!(
         timeout(limit, fresh.take_vec()).await.unwrap().get(20),
         Some(&0)
     );
-    assert!(timeout(limit, events.recv()).await.is_err());
+    assert!(timeout(limit, standing.changed()).await.is_err());
     assert!(engine.tun_fault().is_none());
     assert!(engine.is_running());
     engine.stop_vpn_tun().await;
-    assert_eq!(events.try_recv(), Ok(()));
-    assert!(timeout(limit, events.recv()).await.is_err());
+    assert!(standing.has_changed().unwrap());
+    standing.mark_unchanged();
+    assert!(timeout(limit, standing.changed()).await.is_err());
     assert!(engine.tun_fault().is_none());
     engine.shutdown().await;
 }

@@ -42,6 +42,8 @@ pub struct MockReality {
     pub suite: u16,
     pub jls: bool,
     pub fragmented: bool,
+    /// The key exchange group the last handshake took.
+    pub group: std::sync::atomic::AtomicU16,
 }
 
 impl MockReality {
@@ -67,6 +69,7 @@ impl MockReality {
             suite: 0x1301,
             jls: false,
             fragmented: false,
+            group: Default::default(),
         }
     }
 }
@@ -155,6 +158,8 @@ impl MockReality {
         } else {
             GROUP_X25519
         };
+        self.group
+            .store(group, std::sync::atomic::Ordering::Relaxed);
         let (share, shared) = server_share(group, parsed.share(group).unwrap())?;
 
         let mut random = [0u8; 32];

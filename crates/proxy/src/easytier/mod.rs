@@ -1,26 +1,26 @@
-//! The `easytier` outbound. The node itself runs in `libconcord_easytier`; here are its sockets,
-//! its user-space stack and its lifetime.
+//! The `easytier` outbound: an easytier-core node over Concord's sockets and user-space stack.
 
 mod config;
 mod dns;
 mod generation;
-mod handles;
+mod host;
 mod lifecycle;
 mod overlay;
+mod sockets;
 mod underlay;
 
 #[cfg(test)]
 mod tests;
 
-use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use concord_common::error::context;
 use concord_common::{
     Address, BoxStream, DialCx, HostResolver, Initiator, IpVersion, Outbound, OutboundInfo,
-    OutboundKind, PacketSession, UdpIp,
+    PacketSession, UdpIp,
 };
 use concord_config::proxy::{EasyTierOpts, ProxyDef};
 use tokio::time::timeout;
@@ -67,7 +67,7 @@ async fn resolve(
     if let Ok(ip) = host.parse::<IpAddr>() {
         return ipv4_only(ip);
     }
-    if let Some(ip) = overlay::lookup(host, zone, &node.peers()) {
+    if let Some(ip) = overlay::lookup(host, zone, &node.peers().await) {
         return Ok(ip);
     }
     if overlay::in_zone(host, zone) {
@@ -121,16 +121,11 @@ impl Outbound for EasyTier {
             ),
         };
         addressed(&node, cx).await?;
-        let mut conn = node
+        let target = SocketAddr::from((ip, port));
+        let conn = node
             .stack
-            .connect_tcp(SocketAddr::from((ip, port)), Congestion::default())?;
-        let established = poll_fn(|cx| conn.poll_established(cx));
-        match cx.remaining() {
-            Some(wait) => timeout(wait, established).await.map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "easytier connect timed out")
-            })??,
-            None => established.await?,
-        }
+            .connect(target, Congestion::default(), cx.remaining())
+            .await?;
         Ok(Box::new(IpStream::new(conn, node)))
     }
 
@@ -156,7 +151,7 @@ impl Outbound for EasyTier {
             session
                 .seed(host)
                 .await
-                .map_err(|err| io::Error::other(format!("can't resolve ip: {err}")))?;
+                .map_err(|err| context(err, "can't resolve ip"))?;
         }
         Ok(Arc::new(session))
     }
@@ -168,7 +163,7 @@ impl Outbound for EasyTier {
     async fn exchange_dns(&self, cx: &DialCx<'_>, query: &[u8]) -> Option<io::Result<Vec<u8>>> {
         let answered = async {
             let node = self.runs.current(cx).await?;
-            dns::answer(query, &self.zone, &node.peers())
+            dns::answer(query, &self.zone, &node.peers().await)
         };
         Some(answered.await)
     }
@@ -182,7 +177,7 @@ impl Outbound for EasyTier {
             resolved
                 .await
                 .map(|ip| IpAddr::V4(ip).into())
-                .map_err(|err| io::Error::other(format!("can't resolve ip: {err}"))),
+                .map_err(|err| context(err, "can't resolve ip")),
         )
     }
 }
@@ -236,7 +231,7 @@ pub(crate) fn build(
         opts.network_name.as_str()
     };
     let egress = Egress::new(&def.name, &def.common);
-    let info = egress.info(OutboundKind::EasyTier, server, 0, def.common.udp);
+    let info = egress.info(def.kind.outbound_kind(), server, 0, def.common.udp);
     Ok(Arc::new(EasyTier {
         info: OutboundInfo {
             addr: Arc::from(server),

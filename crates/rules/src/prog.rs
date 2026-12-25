@@ -1,6 +1,7 @@
+use concord_common::domain::has_suffix;
 use concord_config::rule::{Cond, RuleDef};
 
-use crate::eval::{Ev, EvResult, Node, has_domain_suffix};
+use crate::eval::{Ev, EvResult, Node};
 use crate::runs::{DomainRun, IpRun, UrlRun};
 use crate::table::RuleTable;
 
@@ -16,7 +17,7 @@ impl HostMatch {
     pub(crate) fn matches(self, host: &str, payload: &str) -> bool {
         match self {
             HostMatch::Exact => host == payload,
-            HostMatch::Suffix => has_domain_suffix(host, payload),
+            HostMatch::Suffix => has_suffix(host, payload),
             HostMatch::Keyword => host.contains(payload),
         }
     }

@@ -215,6 +215,7 @@ pub fn meta(key: &str) -> Meta {
         "wait_share" => ("runnable-but-waiting / CPU", Lower),
         "interval_cv" => ("rate jitter (CV of 100 ms rates)", Lower),
         "peak_mib" => ("peak MiB", Lower),
+        "server_peak_mib" => ("server peak MiB", Lower),
         "footprint_mib" => ("MiB", Lower),
         "rss_mib" => ("RSS MiB", Lower),
         "loss_pct" => ("loss %", Lower),

@@ -6,7 +6,7 @@ use super::{
 use crate::tls13::wire::{TLS12, TLS13};
 
 pub static FIREFOX_120: FingerprintSpec = FingerprintSpec {
-    name: "firefox120",
+    user_agent: Some("Firefox"),
     grease: false,
     permute_extensions: false,
     tls13: true,
@@ -44,7 +44,7 @@ pub static FIREFOX_120: FingerprintSpec = FingerprintSpec {
 };
 
 pub static SAFARI_16: FingerprintSpec = FingerprintSpec {
-    name: "safari16",
+    user_agent: Some("Safari"),
     grease: true,
     permute_extensions: false,
     tls13: true,

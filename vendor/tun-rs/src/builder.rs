@@ -63,7 +63,6 @@ let dev = DeviceBuilder::new()
     .with(|builder| {
         builder
             .ring_capacity(0x40_0000)  // 4MB ring buffer
-            .wintun_log(true)          // Enable Wintun logging
             .description("My VPN");     // Set device description
     })
     .build_sync().unwrap();
@@ -296,7 +295,7 @@ pub(crate) struct DeviceConfig {
     #[cfg(windows)]
     pub(crate) device_guid_of: Option<fn(&str) -> u128>,
     #[cfg(windows)]
-    pub(crate) wintun_log: Option<bool>,
+    pub(crate) wintun_log: Option<crate::platform::WintunLogger>,
     /// Path to the wintun file on Windows.
     #[cfg(windows)]
     pub(crate) wintun_file: Option<String>,
@@ -449,11 +448,12 @@ impl DeviceBuilderGuard<'_> {
         self.0.device_guid = Some(device_guid);
         self
     }
-    /// Enables or disables Wintun logging.
+    // Concord: takes the callback itself.
+    /// Sets what receives Wintun's log.
     ///
     /// By default, logging is disabled.
     #[cfg(windows)]
-    pub fn wintun_log(&mut self, wintun_log: bool) -> &mut Self {
+    pub fn wintun_log(&mut self, wintun_log: crate::platform::WintunLogger) -> &mut Self {
         self.0.wintun_log = Some(wintun_log);
         self
     }
@@ -894,7 +894,7 @@ pub struct DeviceBuilder {
     #[cfg(windows)]
     device_guid_of: Option<fn(&str) -> u128>,
     #[cfg(windows)]
-    wintun_log: Option<bool>,
+    wintun_log: Option<crate::platform::WintunLogger>,
     #[cfg(windows)]
     wintun_file: Option<String>,
     #[cfg(windows)]
@@ -1070,11 +1070,12 @@ impl DeviceBuilder {
         self.device_guid_of = Some(guid_of);
         self
     }
-    /// Enables or disables Wintun logging.
+    // Concord: takes the callback itself.
+    /// Sets what receives Wintun's log.
     ///
     /// By default, logging is disabled.
     #[cfg(windows)]
-    pub fn wintun_log(mut self, wintun_log: bool) -> Self {
+    pub fn wintun_log(mut self, wintun_log: crate::platform::WintunLogger) -> Self {
         self.wintun_log = Some(wintun_log);
         self
     }
@@ -1344,16 +1345,24 @@ impl DeviceBuilder {
         }
     }
     pub(crate) fn config(self, device: &DeviceImpl) -> io::Result<()> {
+        // Concord: Windows names the step in its error.
+        #[cfg(windows)]
+        use crate::platform::in_step;
+        #[cfg(not(windows))]
+        fn in_step<T>(_: &str, result: io::Result<T>) -> io::Result<T> {
+            result
+        }
+
         if let Some(mtu) = self.mtu {
-            device.set_mtu(mtu)?;
+            in_step("set the MTU", device.set_mtu(mtu))?;
         }
         #[cfg(windows)]
         if let Some(mtu) = self.mtu_v6 {
-            device.set_mtu_v6(mtu)?;
+            in_step("set the IPv6 MTU", device.set_mtu_v6(mtu))?;
         }
         #[cfg(windows)]
         if let Some(metric) = self.metric {
-            device.set_metric(metric)?;
+            in_step("set the metric", device.set_metric(metric))?;
         }
         #[cfg(target_os = "linux")]
         if let Some(tx_queue_len) = self.tx_queue_len {
@@ -1377,17 +1386,23 @@ impl DeviceBuilder {
             #[cfg(all(target_os = "linux", not(feature = "address-management")))]
             device.configure_initial_ipv4(address, prefix, destination)?;
             #[cfg(any(not(target_os = "linux"), feature = "address-management"))]
-            device.set_network_address(address, prefix, destination)?;
+            in_step(
+                "set the IPv4 address",
+                device.set_network_address(address, prefix, destination),
+            )?;
         }
         if let Some(ipv6) = self.ipv6 {
             for (address, prefix) in ipv6 {
                 let prefix = prefix?;
                 let address = address?;
-                device.add_address_v6(address, prefix)?;
+                in_step(
+                    "add an IPv6 address",
+                    device.add_address_v6(address, prefix),
+                )?;
             }
         }
         if let Some(enabled) = self.enabled {
-            device.enabled(enabled)?;
+            in_step("start the session", device.enabled(enabled))?;
         }
         Ok(())
     }
@@ -1419,7 +1434,7 @@ impl DeviceBuilder {
     /// #[cfg(target_os = "macos")]
     /// let builder = builder.associate_route(false);
     /// #[cfg(windows)]
-    /// let builder = builder.wintun_log(false);
+    /// let builder = builder.delete_driver(false);
     /// let dev = builder.build_sync().unwrap();
     /// ````
     /// This is tedious and breaks the calling chain.
@@ -1429,7 +1444,7 @@ impl DeviceBuilder {
     /// use tun_rs::DeviceBuilder;
     /// let dev = DeviceBuilder::new().name("tun1").with(|opt|{
     ///    #[cfg(windows)]
-    ///    opt.wintun_log(false);
+    ///    opt.delete_driver(false);
     ///    #[cfg(target_os = "macos")]
     ///    opt.associate_route(false).packet_information(false);
     /// }).build_sync().unwrap();

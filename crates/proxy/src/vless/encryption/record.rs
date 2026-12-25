@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::crypto::Aead;
 use super::mask::{HeaderMask, MaskedRead, MaskedWrite};
+use super::wire::{IV_LEN, RECORD_HEADER_LEN, record_body_len};
 use super::{Client, invalid};
 
 const MAX_PLAINTEXT: usize = 8192;
@@ -16,14 +17,23 @@ const MAX_PLAINTEXT: usize = 8192;
 pub(super) struct Session {
     pub(super) united: Arc<[u8]>,
     pub(super) send: Aead,
-    pub(super) recv: Option<Aead>,
-    pub(super) aes: bool,
-    pub(super) iv: [u8; 16],
-    pub(super) recv_iv: Option<[u8; 16]>,
-    pub(super) padding: Option<usize>,
+    pub(super) receive: Receive,
+    pub(super) iv: [u8; IV_LEN],
     pub(super) prewrite: Vec<u8>,
-    pub(super) resume: Option<(Arc<Client>, [u8; 64])>,
     pub(super) random: bool,
+}
+
+/// Forgotten if the server answers with something else than a record.
+type Resumed = (Arc<Client>, [u8; 64]);
+
+pub(super) enum Receive {
+    /// A resumed session is keyed by the random the server's first bytes carry.
+    AfterRandom { resume: Resumed },
+    Keyed {
+        aead: Aead,
+        iv: [u8; IV_LEN],
+        padding: Option<usize>,
+    },
 }
 
 pub(crate) struct Encrypted {
@@ -37,13 +47,13 @@ pub(crate) struct EncryptedRead {
     united: Arc<[u8]>,
     aes: bool,
     random: bool,
-    resume: Option<(Arc<Client>, [u8; 64])>,
+    resume: Option<Resumed>,
     state: ReadState,
     wire: Vec<u8>,
     needed: usize,
     plain_len: usize,
     have: usize,
-    header: [u8; 5],
+    header: [u8; RECORD_HEADER_LEN],
     position: usize,
     failed: bool,
 }
@@ -70,16 +80,21 @@ impl Encrypted {
         let mask_out = session
             .random
             .then(|| HeaderMask::new(&session.united, session.iv, session.prewrite.len()));
-        let mask_in = session
-            .recv_iv
-            .filter(|_| session.random)
-            .map(|iv| HeaderMask::new(&session.united, iv, session.padding.unwrap_or(0)));
-        let (state, needed) = if session.recv.is_none() {
-            (ReadState::Random, 16)
-        } else if let Some(padding) = session.padding {
-            (ReadState::Padding, padding)
-        } else {
-            (ReadState::Header, 5)
+        let aes = session.send.uses_aes();
+        let (aead, mask_in, resume, state, needed) = match session.receive {
+            Receive::AfterRandom { resume } => {
+                (None, None, Some(resume), ReadState::Random, IV_LEN)
+            }
+            Receive::Keyed { aead, iv, padding } => {
+                let mask = session
+                    .random
+                    .then(|| HeaderMask::new(&session.united, iv, padding.unwrap_or(0)));
+                let (state, needed) = match padding {
+                    Some(padding) => (ReadState::Padding, padding),
+                    None => (ReadState::Header, RECORD_HEADER_LEN),
+                };
+                (Some(aead), mask, None, state, needed)
+            }
         };
         Self {
             reader: EncryptedRead {
@@ -87,17 +102,17 @@ impl Encrypted {
                     inner: read,
                     mask: mask_in,
                 },
-                aead: session.recv,
+                aead,
                 united: session.united.clone(),
-                aes: session.aes,
+                aes,
                 random: session.random,
-                resume: session.resume,
+                resume,
                 state,
                 wire: vec![0; needed],
                 needed,
                 plain_len: 0,
                 have: 0,
-                header: [0; 5],
+                header: [0; RECORD_HEADER_LEN],
                 position: 0,
                 failed: false,
             },
@@ -128,7 +143,7 @@ impl EncryptedRead {
             let (plain, _) = self.wire.split_at(self.plain_len);
             let (_, remaining) = plain.split_at(self.position);
             out.extend_from_slice(remaining);
-            self.next_state(ReadState::Header, 5);
+            self.next_state(ReadState::Header, RECORD_HEADER_LEN);
             self.position = 0;
         }
     }
@@ -152,21 +167,20 @@ impl EncryptedRead {
             .get_mut(..self.needed)
             .ok_or_else(|| invalid("invalid record length"))?;
         if matches!(self.state, ReadState::Random) {
-            let iv: [u8; 16] = (&*wire).try_into().map_err(invalid)?;
+            let iv: [u8; IV_LEN] = (&*wire).try_into().map_err(invalid)?;
             self.aead = Some(Aead::new(&iv, &self.united, self.aes)?);
             if self.random {
                 self.io.mask = Some(HeaderMask::new(&self.united, iv, 0));
             }
-            self.next_state(ReadState::Header, 5);
+            self.next_state(ReadState::Header, RECORD_HEADER_LEN);
             return Ok(());
         }
         if matches!(self.state, ReadState::Header) {
             self.header = (&*wire).try_into().map_err(invalid)?;
-            let length = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
-            if self.header[..3] != [23, 3, 3] || !(17..=17000).contains(&length) {
+            let Some(length) = record_body_len(self.header) else {
                 self.invalidate();
                 return Err(invalid("invalid record header; new handshake needed"));
-            }
+            };
             self.next_state(ReadState::Body, length);
             return Ok(());
         }
@@ -193,7 +207,7 @@ impl EncryptedRead {
             self.position = 0;
             return Ok(());
         }
-        self.next_state(ReadState::Header, 5);
+        self.next_state(ReadState::Header, RECORD_HEADER_LEN);
         Ok(())
     }
 
@@ -229,7 +243,7 @@ impl AsyncRead for EncryptedRead {
                     this.position += take;
                     return Poll::Ready(Ok(()));
                 }
-                this.next_state(ReadState::Header, 5);
+                this.next_state(ReadState::Header, RECORD_HEADER_LEN);
             }
             while this.have < this.needed {
                 let tail = this

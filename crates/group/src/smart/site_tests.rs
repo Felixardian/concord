@@ -579,8 +579,8 @@ mod failed_before_the_reply {
 
     #[test]
     fn a_flow_from_before_the_network_changed_is_not_blamed() {
-        let actions = end(&case(false, None, reset_after(SOON)), |state, t0| {
-            state.reset_network(t0);
+        let actions = end(&case(false, None, reset_after(SOON)), |state, _| {
+            state.reset_network();
         });
         assert_eq!(actions.arbitrate, None);
     }

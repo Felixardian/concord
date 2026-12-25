@@ -14,6 +14,13 @@ pub struct Snapshot {
     pub reported: bool,
 }
 
+impl Snapshot {
+    /// Whether the node has yet to say which names and addresses its network holds.
+    pub(crate) fn is_unsettled(&self) -> bool {
+        !self.reported || self.digest.starting()
+    }
+}
+
 /// Snapshot writes are serialized by the owning slot state.
 pub(crate) struct Tailnet {
     snapshot: Arc<Snapshot>,
@@ -60,7 +67,7 @@ impl Tailnet {
         links: &[(IpAddr, u8)],
     ) -> Result<Option<SuffixWrite>, serde_json::Error> {
         let digest: Digest = serde_json::from_str(digest)?;
-        let claims = Claims::new(&digest, links);
+        let claims = self.claims(&digest, links);
         for LeftOut { route, link } in self.newly_left_out(&claims) {
             tracing::warn!(
                 "[Tailscale] the route {route} is left out: it overlaps this device's own network {link}"
@@ -81,6 +88,14 @@ impl Tailnet {
         Ok(persist)
     }
 
+    fn claims(&self, digest: &Digest, links: &[(IpAddr, u8)]) -> Claims {
+        let mut claims = Claims::new(digest, links);
+        if digest.running() || digest.starting() {
+            claims.remember_offered(&self.snapshot.claims);
+        }
+        claims
+    }
+
     /// The routes `claims` leaves out that the last digest did not, which are the ones to
     /// report: a route stays reported for as long as it stays out.
     fn newly_left_out(&mut self, claims: &Claims) -> Vec<LeftOut> {
@@ -94,7 +109,8 @@ impl Tailnet {
         new
     }
 
-    pub(crate) fn settle_failed(&mut self) {
+    /// Claims nothing and waits for nothing: no node is there to say more.
+    pub(crate) fn settle(&mut self) {
         self.snapshot = Arc::new(Snapshot {
             digest: Digest {
                 state: "Stopped".into(),
@@ -115,7 +131,7 @@ impl Tailnet {
         if !current.reported || !current.digest.running() {
             return;
         }
-        let claims = Claims::new(&current.digest, links);
+        let claims = self.claims(&current.digest, links);
         for LeftOut { route, link } in self.newly_left_out(&claims) {
             tracing::warn!(
                 "[Tailscale] the route {route} is left out: it overlaps this device's own network {link}"
@@ -130,11 +146,6 @@ impl Tailnet {
 
     pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
         self.snapshot.clone()
-    }
-
-    pub(crate) fn is_unsettled(&self) -> bool {
-        let snapshot = &self.snapshot;
-        !snapshot.reported || snapshot.digest.starting()
     }
 }
 

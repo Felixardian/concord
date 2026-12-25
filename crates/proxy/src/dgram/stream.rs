@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use super::{Decoded, Decoder, Encoder};
 use crate::util::lock;
 
-const INITIAL_READ_BUFFER: usize = 16 * 1024;
+pub(crate) const INITIAL_READ_BUFFER: usize = 16 * 1024;
 const MAX_READ_BUFFER: usize = 2 * 65_536;
 
 /// Frames a send handed over that the writer task has not taken yet.
@@ -187,6 +187,9 @@ async fn write_out<S: Send + 'static>(guard: WriterDropGuard<S>, mut io: BoxWrit
         })
         .await;
         let Some(batch) = batch else {
+            // Some transports reset a stream dropped before its shutdown, which abandons bytes
+            // they took but have not delivered.
+            let _ = io.shutdown().await;
             return;
         };
         let written = match io.write_all(&batch).await {

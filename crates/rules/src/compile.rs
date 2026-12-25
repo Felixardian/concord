@@ -13,7 +13,7 @@ use concord_config::rule::{
 use indexmap::IndexMap;
 
 use crate::Behavior;
-use crate::eval::{GeoIpSource, Node, PortKind, ProcessMode, inbound_bit};
+use crate::eval::{Node, PortKind, ProcessMode, inbound_bit};
 use crate::geo::{GeoError, GeoFile};
 use crate::payload::cond_payload;
 use crate::program::{CompileEnv, CompileError, Demands, RouteProgram};
@@ -352,7 +352,7 @@ fn regex(pattern: &str, loc: &Loc<'_>) -> Result<Matcher, CompileError> {
 }
 
 fn node_for_def(cx: &mut Cx<'_>, def: &RuleDef, loc: &Loc<'_>) -> Result<Node, CompileError> {
-    node_for_cond(cx, &def.cond, def.src, !def.no_resolve && !def.src, loc)
+    node_for_cond(cx, &def.cond, def.src, !def.no_resolve, loc)
 }
 
 fn ip_view(cx: &mut Cx<'_>, src: bool, resolves: bool) {
@@ -396,6 +396,12 @@ fn node_for_cond(
     resolves: bool,
     loc: &Loc<'_>,
 ) -> Result<Node, CompileError> {
+    let src = src
+        || matches!(
+            cond,
+            Cond::SrcGeoIp(_) | Cond::SrcIpAsn(_) | Cond::SrcIpCidr(_) | Cond::SrcIpSuffix(_)
+        );
+    let resolves = resolves && !src;
     Ok(match cond {
         Cond::Match => Node::Match,
         Cond::Domain(_) => {
@@ -424,33 +430,20 @@ fn node_for_cond(
             Node::GeoSite(slot)
         }
         Cond::GeoIp(country) | Cond::SrcGeoIp(country) => {
-            let src = src || matches!(cond, Cond::SrcGeoIp(_));
-            ip_view(cx, src, resolves && !src);
-            let country = country.to_lowercase();
+            ip_view(cx, src, resolves);
             let (negate, country) = match country.strip_prefix('!') {
                 Some(rest) => (true, rest),
-                None => (false, country.as_str()),
-            };
-            let source = if country == "lan" {
-                GeoIpSource::Lan
-            } else {
-                cx.env
-                    .geo
-                    .ensure(GeoFile::Mmdb)
-                    .map_err(|err| loc.geo(err))?;
-                GeoIpSource::Mmdb
+                None => (false, &**country),
             };
             Node::GeoIp {
-                country: country.into(),
+                country: cx.env.geo.country(country).map_err(|err| loc.geo(err))?,
                 negate,
-                source,
                 src,
-                resolves: resolves && !src,
+                resolves,
             }
         }
         Cond::IpAsn(asn) | Cond::SrcIpAsn(asn) => {
-            let src = src || matches!(cond, Cond::SrcIpAsn(_));
-            ip_view(cx, src, resolves && !src);
+            ip_view(cx, src, resolves);
             match cx.env.geo.ensure(GeoFile::Asn) {
                 Err(GeoError::Missing { .. }) if cx.is_program() => {
                     if !cx.deferred_geo.contains(&GeoFile::Asn) {
@@ -462,26 +455,24 @@ fn node_for_cond(
             Node::Asn {
                 asn: asn.as_str().into(),
                 src,
-                resolves: resolves && !src,
+                resolves,
             }
         }
         Cond::IpCidr(net) | Cond::IpCidr6(net) | Cond::SrcIpCidr(net) => {
-            let src = src || matches!(cond, Cond::SrcIpCidr(_));
-            ip_view(cx, src, resolves && !src);
+            ip_view(cx, src, resolves);
             Node::Cidr {
                 net: *net,
                 src,
-                resolves: resolves && !src,
+                resolves,
             }
         }
         Cond::IpSuffix(net) | Cond::SrcIpSuffix(net) => {
-            let src = src || matches!(cond, Cond::SrcIpSuffix(_));
-            ip_view(cx, src, resolves && !src);
+            ip_view(cx, src, resolves);
             Node::IpSuffix {
                 ip: net.addr,
                 bits: net.prefix,
                 src,
-                resolves: resolves && !src,
+                resolves,
             }
         }
         Cond::SrcPort(ranges) => port(PortKind::Src, ranges),
@@ -531,23 +522,20 @@ fn node_for_cond(
         Cond::Not(child) => Node::Not(Box::new(node_for_cond(cx, child, false, true, loc)?)),
         Cond::RuleSet(name) => {
             cx.demands.domain = true;
-            ip_view(cx, src, resolves && !src);
+            ip_view(cx, src, resolves);
             let handle = cx.rule_set(name, loc)?;
-            cx.use_rule_set((handle.clone(), src, resolves && !src));
+            cx.use_rule_set((handle.clone(), src, resolves));
             Node::RuleSet {
                 handle,
                 src,
-                resolves: resolves && !src,
+                resolves,
             }
         }
         Cond::Flagged {
             cond,
             src: flagged,
             no_resolve,
-        } => {
-            let src = src || *flagged;
-            node_for_cond(cx, cond, src, resolves && !*no_resolve && !src, loc)?
-        }
+        } => node_for_cond(cx, cond, src || *flagged, resolves && !*no_resolve, loc)?,
         Cond::SubRule(_) => {
             return Err(loc.invalid("unsupported rule type [SUB-RULE] on logic rule"));
         }

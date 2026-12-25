@@ -71,9 +71,9 @@ error names the module and the line it is on (`concord_mitm::SectionError`), the
 install, so one script that does not compile neither keeps the engine from a fix to another nor leaves a module that
 was just downloaded entirely undownloaded. A new error on a line that reads no file this refresh changed (a line of the
 profile's own, or one the refresh left alone) refuses the whole refresh, with the index and the engine in force kept
-(a file it newly wrote that no index entry names is removed at the next open). Errors the profile in force already
-has do not hold a file back, so a module that was broken before still takes a fix. With MITM off nothing compiles, so a
-refresh does not run until MITM is on.
+(a file it newly wrote that no index entry names is removed before the next run's first apply). Errors the profile in
+force already has do not hold a file back, so a module that was broken before still takes a fix. With MITM off nothing
+compiles, so a refresh does not run until MITM is on.
 
 A script that fails to compile only because it `return`s from its top level is compiled again as the body of a function
 called once (`crates/mitm/src/quickjs/bytecode.rs`, `compile_script`): basis O. Scripts written for Surge, Loon and

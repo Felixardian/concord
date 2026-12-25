@@ -37,7 +37,7 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    BuildFailure, Built, Builtin, GroupDeps, NodeFactory, Outbounds, Resolved, RouteMoved,
+    BuildFailure, Built, Builtin, GroupDeps, NodeFactory, Outbounds, Resolved, Route, RouteMoved,
     SelectionStore, TestDefaults, Touch,
 };
 
@@ -182,16 +182,8 @@ impl FakeFactory {
 
 impl NodeFactory for FakeFactory {
     fn builtin(&self, which: Builtin) -> Arc<dyn Outbound> {
-        let (name, kind) = match which {
-            Builtin::Direct => ("DIRECT", OutboundKind::Direct),
-            Builtin::Reject => ("REJECT", OutboundKind::Reject),
-            Builtin::RejectReply(name) => (name, OutboundKind::Reject),
-            Builtin::RejectDrop => ("REJECT-DROP", OutboundKind::RejectDrop),
-            Builtin::Compatible => ("COMPATIBLE", OutboundKind::Compatible),
-            Builtin::Pass => ("PASS", OutboundKind::Pass),
-            Builtin::PassRule => ("PASS-RULE", OutboundKind::PassRule),
-        };
-        FakeNode::outbound(name, kind, true, self.book.get(name))
+        let name = which.name();
+        FakeNode::outbound(name, which.kind(), true, self.book.get(name))
     }
 
     fn build_def(&self, def: &ProxyDef) -> Result<Arc<dyn Outbound>, BuildFailure> {
@@ -573,6 +565,23 @@ impl Rig {
         Rig::try_on(&profile(yaml), store, None, tasks).unwrap_or_else(|err| panic!("build: {err}"))
     }
 
+    /// With the nodes the core builds, and `files` for the providers to load.
+    pub fn real(profile: &Profile, files: &[(&str, &str)]) -> Rig {
+        let make = |_| -> Arc<dyn NodeFactory> {
+            let trust = TrustStore::new(b"", Vec::new());
+            let ctx = concord_proxy::BuildCtx::new(trust, test_tasks());
+            Arc::new(crate::ProxyFactory::new(ctx, Capabilities::full()))
+        };
+        let store = Arc::new(SelectionStore::new());
+        let rig =
+            Rig::try_on_with_factory(profile, store, None, test_tasks(), Some(Box::new(make)))
+                .unwrap_or_else(|err| panic!("build: {err}"));
+        for (name, text) in files {
+            std::fs::write(rig._dir.path().join(name), text).unwrap();
+        }
+        rig
+    }
+
     pub fn with_factory(
         yaml: &str,
         factory: impl FnOnce(Arc<Book>) -> Arc<dyn NodeFactory> + 'static,
@@ -616,6 +625,10 @@ impl Rig {
             Some(make) => make(book.clone()),
             None => Arc::new(FakeFactory { book: book.clone() }),
         };
+        let mesh = profile.mesh.tailscale.iter().map(|_| {
+            let name = concord_common::mesh::TAILSCALE;
+            FakeNode::outbound(name, OutboundKind::Tailscale, true, book.get(name))
+        });
         let deps = GroupDeps {
             selections: store.clone(),
             env: Arc::new(move |nodes| DialEnv {
@@ -636,7 +649,7 @@ impl Rig {
             home: home.clone(),
             trust: TrustStore::new(b"", Vec::new()),
             factory,
-            extra_builtins: Vec::new(),
+            extra_builtins: mesh.collect(),
             tasks,
             etag_support: profile.general.etag_support,
         };
@@ -674,7 +687,7 @@ impl Rig {
 
     pub fn leaf_at(&self, name: &str, host: &str) -> String {
         match self.out.resolve(name, &Rig::flow(host), None, Touch::Yes) {
-            Resolved::Route { leaf, .. } | Resolved::Rematch(leaf) => leaf.info().name.to_string(),
+            Resolved::Route(route) | Resolved::Rematch(route) => route.leaf.info().name.to_string(),
             Resolved::Pass => "<pass>".into(),
             Resolved::PassRule => "<pass-rule>".into(),
             Resolved::Rejected(_) => "<rejected>".into(),
@@ -684,7 +697,9 @@ impl Rig {
 
     pub fn chain(&self, name: &str) -> Vec<String> {
         match self.resolve(name) {
-            Resolved::Route { chain, .. } => chain.iter().map(|name| name.to_string()).collect(),
+            Resolved::Route(Route { chain, .. }) => {
+                chain.iter().map(|name| name.to_string()).collect()
+            }
             _ => Vec::new(),
         }
     }

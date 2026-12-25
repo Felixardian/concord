@@ -1,8 +1,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use concord_common::Network;
+
 use super::{Bound, closest_bind};
 
-const MIB_TCP_STATE_ESTAB: u32 = 5;
+pub(super) const MIB_TCP_STATE_ESTAB: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Table {
@@ -13,6 +15,15 @@ pub enum Table {
 }
 
 impl Table {
+    pub fn of(network: Network, v6: bool) -> Self {
+        match (network, v6) {
+            (Network::Tcp, false) => Table::Tcp4,
+            (Network::Tcp, true) => Table::Tcp6,
+            (Network::Udp, false) => Table::Udp4,
+            (Network::Udp, true) => Table::Udp6,
+        }
+    }
+
     fn layout(self) -> Layout {
         match self {
             Table::Tcp4 => Layout {

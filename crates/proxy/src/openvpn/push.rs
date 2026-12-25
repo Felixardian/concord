@@ -15,11 +15,7 @@ const MAX_BUFFERED: usize = 1 << 20;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PushReply {
     pub(super) prefixes: Vec<IpNetwork>,
-    pub(super) routes: Vec<IpNetwork>,
-    pub(super) dns: Vec<IpAddr>,
     pub(super) peer_id: u32,
-    pub(super) redirect: bool,
-    pub(super) block_ipv6: bool,
     pub(super) data_ciphers: Vec<String>,
     pub(super) cipher: String,
     pub(super) auth_token_user: String,
@@ -33,11 +29,7 @@ impl Default for PushReply {
     fn default() -> Self {
         PushReply {
             prefixes: Vec::new(),
-            routes: Vec::new(),
-            dns: Vec::new(),
             peer_id: PEER_ID_UNSET,
-            redirect: false,
-            block_ipv6: false,
             data_ciphers: Vec::new(),
             cipher: String::new(),
             auth_token_user: String::new(),
@@ -73,8 +65,6 @@ impl PushReply {
     /// scalar wins only when it set one.
     pub(super) fn merge(&mut self, next: PushReply) {
         append_unique(&mut self.prefixes, &next.prefixes);
-        append_unique(&mut self.routes, &next.routes);
-        append_unique(&mut self.dns, &next.dns);
         append_unique(&mut self.data_ciphers, &next.data_ciphers);
         if next.peer_id != PEER_ID_UNSET {
             self.peer_id = next.peer_id;
@@ -82,8 +72,6 @@ impl PushReply {
         if !next.cipher.is_empty() {
             self.cipher = next.cipher;
         }
-        self.redirect |= next.redirect;
-        self.block_ipv6 |= next.block_ipv6;
         if !next.auth_token.is_empty() {
             self.auth_token = next.auth_token;
         }
@@ -119,9 +107,6 @@ impl PushReply {
                     .parse()
                     .map_err(|e| invalid(format!("pushed ipv6 address {prefix:?}: {e}")))?,
             ),
-            ("route", [network, mask, ..]) => self.routes.extend(route(network, mask)),
-            ("route-ipv6", [prefix, ..]) => self.routes.extend(prefix.parse::<IpNetwork>().ok()),
-            ("dhcp-option", ["DNS", addr, ..]) => self.dns.extend(addr.parse::<IpAddr>().ok()),
             ("peer-id", [id, ..]) => {
                 self.peer_id = id
                     .parse::<u32>()
@@ -129,8 +114,6 @@ impl PushReply {
                     .filter(|id| *id <= PEER_ID_UNSET)
                     .ok_or_else(|| invalid(format!("pushed peer-id {id:?}")))?;
             }
-            ("redirect-gateway", _) => self.redirect = true,
-            ("block-ipv6", _) => self.block_ipv6 = true,
             ("data-ciphers" | "ncp-ciphers", [list, ..]) => self.data_ciphers.extend(
                 list.split(':')
                     .map(str::trim)
@@ -179,12 +162,6 @@ fn ifconfig(addr: &str, mask: &str) -> io::Result<IpNetwork> {
     let addr = ipv4(addr)?;
     let len = mask_len(ipv4(mask)?).unwrap_or(32);
     IpNetwork::new(IpAddr::V4(addr), len).map_err(|e| invalid(e.to_string()))
-}
-
-fn route(network: &str, mask: &str) -> Option<IpNetwork> {
-    let network: Ipv4Addr = network.parse().ok()?;
-    let len = mask_len(mask.parse().ok()?)?;
-    IpNetwork::new(IpAddr::V4(network), len).ok()
 }
 
 fn auth_pending(message: &str) -> Duration {

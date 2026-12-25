@@ -1,5 +1,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+pub mod connect;
 mod ended;
 mod gost_plugin;
 mod gun;
@@ -8,10 +9,12 @@ pub mod h2io;
 pub mod h3io;
 mod http1;
 mod http_obfs;
+pub mod mux_cool;
 mod outgoing;
 mod read_byte;
 mod request_target;
 pub mod server;
+pub mod session_pool;
 mod shadowtls;
 mod simple_obfs;
 mod simple_obfs_server;
@@ -48,6 +51,7 @@ pub use v2ray_plugin::V2rayPluginOptions;
 pub use ws::WsOptions;
 pub use xhttp::{
     QuicDialFn, XhttpClient, XhttpDial, XhttpDownload, XhttpOptions, XhttpReuse, XhttpServer,
+    XhttpSide,
 };
 
 #[cfg(feature = "fuzzing")]
@@ -168,7 +172,7 @@ pub enum Layer {
     SimpleObfs(ObfsOptions),
     V2rayPlugin(V2rayPluginOptions),
     GostPlugin(V2rayPluginOptions),
-    /// One smux v1 stream with its own session.
+    /// One smux v1 stream with its own session, kept alive.
     Smux,
     Tls(Arc<TlsConnector>),
     ShadowTls(Arc<ShadowTlsClient>),
@@ -273,7 +277,9 @@ impl TransportStack {
                 (Layer::GostPlugin(opts), Some(stream)) => {
                     gost_plugin::apply(stream, opts, &self.tasks).await?
                 }
-                (Layer::Smux, Some(stream)) => singmux::smux_stream(stream, &self.tasks).await?,
+                (Layer::Smux, Some(stream)) => {
+                    singmux::smux_stream(stream, true, &self.tasks).await?
+                }
                 (Layer::Tls(connector), Some(stream)) => {
                     Box::new(connector.connect_unaligned(stream, target_host).await?)
                 }

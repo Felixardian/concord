@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use concord_common::BoxStream;
+use concord_common::http_date::http_date;
 use concord_common::layered::Layered;
 use rand::RngExt;
 
@@ -130,43 +131,10 @@ fn validate_http_head(head: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn rfc1123_utc(at: SystemTime) -> String {
-    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let secs = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let days = (secs / 86_400) as i64;
-    let tod = secs % 86_400;
-    let wday = DAYS
-        .get((days.rem_euclid(7)) as usize)
-        .copied()
-        .unwrap_or("Thu");
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    if month <= 2 {
-        year += 1;
-    }
-    let mon = MONTHS.get((month - 1) as usize).copied().unwrap_or("Jan");
-    format!(
-        "{wday}, {day:02} {mon} {year:04} {:02}:{:02}:{:02} GMT",
-        tod / 3600,
-        (tod % 3600) / 60,
-        tod % 60
-    )
-}
-
 fn http_response(data: &[u8]) -> Vec<u8> {
     let (major, minor) = *NGINX_VERSION;
     let accept: [u8; 16] = rand::rng().random();
-    let date = rfc1123_utc(SystemTime::now());
+    let date = http_date(SystemTime::now());
     let head = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
          Server: nginx/1.{major}.{minor}\r\n\
@@ -397,16 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn http_server_keeps_one_nginx_version_and_formats_fixed_dates() {
-        assert_eq!(rfc1123_utc(UNIX_EPOCH), "Thu, 01 Jan 1970 00:00:00 GMT");
-        assert_eq!(
-            rfc1123_utc(UNIX_EPOCH + Duration::from_secs(1_709_210_096)),
-            "Thu, 29 Feb 2024 12:34:56 GMT"
-        );
-        assert_eq!(
-            rfc1123_utc(UNIX_EPOCH + Duration::from_secs(1_709_251_200)),
-            "Fri, 01 Mar 2024 00:00:00 GMT"
-        );
+    fn http_server_keeps_one_nginx_version() {
         let server_line = |resp: Vec<u8>| {
             String::from_utf8(resp)
                 .unwrap()

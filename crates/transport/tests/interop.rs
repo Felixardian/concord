@@ -13,6 +13,7 @@ use concord_common::sync::lock;
 use concord_common::{BoxStream, Stream};
 use concord_transport::{
     DialFn, GrpcOptions, GunClient, Layer, TransportStack, WsOptions, XhttpClient, XhttpOptions,
+    XhttpSide,
 };
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
@@ -745,8 +746,11 @@ fn xhttp_dial(server: Arc<XhttpServer>) -> DialFn {
 
 fn xhttp_opts(mode: &str) -> XhttpOptions {
     XhttpOptions {
-        host: "cdn.example.com".into(),
-        path: "/xh".into(),
+        side: XhttpSide {
+            host: "cdn.example.com".into(),
+            path: "/xh".into(),
+            ..XhttpSide::default()
+        },
         mode: mode.into(),
         sc_min_posts_interval_ms: "5".into(),
         ..XhttpOptions::default()
@@ -844,7 +848,7 @@ async fn xhttp_stream_up_streams_the_upload() {
 async fn xhttp_stream_one_uses_a_single_request() {
     let server = Arc::new(XhttpServer::default());
     let mut opts = xhttp_opts("stream-one");
-    opts.path = "/xh/".into();
+    opts.side.path = "/xh/".into();
     let client = XhttpClient::with_windows(
         opts,
         xhttp_dial(server.clone()),
@@ -900,7 +904,7 @@ async fn xhttp_rejects_unknown_modes_and_bad_ranges() {
 async fn xhttp_server_errors_reach_the_reader() {
     let server = Arc::new(XhttpServer::default());
     let mut opts = xhttp_opts("packet-up");
-    opts.path = "/other".into();
+    opts.side.path = "/other".into();
     let client = XhttpClient::with_windows(
         opts,
         xhttp_dial(server),

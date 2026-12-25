@@ -24,11 +24,6 @@ and `cargo xtask dist` puts it beside the core. It needs the Go release named by
 line of `crates/tsnet/go/go.mod` and a C compiler for cgo (clang on macOS, MinGW on Windows). Without them the build
 warns and Concord runs without Tailscale.
 
-The EasyTier node is a Rust library with a workspace of its own in `plugins/easytier/`, which needs `protoc` to build.
-`cargo xtask dist --easytier` builds it and puts it beside the core, and without that flag the core runs without
-EasyTier; a debug build of Concord loads the file named by `CONCORD_EASYTIER_LIB`. Releases are built without it; the
-release workflow builds it only when run by hand with its `easytier` input.
-
 Android's `libconcord.so` is built by the embedding application with the Android NDK.
 
 ## Running
@@ -108,108 +103,6 @@ files a line names are checked when the section is applied.
 
 On macOS and Linux, SIGHUP reads the profile again. A profile that fails validation leaves the running configuration
 in place, and the error is logged.
-
-## Making A Profile From A Recipe
-
-A recipe says how a profile is made from one you do not edit, such as a subscription: which file is the source, what
-the source may set, a script that rewrites it and a patch laid over the result. A file whose only top-level key is
-`compose` is a recipe, and `concord run -c` runs the profile it makes:
-
-```yaml
-compose:
-  source:
-    path: subscription.yaml   # relative paths are read from the recipe file's directory
-    inbounds: false           # disable extra inbound services after the script
-    system: false             # block firewall and clock changes and extra trusted certificates
-  script: rename.js
-  providers: providers/subscription
-  patch:
-    - { op: replace, path: /mode, value: rule }
-    - { op: merge, path: /dns, value: { ipv6: false, nameserver: [223.5.5.5] } }
-    - { op: prepend, path: /rules, value: ["DOMAIN-SUFFIX,example.com,DIRECT"] }
-```
-
-The steps run in this order, and a step that fails names itself and the place at fault:
-
-1. The core reads the source. An empty source fails.
-2. If there is a script, its `main(config)` sees the source before restrictions, as JSON with rules as a list and
-   missing sections as empty ones. It returns a profile or nothing to keep the original. It has `console` and no
-   access to files or the network. The core then applies the source permissions once to the resulting profile.
-
-   - `inbounds: false` turns off `listeners`, `tunnels`, `ss-config`, `vmess-config`, `tuic-server` and the tailnet
-     inbound. It leaves `port`, `socks-port`, `mixed-port`, `redir-port`, `tproxy-port` and `dns.listen` in place.
-   - `system: false` turns off `iptables` and `ntp.write-to-system` and drops `tls.custom-certificates`.
-   - Both permissions default to `true`. The patch can set its own values. The inbound count covers suppressed
-     listeners and tunnels by entry, each nonempty server URL, an enabled TUIC server and an active tailnet
-     inbound. Replacing or deleting a setting or its parent in the patch removes its count. Appending new entries
-     leaves the count of suppressed entries intact. Safe mode reports its changes separately.
-3. `providers` gives each proxy and rule provider read from a URL or a file a file of its own in that directory, so the
-   source cannot choose where the core writes.
-4. The patch is applied, entry by entry, each at a JSON Pointer (RFC 6901: `/dns/nameserver-policy/+.lan`, with
-   `~1` for a `/` and `~0` for a `~` in a key, and `/proxies/0` for the first item of a list). The empty pointer is the whole profile,
-   which only `replace` and `merge` take. An index is a number without leading zeros that names an item already
-   there; `-`, which RFC 6902 reads as the end of a list, is not taken, as `append` says that:
-
-   | `op` | does |
-   |---|---|
-   | `replace` | sets the value, making the mappings on the way |
-   | `merge` | takes a mapping and merges it as RFC 7386 does: `null` removes a key, a mapping merges, anything else replaces, an outbound reference included |
-   | `fill` | takes no value and supplies the Core default only for a missing key. An explicit `null` or empty list stays. A path with no default is an error |
-   | `delete` | removes the value; a missing one is left alone |
-   | `prepend`, `append` | adds the items of `value` before or after those of a list |
-
-5. With `host-effects: false` the profile leaves the device's network as it was: TUN, the external controller,
-   `listeners`, `tunnels`, `ss-config`, `vmess-config`, `tuic-server`, the tailnet inbound, `iptables`,
-   `ntp.write-to-system` and `dns.listen` are turned off whoever set them. The plain proxy ports stay, as they take
-   only the connections an app is pointed at, and so do the certificates `tls` trusts, which only the core's own TLS
-   connections use; `system: false` drops a source's. This is the safe mode for a profile that broke the device's
-   network.
-
-An entry may carry a condition, which reads the profile as the entries before it left it. A path that leads nowhere
-reads as `null`, and an outbound reference an entry wrote reads as it was written.
-This one gives a source that has no DNS a default one and leaves a source that has its own alone:
-
-```yaml
-    - op: replace
-      path: /dns
-      value: { enable: true, enhanced-mode: fake-ip, nameserver: [223.5.5.5, "system://"] }
-      if: { path: /dns/enable, is-not: true }
-```
-
-`if` takes `is` or `is-not`, and nothing more: no and, no or.
-
-A patch that sends traffic to an outbound the source may not have names candidates instead, and the first the
-profile defines is taken:
-
-```yaml
-    - op: prepend
-      path: /rules
-      value:
-        - { rule: "DOMAIN-SUFFIX,video.example", outbound: [Streaming, Proxy], otherwise: match }
-    - op: replace
-      path: /mesh/tailscale/dialer-proxy
-      value: { outbound: [Relay] }
-```
-
-References are resolved once the whole patch has run, against the proxies and groups the profile then has and the
-built-in outbounds; `TAILSCALE` counts while the profile turns the tailnet on. `otherwise` names the outbound to take
-when no candidate exists; `match` takes the one the source's last `MATCH` rule sends to, as the source was before the
-patch, or `DIRECT` without one. With no `otherwise` the rule or the key is dropped. A reference stands as the value of
-a key or as an item of `/rules`, never inside another list. References are Concord's own: only a value a patch entry
-writes is read as one, and it moves or goes with the value that holds it; a mapping in the source or a script's output
-that looks like one is an ordinary value. An entry may merge into a reference or edit a path below it, such as
-`/rules/0/outbound/0`, like any other value. After each entry, the place it edited is a reference when it is whole: a
-`/rules` item with `rule` and a non-empty `outbound`, or a key's value with a non-empty `outbound`. A place left with
-`otherwise` but no `outbound`, or a `/rules` item with `outbound` but no `rule`, fails the patch at that entry.
-
-`concord run --compose tweaks.yaml` sets a recipe file's fields over the one `-c` names; when `-c` names a profile, it
-is the source. `concord -t` checks what a recipe file makes. A recipe that makes nothing, or a profile that does not
-load, is reported with the step at fault; on a reload the running configuration stays, and at start the core runs
-the built-in default, which the controller can replace. A recipe sent over the control connection reads relative
-paths from the home directory. A host sets a recipe with `config.apply` and changes part of it with `config.compose`,
-and a field it gives replaces the one in force, the patch as a whole list; a recipe set that way stays in force over
-the file and `--compose` when SIGHUP reads them again. What a recipe turned off and the references it dropped come back with the apply;
-`profile.preview` shows what a recipe makes without applying it.
 
 ## Smart Groups
 
@@ -302,8 +195,8 @@ and DNS queries, with cancellation and live streams.
 
 ## MITM Resource Limits
 
-When `mitm.enable` is true, Concord uses the same defaults on every platform. Any field set to a positive value
-under `mitm.limits` overrides the default; zero or less keeps it.
+When `mitm.enable` is true, Concord uses the defaults below on every platform but iOS (see MITM In An iOS Packet
+Tunnel). Any field set to a positive value under `mitm.limits` overrides the default; zero or less keeps it.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
@@ -316,10 +209,15 @@ under `mitm.limits` overrides the default; zero or less keeps it.
 | `certificate-cache` | `1024` | Forged leaf certificate LRU capacity |
 | `max-sessions` | `0` (unbounded) | Maximum concurrent decrypted TLS sessions |
 
+A script or body rewrite that a limit, memory pressure, its place in the queue or its time leaves undone passes the
+message on as it came, as does a body that does not decode as its `Content-Encoding` says. The log names the script or the module of the rewrite and why, once a minute at most for each,
+with how many more there were; the exchange lists it in a capture as `skipped`. A body over `max-body-size`, or in an
+encoding Concord does not decode, is only an `info` line and not in the capture, except on iOS.
+
 Fixed MITM script and UI product limits across both platforms:
 
-- Persistent script store total cap (`$persistentStore`): `8 MiB` of live keys and values; the JSON file that holds them can be larger.
-- Persistent script store per-value cap (`$persistentStore.write`): `4 MiB` on both desktop and Android (Surge documents `4 MB` on iOS and `32 MB` on Mac).
+- Persistent script store total cap (`$persistentStore`): `8 MiB` of live keys and values, `1 MiB` in an iOS packet tunnel; the JSON file that holds them can be larger.
+- Persistent script store per-value cap (`$persistentStore.write`): `4 MiB` on both desktop and Android; in an iOS packet tunnel a value has to fit the `1 MiB` of the whole store (Surge documents `4 MB` on iOS and `32 MB` on Mac).
 - Maximum per-request/response script timeout: `60 s` (default `5 s`).
 - Maximum cron/event/generic task script timeout: `3600 s`.
 - Maximum `console.log` lines retained for manual script run output: `200`.
@@ -342,6 +240,39 @@ Fixed MITM certificate and connection limits:
 - A decrypted HTTP/1.1 or HTTP/2 client connection is closed after `30 s` with no request under way; a request head still arriving counts as idle, so a client sending one slowly is closed too. HTTP/2 connections used to stay open up to `5 min` idle; a client opens a new one when it next sends a request.
 - A decrypted connection with a request under way is not closed for lack of progress, since a silent long poll or event stream looks the same as a stalled one. It holds its `max-sessions` slot until either side or MITM ends it; connections past the limit are relayed undecrypted.
 - `$httpClient` follows up to `20` redirects, as browsers do, turning only a `POST` into a `GET` on `301` and `302`; its `timeout` (default `5 s`) bounds the whole request, the upstream TLS handshake included. A `timeout` below `300` is in seconds, as in Surge; `300` or more is in milliseconds, as in Loon.
+
+### MITM In An iOS Packet Tunnel
+
+The system ends a Packet Tunnel extension at 50 MiB, so decryption, rewrites and scripts run there with less. A value
+under `mitm.limits` may lower a limit and never raises it: a higher one is held to the limit, with a warning that names
+the field.
+
+| Limit | iOS | Past it |
+| --- | --- | --- |
+| `max-body-size`, and the `max-size` of a script line | `1 MiB` | The body passes on as it came |
+| `body-buffer` | `2 MiB` | The body passes on as it came; a TLS connection opened meanwhile is relayed undecrypted |
+| `script-concurrency`, shared with jq | `1` | A script or jq rewrite waits its turn, within its own time limit |
+| `script-memory` | `12 MiB` | The script fails and the message passes on as it came |
+| `max-sessions` | `48` | The connection is relayed undecrypted |
+| `certificate-cache` | `128` | The certificate is signed again |
+| `capture-entries`, `capture-bytes` | `500`, `2 MiB` | The oldest records go |
+| `$persistentStore` | `1 MiB` | The write fails |
+| Upstream HTTP/2 receive window, for each stream and connection | `512 KiB`, `1 MiB` | The server waits |
+
+A script given a body, and a body rewrite, also run only while what they need keeps the process under 32 MiB, checked
+once when their turn comes; otherwise the message passes on as it came. A script given no body is not held to that and
+gets a smaller heap when little is left, and one that runs out of it is reported as left undone for want of memory
+rather than as failed; but at 32 MiB the memory watchdog raises the pressure to level `2` below, where no HTTP script
+starts, with a body or without. Never held back for memory are `SCRIPT` rules, `dns` scripts and, on a decrypted
+connection, rules that reject, redirect or answer without reading a body; the scripts among them still wait for the one
+slot, and a `SCRIPT` rule that gets none within its `timeout`, because a long `cron` script holds it, does not match. A
+body over a limit is logged as a warning here and listed in the capture as well.
+
+Besides those past `max-sessions`, two kinds of connection are relayed as they came for as long as they last, so that no
+rewrite, mock or HTTP script acts on them, those that reject included: a TLS connection opened while the bodies being
+worked on fill `body-buffer`, with a warning that names the host, and any connection opened at pressure level `3`. The
+watchdog raises that level at 38 MiB and closes the connections there are; those the apps open again are relayed so
+until the process is back under 32 MiB.
 
 MITM memory pressure levels, reported by the host through `core.setPressure` or raised by the memory watchdog; each
 level adds to the ones below it, and new work runs again once the level is back down. A level the host reports holds

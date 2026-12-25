@@ -1785,7 +1785,7 @@ async fn absolute_https_forward_and_wss_upgrade_dial_port_443_through_tls_dialer
         });
     });
 
-    let listeners = concord_inbound::Listeners::new();
+    let listeners = listeners();
     assert!(
         listeners
             .reconcile_with(
@@ -1900,7 +1900,7 @@ async fn explicit_port_80_and_method_framing_match_mihomo_and_go() {
         });
     });
 
-    let listeners = concord_inbound::Listeners::new();
+    let listeners = listeners();
     assert!(
         listeners
             .reconcile_with(
@@ -2096,7 +2096,7 @@ async fn idle_upstream_is_evicted_at_90s_during_long_upgrade_relay() {
         });
     });
 
-    let listeners = concord_inbound::Listeners::new();
+    let listeners = listeners();
     assert!(
         open(&listeners, &http_only(), fake.clone())
             .await
@@ -2155,7 +2155,7 @@ async fn duplicate_host_bad_connect_framing_and_early_413_on_closed_upstream_upl
         });
     });
 
-    let listeners = concord_inbound::Listeners::new();
+    let listeners = listeners();
     assert!(
         open(&listeners, &http_only(), fake.clone())
             .await

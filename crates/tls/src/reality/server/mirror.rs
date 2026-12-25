@@ -4,14 +4,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::dest::{REALITY_SIZE, dest_gone};
 use super::hello::CLIENT_HELLO;
-use crate::record_io::RECORD_HEADER_LEN as HEADER;
+use crate::record_io::{MAX_CIPHERTEXT, RECORD_HEADER_LEN as HEADER};
 use crate::tls13::schedule::{CT_ALERT, CT_HANDSHAKE, MAX_PLAINTEXT};
 use crate::tls13::wire::Cursor;
 use crate::tls13::wire::MAX_HANDSHAKE;
 
 const MESSAGE_HEADER: usize = 4;
-/// Go's `maxCiphertext` (`common.go:66`), the longest record read before its body is judged.
-const MAX_CIPHERTEXT: usize = 16384 + 2048;
 const FIRST_IMPOSSIBLE_VERSION: u16 = 0x1000;
 /// Go's `maxUselessRecords` (`common.go:71`).
 pub(crate) const MAX_USELESS: usize = 32;

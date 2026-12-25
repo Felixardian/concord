@@ -2,12 +2,9 @@ use std::collections::HashMap;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use concord_common::xhttp::XhttpServerOptions;
+use concord_common::xhttp::{DataPlacement, IdPlacement, PaddingPlacement, XhttpServerOptions};
 
-use super::super::config::{
-    Draw, PLACEMENT_AUTO, PLACEMENT_BODY, PLACEMENT_COOKIE, PLACEMENT_HEADER, PLACEMENT_PATH,
-    PLACEMENT_QUERY, PLACEMENT_QUERY_IN_HEADER,
-};
+use super::super::config::Draw;
 use super::super::h1::RequestFraming;
 use super::super::padding;
 use crate::http1::RequestPath;
@@ -391,7 +388,7 @@ pub(crate) fn extract_x_padding(req: &RequestView<'_>, cfg: &XhttpServerOptions)
         return val.to_vec();
     }
     if let Some(hv) = req.header(header).filter(|v| !v.is_empty()) {
-        if cfg.x_padding_placement == PLACEMENT_HEADER {
+        if cfg.x_padding_placement == PaddingPlacement::Header {
             return hv.to_vec();
         }
         if let Some(val) = url_query_get(hv, key) {
@@ -403,15 +400,14 @@ pub(crate) fn extract_x_padding(req: &RequestView<'_>, cfg: &XhttpServerOptions)
 
 pub(crate) fn extract_meta(req: &RequestView<'_>, cfg: &XhttpServerOptions) -> (Vec<u8>, Vec<u8>) {
     let mut segments = req.rest.split(|&b| b == b'/');
-    let mut placed = |placement: &str, key: &str| match placement {
-        PLACEMENT_PATH => segments.next().unwrap_or_default().to_vec(),
-        PLACEMENT_QUERY => query_get(req.raw_query, key),
-        PLACEMENT_HEADER => req.header(key).unwrap_or_default().to_vec(),
-        PLACEMENT_COOKIE => req.cookie(key).unwrap_or_default().to_vec(),
-        _ => Vec::new(),
+    let mut placed = |placement: IdPlacement, key: &str| match placement {
+        IdPlacement::Path => segments.next().unwrap_or_default().to_vec(),
+        IdPlacement::Query => query_get(req.raw_query, key),
+        IdPlacement::Header => req.header(key).unwrap_or_default().to_vec(),
+        IdPlacement::Cookie => req.cookie(key).unwrap_or_default().to_vec(),
     };
-    let session_id = placed(&cfg.session_placement, &cfg.session_key);
-    let seq = placed(&cfg.seq_placement, &cfg.seq_key);
+    let session_id = placed(cfg.session_placement, &cfg.session_key);
+    let seq = placed(cfg.seq_placement, &cfg.seq_key);
     (session_id, seq)
 }
 
@@ -462,10 +458,10 @@ pub(crate) fn extract_header_cookie_payload(
 ) -> Result<(Vec<u8>, Vec<u8>), PayloadError> {
     let max_bytes = cfg.sc_max_each_post_bytes.max();
     let max_b64 = max_bytes.saturating_mul(4) / 3 + 4;
-    let placement = cfg.uplink_data_placement.as_str();
+    let placement = cfg.uplink_data_placement;
     let key = &cfg.uplink_data_key;
 
-    let header_payload = if placement == PLACEMENT_AUTO || placement == PLACEMENT_HEADER {
+    let header_payload = if matches!(placement, DataPlacement::Auto | DataPlacement::Header) {
         // `<key>-<index>` headers, the name in any case.
         let parts = req.headers.iter().filter_map(|(name, value)| {
             let (head, rest) = name.as_bytes().split_at_checked(key.len())?;
@@ -478,7 +474,7 @@ pub(crate) fn extract_header_cookie_payload(
         Vec::new()
     };
 
-    let cookie_payload = if placement == PLACEMENT_AUTO || placement == PLACEMENT_COOKIE {
+    let cookie_payload = if matches!(placement, DataPlacement::Auto | DataPlacement::Cookie) {
         // `<key>_<index>` cookies.
         let parts = req
             .headers
@@ -511,10 +507,10 @@ pub(crate) fn base_response_headers(req: &RequestView<'_>, cfg: &XhttpServerOpti
             .to_vec()
     };
     out.push(("Access-Control-Allow-Origin".to_string(), echo("Origin")));
-    if cfg.session_placement == PLACEMENT_COOKIE
-        || cfg.seq_placement == PLACEMENT_COOKIE
-        || cfg.x_padding_placement == PLACEMENT_COOKIE
-        || cfg.uplink_data_placement == PLACEMENT_COOKIE
+    if cfg.session_placement == IdPlacement::Cookie
+        || cfg.seq_placement == IdPlacement::Cookie
+        || cfg.x_padding_placement == PaddingPlacement::Cookie
+        || cfg.uplink_data_placement == DataPlacement::Cookie
     {
         out.push((
             "Access-Control-Allow-Credentials".to_string(),
@@ -538,17 +534,17 @@ pub(crate) fn append_response_padding(out: &mut Headers, cfg: &XhttpServerOption
     let length = cfg.x_padding_bytes.rand();
     if cfg.x_padding_obfs_mode {
         let val = padding::generate(&cfg.x_padding_method, length);
-        match cfg.x_padding_placement.as_str() {
-            PLACEMENT_HEADER if !cfg.x_padding_header.is_empty() => {
+        match cfg.x_padding_placement {
+            PaddingPlacement::Header => {
                 out.push((cfg.x_padding_header.clone(), val.into()));
             }
-            PLACEMENT_QUERY_IN_HEADER if !cfg.x_padding_header.is_empty() => {
+            PaddingPlacement::QueryInHeader => {
                 out.push((
                     cfg.x_padding_header.clone(),
                     format!("?{}={val}", cfg.x_padding_key).into(),
                 ));
             }
-            PLACEMENT_COOKIE if !cfg.x_padding_key.is_empty() && !val.is_empty() => {
+            PaddingPlacement::Cookie if !val.is_empty() => {
                 out.push((
                     "Set-Cookie".to_string(),
                     format!("{}={val}; Path=/", cfg.x_padding_key).into(),
@@ -564,8 +560,8 @@ pub(crate) fn append_response_padding(out: &mut Headers, cfg: &XhttpServerOption
 
 pub(crate) fn needs_body_payload(cfg: &XhttpServerOptions) -> bool {
     matches!(
-        cfg.uplink_data_placement.as_str(),
-        PLACEMENT_AUTO | PLACEMENT_BODY
+        cfg.uplink_data_placement,
+        DataPlacement::Auto | DataPlacement::Body
     )
 }
 
@@ -577,22 +573,22 @@ pub fn fuzz_parse(data: &[u8]) {
         return;
     };
     let placements = [
-        PLACEMENT_PATH,
-        PLACEMENT_QUERY,
-        PLACEMENT_HEADER,
-        PLACEMENT_COOKIE,
+        IdPlacement::Path,
+        IdPlacement::Query,
+        IdPlacement::Header,
+        IdPlacement::Cookie,
     ];
     let data_placements = [
-        PLACEMENT_BODY,
-        PLACEMENT_HEADER,
-        PLACEMENT_COOKIE,
-        PLACEMENT_AUTO,
+        DataPlacement::Body,
+        DataPlacement::Header,
+        DataPlacement::Cookie,
+        DataPlacement::Auto,
     ];
     let pad_placements = [
-        PLACEMENT_HEADER,
-        PLACEMENT_QUERY_IN_HEADER,
-        PLACEMENT_COOKIE,
-        PLACEMENT_QUERY,
+        PaddingPlacement::Header,
+        PaddingPlacement::QueryInHeader,
+        PaddingPlacement::Cookie,
+        PaddingPlacement::Query,
     ];
     let cfg = XhttpServerOptions {
         host: if flags & 1 != 0 {
@@ -609,8 +605,7 @@ pub fn fuzz_parse(data: &[u8]) {
         x_padding_placement: pad_placements
             .get(usize::from((flags >> 2) & 3))
             .copied()
-            .unwrap_or(PLACEMENT_HEADER)
-            .to_string(),
+            .unwrap_or_default(),
         x_padding_method: if flags & 16 != 0 {
             "tokenish".to_string()
         } else {
@@ -619,20 +614,17 @@ pub fn fuzz_parse(data: &[u8]) {
         session_placement: placements
             .get(usize::from((flags >> 5) & 3))
             .copied()
-            .unwrap_or(PLACEMENT_PATH)
-            .to_string(),
+            .unwrap_or_default(),
         session_key: "x_session".to_string(),
         seq_placement: placements
             .get(usize::from((flags >> 6) & 3))
             .copied()
-            .unwrap_or(PLACEMENT_PATH)
-            .to_string(),
+            .unwrap_or_default(),
         seq_key: "x_seq".to_string(),
         uplink_data_placement: data_placements
             .get(usize::from(flags & 3))
             .copied()
-            .unwrap_or(PLACEMENT_BODY)
-            .to_string(),
+            .unwrap_or_default(),
         uplink_data_key: "X-Data".to_string(),
         no_sse_header: flags & 128 != 0,
         sc_stream_up_server_secs: Range::new(20, 80),

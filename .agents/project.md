@@ -48,12 +48,12 @@ core; FlClash, the main host, adapts to it.
 | Owner | Owns |
 |---|---|
 | Concord `crates/proto` | Wire types, error kinds, the method registry (execution class, cancellation, streams, capabilities) and the generated schema |
-| Concord `crates/api`, `rpc`, `ipc`, `ffi` | Typed methods over the engine; JSON-RPC dispatch, cancellation and credit-based streams; the socket or pipe framing and token handshake; the C ABI that Android and Dart FFI share |
+| Concord `crates/api`, `rpc`, `message`, `ipc`, `ffi` | Typed methods over the engine; their dispatch; JSON-RPC sessions, cancellation and credit-based streams, which neither know the engine nor link it; the socket or pipe framing and token handshake; the C ABI that Android and Dart FFI share |
 | Concord `crates/embed` | What every in-process binary does alike: the runtime, the core's assembly and its once-per-process start |
 | Concord `bins/desktop`, `bins/android`, `bins/ios`, `bins/ohos` | The `concord` executable, the `libconcord.so` C libraries for Android and HarmonyOS and the `libconcord_ios.a` C library for iOS: argument parsing, signals, platform hooks |
 | Concord engine | Engine state (`created → initialized → configured → running`, or `failed`) and the route counters; the Core is the source of truth for both |
-| FlClash `lib/core/desktop/` | Desktop Core process lifecycle: who starts it, who stops it, leases, session generations |
-| FlClash `ServiceState` | Android service intent. `engine.start` and `engine.stop` are requests to the engine, not service intent |
+| FlClash `services/host` | What the user wants: whether the engine is to run, the settings, and making the config it is given. On the desktop also the Core's process: who starts it, who stops it, leases, session generations. `engine.start` and `engine.stop` are requests to the engine, not the user's intent |
+| FlClash's Android service and VPN extensions | What only they hold: the TUN's descriptor, `protect`, the network under the tunnel and the memory left |
 | FlClash build hooks | `plugins/setup/` and the `:core` Gradle module's `cargoCore` task run `cargo xtask dist` and package what it returns: `concord` as `FlClashCore` on desktop, `libconcord.so` beside FlClash's own JNI glue over its C ABI on Android, and the Tailscale library; both set `CONCORD_PRODUCT_NAME` |
 | FlClash `test/core/api/contract_test.dart` | Checks every Dart call and DTO against `schema/api.json` |
 

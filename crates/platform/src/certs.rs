@@ -1,8 +1,4 @@
-use std::collections::HashSet;
-use std::path::Path;
-
 use rustls_pki_types::CertificateDer;
-use rustls_pki_types::pem::PemObject;
 
 /// Android: only the two system stores, so a user-installed CA never joins the
 /// trust set. HarmonyOS: its system store, which `rustls-native-certs` does not know.
@@ -11,13 +7,13 @@ pub fn system_root_certs() -> Vec<CertificateDer<'static>> {
     #[cfg(target_os = "android")]
     {
         certs_from_dirs(&[
-            Path::new("/system/etc/security/cacerts"),
-            Path::new("/apex/com.android.conscrypt/cacerts"),
+            "/system/etc/security/cacerts",
+            "/apex/com.android.conscrypt/cacerts",
         ])
     }
     #[cfg(target_env = "ohos")]
     {
-        certs_from_dirs(&[Path::new("/etc/security/certificates")])
+        certs_from_dirs(&["/etc/security/certificates"])
     }
     #[cfg(any(target_os = "macos", linux_host, target_os = "windows"))]
     {
@@ -38,8 +34,11 @@ pub fn system_root_certs() -> Vec<CertificateDer<'static>> {
     }
 }
 
-pub fn certs_from_dirs(dirs: &[&Path]) -> Vec<CertificateDer<'static>> {
-    let mut seen = HashSet::new();
+#[cfg(any(test, target_os = "android", target_env = "ohos"))]
+fn certs_from_dirs(dirs: &[impl AsRef<std::path::Path>]) -> Vec<CertificateDer<'static>> {
+    use rustls_pki_types::pem::PemObject;
+
+    let mut seen = std::collections::HashSet::new();
     let mut certs = Vec::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -63,6 +62,8 @@ pub fn certs_from_dirs(dirs: &[&Path]) -> Vec<CertificateDer<'static>> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     const PEM: &str = "Certificate:\n    text dump the store prepends\n\

@@ -340,7 +340,7 @@ impl Engine {
     /// A host that owns the TUN hands the core a descriptor; otherwise the core opens a device
     /// by name.
     pub fn named_tun_supported(&self) -> bool {
-        self.host().tun == crate::TunOwner::Core
+        !self.host().platform.host_owns_tun()
     }
 
     /// Turns TUN on with this device. The commit turns it off again if the device did not come
@@ -373,18 +373,18 @@ impl Engine {
 
     /// Turns off the TUN device the core opened by name.
     pub async fn disable_tun(self: &Arc<Self>) -> Result<(), Failure> {
-        self.update(
-            GeneralPatch {
-                tun: Some(TunPatch {
-                    enable: false,
-                    device: None,
-                    auto_route: None,
-                }),
-                ..GeneralPatch::default()
-            }
-            .into(),
-        )
-        .await
+        let ticket = self.life_ticket()?;
+        let request = GeneralPatch {
+            tun: Some(TunPatch {
+                enable: false,
+                device: None,
+                auto_route: None,
+            }),
+            ..GeneralPatch::default()
+        };
+        self.update_with(ticket, Origin::Host, request.into(), None)
+            .await
+            .map(drop)
     }
 }
 

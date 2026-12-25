@@ -586,14 +586,6 @@ mod tests {
 
     use super::*;
 
-    fn decode_hex(s: &str) -> Vec<u8> {
-        assert_eq!(s.len() % 2, 0);
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
     fn independent_fnv1a(data: &[u8]) -> u32 {
         let mut hash = 0x811c_9dc5u32;
         for &byte in data {
@@ -922,7 +914,7 @@ mod tests {
             );
             assert_eq!(
                 wire,
-                decode_hex(expected_hex),
+                hex::decode(expected_hex).unwrap(),
                 "wire bytes drifted from upstream sing-vmess for {cipher} cmd={command} pad={global_padding} auth={authenticated_length} alter={alter_id}"
             );
         }
@@ -947,7 +939,7 @@ mod tests {
         let outbound_nz = cfg.prepare_with_rng(tcp_target.clone(), &mut rng_nz);
         let wire_nz = cfg.handshake_with_rng(&outbound_nz, &mut rng_nz).unwrap();
         assert!(rng_nz.is_exhausted());
-        let zero_pad_wire = decode_hex(vectors[2].7);
+        let zero_pad_wire = hex::decode(vectors[2].7).unwrap();
         assert_eq!(wire_nz.len(), zero_pad_wire.len());
         assert_eq!(&wire_nz[..42], &zero_pad_wire[..42]);
         assert_ne!(&wire_nz[42..], &zero_pad_wire[42..]);
@@ -1056,14 +1048,14 @@ mod tests {
             .try_into()
             .unwrap();
         let opener = HeaderAead::response(&resp_key, &resp_iv);
-        let mut sealed_len = decode_hex(SEALED_LEN_HEX);
+        let mut sealed_len = hex::decode(SEALED_LEN_HEX).unwrap();
         assert_eq!(opener.open_length(&mut sealed_len).unwrap(), 4);
 
-        let mut sealed_hdr = decode_hex(SEALED_HDR_HEX);
+        let mut sealed_hdr = hex::decode(SEALED_HDR_HEX).unwrap();
         opener.open_header(&mut sealed_hdr).unwrap();
         assert_eq!(&sealed_hdr[..4], &[0xab, 0x05, 0x00, 0x00]);
 
-        let mut bad_tag = decode_hex(SEALED_HDR_HEX);
+        let mut bad_tag = hex::decode(SEALED_HDR_HEX).unwrap();
         let last = bad_tag.len() - 1;
         bad_tag[last] ^= 0x01;
         assert!(opener.open_header(&mut bad_tag).is_err());

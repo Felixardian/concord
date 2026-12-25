@@ -5,7 +5,7 @@
 
 //! The same inputs to mihomo's REALITY listener and to Concord's `serve`, both with one key, one
 //! short id, one name and one dest, compared by what the client hears and how the connection
-//! ends. Run with `CONCORD_MIHOMO=<mihomo 3c0d10a5> cargo test -p concord-tls reality_probe --
+//! ends. Run with `CONCORD_MIHOMO=<mihomo d46a8e8b> cargo test -p concord-tls reality_probe --
 //! --ignored --nocapture`; `CONCORD_CASE=<name>[,<name>…]` runs those probes.
 
 use std::collections::HashSet;

@@ -85,6 +85,8 @@ pub struct CoreSpec {
     pub sha256: String,
     pub size: u64,
     pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<Box<CoreSpec>>,
 }
 
 impl CoreSpec {
@@ -124,15 +126,10 @@ impl CoreSpec {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let binary = dir.join(name);
         std::fs::write(&binary, &bytes).map_err(|e| e.to_string())?;
-        for file in [
-            concord_tsnet::LIBRARY_NAME,
-            concord_easytier_host::LIBRARY_NAME,
-        ] {
-            let library = path.with_file_name(file);
-            if kind == Kind::Concord && library.exists() {
-                std::fs::copy(&library, dir.join(file))
-                    .map_err(|e| format!("{}: {e}", library.display()))?;
-            }
+        let library = path.with_file_name(concord_tsnet::LIBRARY_NAME);
+        if kind == Kind::Concord && library.exists() {
+            std::fs::copy(&library, dir.join(concord_tsnet::LIBRARY_NAME))
+                .map_err(|e| format!("{}: {e}", library.display()))?;
         }
         #[cfg(unix)]
         {
@@ -162,6 +159,7 @@ impl CoreSpec {
             sha256: hex::encode(Sha256::digest(&bytes)),
             size: bytes.len() as u64,
             version,
+            server: None,
         })
     }
 }
@@ -301,7 +299,7 @@ pub struct Launch<'a> {
     pub log_level: &'a str,
 }
 
-fn apply_params(launch: &Launch<'_>, profile: &Path) -> Value {
+fn overlay(launch: &Launch<'_>) -> Value {
     // The app's settings win over the profile's for these keys, as in the embedding app.
     let mut overlay = json!({
         "mixed-port": launch.mixed,
@@ -319,13 +317,34 @@ fn apply_params(launch: &Launch<'_>, profile: &Path) -> Value {
             overlay[key] = section.clone();
         }
     }
+    overlay
+}
+
+/// The profile, for Concord with the keys of the overlay in place of its own, each on one line.
+fn profile_of(launch: &Launch<'_>) -> String {
+    if !matches!(launch.spec.kind, Kind::Concord) {
+        return launch.profile.clone();
+    }
+    let overlay = overlay(launch);
+    let taken = |line: &&str| {
+        let key = line.split_once(':').map_or("", |(key, _)| key);
+        overlay.get(key).is_none()
+    };
+    let mut text: String = launch.profile.split_inclusive('\n').filter(taken).collect();
+    for (key, value) in overlay.as_object().into_iter().flatten() {
+        text.push_str(&format!("{key}: {value}\n"));
+    }
+    text
+}
+
+fn apply_params(launch: &Launch<'_>, profile: &Path) -> Value {
     let path = profile.to_string_lossy();
     // A baseline built before `source` reads `profile` and `overlay`; each core ignores the
     // fields of the other.
     json!({
-        "source": {"merged": {"path": path, "overlay": overlay}},
+        "source": {"whole": {"path": path}},
         "profile": {"path": path},
-        "overlay": overlay,
+        "overlay": overlay(launch),
     })
 }
 
@@ -334,6 +353,7 @@ pub struct Running {
     pub pid: u32,
     pub entry: Entry,
     pub ready: Duration,
+    pub server: Option<Child>,
     child: Child,
     control: Option<Control>,
 }
@@ -343,7 +363,7 @@ impl Running {
         std::fs::create_dir_all(&launch.home).map_err(|e| e.to_string())?;
         // Concord writes its effective config to `<home>/config.yaml`.
         let profile = launch.home.join("profile.yaml");
-        std::fs::write(&profile, &launch.profile).map_err(|e| e.to_string())?;
+        std::fs::write(&profile, profile_of(&launch)).map_err(|e| e.to_string())?;
         let log = std::fs::File::create(&launch.log).map_err(|e| e.to_string())?;
         let started = Instant::now();
         let mut setup = None;
@@ -374,8 +394,7 @@ impl Running {
                 std::fs::write(&path, config.to_string()).map_err(|e| e.to_string())?;
                 let mut command = isolate::command(&launch.spec.binary, &launch.placement);
                 command
-                    .arg("run")
-                    .arg("-c")
+                    .args(["run", "-c"])
                     .arg(path)
                     .arg("-D")
                     .arg(&launch.home)
@@ -444,6 +463,7 @@ impl Running {
             pid,
             entry: launch.entry,
             ready: Duration::ZERO,
+            server: None,
             child,
             control,
         };
@@ -492,7 +512,10 @@ impl Running {
     }
 
     pub fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        [Some(&mut self.child), self.server.as_mut()]
+            .into_iter()
+            .flatten()
+            .all(|child| matches!(child.try_wait(), Ok(None)))
     }
 
     /// Asks the core to exit and returns how long it took: Concord leaves when its
@@ -520,7 +543,12 @@ impl Running {
         {
             let _ = self.child.kill().await;
         }
-        started.elapsed()
+        let took = started.elapsed();
+        // The next arm's server binds the same port.
+        if let Some(mut server) = self.server.take() {
+            let _ = server.kill().await;
+        }
+        took
     }
 }
 
@@ -568,6 +596,8 @@ pub async fn echo_once(entry: Entry, target: SocketAddr) -> std::io::Result<()> 
 
 #[cfg(test)]
 mod tests {
+    use concord_proto::types::{ApplySource, ConfigApplyParams};
+
     use super::*;
 
     fn singbox(
@@ -584,6 +614,7 @@ mod tests {
             sha256: String::new(),
             size: 0,
             version: None,
+            server: None,
         };
         singbox_profile(&Launch {
             spec: &spec,
@@ -617,6 +648,7 @@ mod tests {
             sha256: String::new(),
             size: 0,
             version: None,
+            server: None,
         };
         let selected = crate::cases::find("tailscale").unwrap();
         let mut case = crate::cases::build(selected, "10.9.0.2", 21_000, 0, Path::new("certs"));
@@ -644,6 +676,13 @@ mod tests {
         assert!(!launch.profile.contains("mesh"));
         assert!(!launch.profile.contains("proxies"));
         let params = apply_params(&launch, Path::new("profile.yaml"));
+        let applied = serde_json::from_value::<ConfigApplyParams>(params.clone()).unwrap();
+        assert!(matches!(applied.source, ApplySource::Whole { .. }));
+        let text = profile_of(&launch);
+        let written = concord_config::parse_raw_str(&text).unwrap().to_json();
+        assert_eq!(written["log-level"], "warning");
+        assert_eq!(written["mesh"], params["overlay"]["mesh"]);
+        assert_eq!(written["rule"], json!(["MATCH,TAILSCALE"]));
         assert_eq!(params["profile"], json!({"path": "profile.yaml"}));
         assert_eq!(
             params["overlay"]["mesh"],
@@ -659,8 +698,7 @@ mod tests {
             mesh: crate::cases::mesh_section(&direct),
             ..launch
         };
-        let params = apply_params(&without, Path::new("profile.yaml"));
-        assert!(params["overlay"].get("mesh").is_none());
+        assert!(overlay(&without).get("mesh").is_none());
     }
 
     #[test]
@@ -751,6 +789,7 @@ mod tests {
             sha256: String::new(),
             size: 0,
             version: None,
+            server: None,
         };
         let on_tun = [core(Kind::Concord, true), core(Kind::Mihomo, true)];
         assert!(check_tun_cores(&on_tun, true, false).is_err());

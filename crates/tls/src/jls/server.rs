@@ -82,7 +82,6 @@ pub(super) struct JlsCore {
 pub(super) struct Answer {
     pub(super) user: Arc<str>,
     pub(super) suite: Suite,
-    pub(super) group: u16,
     pub(super) alpn: Option<String>,
     pub(super) psk_dhe_ke: bool,
     pub(super) peer_transport_params: Vec<u8>,
@@ -238,7 +237,6 @@ impl JlsCore {
         Ok(Answer {
             user: user.clone(),
             suite,
-            group,
             alpn,
             psk_dhe_ke: hello.psk_dhe_ke,
             peer_transport_params: peer_transport_params.to_vec(),
@@ -334,7 +332,7 @@ impl JlsServer {
             };
             let finished = client_finished_direct(&mut client, rest, due, MAX_USELESS).await?;
             let alpn = answer.alpn.map(String::into_bytes);
-            let stream = finished.into_stream(client, answer.suite, answer.group, alpn)?;
+            let stream = finished.into_stream(client, answer.suite, alpn)?;
             Ok(ServeOutcome::Established(JlsAccepted {
                 stream,
                 user: answer.user,

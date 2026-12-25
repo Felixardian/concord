@@ -39,7 +39,7 @@ async fn a_commit_starts_its_watchdog_only_once_it_installs() {
     fx.engine.start_listeners().await;
 
     // The commit plans its watchdog step, saves the profile and then waits here to install.
-    let held = fx.engine.intent.lock().await;
+    let held = fx.engine.config.changes.lock().await;
     let text = b"mixed-port: 0\nmemory-limit: 1073741824\n";
     let setup = tokio::spawn({
         let engine = fx.engine.clone();
@@ -48,7 +48,7 @@ async fn a_commit_starts_its_watchdog_only_once_it_installs() {
                 source: crate::ProfileSource::Text(text.to_vec()),
                 ..empty_setup()
             };
-            engine.setup(request).await
+            engine.host_setup(request).await
         }
     });
     until("the commit did not save the profile", || {
@@ -85,7 +85,7 @@ async fn setup_after_a_home_switch_installs_the_new_watchdog_config() {
         .init_async(home.path().to_str().unwrap(), 71)
         .await
         .unwrap();
-    fx.engine.setup(empty_setup()).await.unwrap();
+    fx.engine.host_setup(empty_setup()).await.unwrap();
     assert_eq!(fx.engine.watchdog_config(), Some(limit(1024 * MIB)));
     fx.engine.shutdown().await;
 }

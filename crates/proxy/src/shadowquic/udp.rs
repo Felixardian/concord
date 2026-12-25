@@ -10,7 +10,6 @@ use concord_common::{Address, PacketBuf, PacketSession, Stream, Tasks};
 use concord_quic::{DatagramHub, QuicStream};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc};
-use tokio::task::JoinHandle;
 
 use super::wire::{control_entry, datagram, read_control_entry, split_datagram};
 use crate::util::lock;
@@ -177,7 +176,6 @@ pub(crate) struct ShadowPackets {
     jobs: mpsc::Sender<Job>,
     over_stream: bool,
     closed: Arc<AtomicBool>,
-    tasks: [JoinHandle<()>; 2],
     _hold: Arc<dyn Send + Sync>,
 }
 
@@ -196,45 +194,47 @@ impl ShadowPackets {
         let closed = Arc::new(AtomicBool::new(false));
         let (mut control_read, mut control_write) = Box::new(control).into_split();
         let recv_ids = Arc::new(Mutex::new(HashSet::<u16>::new()));
-        let writer = {
+        let serving = {
             let (conn, closed) = (conn.clone(), closed.clone());
-            tasks.spawn(async move {
-                let mut streams: HashMap<u16, quinn::SendStream> = HashMap::new();
-                while let Some(job) = queued.recv().await {
-                    let result = match job {
-                        Job::Control(entry) => control_write.write_all(&entry).await,
-                        Job::Stream { id, payload } => {
-                            write_stream_packet(&conn, &mut streams, id, &payload).await
+            let (shared, recv_ids) = (shared.clone(), recv_ids.clone());
+            async move {
+                let write = async {
+                    let mut streams: HashMap<u16, quinn::SendStream> = HashMap::new();
+                    while let Some(job) = queued.recv().await {
+                        let result = match job {
+                            Job::Control(entry) => control_write.write_all(&entry).await,
+                            Job::Stream { id, payload } => {
+                                write_stream_packet(&conn, &mut streams, id, &payload).await
+                            }
+                        };
+                        if result.is_err() {
+                            break;
                         }
-                    };
-                    if result.is_err() {
-                        break;
                     }
+                    closed.store(true, Ordering::Relaxed);
+                    for stream in streams.values_mut() {
+                        let _ = stream.finish();
+                    }
+                    let _ = control_write.shutdown().await;
+                };
+                let read = async {
+                    while let Ok((addr, id)) = read_control_entry(&mut control_read).await {
+                        let mut ids = lock(&recv_ids);
+                        if !closed.load(Ordering::Relaxed) {
+                            ids.insert(id);
+                            shared.introduce(id, &inbox, &addr);
+                        }
+                    }
+                };
+                tokio::select! {
+                    () = write => {}
+                    () = read => {}
                 }
                 closed.store(true, Ordering::Relaxed);
-                for stream in streams.values_mut() {
-                    let _ = stream.finish();
-                }
-                let _ = control_write.shutdown().await;
-            })
-        };
-        let reader = {
-            let (shared, closed, recv_ids) = (shared.clone(), closed.clone(), recv_ids.clone());
-            let writer = writer.abort_handle();
-            tasks.spawn(async move {
-                while let Ok((addr, id)) = read_control_entry(&mut control_read).await {
-                    let mut ids = lock(&recv_ids);
-                    if closed.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    ids.insert(id);
-                    shared.introduce(id, &inbox, &addr);
-                }
-                closed.store(true, Ordering::Relaxed);
-                writer.abort();
                 shared.forget(&lock(&recv_ids), &inbox);
-            })
+            }
         };
+        tasks.spawn(serving);
         ShadowPackets {
             conn,
             shared,
@@ -245,7 +245,6 @@ impl ShadowPackets {
             jobs,
             over_stream,
             closed,
-            tasks: [reader, writer],
             _hold: hold,
         }
     }
@@ -361,9 +360,6 @@ impl PacketSession for ShadowPackets {
 impl Drop for ShadowPackets {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Relaxed);
-        for task in &self.tasks {
-            task.abort();
-        }
         self.release();
         if let Some(inbox) = self.inbox.upgrade() {
             self.shared.forget(&lock(&self.recv_ids), &inbox);

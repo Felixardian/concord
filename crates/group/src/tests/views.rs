@@ -1,3 +1,5 @@
+use concord_config::group::GroupKind;
+
 use super::*;
 use crate::ProxyView;
 
@@ -81,7 +83,7 @@ async fn a_provider_node_wins_a_name_it_shares_with_a_config_node() {
 async fn a_selector_view_lists_members_and_hides_the_default_test_url() {
     let rig = Rig::new(CONFIG);
     let view = group(&rig, "sel");
-    assert_eq!(view.kind, "Selector");
+    assert_eq!(view.kind, GroupKind::Select);
     assert_eq!(view.now.as_deref(), Some("a"));
     let all: Vec<&str> = view
         .all
@@ -101,14 +103,14 @@ async fn url_test_and_fallback_views_carry_the_url_the_fixed_pick_and_the_icon()
     let rig = Rig::new(CONFIG);
     rig.out.select("ut", "b").await.unwrap();
     let ut = group(&rig, "ut");
-    assert_eq!(ut.kind, "URLTest");
+    assert_eq!(ut.kind, GroupKind::UrlTest);
     assert_eq!(ut.test_url, TEST_URL);
     assert_eq!(ut.expected_status.as_deref(), Some("204"));
     assert_eq!(ut.fixed.as_deref(), Some("b"));
     assert_eq!(ut.now.as_deref(), Some("b"));
     assert_eq!(ut.icon, "bolt");
     let fb = group(&rig, "fb");
-    assert_eq!(fb.kind, "Fallback");
+    assert_eq!(fb.kind, GroupKind::Fallback);
     assert_eq!(fb.fixed.as_deref(), Some(""));
 }
 
@@ -313,5 +315,148 @@ proxy-groups: [{name: g, type: select, use: [p]}]",
         .map(|(name, _)| name.to_string())
         .collect();
     assert_eq!(names, ["between", "same"]);
-    assert!(matches!(rig.resolve("same"), Resolved::Route { .. }));
+    assert!(matches!(rig.resolve("same"), Resolved::Route(_)));
+}
+
+const LISTED: &str = "mesh:
+  tailscale: {enable: true}
+proxies:
+  - {name: a, type: ss, server: 127.0.0.1, port: 1, cipher: aes-128-gcm, password: p}
+  - {name: b, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: d, type: direct}
+  - {name: gone, type: zerotier}
+proxy-providers:
+  p:
+    type: file
+    path: p.yaml
+    filter: 'n|a|ts'
+    exclude-filter: 'none'
+    override: {additional-prefix: ''}
+    health-check: {enable: true, url: 'http://probe.test/p', interval: 300}
+  q:
+    type: file
+    path: q.yaml
+    exclude-type: http
+    override: {additional-suffix: ' q'}
+  missing:
+    type: http
+    url: http://nowhere.test/
+    path: missing.yaml
+    payload:
+      - {name: spare, type: direct}
+  broken: {type: file, path: broken.yaml}
+  inline:
+    type: inline
+    payload:
+      - {name: i1, type: trojan, server: example.com, port: 443, password: p}
+      - {name: ut, type: direct}
+      - {name: fb, type: zerotier}
+  emptied: {type: file, path: p.yaml, override: {override-expr: ['.udp = true']}}
+proxy-groups:
+  - {name: sel, type: select, proxies: [a, REJECT-IMG, b, ut], use: [p, q]}
+  - {name: named, type: select, proxies: [a, b], default-selected: b, url: 'http://probe.test/named'}
+  - {name: ut, type: url-test, use: [p], expected-status: '204', icon: bolt}
+  - {name: smart, type: smart, proxies: [a, b], url: 'http://probe.test/s'}
+  - {name: fb, type: fallback, proxies: [b], use: [missing]}
+  - {name: lb, type: load-balance, proxies: [a], hidden: true}
+  - {name: lb none, type: load-balance, use: [broken]}
+  - {name: every, type: select, include-all: true, exclude-type: 'Socks5|URLTest'}
+  - {name: picked, type: select, include-all: true, filter: 'q`n'}
+  - {name: empty, type: select, use: [p], filter: nothing}
+  - {name: empty named, type: select, use: [p], filter: nothing, empty-fallback: REJECT}
+  - {name: ghosts, type: select, use: [p], filter: ts}
+  - {name: refused, type: select, proxies: [gone]}
+  - {name: nested, type: select, proxies: [ghosts, sel, refused]}
+  - {name: stale pick, type: select, proxies: [a, b], default-selected: b}
+  - {name: stale default, type: select, proxies: [a, b], default-selected: no such}
+  - {name: dropped pick, type: select, use: [p], default-selected: ts2}
+  - {name: dropped default, type: select, proxies: [a, b], default-selected: gone}
+";
+
+const FILES: [(&str, &str); 3] = [
+    (
+        "p.yaml",
+        "proxies:
+  - {name: n1, type: vmess, server: example.com, port: 1, uuid: 6d2b0c0e-0000-4000-8000-000000000000, alterId: 0, cipher: auto}
+  - {name: ts, type: zerotier}
+  - {name: n1, type: direct}
+  - {name: ts, type: direct}
+  - {name: a, type: direct}
+  - {name: none, type: direct}
+  - {name: ts2, type: zerotier}
+",
+    ),
+    (
+        "q.yaml",
+        "proxies:
+  - {name: h, type: http, server: 127.0.0.1, port: 1}
+  - {name: n2, type: anytls, server: example.com, port: 1, password: p}
+",
+    ),
+    ("broken.yaml", "not a list of nodes"),
+];
+
+/// What an app shows while no core runs is what the core then shows.
+#[tokio::test]
+async fn a_profile_lists_the_same_without_a_core() {
+    use concord_config::listing::{Listing, ListingOptions};
+
+    let picks = [
+        ("sel", "n2 q"),
+        ("ut", "ts"),
+        ("smart", "no such"),
+        ("fb", "spare"),
+        ("empty", "COMPATIBLE"),
+        ("every", "lb"),
+        ("stale pick", "no such"),
+        ("dropped pick", "ts2"),
+    ];
+    let picks: std::collections::BTreeMap<_, _> = picks
+        .map(|(group, node)| (group.to_owned(), node.to_owned()))
+        .into();
+    let profile = profile(LISTED);
+    let options = ListingOptions {
+        capabilities: &Capabilities::full(),
+        default_url: &Default::default(),
+        picks: &picks,
+    };
+    let content = |def: &concord_config::provider::ProxyProviderDef| {
+        let path = def.raw.get("path")?.as_str()?;
+        let (_, text) = FILES.iter().find(|(name, _)| *name == path)?;
+        Some(text.as_bytes().to_vec())
+    };
+    let listing = Listing::of(&profile, &options, content).unwrap();
+
+    let rig = Rig::real(&profile, &FILES);
+    rig.out.restore_selections(picks.clone());
+    for (def, listed) in profile.proxy_providers.iter().zip(&listing.providers) {
+        let provider = rig.out.provider(&def.name).unwrap();
+        let _ = provider.initial().await;
+        assert_eq!(listed.count, provider.count(), "{}", def.name);
+        let is_inline = !provider.is_external();
+        let loaded = provider.updated_at().is_some() && !is_inline;
+        assert_eq!(listed.loaded, loaded, "{}", def.name);
+    }
+    let mut views = rig.out.views();
+    for (_, view) in &mut views.proxies {
+        if let ProxyView::Group(group) = view
+            && group.kind != GroupKind::Select
+        {
+            group.now = None;
+        }
+    }
+    let now = |name: &str| match &listing.views.proxies.iter().find(|(n, _)| **n == *name) {
+        Some((_, ProxyView::Group(group))) => group.now.clone().unwrap(),
+        other => panic!("{name}: {other:?}"),
+    };
+    assert_eq!(now("sel"), "n2 q");
+    assert_eq!(now("stale pick"), "b");
+    assert_eq!(now("stale default"), "a");
+    assert_eq!(now("dropped pick"), "ts2");
+    assert_eq!(now("dropped default"), "a");
+    assert_eq!(listing.views.all, views.all);
+    for (listed, shown) in listing.views.proxies.iter().zip(&views.proxies) {
+        assert_eq!(listed, shown);
+    }
+    assert_eq!(listing.views.proxies.len(), views.proxies.len());
 }

@@ -162,6 +162,19 @@ func TestDigestLeavesOutRoutesTheNodeDoesNotAccept(t *testing.T) {
 	}
 }
 
+func TestDigestLeavesOutWhatAnExpiredPeerRoutes(t *testing.T) {
+	status := tailnet()
+	for _, peer := range status.Peer {
+		peer.Expired = true
+		peer.AllowedIPs = routes("100.100.20.5/32", "10.1.0.0/16")
+	}
+	for _, peer := range buildDigest(status, nil, &ipn.Prefs{RouteAll: true}).Peers {
+		if len(peer.Routes)+len(peer.HostedAddrs) != 0 {
+			t.Fatalf("an expired peer routes nothing: %+v", peer)
+		}
+	}
+}
+
 func TestDigestOfAnUnchangedTailnetHasTheSameBytes(t *testing.T) {
 	first, _ := json.Marshal(buildDigest(tailnet(), nil, &ipn.Prefs{RouteAll: true}))
 	busier := tailnet()
@@ -207,6 +220,31 @@ func TestDigestKeepsTheLastOneWhenARunningTailnetsDNSCannotBeRead(t *testing.T) 
 	starting := &ipnstate.Status{BackendState: "Starting"}
 	if _, err := checkedDigest(starting, nil, &ipn.Prefs{}); err != nil {
 		t.Fatalf("a tailnet with no netmap yet has no DNS to read: %v", err)
+	}
+}
+
+func TestAnExitNodeIsWantedWhetherConfiguredOrOnlyPreferred(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		configured string
+		prefs      *ipn.Prefs
+		wanted     bool
+	}{
+		{"none", "", &ipn.Prefs{}, false},
+		{"configured", "exit", &ipn.Prefs{}, true},
+		{"preferred by id", "", &ipn.Prefs{ExitNodeID: "gone"}, true},
+		{"preferred by address", "", &ipn.Prefs{ExitNodeIP: netip.MustParseAddr("100.64.0.9")}, true},
+		{"automatic", "", &ipn.Prefs{AutoExitNode: "any"}, true},
+	} {
+		testReset()
+		n := &node{cb: testCallbacks(), gate: newGate(), cfg: nodeConfig{ExitNode: c.configured}}
+		sent, err := n.emitDigestIfChanged(nil, &ipnstate.Status{BackendState: "Starting"}, c.prefs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(string(sent), `"exit_wanted":true`); got != c.wanted {
+			t.Errorf("%s: wanted %v in %s", c.name, got, sent)
+		}
 	}
 }
 

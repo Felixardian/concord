@@ -20,9 +20,8 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession, Tasks,
-};
+use concord_common::resets::{Resets, Ticket, overtaken};
+use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession, Tasks};
 use concord_config::protocol::mieru_credentials;
 use concord_config::proxy::{MieruOpts, ProxyDef};
 use rand::RngExt;
@@ -35,7 +34,6 @@ use crate::addr_codec::SOCKS;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::StreamSession;
 use crate::node::{Egress, resolve_server};
-use crate::session_slot::{Resets, Ticket, overtaken};
 use crate::util::lock;
 
 pub(crate) const CONNECT: u8 = 1;
@@ -83,9 +81,9 @@ impl Pool {
 
     /// Takes in an underlay dialled under `ticket`. On false a reset ran since, and the caller
     /// closes the underlay.
-    fn add(&self, wire: Arc<dyn Wire>, ticket: Ticket) -> bool {
+    fn add(&self, wire: Arc<dyn Wire>, ticket: &Ticket) -> bool {
         let mut underlays = lock(&self.underlays);
-        if !underlays.resets.none_since(ticket) {
+        if !ticket.current() {
             return false;
         }
         underlays.live.push(wire);
@@ -127,16 +125,28 @@ fn request(command: u8, dst: &Address) -> io::Result<Vec<u8>> {
 
 impl Mieru {
     async fn dial(&self, cx: &DialCx<'_>, pooled: bool) -> io::Result<Arc<dyn Wire>> {
+        if !pooled {
+            return self.underlay(cx).await;
+        }
+        let ticket = self.pool.ticket();
+        let underlay = ticket.dial(self.underlay(cx)).await?;
+        if !self.pool.add(underlay.clone(), &ticket) {
+            underlay.close();
+            return Err(overtaken());
+        }
+        Ok(underlay)
+    }
+
+    async fn underlay(&self, cx: &DialCx<'_>) -> io::Result<Arc<dyn Wire>> {
         let (low, high) = self.ports;
         let port = if low == high {
             low
         } else {
             rand::rng().random_range(low..=high)
         };
-        let ticket = pooled.then(|| self.pool.ticket());
         let key = cipher::derive_key(&self.hashed, meta::unix_now());
         let target = Address::new(&self.server, port);
-        let underlay: Arc<dyn Wire> = if self.datagram {
+        Ok(if self.datagram {
             let server = resolve_server(cx, &target, self.egress.version()).await?;
             let carrier = match self.egress.carrier(cx, server).await? {
                 Some(session) => Carrier::Session(session),
@@ -166,14 +176,7 @@ impl Mieru {
                 self.factor,
                 &self.tasks,
             )
-        };
-        if let Some(ticket) = ticket
-            && !self.pool.add(underlay.clone(), ticket)
-        {
-            underlay.close();
-            return Err(overtaken());
-        }
-        Ok(underlay)
+        })
     }
 
     fn open_on(underlay: &Arc<dyn Wire>) -> io::Result<(u32, Queues)> {
@@ -339,7 +342,12 @@ fn construct(def: &ProxyDef, opts: &MieruOpts, ctx: &BuildCtx) -> Result<Mieru, 
     let addr_port = ports.0;
     let egress = Egress::new(&def.name, &def.common);
     Ok(Mieru {
-        info: egress.info(OutboundKind::Mieru, &opts.server, addr_port, def.common.udp),
+        info: egress.info(
+            def.kind.outbound_kind(),
+            &opts.server,
+            addr_port,
+            def.common.udp,
+        ),
         egress,
         server: opts.server.clone(),
         ports,

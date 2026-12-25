@@ -280,8 +280,9 @@ fn refused(err: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use concord_netstack::testing::parse_ip;
     use concord_netstack::wire::{
-        FLAG_ACK, L4Checksum, TcpHeader, TcpOptions, build_udp, emit_tcp, parse_ip, parse_udp,
+        FLAG_ACK, L4Checksum, TcpHeader, TcpOptions, build_udp, emit_tcp, parse_udp,
     };
 
     use super::*;

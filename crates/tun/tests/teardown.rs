@@ -312,3 +312,22 @@ async fn a_conflicting_route_in_the_private_table_fails_start_and_stays_intact()
     assert!(ok);
     closed_clean(&exclusions, "after route conflict rollback");
 }
+
+#[tokio::test]
+#[ignore = "needs root in a network namespace of its own; creates a TUN interface"]
+async fn an_idle_device_deleted_from_outside_ends_the_stack() {
+    let (starting, exclusions) = start(&options());
+    let finished = starting.finished();
+    let runner = starting.wait().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!runner.is_finished());
+    assert!(ip(&["link", "del", NAME]).0);
+    let mut exit = runner.stack_exit();
+    timeout(Duration::from_secs(5), exit.wait())
+        .await
+        .expect("the stack still waits on a device that is gone");
+    assert!(runner.is_finished());
+    runner.stop().await;
+    ended(finished).await;
+    closed_clean(&exclusions, "deleted from outside");
+}

@@ -135,7 +135,7 @@ async fn a_fast_attached_reply_reported_late_cannot_move_the_site() {
     tokio::time::pause();
     let (tunnel, runtime) = smart_tunnel(None).await;
     let group = runtime.outbounds.group("s").unwrap();
-    let mut flow = crate::tcp::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
+    let mut flow = crate::inner::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
     let decision = crate::tcp::route_traced(&runtime, &mut flow, &runtime.live())
         .await
         .unwrap();
@@ -225,7 +225,7 @@ impl AsyncWrite for Resetting {
 async fn moves_the_site_after_a_reset(remote_resets: bool) -> bool {
     let (tunnel, runtime) = smart_tunnel(None).await;
     let group = runtime.outbounds.group("s").unwrap();
-    let mut flow = crate::tcp::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
+    let mut flow = crate::inner::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
     let decision = crate::tcp::route_traced(&runtime, &mut flow, &runtime.live())
         .await
         .unwrap();
@@ -272,7 +272,7 @@ async fn a_client_reset_before_the_reply_leaves_the_site() {
 async fn a_download_report_breaks_a_failure_streak_before_the_flow_ends() {
     let (tunnel, runtime) = smart_tunnel(None).await;
     let group = runtime.outbounds.group("s").unwrap();
-    let mut flow = crate::tcp::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
+    let mut flow = crate::inner::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
     let decision = crate::tcp::route_traced(&runtime, &mut flow, &runtime.live())
         .await
         .unwrap();

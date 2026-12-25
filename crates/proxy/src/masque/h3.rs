@@ -1,30 +1,20 @@
 use std::io;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use concord_common::{CoreError, DialCx, Tasks};
 use concord_quic::{QuicConn, io_error};
+use concord_transport::h3io::H3Conn;
+use h3::error::StreamError;
 use http::{Method, Request};
-use tokio::task::JoinHandle;
 
 use super::config::Config;
 
-pub(super) type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
-pub(super) type Driver = h3::client::Connection<h3_quinn::Connection, Bytes>;
-pub(super) type RequestStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
-pub(super) type Send = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+pub(super) use concord_transport::h3io::{BidiStream as RequestStream, SendStream as Send};
 
 pub(super) struct Client {
     pub(super) quic: QuicConn,
-    pub(super) requests: Requests,
-    driver: JoinHandle<()>,
+    h3: H3Conn,
     pub(super) tasks: Tasks,
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        self.driver.abort();
-    }
 }
 
 impl Client {
@@ -53,19 +43,13 @@ impl Client {
                 ));
             }
         }
-        let conn = quic.conn.clone();
         let tasks = config.link.tasks.clone();
-        let driver = super::tunnel::spawn_driver(driver, conn, &tasks);
-        Ok(Arc::new(Self {
-            quic,
-            requests,
-            driver,
-            tasks,
-        }))
+        let h3 = H3Conn::spawn(quic.conn.clone(), (driver, requests), (), &tasks);
+        Ok(Arc::new(Self { quic, h3, tasks }))
     }
 
     pub(super) fn usable(&self) -> bool {
-        self.quic.conn.close_reason().is_none()
+        self.h3.takes_streams()
     }
 
     pub(super) async fn request(
@@ -97,11 +81,11 @@ impl Client {
     }
 
     async fn send_request(&self, request: Request<()>, ip: bool) -> io::Result<RequestStream> {
-        let mut sender = self.requests.clone();
-        let mut stream = match sender.send_request(request).await {
+        let mut stream = match self.h3.send(request).await {
             Ok(stream) => stream,
             Err(error) => {
-                if !ip {
+                // A GOAWAY leaves the connection to the streams it has (RFC 9114 §5.2).
+                if !ip && !matches!(error, StreamError::RemoteClosing { .. }) {
                     self.quic.conn.close(
                         quinn::VarInt::from_u32(0),
                         b"HTTP/3 request creation failed",

@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use super::attempt::GateReject;
 use super::inline_gate::{DetachStart, InlineGate, StopHandle};
 use super::launch::{Attempt, AttemptExit, AttemptExitSlot, NodeOps, NodeSlot};
+use super::probe::{Point, Probes};
 use super::service::wait_on;
 use super::slot::{ApplyResult, ExitReason, GenerationEnv, SlotEvent, TailnetSlot, TunnelUpdate};
 use super::via::Via;
@@ -47,8 +48,6 @@ pub(super) type VersionedTarget = (u64, DesiredStack);
 
 type DnsAnswer = oneshot::Sender<io::Result<Vec<u8>>>;
 type ControlAnswer = oneshot::Sender<io::Result<String>>;
-#[cfg(test)]
-type SendSpawnHook = Box<dyn FnOnce(tokio::task::AbortHandle) + Send>;
 
 /// What the Go side calls back into, on its own threads.
 pub(super) struct Bridge {
@@ -62,10 +61,6 @@ pub(super) struct Bridge {
     desired: watch::Sender<VersionedTarget>,
     readable: Arc<Notify>,
     inline: InlineGate,
-    #[cfg(test)]
-    before_inline: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
-    #[cfg(test)]
-    on_detach_timed_out: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     writable: Notify,
     answers: Mutex<HashMap<u64, DnsAnswer>>,
     next_query: AtomicU64,
@@ -76,14 +71,7 @@ pub(super) struct Bridge {
     /// The node's last complaint, which a dial that gives up waiting reports: a refused auth key
     /// comes only as one.
     complaint: Mutex<Option<String>>,
-    #[cfg(test)]
-    pub(super) on_writable_pending: Mutex<Option<Arc<Notify>>>,
-    #[cfg(test)]
-    pub(super) on_send_spawned: Mutex<Option<SendSpawnHook>>,
-    #[cfg(test)]
-    pub(super) on_send_done: Mutex<Option<Arc<Notify>>>,
-    #[cfg(test)]
-    pub(super) supervise_pause: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    pub(super) probes: Probes,
 }
 
 impl Bridge {
@@ -92,6 +80,7 @@ impl Bridge {
         tasks: &Tasks,
     ) -> (Arc<Bridge>, watch::Receiver<VersionedTarget>) {
         let (desired, watching) = watch::channel((0, DesiredStack::Idle));
+        let probes = Probes::default();
         let bridge = Bridge {
             via: start.attempt.conns.clone(),
             gen_env: start.gen_env,
@@ -103,11 +92,7 @@ impl Bridge {
             desired_lock: Mutex::new(()),
             desired,
             readable: Arc::new(Notify::new()),
-            inline: InlineGate::new(),
-            #[cfg(test)]
-            before_inline: std::sync::OnceLock::new(),
-            #[cfg(test)]
-            on_detach_timed_out: std::sync::OnceLock::new(),
+            inline: InlineGate::new(probes.clone()),
             writable: Notify::new(),
             answers: Mutex::new(HashMap::new()),
             next_query: AtomicU64::new(1),
@@ -115,14 +100,7 @@ impl Bridge {
             next_control: AtomicU64::new(1),
             name: start.name,
             complaint: Mutex::new(None),
-            #[cfg(test)]
-            on_writable_pending: Mutex::new(None),
-            #[cfg(test)]
-            on_send_spawned: Mutex::new(None),
-            #[cfg(test)]
-            on_send_done: Mutex::new(None),
-            #[cfg(test)]
-            supervise_pause: Mutex::new(None),
+            probes,
         };
         (Arc::new(bridge), watching)
     }
@@ -233,45 +211,8 @@ impl Bridge {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn inline_in_flight(&self) -> usize {
-        self.inline.in_flight()
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_inline_drained(&self) -> bool {
-        self.inline.is_drained()
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_inline_idle(&self) -> bool {
-        self.inline.is_idle()
-    }
-
     pub(super) fn last_complaint(&self) -> Option<String> {
         lock(&self.complaint).clone()
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_before_inline(&self, hook: impl Fn() + Send + Sync + 'static) {
-        let _ = self.before_inline.set(Arc::new(hook));
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_on_detach_contended(&self, hook: impl Fn() + Send + Sync + 'static) {
-        self.inline.set_on_detach_contended(hook);
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_on_detach_timed_out(&self, hook: impl Fn() + Send + Sync + 'static) {
-        let _ = self.on_detach_timed_out.set(Arc::new(hook));
-    }
-
-    #[cfg(test)]
-    pub(super) fn notify_detach_timed_out(&self) {
-        if let Some(hook) = self.on_detach_timed_out.get() {
-            hook();
-        }
     }
 
     pub(super) fn next_control(&self) -> (u64, oneshot::Receiver<io::Result<String>>) {
@@ -283,11 +224,6 @@ impl Bridge {
 
     pub(super) fn cancel_control(&self, id: u64) {
         lock(&self.controls).remove(&id);
-    }
-
-    #[cfg(test)]
-    pub(super) fn pending_control_count(&self) -> usize {
-        lock(&self.controls).len()
     }
 }
 
@@ -302,10 +238,7 @@ impl Host for Bridge {
         // Guarantees driver wakeup even if inline RX panics before FFI catches the unwind.
         let _wake = NotifyOnDrop(&self.readable);
         if INLINE_RX_SUPPORTED && let Some(borrow) = self.inline.try_borrow() {
-            #[cfg(test)]
-            if let Some(hook) = self.before_inline.get() {
-                hook();
-            }
+            self.probes.hit(Point::InlineBorrowed);
             borrow.stack().try_inline_rx();
         }
     }
@@ -526,17 +459,13 @@ impl Tunnel {
                 tracing::warn!("[Tailscale]({}) send ended: {err}", bridge.name);
             }
             let _ = done_tx.send(outcome);
-            #[cfg(test)]
-            if let Some(hook) = lock(&bridge.on_send_done).as_ref() {
-                hook.notify_one();
-            }
+            bridge.probes.hit(Point::SendEnded);
             driver.wait_exited().await;
             drop(outgoing);
         });
-        #[cfg(test)]
-        if let Some(hook) = lock(&self.bridge.on_send_spawned).take() {
-            hook(handle.abort_handle());
-        }
+        self.bridge
+            .probes
+            .tell(Point::SendSpawned, || handle.abort_handle());
         (handle, done_rx)
     }
 
@@ -558,16 +487,6 @@ impl Tunnel {
         self.driver.wait_exited().await;
     }
 
-    #[cfg(test)]
-    pub(super) fn driver_finished(&self) -> bool {
-        self.driver.is_finished()
-    }
-
-    #[cfg(test)]
-    pub(super) fn send_stop_is_cancelled(&self) -> bool {
-        self.send_stop_obs.is_cancelled()
-    }
-
     /// The only stop entry, and non-blocking: forbids new `Bridge` inline borrows and stops
     /// `send_stop` and `driver` now if none is in flight, else returns the cold task that stops
     /// them after the last one exits. Only the first call does anything.
@@ -585,12 +504,7 @@ impl Tunnel {
     /// Awaits `Stopped::drop` confirmation (DirectRx close/return and TCP shutdown) up to
     /// `deadline` after the stop has fired.
     pub(super) async fn wait_driver_stopped_until(&self, deadline: tokio::time::Instant) -> bool {
-        self.driver.wait_finished_until(deadline).await
-    }
-
-    #[cfg(test)]
-    pub(super) fn stop_driver(&self) {
-        self.driver.stop();
+        self.driver.wait_finished(deadline).await
     }
 
     pub(super) fn stack_id(&self) -> u64 {
@@ -656,14 +570,21 @@ impl Tunnel {
         if matches!(v4, Err(ExchangeErr::StaleRev)) || matches!(v6, Err(ExchangeErr::StaleRev)) {
             return Err(ExchangeErr::StaleRev);
         }
+        let mut failed = None;
+        let mut family = |asked: Result<Vec<IpAddr>, ExchangeErr>| {
+            asked.unwrap_or_else(|err| {
+                failed.get_or_insert(err);
+                Vec::new()
+            })
+        };
         let found = LookupIps {
-            v4: v4.unwrap_or_default(),
-            v6: v6.unwrap_or_default(),
+            v4: family(v4),
+            v6: family(v6),
         };
         if found.is_empty() {
-            return Err(ExchangeErr::Io(
-                concord_common::CoreError::IpNotFound(host.to_string()).into(),
-            ));
+            return Err(failed.unwrap_or_else(|| {
+                ExchangeErr::Io(concord_common::CoreError::IpNotFound(host.to_string()).into())
+            }));
         }
         Ok(found)
     }
@@ -703,28 +624,13 @@ async fn send(
             })?;
             done += sent;
             if sent == 0 {
-                #[cfg(test)]
-                let wait_writable = async {
-                    let mut notified = std::pin::pin!(notified);
-                    std::future::poll_fn(|cx| {
-                        if notified.as_mut().poll(cx).is_ready() {
-                            return std::task::Poll::Ready(());
-                        }
-                        if let Some(hook) = lock(&bridge.on_writable_pending).take() {
-                            hook.notify_one();
-                        }
-                        std::task::Poll::Pending
-                    })
-                    .await
-                };
-                #[cfg(not(test))]
-                let wait_writable = notified;
+                bridge.probes.hit(Point::SendBlocked);
                 tokio::select! {
                     biased;
                     () = driver.wait_exited() => {
                         return Err(io::Error::from(io::ErrorKind::BrokenPipe));
                     }
-                    () = wait_writable => {}
+                    () = notified => {}
                 }
             }
         }
@@ -739,6 +645,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::slot::{ApplyResult, DirReceipts, StartRequest};
     use crate::tailnet::Tailnet;
+    use crate::test_node::{TestNode, TestState};
     use crate::testing::{login_ready, test_env};
     use concord_tsnet::{Io, Through};
 
@@ -860,12 +767,9 @@ pub(crate) mod tests {
     fn test_bridge(name: &str, tasks: &Tasks) -> (Arc<Bridge>, Arc<NodeSlot>) {
         let (start, _slot, _attempt, node_tasks) = test_start_fixture(name, PathBuf::new(), tasks);
         let (bridge, _desired) = Bridge::new(start, &node_tasks);
-        let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Mock(
-            crate::launch::tests::MockNode {
-                state: Arc::new(crate::launch::tests::MockState::default()),
-                rx_taken: false,
-            },
-        ));
+        let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Test(TestNode::new(
+            Arc::new(TestState::default()),
+        )));
         (bridge, node)
     }
 
@@ -876,7 +780,6 @@ pub(crate) mod tests {
             return;
         }
         use std::sync::atomic::{AtomicBool, AtomicUsize};
-        use std::sync::mpsc as std_mpsc;
 
         struct TrackingRx {
             wake: Arc<Notify>,
@@ -910,16 +813,7 @@ pub(crate) mod tests {
 
         let tracked = crate::testing::Tracked::new();
         let (bridge, node) = test_bridge("ts-borrow", &tracked.tasks);
-        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
-        let release_rx = Arc::new(Mutex::new(release_rx));
-        let paused_once = Arc::new(AtomicBool::new(false));
-        bridge.set_before_inline(move || {
-            if !paused_once.swap(true, Ordering::SeqCst) {
-                let _ = entered_tx.try_send(());
-                let _ = lock(&release_rx).recv_timeout(Duration::from_secs(5));
-            }
-        });
+        let borrow = bridge.probes.hold(Point::InlineBorrowed);
 
         let parked = Arc::new(Notify::new());
         let parked_wait = parked.notified();
@@ -950,9 +844,7 @@ pub(crate) mod tests {
         // Pause inside Bridge::readable AFTER borrowing &Stack and BEFORE entering Stack.inner.
         let b_cb = bridge.clone();
         let cb_thread = std::thread::spawn(move || b_cb.readable());
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("Bridge::readable did not borrow stack within timeout");
+        borrow.entered();
         assert_eq!(
             bridge.inline_in_flight(),
             1,
@@ -960,10 +852,7 @@ pub(crate) mod tests {
         );
         assert_eq!(inline_calls.load(Ordering::SeqCst), 0);
 
-        let (contended_tx, contended_rx) = std_mpsc::sync_channel(1);
-        bridge.set_on_detach_contended(move || {
-            let _ = contended_tx.try_send(());
-        });
+        let mut detach = bridge.probes.told::<()>(Point::DetachWaits);
 
         let t_stop = tunnel.clone();
         let closed_at_stop = closed.clone();
@@ -977,9 +866,7 @@ pub(crate) mod tests {
                 rx.is_some(),
             )
         });
-        contended_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("stop_stack did not hit Bridge.inline lock contention within timeout");
+        detach.next().await;
         assert!(
             !tunnel.usable(),
             "stop_stack must cancel tunnel before detach"
@@ -996,7 +883,7 @@ pub(crate) mod tests {
         assert!(!tunnel.send_stop_is_cancelled());
         assert!(!closed.load(Ordering::SeqCst));
 
-        release_tx.send(()).unwrap();
+        borrow.release();
         cb_thread.join().unwrap();
         let (stopped, closed_now, finished_now, returned_now) =
             tokio::time::timeout(Duration::from_secs(2), stop_task)
@@ -1149,20 +1036,10 @@ pub(crate) mod tests {
             return;
         }
         use std::sync::atomic::AtomicBool;
-        use std::sync::mpsc as std_mpsc;
 
         let tracked = crate::testing::Tracked::new();
         let (bridge, node) = test_bridge("ts-drop", &tracked.tasks);
-        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
-        let release_rx = Arc::new(Mutex::new(release_rx));
-        let paused_once = Arc::new(AtomicBool::new(false));
-        bridge.set_before_inline(move || {
-            if !paused_once.swap(true, Ordering::SeqCst) {
-                let _ = entered_tx.try_send(());
-                let _ = lock(&release_rx).recv_timeout(Duration::from_secs(5));
-            }
-        });
+        let borrow = bridge.probes.hold(Point::InlineBorrowed);
 
         let closed = Arc::new(AtomicBool::new(false));
         let launch_stop = CancellationToken::new();
@@ -1181,9 +1058,7 @@ pub(crate) mod tests {
 
         let b_cb = bridge.clone();
         let cb_thread = std::thread::spawn(move || b_cb.readable());
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("Bridge::readable did not borrow stack");
+        borrow.entered();
         assert_eq!(bridge.inline_in_flight(), 1);
 
         // Dropping the last Arc<Tunnel> MUST return immediately without blocking on the callback.
@@ -1196,7 +1071,7 @@ pub(crate) mod tests {
         assert!(!closed.load(Ordering::SeqCst));
         assert_eq!(bridge.inline_in_flight(), 1);
 
-        release_tx.send(()).unwrap();
+        borrow.release();
         cb_thread.join().unwrap();
         let rx = tokio::time::timeout(Duration::from_secs(2), rx_return)
             .await
@@ -1298,17 +1173,12 @@ pub(crate) mod tests {
             "no addresses yet, so nothing to dial from"
         );
 
-        let state = Arc::new(crate::launch::tests::MockState::default());
+        let state = Arc::new(TestState::default());
         let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         *lock(&state.on_send) = Some(Box::new(move |packet: &[u8]| {
             let _ = sent_tx.send(packet.to_vec());
         }));
-        let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Mock(
-            crate::launch::tests::MockNode {
-                state,
-                rx_taken: false,
-            },
-        ));
+        let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Test(TestNode::new(state)));
         let wake = Arc::new(Notify::new());
         let frames = Arc::new(Mutex::new(Vec::new()));
         let rx = Box::new(FramesRx {
@@ -1385,12 +1255,9 @@ pub(crate) mod tests {
         let (start, _slot, _attempt, node_tasks) =
             test_start_fixture("ts-replaced", PathBuf::new(), &tracked.tasks);
         let (bridge, _desired) = Bridge::new(start, &node_tasks);
-        let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Mock(
-            crate::launch::tests::MockNode {
-                state: Arc::new(crate::launch::tests::MockState::default()),
-                rx_taken: false,
-            },
-        ));
+        let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Test(TestNode::new(
+            Arc::new(TestState::default()),
+        )));
         let active = crate::launch::ActiveStack::wire(
             bridge.clone(),
             node,
@@ -1463,19 +1330,15 @@ pub(crate) mod tests {
             let (start, _slot, _attempt, node_tasks) =
                 test_start_fixture(name, PathBuf::new(), &tracked.tasks);
             let (bridge, _desired) = Bridge::new(start, &node_tasks);
-            let state = Arc::new(crate::launch::tests::MockState::default());
+            let state = Arc::new(TestState::default());
             let (sent_tx, sent) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
             *lock(&state.on_send) = Some(Box::new(move |packet: &[u8]| {
                 let _ = sent_tx.send(packet.to_vec());
             }));
             let (served_tx, served) = tokio::sync::mpsc::unbounded_channel();
             *lock(&state.on_peerapi) = Some(served_tx);
-            let node = NodeSlot::new_for_test(crate::launch::ManagedNode::Mock(
-                crate::launch::tests::MockNode {
-                    state,
-                    rx_taken: false,
-                },
-            ));
+            let node =
+                NodeSlot::new_for_test(crate::launch::ManagedNode::Test(TestNode::new(state)));
             let wake = Arc::new(Notify::new());
             let frames = Arc::new(Mutex::new(Vec::new()));
             let rx = Box::new(FramesRx {
@@ -1626,29 +1489,18 @@ pub(crate) mod tests {
         if !INLINE_RX_SUPPORTED {
             return;
         }
-        use std::sync::atomic::AtomicUsize;
         use std::sync::mpsc as std_mpsc;
 
         let tracked = crate::testing::Tracked::new();
         let (bridge, node) = test_bridge("ts-multi", &tracked.tasks);
         let (e1_tx, e1_rx) = std_mpsc::sync_channel(1);
         let (r1_tx, r1_rx) = std_mpsc::sync_channel(1);
-        let (e2_tx, e2_rx) = std_mpsc::sync_channel(1);
-        let (r2_tx, r2_rx) = std_mpsc::sync_channel(1);
-        let r1_rx = Arc::new(Mutex::new(r1_rx));
-        let r2_rx = Arc::new(Mutex::new(r2_rx));
-        let count = Arc::new(AtomicUsize::new(0));
-        bridge.set_before_inline(move || {
-            let idx = count.fetch_add(1, Ordering::SeqCst);
-            if idx == 0 {
-                let _ = e1_tx.try_send(());
-                let _ = lock(&r1_rx).recv_timeout(Duration::from_secs(5));
-                panic!("simulated panic inside inline RX callback");
-            } else if idx == 1 {
-                let _ = e2_tx.try_send(());
-                let _ = lock(&r2_rx).recv_timeout(Duration::from_secs(5));
-            }
+        bridge.probes.once(Point::InlineBorrowed, move || {
+            let _ = e1_tx.try_send(());
+            let _ = r1_rx.recv_timeout(Duration::from_secs(5));
+            panic!("simulated panic inside inline RX callback");
         });
+        let second = bridge.probes.hold(Point::InlineBorrowed);
 
         let closed = Arc::new(AtomicBool::new(false));
         let launch_stop = CancellationToken::new();
@@ -1673,15 +1525,12 @@ pub(crate) mod tests {
         e1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let b2 = bridge.clone();
         let t2 = std::thread::spawn(move || b2.readable());
-        e2_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        second.entered();
         assert_eq!(bridge.inline_in_flight(), 2);
 
-        let (contended_tx, contended_rx) = std_mpsc::sync_channel(1);
-        bridge.set_on_detach_contended(move || {
-            let _ = contended_tx.try_send(());
-        });
+        let mut detach = bridge.probes.told::<()>(Point::DetachWaits);
         let stop_task = tokio::spawn(async move { active.teardown(Duration::from_secs(2)).await });
-        contended_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        detach.next().await;
 
         // Thread 1 unwinds via panic: in_flight drops 2 -> 1, DirectRx stays open until Thread 2
         // exits, AND readable_wake() is still notified despite the unwind.
@@ -1698,7 +1547,7 @@ pub(crate) mod tests {
         assert!(!closed.load(Ordering::SeqCst));
         assert!(!stop_task.is_finished());
 
-        r2_tx.send(()).unwrap();
+        second.release();
         t2.join().unwrap();
         assert!(
             tokio::time::timeout(Duration::from_secs(2), stop_task)
@@ -1720,13 +1569,7 @@ pub(crate) mod tests {
 
         let tracked = crate::testing::Tracked::new();
         let (bridge, node) = test_bridge("ts-idle-race", &tracked.tasks);
-        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
-        let release_rx = Arc::new(Mutex::new(release_rx));
-        bridge.set_before_inline(move || {
-            let _ = entered_tx.try_send(());
-            let _ = lock(&release_rx).recv_timeout(Duration::from_secs(5));
-        });
+        let borrow = bridge.probes.hold(Point::InlineBorrowed);
 
         let closed = Arc::new(AtomicBool::new(false));
         let launch_stop = CancellationToken::new();
@@ -1748,14 +1591,14 @@ pub(crate) mod tests {
             b_cb.readable();
             let _ = cb_done_tx.try_send(());
         });
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        borrow.entered();
 
         // Right after teardown gives up waiting for the cold task, release the last borrow so
         // `in_flight` drains (`3 -> 1`) while nothing but the cold task waits for it.
         let b_hook = Arc::downgrade(&bridge);
         let cb_done_rx = Arc::new(Mutex::new(cb_done_rx));
-        bridge.set_on_detach_timed_out(move || {
-            release_tx.send(()).unwrap();
+        bridge.probes.once(Point::DetachTimedOut, move || {
+            borrow.release();
             lock(&cb_done_rx)
                 .recv_timeout(Duration::from_secs(2))
                 .expect("last borrow did not finish after the teardown timeout");
@@ -1785,29 +1628,11 @@ pub(crate) mod tests {
         if !INLINE_RX_SUPPORTED {
             return;
         }
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::mpsc as std_mpsc;
 
         let tracked = crate::testing::Tracked::new();
         let (bridge, node) = test_bridge("ts-leaf-lock", &tracked.tasks);
-        let (e1_tx, e1_rx) = std_mpsc::sync_channel(1);
-        let (r1_tx, r1_rx) = std_mpsc::sync_channel(1);
-        let (e2_tx, e2_rx) = std_mpsc::sync_channel(1);
-        let (r2_tx, r2_rx) = std_mpsc::sync_channel(1);
-        let r1_rx = Arc::new(Mutex::new(r1_rx));
-        let r2_rx = Arc::new(Mutex::new(r2_rx));
-        let idx = Arc::new(AtomicUsize::new(0));
-        bridge.set_before_inline(move || match idx.fetch_add(1, Ordering::SeqCst) {
-            0 => {
-                let _ = e1_tx.try_send(());
-                let _ = lock(&r1_rx).recv_timeout(Duration::from_secs(5));
-            }
-            1 => {
-                let _ = e2_tx.try_send(());
-                let _ = lock(&r2_rx).recv_timeout(Duration::from_secs(5));
-            }
-            _ => {}
-        });
+        let first = bridge.probes.hold(Point::InlineBorrowed);
+        let second = bridge.probes.hold(Point::InlineBorrowed);
 
         let closed1 = Arc::new(AtomicBool::new(false));
         let launch_stop = CancellationToken::new();
@@ -1825,29 +1650,23 @@ pub(crate) mod tests {
 
         let b1 = bridge.clone();
         let t1 = std::thread::spawn(move || b1.readable());
-        e1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        first.entered();
 
         let b2 = bridge.clone();
         let t2 = std::thread::spawn(move || b2.readable());
-        e2_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("second concurrent callback must not block on first callback's leaf lock");
+        // A second callback must not block on the first one's borrow.
+        second.entered();
         assert_eq!(bridge.inline_in_flight(), 2);
 
-        let (contended_tx, contended_rx) = std_mpsc::sync_channel(1);
-        bridge.set_on_detach_contended(move || {
-            let _ = contended_tx.try_send(());
-        });
+        let mut detach = bridge.probes.told::<()>(Point::DetachWaits);
         let td1 = tokio::spawn(async move { active1.teardown(Duration::from_secs(2)).await });
-        contended_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("begin_detach must not block while callbacks are in flight");
+        detach.next().await;
 
         assert!(!closed1.load(Ordering::SeqCst));
-        r1_tx.send(()).unwrap();
+        first.release();
         t1.join().unwrap();
         assert!(!closed1.load(Ordering::SeqCst));
-        r2_tx.send(()).unwrap();
+        second.release();
         t2.join().unwrap();
         let rx_back = tokio::time::timeout(Duration::from_secs(2), td1)
             .await
@@ -1886,20 +1705,10 @@ pub(crate) mod tests {
         if !INLINE_RX_SUPPORTED {
             return;
         }
-        use std::sync::mpsc as std_mpsc;
 
         let tracked = crate::testing::Tracked::new();
         let (bridge, node) = test_bridge("ts-stop-on-drop", &tracked.tasks);
-        let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std_mpsc::sync_channel(1);
-        let release_rx = Arc::new(Mutex::new(release_rx));
-        let paused_once = Arc::new(AtomicBool::new(false));
-        bridge.set_before_inline(move || {
-            if !paused_once.swap(true, Ordering::SeqCst) {
-                let _ = entered_tx.try_send(());
-                let _ = lock(&release_rx).recv_timeout(Duration::from_secs(5));
-            }
-        });
+        let borrow = bridge.probes.hold(Point::InlineBorrowed);
 
         let closed = Arc::new(AtomicBool::new(false));
         let launch_stop = CancellationToken::new();
@@ -1919,15 +1728,12 @@ pub(crate) mod tests {
 
         let b_cb = bridge.clone();
         let cb_thread = std::thread::spawn(move || b_cb.readable());
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        borrow.entered();
 
-        let (contended_tx, contended_rx) = std_mpsc::sync_channel(1);
-        bridge.set_on_detach_contended(move || {
-            let _ = contended_tx.try_send(());
-        });
+        let mut detach = bridge.probes.told::<()>(Point::DetachWaits);
         let teardown_task =
             tokio::spawn(async move { active.teardown(Duration::from_secs(5)).await });
-        contended_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        detach.next().await;
 
         // Cancel teardown while it waits for the borrow and external `held_tunnel` is still alive:
         // StopOnDrop must take over the wait without blocking or closing DirectRx early.
@@ -1936,7 +1742,7 @@ pub(crate) mod tests {
         assert!(!closed.load(Ordering::SeqCst));
         assert_eq!(bridge.inline_in_flight(), 1);
 
-        release_tx.send(()).unwrap();
+        borrow.release();
         cb_thread.join().unwrap();
         tokio::time::timeout(Duration::from_secs(2), held_tunnel.driver.wait_exited())
             .await
@@ -1944,5 +1750,37 @@ pub(crate) mod tests {
         assert!(closed.load(Ordering::SeqCst));
         assert!(bridge.is_inline_idle());
         drop(held_tunnel);
+    }
+
+    impl Bridge {
+        pub(crate) fn inline_in_flight(&self) -> usize {
+            self.inline.in_flight()
+        }
+
+        pub(crate) fn is_inline_drained(&self) -> bool {
+            self.inline.is_drained()
+        }
+
+        pub(crate) fn is_inline_idle(&self) -> bool {
+            self.inline.is_idle()
+        }
+
+        pub(crate) fn pending_control_count(&self) -> usize {
+            lock(&self.controls).len()
+        }
+    }
+
+    impl Tunnel {
+        pub(crate) fn driver_finished(&self) -> bool {
+            self.driver.is_finished()
+        }
+
+        pub(crate) fn send_stop_is_cancelled(&self) -> bool {
+            self.send_stop_obs.is_cancelled()
+        }
+
+        pub(crate) fn stop_driver(&self) {
+            self.driver.stop();
+        }
     }
 }

@@ -129,6 +129,10 @@ impl AwaitingFinished {
         TrafficSecrets { client, server }
     }
 
+    pub(crate) fn hash(&self) -> Hash {
+        self.0.hash
+    }
+
     pub(crate) fn client_finished(self, message: &[u8]) -> io::Result<TrafficSecrets> {
         let ServerFlight {
             hash,

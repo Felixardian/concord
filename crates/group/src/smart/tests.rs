@@ -456,7 +456,7 @@ fn reset_network_clears_everything_and_asks_for_a_full_round() {
     pick(&state, t0, Some("x"), &cands);
     eject(&state, t0, "a");
     timeout(&state, t0, "b", false);
-    let actions = state.reset_network(t0);
+    let actions = state.reset_network();
     assert!(actions.probe_all);
     assert_eq!(state.book_sites(), 0);
     assert!(left(&state, "a", t0).is_zero());
@@ -561,7 +561,7 @@ fn warm_smart_selection_and_feedback() {
         let mut admitted = Stamp::now();
         admitted.mono -= dial;
         admitted.wall -= dial;
-        state.reset_network(admitted);
+        state.reset_network();
         for site in &sites[..SITE_LIMIT] {
             state.pick(admitted, Some(site), &view, None, true);
         }
@@ -617,7 +617,7 @@ async fn a_network_change_drops_both_kinds_of_learning_even_with_the_same_nodes(
     tokio::time::advance(Duration::from_millis(600)).await;
     assert!(dial(&second));
     assert_eq!(pick("new.org"), B);
-    state.reset_network(Stamp::now());
+    state.reset_network();
     assert_eq!(pick("new.org"), A);
     assert_eq!(pick(&x), A);
     tokio::time::advance(Duration::from_millis(10)).await;

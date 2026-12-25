@@ -11,8 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use concord_api::{Control, ControlOptions, EventBus};
 use concord_engine::{Engine, EngineConfig};
+use concord_message::ServerConfig;
 use concord_platform::NativePlatform;
-use concord_rpc::{Server, ServerConfig};
+use concord_rpc::Server;
 use concord_test_support::port_to_bind_later;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -17,7 +17,8 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
 };
 use windows_sys::core::GUID;
 
-use super::strict::{Cond, FilterSpec, Layer, StrictRoute, Verdict};
+use super::StrictRoute;
+use super::strict::{Cond, FilterSpec, Layer, Verdict};
 
 const RPC_C_AUTHN_DEFAULT: u32 = u32::MAX;
 const IPPROTO_ICMPV6: u8 = 58;

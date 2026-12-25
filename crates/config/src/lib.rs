@@ -2,7 +2,7 @@
 
 pub mod base;
 pub mod builtin;
-pub mod compose;
+pub mod congestion;
 pub mod crypt;
 pub mod dns;
 pub mod domain;
@@ -11,10 +11,13 @@ pub mod filter;
 pub mod general;
 pub mod geox;
 pub mod group;
+mod host_settings;
 pub mod hosts;
 pub mod keys;
 pub mod lenient;
 pub mod listener;
+pub mod listing;
+pub mod members;
 pub mod mesh;
 pub mod mitm;
 pub mod net;
@@ -31,8 +34,10 @@ pub mod schema;
 mod shape;
 pub mod share_link;
 pub mod sniffer;
+pub mod subscription;
 pub mod tls;
 pub mod tun;
+mod wire;
 pub mod yaml;
 
 pub type Map = serde_json::Map<String, serde_json::Value>;
@@ -43,7 +48,7 @@ pub use mitm::MitmDef;
 pub use profile::{LoadOptions, Profile, load, load_raw, load_str};
 pub use provider::parse_provider_content_bounded;
 pub use proxy::{Capabilities, ProxyDef, ProxyKind, ProxyParse, Quarantined, parse_proxy};
-pub use raw::{RawConfig, parse_raw, parse_raw_str, parse_raw_with_key, raw_to_yaml};
+pub use raw::{RawConfig, parse_raw, parse_raw_str, parse_raw_with_key, read_document};
 pub use report::{
     Cause, Kind, Level, LoadReport, Notice, Platform, Reach, Subject, SubjectKind, Warning,
 };

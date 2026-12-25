@@ -15,9 +15,7 @@ use std::io;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
-};
+use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
 use concord_config::proxy::{ProxyDef, SnellOpts};
 use concord_transport::{Layer, ObfsMode, ObfsOptions, TransportStack};
 use tokio::io::AsyncWriteExt;
@@ -233,9 +231,12 @@ pub(crate) fn build(
         transport_host,
         ..Link::plain(def, &opts.server, opts.port, &ctx.tasks)
     };
-    let info = link
-        .egress
-        .info(OutboundKind::Snell, &opts.server, opts.port, def.common.udp);
+    let info = link.egress.info(
+        def.kind.outbound_kind(),
+        &opts.server,
+        opts.port,
+        def.common.udp,
+    );
     let psk = opts.psk.as_bytes().to_vec();
     Ok(match version {
         Version::V6(mode) => Arc::new(v6::SnellV6 {

@@ -649,7 +649,7 @@ fn the_pool_picks_only_usable_underlays_or_a_new_dial() {
     assert!(pool.pick(1).is_none());
     let add = |closed, usable| {
         let wire: Arc<dyn Wire> = Arc::new(Candidate { closed, usable });
-        assert!(pool.add(wire.clone(), pool.ticket()));
+        assert!(pool.add(wire.clone(), &pool.ticket()));
         wire
     };
     add(true, true);

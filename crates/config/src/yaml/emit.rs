@@ -182,11 +182,6 @@ pub fn write_entry(out: &mut String, key: &str, value: &Value) {
     write_value(out, value, 0, MappingValue);
 }
 
-pub fn write_map_list(out: &mut String, key: &str, items: &[Map]) {
-    write_key(out, key, 0);
-    write_sequence(out, items.iter(), 0, MappingValue, write_object);
-}
-
 pub fn write_rules(out: &mut String, key: &str, rules: &RuleLines) {
     write_key(out, key, 0);
     write_sequence(out, rules.iter(), 0, MappingValue, write_text);

@@ -383,14 +383,6 @@ mod tests {
         assert!(seen.fresh([1; 16], t, t + window + 1));
     }
 
-    fn decode_hex(s: &str) -> Vec<u8> {
-        assert_eq!(s.len() % 2, 0);
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
     #[test]
     fn response_head_locks_exact_wire_bytes_and_echoes_option() {
         // Known-answer 38-byte AEAD response captured directly from upstream
@@ -409,7 +401,7 @@ mod tests {
         };
         let (key, iv) = request.response_aead_keys();
         let head = seal_response_header(&request, &key, &iv).unwrap();
-        assert_eq!(head, decode_hex(EXPECTED_HEX));
+        assert_eq!(head, hex::decode(EXPECTED_HEX).unwrap());
         assert_eq!(head.len(), SEALED_LENGTH + 4 + OVERHEAD);
 
         let opener = HeaderAead::response(&key, &iv);

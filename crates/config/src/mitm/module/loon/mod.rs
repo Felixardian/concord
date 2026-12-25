@@ -8,13 +8,13 @@ mod lexer;
 mod script;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use serde_json::Value;
 
 use self::lexer::{Part, Token, lex};
 use super::IgnoreReason;
-use super::arguments::ArgumentDef;
+use super::arguments::{ArgumentDef, Arguments};
 use super::rule::Refusal;
 use crate::mitm::{BodyRewriteDef, HeaderRewriteDef, MapLocalDef, Read, ScriptDef, UrlRewriteDef};
 
@@ -46,16 +46,14 @@ pub(super) fn is_new(line: &str) -> bool {
 /// A new-syntax line; `Ok(None)` when its arguments turn it off.
 pub(super) fn read_new(
     line: &str,
-    arguments: &[ArgumentDef],
-    values: &BTreeMap<String, String>,
+    arguments: &Arguments<'_>,
     is_script: bool,
 ) -> Result<Option<Vec<Out>>, Refusal> {
     let tokens = lex(line).map_err(|err| unreadable(err.0))?;
     let mut cursor = Cursor { tokens, at: 0 };
     let mut scope = Scope {
         arguments,
-        values,
-        captures: Vec::new(),
+        captures: HashMap::new(),
     };
     if is_script {
         return Ok(script::read(&mut cursor, &mut scope)?.map(|def| vec![Out::Script(def)]));
@@ -130,33 +128,32 @@ impl Cursor {
 
 /// The plugin's arguments with their values, and the captures the line's condition names.
 pub(super) struct Scope<'a> {
-    arguments: &'a [ArgumentDef],
-    values: &'a BTreeMap<String, String>,
+    arguments: &'a Arguments<'a>,
     /// By name, the groups a URL rewrite's replacement can name; `None` for a capture only
     /// the rule's run knows.
-    captures: Vec<(String, Option<usize>)>,
+    captures: HashMap<String, Option<usize>>,
 }
 
-impl Scope<'_> {
-    fn declared(&self, name: &str) -> Option<&ArgumentDef> {
-        self.arguments.iter().find(|argument| argument.name == name)
+impl<'a> Scope<'a> {
+    fn declared(&self, name: &str) -> Result<&'a ArgumentDef, Refusal> {
+        self.arguments
+            .declared(name)
+            .ok_or_else(|| unreadable(format!("${{{name}}} is not declared")))
     }
 
     /// An argument's value as its type has it.
     fn argument(&self, name: &str) -> Result<Value, Refusal> {
-        let argument = self
-            .declared(name)
-            .ok_or_else(|| unreadable(format!("${{{name}}} is not declared")))?;
-        argument
-            .typed(self.values)
+        self.arguments
+            .typed(self.declared(name)?)?
             .ok_or_else(|| unreadable(format!("${{{name}}} has no value")))
     }
 
     fn capture(&mut self, name: &str, groups: Option<usize>) -> Result<(), Refusal> {
-        if self.declared(name).is_some() || self.captures.iter().any(|(each, _)| each == name) {
+        if self.arguments.declared(name).is_some()
+            || self.captures.insert(name.to_string(), groups).is_some()
+        {
             return Err(unreadable(format!("capture {name} is named twice")));
         }
-        self.captures.push((name.to_string(), groups));
         Ok(())
     }
 
@@ -189,7 +186,7 @@ impl Scope<'_> {
 
     fn fill(&self, name: &str, url: bool) -> Result<Cow<'static, str>, Refusal> {
         if let Some((capture, index)) = name.rsplit_once('.')
-            && let Some((_, groups)) = self.captures.iter().find(|(each, _)| each == capture)
+            && let Some(groups) = self.captures.get(capture)
         {
             let index: usize = index
                 .parse()

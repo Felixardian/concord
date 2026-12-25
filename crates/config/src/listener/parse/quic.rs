@@ -1,12 +1,13 @@
 use super::masquerade::masquerade;
 use super::{R, client_auth, mux_option, server_tls, skip};
+use crate::congestion::{bbr_profile, congestion_controller};
 use crate::error::{ConfigError, Result};
 use crate::lenient::Fields;
 use crate::listener::{
     Hysteria2Obfs, Hysteria2RealmServer, Hysteria2Server, Hysteria2ServerRealm, MuxServer,
     ServerTls, TuicServer,
 };
-use crate::proxy::Hysteria2Realm;
+use crate::proxy::hysteria2_realm;
 
 const DEFAULT_MAX_REALMS: usize = 65_536;
 const DEFAULT_MAX_REALMS_PER_IP: usize = 4;
@@ -53,7 +54,7 @@ pub(super) fn tuic_server(
         users,
         tls,
         alpn: f.strings("alpn")?,
-        congestion: f.string("congestion-controller")?,
+        congestion: congestion_controller(f)?,
         cwnd: f.loose("cwnd", 0)?,
         bbr_profile,
         max_idle_ms: f.loose("max-idle-time", 0)?,
@@ -92,33 +93,18 @@ pub(super) fn hysteria2_server(f: &mut Fields<'_>) -> R<Hysteria2Server> {
             if !r.boolean("enable")? {
                 None
             } else {
-                let server_url = r.string("server-url")?;
-                let realm_id = r.string("realm-id")?;
-                let stun_servers = r.strings("stun-servers")?;
-                if server_url.is_empty() {
+                let realm = hysteria2_realm(&mut r)?;
+                if realm.server_url.is_empty() {
                     return skip("realm-opts: server-url is required");
                 }
-                if realm_id.is_empty() {
+                if realm.realm_id.is_empty() {
                     return skip("realm-opts: realm-id is required");
                 }
-                if stun_servers.is_empty() {
+                if realm.stun_servers.is_empty() {
                     return skip("realm-opts: at least one stun-server is required");
                 }
                 Some(Box::new(Hysteria2ServerRealm {
-                    realm: Hysteria2Realm {
-                        enable: true,
-                        server_url,
-                        token: r.string("token")?,
-                        realm_id,
-                        stun_servers,
-                        sni: r.string("sni")?,
-                        skip_cert_verify: r.boolean("skip-cert-verify")?,
-                        name_cert_verify: r.string("name-cert-verify")?,
-                        fingerprint: r.string("fingerprint")?,
-                        certificate: r.string("certificate")?,
-                        private_key: r.string("private-key")?,
-                        alpn: r.strings("alpn")?,
-                    },
+                    realm,
                     proxy: r.string("proxy")?,
                 }))
             }
@@ -138,7 +124,7 @@ pub(super) fn hysteria2_server(f: &mut Fields<'_>) -> R<Hysteria2Server> {
         alpn: f.strings("alpn")?,
         udp_mtu: f.loose("udp-mtu", 0)?,
         cwnd: f.loose("cwnd", 0)?,
-        bbr_profile: f.string("bbr-profile")?,
+        bbr_profile: bbr_profile(f)?,
         initial_stream_window: f.u64("initial-stream-receive-window")?,
         max_stream_window: f.u64("max-stream-receive-window")?,
         initial_conn_window: f.u64("initial-connection-receive-window")?,

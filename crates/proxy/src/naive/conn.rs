@@ -44,7 +44,7 @@ pub(super) enum Dialer {
 }
 
 pub(super) enum Conn {
-    H2(Arc<h2::Session>),
+    H2(h2::Session),
     H3(Arc<h3::Session>),
 }
 

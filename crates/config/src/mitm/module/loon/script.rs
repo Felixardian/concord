@@ -1,8 +1,6 @@
 //! A new-syntax script line (Script/script_v2): a trigger, `script(path[, argument])`, and
 //! `with` options.
 
-use std::path::Path;
-
 use serde_json::{Map, Value};
 
 use super::lexer::{Part, Token};
@@ -18,7 +16,7 @@ pub(super) fn read(
     let Some(Token::Word(trigger)) = cursor.next() else {
         return Err(unreadable("expected a trigger"));
     };
-    let mut def = blank();
+    let mut def = ScriptDef::new(String::new(), String::new(), ScriptKind::Generic);
     match trigger.as_str() {
         "request" | "response" => {
             let response = trigger == "response";
@@ -88,31 +86,7 @@ pub(super) fn read(
     if !cursor.done() {
         return Err(unreadable("unexpected text after the script"));
     }
-    if def.name.is_empty() {
-        def.name = Path::new(&def.path).file_name().map_or_else(
-            || def.path.clone(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-    }
-    Ok(Some(def))
-}
-
-fn blank() -> ScriptDef {
-    ScriptDef {
-        name: String::new(),
-        path: String::new(),
-        kind: ScriptKind::Generic,
-        pattern: None,
-        conditions: HeadConditionsDef::default(),
-        requires_body: false,
-        body_mode: ScriptBodyMode::Text,
-        full_header: false,
-        max_size: 0,
-        cronexp: String::new(),
-        event: String::new(),
-        timeout: None,
-        argument: None,
-    }
+    Ok(Some(def.named()))
 }
 
 fn fixed(parts: &[Part]) -> Result<String, Refusal> {
@@ -127,10 +101,8 @@ fn fixed(parts: &[Part]) -> Result<String, Refusal> {
 fn object(scope: &Scope<'_>, names: &[String]) -> Result<Value, Refusal> {
     let mut object = Map::new();
     for name in names {
-        let argument = scope
-            .declared(name)
-            .ok_or_else(|| unreadable(format!("${{{name}}} is not declared")))?;
-        let value = argument.typed(scope.values).unwrap_or(Value::Null);
+        let value = scope.arguments.typed(scope.declared(name)?)?;
+        let value = value.unwrap_or(Value::Null);
         if object.insert(name.clone(), value).is_some() {
             return Err(unreadable(format!("${{{name}}} is listed twice")));
         }
@@ -197,16 +169,11 @@ fn options(
 fn boolean(scope: &Scope<'_>, value: &Token, fallback: bool) -> Result<bool, Refusal> {
     match value {
         Token::Word(word) if word == "true" || word == "false" => Ok(word == "true"),
-        Token::Var(name) => {
-            let argument = scope
-                .declared(name)
-                .ok_or_else(|| unreadable(format!("${{{name}}} is not declared")))?;
-            match argument.typed(scope.values) {
-                Some(Value::Bool(on)) => Ok(on),
-                None => Ok(fallback),
-                Some(_) => Err(unreadable(format!("${{{name}}} is not a switch"))),
-            }
-        }
+        Token::Var(name) => match scope.arguments.typed(scope.declared(name)?)? {
+            Some(Value::Bool(on)) => Ok(on),
+            None => Ok(fallback),
+            Some(_) => Err(unreadable(format!("${{{name}}} is not a switch"))),
+        },
         _ => Err(unreadable("expected true or false")),
     }
 }
@@ -224,17 +191,12 @@ fn literal(value: &Token) -> Result<String, Refusal> {
 fn timeout(scope: &Scope<'_>, value: &Token) -> Result<Option<f64>, Refusal> {
     let seconds = match value {
         Token::Number(text) => text.parse::<f64>().ok(),
-        Token::Var(name) => {
-            let argument = scope
-                .declared(name)
-                .ok_or_else(|| unreadable(format!("${{{name}}} is not declared")))?;
-            match argument.typed(scope.values) {
-                None => return Ok(None),
-                Some(Value::Number(number)) => number.as_f64(),
-                Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
-                Some(_) => None,
-            }
-        }
+        Token::Var(name) => match scope.arguments.typed(scope.declared(name)?)? {
+            None => return Ok(None),
+            Some(Value::Number(number)) => number.as_f64(),
+            Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
+            Some(_) => None,
+        },
         _ => None,
     };
     seconds

@@ -15,7 +15,9 @@ This describes the tree as it is. Where this file and the code disagree, the cod
 - **One entry for outbound sockets** (`concord_net::Sockets`), enforced by `clippy.toml`.
 - **A config snapshot is separate from state that outlives it.** Selections, the connection table and counters are
   not part of the config.
-- **Platform differences stay in `concord-platform` and `concord-tun`.**
+- **Platform differences stay in `concord-platform` and `concord-tun`** where an interface can carry them. A socket
+  option, a file permission or a packet path one system lacks is `cfg` in the crate that uses it (`net`, `netstack`,
+  `proxy`, `inbound`, `dns`, `engine`, `api`).
 
 ## Crate Layers
 
@@ -24,17 +26,21 @@ The exact edges are in `xtask/src/layers.rs`. From the bottom up:
 | Layer | Crates | Role |
 |---|---|---|
 | Base | `common` | Addresses, flow metadata, `Stream`, `Outbound`, `PacketSession`, events, errors, and the injected traits (`FlowHandler`, `SocketFactory`, `HostResolver`, `NodeDialer`, `EventSink`, `intercept`) |
-| Pure | `config`, `rules` | Profile parsing and validation; the rule compiler and route program. No tokio |
+| Pure | `config`, `compose`, `rules` | Profile parsing and validation; making a profile from a source, a script and a patch, for a host that brings its own files; the rule compiler and route program. No tokio |
 | OS | `platform` | The `Platform` trait a host implements (`protect`, process lookup, default interface) and native system calls (sockopts, splice, tproxy, rlimits, owned mmap buffers) |
 | Sockets and crypto | `net`, `tls`, `netstack` | Socket factory, dialing, loopback guard, the relay; rustls and BoringSSL backends, fingerprints, REALITY, ECH; the user-space TCP/IP stack shared by TUN and WireGuard |
 | Links | `transport`, `quic`, `proxy` | ws, gRPC, h2, xhttp, obfs, ShadowTLS, sing-mux; QUIC for the outbounds and DNS: the quinn runtime on the engine's tasks, QUIC over a `PacketSession`, socket obfuscation and port hopping, congestion controllers, shared connections and streams; the outbound protocols and how a node's link is composed; behind `server`, the protocol servers a listener runs |
+| Mesh | `tsnet`, `mesh` | The Tailscale library, which `dylib` loads where it ships beside the core, and its C interface; the networks a device joins, their names, addresses and dials, over `proxy`'s stack |
 | Services | `download`, `dns`, `group` | HTTP client and bounded resource downloads; resolver, upstreams, fake-ip, cache; groups, providers, health checks |
 | Pipeline | `tunnel` | Pre-handle, sniff, route, dial, track, relay; UDP NAT; connection table |
 | Edges | `inbound`, `tun`, `mitm` | mixed/http/socks/redir/tproxy listeners, a profile's named listeners and tunnels, and the sockets protocol servers run on; TUN device, routes and stack driver; MITM, scripts, capture |
 | Root | `engine` | Composition, lifecycle, apply, background tasks, state that outlives a config |
-| Control | `proto`, `api`, `controller`, `rpc`, `ipc`, `ffi` | Wire types and registry; one typed function per method; the Clash REST and WebSocket API for dashboards; JSON-RPC; socket framing and handshake; the C ABI |
+| Control | `proto`, `api`, `controller`, `message`, `rpc`, `ipc`, `ffi` | Wire types and registry; one typed function per method; the Clash REST and WebSocket API for dashboards; JSON-RPC sessions; the core's methods over them; socket framing and handshake; the C ABI |
 | Embedding | `embed` | Runtime, engine and control assembled for a host's process, and the once-per-process start the in-process binaries share |
 | Binaries | `bins/desktop`, `bins/android`, `bins/ios`, `bins/ohos` | The `concord` executable, the C ABI `cdylib`s shipped as `libconcord.so` and the C ABI `staticlib` `libconcord_ios.a` |
+
+`proto` is data alone and depends on no other crate here, so a layer below Control may use it: `config` turns a listing
+into its wire form with it, for the core and for a host that lists a config itself.
 
 Inversions that keep it acyclic: inbound and tun hand flows to the tunnel through `FlowHandler`; proxy dials named
 nodes (`dialer-proxy` may name a group) through `NodeDialer`; DNS dials through the tunnel with `dns::UpstreamTunnel`,
@@ -94,7 +100,9 @@ own rule while the external mapping stays endpoint-independent. A protocol that 
 session (plain vmess) adds the destination to the session key. One connection record per session. A task that runs
 only while there is UDP traffic sweeps idle flows and sessions once a second, and the NAT clock counts its ticks. A
 flow's idle limit comes from its first datagram or else its destination port (`udp/idle.rs`); a session keeps the
-longest limit of any flow bound to it since it was made. A full flow table evicts the least recently active entry on
+longest limit of any flow bound to it since it was made. An association (`udp/assoc.rs`), which every SOCKS5 relay and
+proxy-server UDP session opens, ends its sessions when it is closed, or once it is dropped and neither a flow being set
+up nor a drain of waiting datagrams holds its scope. A full flow table evicts the least recently active entry on
 each insert (as sing-tun's freelru does) from queues kept per sweep tick, moving the flows found active since to their newer tick, so a port scan does not rescan it for every
 new flow. One eviction can move every entry first, under the queues' lock.
 
@@ -166,9 +174,11 @@ the stop is replaced at shutdown, and what they leave running (accepted connecti
 it. The engine's own work runs on its `Tasks` too. xtask's `task_owner` test keeps `tokio::spawn`, runtime handles,
 `JoinSet` and `TokioExecutor` out of `proxy`, `quic`, `mesh`, `transport`, `net`, `tls`, `dns`, `group`, `tunnel`, `inbound`,
 `tun`, `mitm`, `engine` and `api`, and out of `controller`, whose sessions run on a `Tasks` over its listener's own
-tracker and have ended before `serve` moves the listener or returns. One exception: MITM runs a jq body rewrite on a
-`std::thread` of its own, for its stack size. No tracker holds it and shutdown does not wait for it; the thread owns
-its body budget and jq slot until it exits, and a rewrite that times out only stops being waited for.
+tracker and have ended before `serve` moves the listener or returns. No tracker holds a `std::thread`, and shutdown does not
+wait for one. Those there are, each for its stack size or because it blocks: a profile's parse (`engine/src/ops.rs`);
+in MITM a script's run, the modules' compile, the script store's flush and a jq body rewrite, which owns its body
+budget and jq slot until it exits, so a rewrite that times out only stops being waited for; the Tailscale library's
+stop; the first load of the system roots; the network watch; and on Windows the watch over the TUN's binding.
 
 What the engine runs has one of three lifetimes, and a new service picks one:
 
@@ -188,9 +198,25 @@ task begun by a start outlives the stop.
 
 The control plane is layered: `proto` (types, errors, the method registry with execution class `inline`, `serial` or
 `concurrent`, stream policies `latest`, `drop_oldest` or `resync`) → `api` (one async function per method) → `rpc`
-(JSON-RPC 2.0, cancellation, credit-based subscriptions) → `ipc` (length-prefixed frames and the token handshake over
+(dispatch by name, `core.hello`) → `message` (JSON-RPC 2.0, cancellation, credit-based subscriptions) → `ipc` (length-prefixed frames and the token handshake over
 a Unix socket, named pipe or loopback port) or `ffi` (C ABI for in-process hosts). Core work never blocks on event
 delivery.
+
+### The config's locks
+
+`engine/config.rs` owns three async locks and MITM a fourth. They are taken in this order: `turn`, then `target` and
+MITM `gate`, then `changes`.
+
+| Lock | Guards | Taken by |
+| --- | --- | --- |
+| `turn` | The applied config, the listeners, the TUN and `dns.listen` | Every apply, patch, start, stop, init and shutdown, one at a time as under mihomo's `configMu`; reads of the applied config. Never by a pick |
+| `target` | What the config in force was accepted as, under a host | A pick and a patch while they save; an apply to copy it for its plan, then from its save until its announcement; a replay from its plan until then; a node's definition to copy it; a shutdown |
+| MITM `gate` | The module resources in force | An apply from its MITM preparation until it has written the modules' index, after `dns.listen` and the TUN are handed over; a module refresh while it publishes; a home switch and a shutdown |
+| `changes` | The number of the last change a host keeps | Whoever sets such a value, to publish it: only its guard can; `general` to read the number; a shutdown while it clears the runtime. Never held across a probe or a load |
+
+A replay takes `target` before `gate` and any other apply `gate` before `target`. Both hold `turn`, so they never meet;
+a task without `turn` holds one of the two at most. A pick takes `target` and `changes` alone, so it is answered while an
+apply other than a replay prepares.
 
 ## Settled Decisions
 
@@ -214,4 +240,4 @@ above the inner stream can see once the halves split. Merging them needs a `Stre
 phase, a decision in every `stream_policy!`.
 
 The tunnel first-byte window and sniff waits, h2io ping timeout and xhttp keepalive period are registered in
-`reference-choices.md`. `tunnel::tcp::MeteredStream` forwards both owned reads and writes and meters their bytes.
+`reference-choices.md`. `tunnel::metered::Metered` forwards both owned reads and writes and meters their bytes.

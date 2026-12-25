@@ -11,7 +11,7 @@ use concord_common::sync::lock;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::{Claim, Lifetime, MitmService};
+use crate::engine::{Claim, Lifecycle, MitmService};
 
 const PRESSURE_HOLD: Duration = Duration::from_secs(60);
 
@@ -77,7 +77,7 @@ impl Levels {
 /// Every host or watchdog write checks the lifetime and lands in one hold of `levels`, which a
 /// shutdown claims the lifetime in too: nothing admitted by that check happens after the claim.
 pub(crate) struct PressureArbiter {
-    lifetime: Arc<Lifetime>,
+    life: Arc<Lifecycle>,
     levels: Mutex<Levels>,
     publisher: PressurePublisher,
     mitm: Arc<MitmService>,
@@ -85,9 +85,9 @@ pub(crate) struct PressureArbiter {
 }
 
 impl PressureArbiter {
-    pub(crate) fn new(mitm: Arc<MitmService>, tasks: Tasks, lifetime: Arc<Lifetime>) -> Self {
+    pub(crate) fn new(mitm: Arc<MitmService>, tasks: Tasks, life: Arc<Lifecycle>) -> Self {
         Self {
-            lifetime,
+            life,
             levels: Mutex::default(),
             publisher: PressurePublisher::new(),
             mitm,
@@ -103,7 +103,7 @@ impl PressureArbiter {
     /// Claims the lifetime and clears in one hold of `levels`, after any action under way.
     pub(crate) fn seal(&self) -> Option<Claim> {
         let mut levels = lock(&self.levels);
-        let claim = self.lifetime.claim()?;
+        let claim = self.life.claim()?;
         *levels = Levels::default();
         self.publish_locked(&levels);
         Some(claim)
@@ -128,7 +128,7 @@ impl PressureArbiter {
         action: impl FnOnce(&mut Levels) -> T,
     ) -> Option<T> {
         let mut levels = lock(&self.levels);
-        if stop.is_cancelled() || !self.lifetime.is_open() {
+        if stop.is_cancelled() || !self.life.is_open() {
             return None;
         }
         Some(action(&mut levels))
@@ -153,7 +153,7 @@ impl PressureArbiter {
         let level = u8::try_from(level.clamp(0, 3)).unwrap_or(0);
         let held = {
             let mut levels = lock(&self.levels);
-            if !self.lifetime.is_open() {
+            if !self.life.is_open() {
                 return;
             }
             let held = levels

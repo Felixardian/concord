@@ -567,10 +567,6 @@ impl TcpStack {
         Ok(NetStream::new(shared, local, remote))
     }
 
-    pub fn is_bound(&self, local: SocketAddr, remote: SocketAddr) -> bool {
-        self.by_addr.contains_key(&(local, remote))
-    }
-
     /// Runs application notifications and due timers and sends what is pending. Returns
     /// when to call again at the latest, in the stack's clock.
     pub fn poll(&mut self, egress: &mut dyn Egress) -> Option<u64> {

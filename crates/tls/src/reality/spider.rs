@@ -10,25 +10,21 @@ use crate::tls13::stream::Tls13Stream;
 #[derive(Clone)]
 pub(crate) struct Browser {
     pub(crate) user_agent: &'static str,
-    pub(crate) tasks: Option<Tasks>,
+    pub(crate) tasks: Tasks,
 }
 
 impl Browser {
     /// Browses briefly rather than hang up at once.
     pub(crate) fn spawn(&self, stream: Tls13Stream, host: String) {
-        let Some(tasks) = self.tasks.clone() else {
-            return;
-        };
+        let tasks = self.tasks.clone();
         let user_agent = self.user_agent;
-        tasks.clone().spawn_detached(async move {
+        tasks.clone().spawn(async move {
             let _ = browse(user_agent, &tasks, stream, host).await;
         });
     }
 
     pub(crate) async fn jls_fallback(&self, stream: Tls13Stream, name: &ServerName<'_>) {
-        if let Some(tasks) = &self.tasks {
-            jls_fallback(stream, authority(name), self.user_agent, tasks).await;
-        }
+        jls_fallback(stream, authority(name), self.user_agent, &self.tasks).await;
     }
 }
 

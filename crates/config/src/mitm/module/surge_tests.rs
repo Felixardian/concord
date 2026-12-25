@@ -12,6 +12,7 @@ fn read(text: &str) -> ModuleDef {
     let environment = Environment {
         system: String::new(),
         language: String::new(),
+        system_version: String::new(),
     };
     read_module(
         text,
@@ -19,8 +20,10 @@ fn read(text: &str) -> ModuleDef {
             arguments: &none,
             attachments: &none,
             environment: &environment,
+            limit: super::ModuleLimit::default(),
         },
     )
+    .unwrap()
 }
 
 fn ignored(def: &ModuleDef) -> Vec<(u32, IgnoreReason)> {

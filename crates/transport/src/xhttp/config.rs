@@ -1,53 +1,52 @@
 use std::io;
 
 pub(crate) use concord_common::xhttp::Range;
-use concord_common::xhttp::{NonZeroRange, SC_MAX_EACH_POST_BYTES, X_PADDING_BYTES, XhttpMode};
+use concord_common::xhttp::{
+    DataPlacement, IdPlacement, NonZeroRange, PaddingPlacement, SC_MAX_EACH_POST_BYTES,
+    X_PADDING_BYTES, XhttpMode,
+};
 use rand::RngExt;
 
 use crate::http1::invalid;
 
-pub(crate) const PLACEMENT_QUERY_IN_HEADER: &str = "queryInHeader";
-pub(crate) const PLACEMENT_COOKIE: &str = "cookie";
-pub(crate) const PLACEMENT_HEADER: &str = "header";
-pub(crate) const PLACEMENT_QUERY: &str = "query";
-pub(crate) const PLACEMENT_PATH: &str = "path";
-pub(crate) const PLACEMENT_BODY: &str = "body";
-pub(crate) const PLACEMENT_AUTO: &str = "auto";
-
-/// Everything `xhttp-opts` sets, as the strings the YAML carries; ranges and
-/// defaults are resolved when the client is built.
 #[derive(Clone, Debug, Default)]
-pub struct XhttpOptions {
+pub struct XhttpSide {
     /// The `Host` of every request: `host`, else the SNI, else the server, with
     /// IPv6 literals in brackets.
     pub host: String,
     pub path: String,
-    pub mode: String,
     pub headers: Vec<(String, String)>,
+    pub reuse: Option<XhttpReuse>,
+    /// `reuse-settings.h-keep-alive-period` in seconds: 0 for the default, negative to disable.
+    pub keep_alive_period: i64,
+    pub stream_window: u32,
+    /// `alpn` is exactly `[http/1.1]`.
+    pub http1: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct XhttpOptions {
+    pub side: XhttpSide,
+    pub mode: String,
     pub no_grpc_header: bool,
     pub x_padding_bytes: String,
     pub x_padding_obfs_mode: bool,
     pub x_padding_key: String,
     pub x_padding_header: String,
-    pub x_padding_placement: String,
+    pub x_padding_placement: PaddingPlacement,
     pub x_padding_method: String,
     pub uplink_http_method: String,
-    pub session_placement: String,
+    pub session_placement: IdPlacement,
     pub session_key: String,
     pub session_table: String,
     pub session_length: String,
-    pub seq_placement: String,
+    pub seq_placement: IdPlacement,
     pub seq_key: String,
-    pub uplink_data_placement: String,
+    pub uplink_data_placement: DataPlacement,
     pub uplink_data_key: String,
     pub uplink_chunk_size: String,
     pub sc_max_each_post_bytes: String,
     pub sc_min_posts_interval_ms: String,
-    pub reuse: Option<XhttpReuse>,
-    /// `reuse-settings.h-keep-alive-period` in seconds: 0 for the default, negative to disable.
-    pub keep_alive_period: i64,
-    /// `alpn` is exactly `[http/1.1]`.
-    pub http1: bool,
     /// The TLS layer is REALITY, which makes `auto` pick a streaming mode.
     pub has_reality: bool,
 }
@@ -76,57 +75,27 @@ impl Draw for Range {
     }
 }
 
-/// What a placement left unset stands for.
-#[derive(Clone, Copy)]
-pub(crate) enum PlacementRole {
-    Session,
-    Seq,
-    UplinkData,
+/// Xray's defaults (`infra/conf/transport_method.go`).
+pub(crate) fn padding_names(key: &str, header: &str) -> (String, String) {
+    let or = |set: &str, default: &str| if set.is_empty() { default } else { set }.to_string();
+    (or(key, "x_padding"), or(header, "X-Padding"))
 }
 
-impl PlacementRole {
-    pub(crate) fn key(self, explicit: &str, placement: &str) -> String {
-        let header = match self {
-            Self::Session => "X-Session",
-            Self::Seq => "X-Seq",
-            Self::UplinkData => "",
-        };
-        normalize_key(explicit, placement, header)
-    }
-
-    pub(crate) fn or_default(self, set: &str) -> String {
-        match (set, self) {
-            ("", Self::Session | Self::Seq) => PLACEMENT_PATH,
-            ("", Self::UplinkData) => PLACEMENT_BODY,
-            _ => set,
-        }
-        .to_string()
-    }
-}
-
-fn normalize_key(explicit: &str, placement: &str, default_header: &str) -> String {
-    if !explicit.is_empty() {
-        return explicit.to_string();
-    }
+pub(crate) fn id_key(explicit: &str, placement: IdPlacement, name: &str) -> String {
     match placement {
-        PLACEMENT_HEADER => default_header.to_string(),
-        PLACEMENT_COOKIE | PLACEMENT_QUERY => default_header.replace("X-", "x_").to_lowercase(),
-        _ => String::new(),
+        _ if !explicit.is_empty() => explicit.to_string(),
+        IdPlacement::Path => String::new(),
+        IdPlacement::Header => format!("X-{name}"),
+        IdPlacement::Query | IdPlacement::Cookie => format!("x_{}", name.to_lowercase()),
     }
 }
 
-pub(crate) fn normalize_path(raw: &str, session_placement: &str, seq_placement: &str) -> String {
-    let mut path = if raw.is_empty() {
-        "/".to_string()
-    } else {
-        raw.to_string()
-    };
+pub(crate) fn normalize_path(raw: &str, session: IdPlacement, seq: IdPlacement) -> String {
+    let mut path = raw.to_string();
     if !path.starts_with('/') {
         path.insert(0, '/');
     }
-    if (session_placement == PLACEMENT_PATH || seq_placement == PLACEMENT_PATH)
-        && !path.ends_with('/')
-    {
+    if (session == IdPlacement::Path || seq == IdPlacement::Path) && !path.ends_with('/') {
         path.push('/');
     }
     path
@@ -136,12 +105,11 @@ pub(crate) fn normalize_path(raw: &str, session_placement: &str, seq_placement: 
 #[derive(Clone, Debug)]
 pub(crate) struct Settings {
     pub x_padding_bytes: Range,
+    pub x_padding_key: String,
+    pub x_padding_header: String,
     pub sc_max_each_post_bytes: Range,
     pub sc_min_posts_interval_ms: Range,
     pub uplink_chunk_size: Range,
-    pub session_placement: String,
-    pub seq_placement: String,
-    pub data_placement: String,
     pub session_key: String,
     pub seq_key: String,
     pub method: String,
@@ -166,19 +134,18 @@ impl Settings {
             Range::fixed(30),
             "sc-min-posts-interval-ms",
         )?;
-        let session_placement = PlacementRole::Session.or_default(&opts.session_placement);
-        let seq_placement = PlacementRole::Seq.or_default(&opts.seq_placement);
-        let data_placement = PlacementRole::UplinkData.or_default(&opts.uplink_data_placement);
-        let session_key = PlacementRole::Session.key(&opts.session_key, &session_placement);
-        let seq_key = PlacementRole::Seq.key(&opts.seq_key, &seq_placement);
+        let (x_padding_key, x_padding_header) =
+            padding_names(&opts.x_padding_key, &opts.x_padding_header);
+        let session_key = id_key(&opts.session_key, opts.session_placement, "Session");
+        let seq_key = id_key(&opts.seq_key, opts.seq_placement, "Seq");
         let uplink_chunk_size = {
             let range = Range::parse(&opts.uplink_chunk_size, Range::fixed(0))
                 .map_err(|e| invalid(format!("invalid uplink-chunk-size: {e}")))?;
             if range.max() == 0 {
-                match data_placement.as_str() {
-                    PLACEMENT_COOKIE => Range::new(2 * 1024, 3 * 1024),
-                    PLACEMENT_HEADER => Range::new(3 * 1024, 4 * 1024),
-                    _ => sc_max_each_post_bytes,
+                match opts.uplink_data_placement {
+                    DataPlacement::Cookie => Range::new(2 * 1024, 3 * 1024),
+                    DataPlacement::Header => Range::new(3 * 1024, 4 * 1024),
+                    DataPlacement::Body | DataPlacement::Auto => sc_max_each_post_bytes,
                 }
             } else if range.min() < 64 {
                 Range::new(64, range.max())
@@ -193,12 +160,11 @@ impl Settings {
         .to_string();
         Ok(Settings {
             x_padding_bytes,
+            x_padding_key,
+            x_padding_header,
             sc_max_each_post_bytes,
             sc_min_posts_interval_ms,
             uplink_chunk_size,
-            session_placement,
-            seq_placement,
-            data_placement,
             session_key,
             seq_key,
             method,
@@ -227,12 +193,8 @@ pub(crate) fn effective_mode(opts: &XhttpOptions, has_download: bool) -> io::Res
     })
 }
 
-pub(crate) fn normalized_path(opts: &XhttpOptions, settings: &Settings) -> String {
-    normalize_path(
-        &opts.path,
-        &settings.session_placement,
-        &settings.seq_placement,
-    )
+pub(crate) fn normalized_path(opts: &XhttpOptions) -> String {
+    normalize_path(&opts.side.path, opts.session_placement, opts.seq_placement)
 }
 
 const PREDEFINED_TABLES: [(&str, &str); 9] = [
@@ -341,15 +303,13 @@ mod tests {
             Range::new(1_000_000, 1_000_000)
         );
         assert_eq!(settings.sc_min_posts_interval_ms, Range::new(30, 30));
-        assert_eq!(settings.session_placement, "path");
-        assert_eq!(settings.data_placement, "body");
         assert_eq!(settings.session_key, "");
         assert_eq!(settings.method, "POST");
 
         let opts = XhttpOptions {
-            session_placement: "header".into(),
-            seq_placement: "cookie".into(),
-            uplink_data_placement: "header".into(),
+            session_placement: IdPlacement::Header,
+            seq_placement: IdPlacement::Cookie,
+            uplink_data_placement: DataPlacement::Header,
             ..XhttpOptions::default()
         };
         let settings = Settings::resolve(&opts).unwrap();
@@ -361,19 +321,23 @@ mod tests {
     #[test]
     fn path_gets_a_trailing_slash_only_when_the_path_carries_ids() {
         let opts = XhttpOptions {
-            path: "xh".into(),
+            side: XhttpSide {
+                path: "xh".into(),
+                ..XhttpSide::default()
+            },
             ..XhttpOptions::default()
         };
-        let settings = Settings::resolve(&opts).unwrap();
-        assert_eq!(normalized_path(&opts, &settings), "/xh/");
+        assert_eq!(normalized_path(&opts), "/xh/");
         let opts = XhttpOptions {
-            path: "/xh".into(),
-            session_placement: "query".into(),
-            seq_placement: "header".into(),
+            side: XhttpSide {
+                path: "/xh".into(),
+                ..XhttpSide::default()
+            },
+            session_placement: IdPlacement::Query,
+            seq_placement: IdPlacement::Header,
             ..XhttpOptions::default()
         };
-        let settings = Settings::resolve(&opts).unwrap();
-        assert_eq!(normalized_path(&opts, &settings), "/xh");
+        assert_eq!(normalized_path(&opts), "/xh");
     }
 
     #[test]

@@ -1,38 +1,49 @@
 use std::io;
 
 use bytes::{Buf, BytesMut};
+use concord_common::BoxStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 use crate::ssr::obfs::{Kind, ObfsFactory};
 use crate::ssr::protocol::{Hash, hmac};
-use crate::ssr::stream::{BoxLayer, Layer};
-
-pub(super) enum ServerObfs {
-    Plain,
-    Http { sent: bool, got: bool },
-    RandomHead { got: bool },
-    Tls(TlsServer),
-}
+use crate::ssr::stream::{Decode, Encode, codec};
 
 pub(super) struct TlsServer {
-    key: Vec<u8>,
+    pub(super) key: Vec<u8>,
     client_id: Vec<u8>,
-    state: u8,
 }
 
-pub(super) fn layer(factory: &ObfsFactory) -> ServerObfs {
-    match factory.kind {
-        Kind::Plain => ServerObfs::Plain,
-        Kind::HttpSimple | Kind::HttpPost => ServerObfs::Http {
-            sent: false,
-            got: false,
-        },
-        Kind::RandomHead => ServerObfs::RandomHead { got: false },
-        Kind::Tls => ServerObfs::Tls(TlsServer {
-            key: factory.key.clone(),
-            client_id: Vec::new(),
-            state: 0,
-        }),
-    }
+struct HttpReply {
+    sent: bool,
+}
+
+struct HttpRequest {
+    got: bool,
+}
+
+struct TlsRecords;
+
+pub(super) async fn accept(factory: &ObfsFactory, mut socket: TcpStream) -> io::Result<BoxStream> {
+    Ok(match factory.kind {
+        Kind::Plain => Box::new(socket),
+        Kind::HttpSimple | Kind::HttpPost => Box::new(codec(
+            socket,
+            HttpReply { sent: false },
+            HttpRequest { got: false },
+        )),
+        Kind::RandomHead => {
+            assert_ne!(socket.read(&mut [0; 256]).await?, 0);
+            socket.write_all(&[0x55; 40]).await?;
+            Box::new(socket)
+        }
+        Kind::Tls => {
+            let tls = TlsServer::greeted(&mut socket, factory.key.clone()).await?;
+            socket.write_all(&tls.flight()).await?;
+            socket.read_exact(&mut [0; 43]).await?;
+            Box::new(codec(socket, TlsRecords, TlsRecords))
+        }
+    })
 }
 
 fn unhex(path: &[u8]) -> Vec<u8> {
@@ -43,13 +54,29 @@ fn unhex(path: &[u8]) -> Vec<u8> {
 }
 
 impl TlsServer {
+    pub(super) async fn greeted<S: AsyncRead + Unpin>(
+        socket: &mut S,
+        key: Vec<u8>,
+    ) -> io::Result<Self> {
+        let mut hello = vec![0; 5];
+        socket.read_exact(&mut hello).await?;
+        hello.resize(5 + usize::from(u16::from_be_bytes([hello[3], hello[4]])), 0);
+        socket.read_exact(&mut hello[5..]).await?;
+        let tls = TlsServer {
+            key,
+            client_id: hello[44..76].to_vec(),
+        };
+        assert_eq!(hello[33..43], tls.mac(&hello[11..33])[..]);
+        Ok(tls)
+    }
+
     fn mac(&self, data: &[u8]) -> Vec<u8> {
         let mut key = self.key.clone();
         key.extend_from_slice(&self.client_id);
         hmac(Hash::Sha1, &key, data)[..10].to_vec()
     }
 
-    fn flight(&self) -> Vec<u8> {
+    pub(super) fn flight(&self) -> Vec<u8> {
         let mut random = vec![7u8; 22];
         random.extend_from_slice(&self.mac(&random.clone()));
         let mut body = vec![3, 3];
@@ -73,101 +100,58 @@ impl TlsServer {
     }
 }
 
-impl Layer for ServerObfs {
+impl Encode for HttpReply {
     fn encode(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
-        match self {
-            ServerObfs::Plain | ServerObfs::RandomHead { .. } => out.extend_from_slice(data),
-            ServerObfs::Http { sent, .. } => {
-                if !*sent {
-                    out.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-                    *sent = true;
-                }
-                out.extend_from_slice(data);
-            }
-            ServerObfs::Tls(_) => {
-                for chunk in data.chunks(8000) {
-                    out.extend_from_slice(&[0x17, 3, 3]);
-                    out.extend_from_slice(&u16::try_from(chunk.len()).unwrap().to_be_bytes());
-                    out.extend_from_slice(chunk);
-                }
-            }
+        if !std::mem::replace(&mut self.sent, true) {
+            out.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+        out.extend_from_slice(data);
+        Ok(())
+    }
+}
+
+impl Decode for HttpRequest {
+    fn decode(&mut self, input: &mut BytesMut, decoded: &mut BytesMut) -> io::Result<()> {
+        if !self.got {
+            let Some(end) = input.windows(4).position(|w| w == b"\r\n\r\n") else {
+                return Ok(());
+            };
+            let line_end = input.iter().position(|b| *b == b'\r').unwrap();
+            let line = &input[..line_end];
+            let path = &line[line.iter().position(|b| *b == b'/').unwrap()..];
+            let path = &path[..path.iter().position(|b| *b == b' ').unwrap()];
+            decoded.extend_from_slice(&unhex(path));
+            input.advance(end + 4);
+            self.got = true;
+        }
+        decoded.extend_from_slice(input);
+        input.clear();
+        Ok(())
+    }
+}
+
+impl Encode for TlsRecords {
+    fn encode(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
+        for chunk in data.chunks(8000) {
+            out.extend_from_slice(&[0x17, 3, 3]);
+            out.extend_from_slice(&u16::try_from(chunk.len()).unwrap().to_be_bytes());
+            out.extend_from_slice(chunk);
         }
         Ok(())
     }
+}
 
-    fn decode(
-        &mut self,
-        input: &mut BytesMut,
-        decoded: &mut BytesMut,
-        reply: &mut Vec<u8>,
-    ) -> io::Result<()> {
-        match self {
-            ServerObfs::Plain => {
-                decoded.extend_from_slice(input);
-                input.clear();
+impl Decode for TlsRecords {
+    fn decode(&mut self, input: &mut BytesMut, decoded: &mut BytesMut) -> io::Result<()> {
+        while input.len() >= 5 {
+            assert_eq!(input[..3], [0x17, 3, 3]);
+            let size = usize::from(u16::from_be_bytes([input[3], input[4]]));
+            if input.len() < 5 + size {
+                break;
             }
-            ServerObfs::Http { got, .. } => {
-                if !*got {
-                    let Some(end) = input.windows(4).position(|w| w == b"\r\n\r\n") else {
-                        return Ok(());
-                    };
-                    let line_end = input.iter().position(|b| *b == b'\r').unwrap();
-                    let line = &input[..line_end];
-                    let path = &line[line.iter().position(|b| *b == b'/').unwrap()..];
-                    let path = &path[..path.iter().position(|b| *b == b' ').unwrap()];
-                    decoded.extend_from_slice(&unhex(path));
-                    input.advance(end + 4);
-                    *got = true;
-                }
-                decoded.extend_from_slice(input);
-                input.clear();
-            }
-            ServerObfs::RandomHead { got } => {
-                if !*got {
-                    input.clear();
-                    *got = true;
-                    reply.extend_from_slice(&[0x55; 40]);
-                } else {
-                    decoded.extend_from_slice(input);
-                    input.clear();
-                }
-            }
-            ServerObfs::Tls(tls) => {
-                if tls.state == 0 {
-                    if input.len() < 5
-                        || input.len() < 5 + usize::from(u16::from_be_bytes([input[3], input[4]]))
-                    {
-                        return Ok(());
-                    }
-                    let total = 5 + usize::from(u16::from_be_bytes([input[3], input[4]]));
-                    tls.client_id = input[44..76].to_vec();
-                    assert_eq!(input[33..43], tls.mac(&input[11..33])[..]);
-                    input.advance(total);
-                    reply.extend_from_slice(&tls.flight());
-                    tls.state = 1;
-                }
-                if tls.state == 1 {
-                    if input.len() < 43 {
-                        return Ok(());
-                    }
-                    input.advance(43);
-                    tls.state = 2;
-                }
-                while input.len() >= 5 {
-                    assert_eq!(input[..3], [0x17, 3, 3]);
-                    let size = usize::from(u16::from_be_bytes([input[3], input[4]]));
-                    if input.len() < 5 + size {
-                        break;
-                    }
-                    decoded.extend_from_slice(&input[5..5 + size]);
-                    input.advance(5 + size);
-                }
-            }
+            decoded.extend_from_slice(&input[5..5 + size]);
+            input.advance(5 + size);
         }
         Ok(())
-    }
-
-    fn split_decoder(&mut self) -> BoxLayer {
-        unreachable!("the test server is never split")
     }
 }

@@ -42,7 +42,7 @@ impl HeadConditionsDef {
     }
 
     /// Reads the conditions from `at` on and returns where the fields after them start.
-    pub fn read(
+    pub(super) fn read(
         fields: &[Field],
         response: bool,
         mut at: usize,

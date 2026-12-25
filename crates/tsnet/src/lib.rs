@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use concord_common::{IpVersion, RawSocket};
 
+mod dylib;
 mod host;
 mod rx_ring;
 #[cfg(feature = "test-support")]
@@ -119,7 +120,7 @@ pub struct Library {
     stop: StopFn,
     conn_ready: ReadyFn,
     runtime_bytes: Option<RuntimeBytesFn>,
-    _lib: Option<concord_dylib::Library>,
+    _lib: Option<dylib::Dylib>,
 }
 
 static LOADED: OnceLock<Result<Library, LoadError>> = OnceLock::new();
@@ -127,13 +128,7 @@ static LOADED: OnceLock<Result<Library, LoadError>> = OnceLock::new();
 /// `CONCORD_TSNET_SHA256` when Concord was built: `build.rs` sets it for a `CONCORD_TSNET_REQUIRED`
 /// build, to nothing where the library cannot be swapped; else the host, whose empty value
 /// `build.rs` refuses. Unset in development, where the library loads unchecked.
-const PINNED: Option<&str> = concord_dylib::pin(option_env!("CONCORD_TSNET_SHA256"));
-
-const SPEC: concord_dylib::Spec = concord_dylib::Spec {
-    file_name: LIBRARY_NAME,
-    stage_prefix: "concord-tsnet-",
-    memfd_name: c"concord-tsnet",
-};
+const PINNED: Option<&str> = dylib::pin(option_env!("CONCORD_TSNET_SHA256"));
 
 /// Elevated, only paths beside the core remain, which on macOS its caller can still redirect.
 fn candidates(elevated: bool) -> Vec<PathBuf> {
@@ -181,16 +176,13 @@ impl Library {
         let loaded = candidates(elevated).into_iter().find_map(|path| {
             // SAFETY: `candidates` gives only the places Concord ships this library to, and
             // `PINNED` is the hash of the library this build was made with.
-            match unsafe { concord_dylib::open(&SPEC, &path, PINNED, elevated) } {
-                Ok(concord_dylib::Opened::Loaded(lib)) => Some(
-                    kept_on_error(lib, |lib| Library::bind(lib))
-                        .map(|(fns, lib)| fns.into_library(lib)),
-                ),
-                Ok(concord_dylib::Opened::Missing(why)) => {
+            match unsafe { dylib::open(&path, PINNED, elevated) } {
+                Ok(dylib::Opened::Loaded(lib)) => Some(Library::keep(lib)),
+                Ok(dylib::Opened::Missing(why)) => {
                     causes.push(why);
                     None
                 }
-                Err(err) => Some(Err(err.into())),
+                Err(err) => Some(Err(err)),
             }
         });
         let result = loaded.unwrap_or_else(|| {
@@ -205,7 +197,15 @@ impl Library {
         result
     }
 
-    fn bind(lib: &libloading::Library) -> Result<Bound, LoadError> {
+    fn keep(lib: dylib::Dylib) -> Result<Library, LoadError> {
+        let (bound, lib) = kept_on_error(lib, |lib| Library::bind(lib))?;
+        Ok(Library {
+            _lib: Some(lib),
+            ..bound
+        })
+    }
+
+    fn bind(lib: &libloading::Library) -> Result<Library, LoadError> {
         // SAFETY: each symbol is looked up with the signature `go/cts.h` and `go/main.go`
         // export it with, checked against the ABI version and RX ring layout below.
         Self::bind_with(|name| unsafe {
@@ -223,7 +223,7 @@ impl Library {
     /// ring handle can be acquired.
     fn bind_with(
         mut get_ptr: impl FnMut(&'static str) -> Result<*const c_void, LoadError>,
-    ) -> Result<Bound, LoadError> {
+    ) -> Result<Library, LoadError> {
         let version_ptr = get_ptr("cts_abi_version")?;
         // SAFETY: `cts_abi_version` takes no arguments and returns `i32`.
         let version: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(version_ptr) };
@@ -259,7 +259,7 @@ impl Library {
         // SAFETY: ABI version and RX ring layout matched above; each remaining symbol matches its
         // `go/cts.h` and `go/main.go` signature.
         Ok(unsafe {
-            Bound {
+            Library {
                 runtime_bytes: get_ptr("cts_runtime_bytes")
                     .ok()
                     .map(|ptr| std::mem::transmute::<*const c_void, RuntimeBytesFn>(ptr)),
@@ -274,47 +274,9 @@ impl Library {
                 link_changed: std::mem::transmute::<*const c_void, LinkFn>(link_ptr),
                 stop: std::mem::transmute::<*const c_void, StopFn>(stop_ptr),
                 conn_ready: std::mem::transmute::<*const c_void, ReadyFn>(ready_ptr),
+                _lib: None,
             }
         })
-    }
-}
-
-struct Bound {
-    start: StartFn,
-    rx_ring_acquire: RxRingAcquireFn,
-    rx_ring_release: RxRingReleaseFn,
-    rx_space: RxSpaceFn,
-    send: SendFn,
-    query_dns: QueryFn,
-    control: ControlFn,
-    serve_peerapi: PeerApiFn,
-    link_changed: LinkFn,
-    stop: StopFn,
-    conn_ready: ReadyFn,
-    runtime_bytes: Option<RuntimeBytesFn>,
-}
-
-impl Bound {
-    fn into_library(self, lib: concord_dylib::Library) -> Library {
-        self.with_optional_lib(Some(lib))
-    }
-
-    fn with_optional_lib(self, lib: Option<concord_dylib::Library>) -> Library {
-        Library {
-            runtime_bytes: self.runtime_bytes,
-            start: self.start,
-            rx_ring_acquire: self.rx_ring_acquire,
-            rx_ring_release: self.rx_ring_release,
-            rx_space: self.rx_space,
-            send: self.send,
-            query_dns: self.query_dns,
-            control: self.control,
-            serve_peerapi: self.serve_peerapi,
-            link_changed: self.link_changed,
-            stop: self.stop,
-            conn_ready: self.conn_ready,
-            _lib: lib,
-        }
     }
 }
 
@@ -1241,7 +1203,7 @@ mod tests {
             }),
         })
         .expect("stub library should bind");
-        let lib: &'static Library = Box::leak(Box::new(bound.with_optional_lib(None)));
+        let lib: &'static Library = Box::leak(Box::new(bound));
         let host = Arc::new(RecordingHost);
         STOPPED_HANDLE.store(0, Ordering::SeqCst);
         lock(&EVENTS).clear();

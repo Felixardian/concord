@@ -51,8 +51,8 @@ pub(crate) async fn connect(
         .body(())
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     let builder = client_builder_within(opts.windows);
-    let (sender, _) = spawn_handshake(&builder, io, tasks, None).await?;
-    let mut sender = sender.ready().await.map_err(h2_io_error)?;
+    let conn = spawn_handshake(&builder, io, tasks, None).await?;
+    let mut sender = conn.requests()?.ready().await.map_err(h2_io_error)?;
     let (response, send) = sender.send_request(request, false).map_err(h2_io_error)?;
     Ok(Box::new(H2Body::new(send, Incoming::Response(response))))
 }

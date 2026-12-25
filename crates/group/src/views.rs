@@ -2,46 +2,12 @@ use std::sync::Arc;
 
 use concord_common::{Address, Network};
 
-use crate::group::{Group, Policy};
+use crate::group::Group;
 use crate::health::HealthSnapshot;
 use crate::node::{Item, Leaf, Node};
 use crate::outbounds::{Entry, Outbounds, dummy_flow};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NodeView {
-    pub name: Arc<str>,
-    pub kind: &'static str,
-    pub provider: Option<Arc<str>>,
-}
-
-/// `now` is `None` for load balancing and `all` is `None` when a load balancer
-/// has no members; `expected_status` and `fixed` exist only on the kinds the
-/// host reads them from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GroupView {
-    pub name: Arc<str>,
-    pub kind: &'static str,
-    pub now: Option<String>,
-    pub all: Option<Vec<Arc<str>>>,
-    pub test_url: String,
-    pub expected_status: Option<String>,
-    pub fixed: Option<String>,
-    pub hidden: bool,
-    pub icon: String,
-    pub empty_fallback: Arc<str>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProxyView {
-    Node(NodeView),
-    Group(GroupView),
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct ProxyViews {
-    pub all: Vec<Arc<str>>,
-    pub proxies: Vec<(Arc<str>, ProxyView)>,
-}
+pub use concord_config::listing::{GroupView, NodeView, Provided, ProxyView, ProxyViews};
 
 fn node_view(leaf: &Leaf) -> NodeView {
     NodeView {
@@ -56,33 +22,19 @@ impl Outbounds {
         let flow = dummy_flow(Address::new("", 0), Network::Tcp);
         let members = group.members();
         let listing = group.listing(&members);
-        let load_balance = matches!(group.policy(), Policy::LoadBalance(_));
-        let is_select = matches!(group.policy(), Policy::Select { .. });
-        let hidden = group.hidden() || (self.builtin_global() && group.name().as_ref() == "GLOBAL");
-        GroupView {
+        let view = GroupView {
             name: group.name().clone(),
-            kind: group.type_name(),
-            now: (!load_balance).then(|| group.now(&flow)),
-            all: if load_balance && listing.is_empty() {
-                None
-            } else {
-                Some(listing)
-            },
-            test_url: if is_select && *group.url() == self.shared.default_url {
-                String::new()
-            } else {
-                group.url().to_string()
-            },
-            expected_status: (!is_select).then(|| group.expected_text().to_string()),
-            fixed: matches!(
-                group.policy(),
-                Policy::UrlTest { .. } | Policy::Smart { .. } | Policy::Fallback
-            )
-            .then(|| group.fixed()),
-            hidden,
+            kind: group.kind(),
+            now: Some(group.now(&flow)),
+            all: Some(listing),
+            test_url: group.url().to_string(),
+            expected_status: Some(group.expected_text().to_string()),
+            fixed: Some(group.fixed(&members)),
+            hidden: group.hidden(),
             icon: group.icon().to_string(),
             empty_fallback: group.empty_fallback().name().clone(),
-        }
+        };
+        view.of_its_kind(&self.shared.default_url)
     }
 
     fn own_leaves(&self) -> impl Iterator<Item = &Arc<Leaf>> {
@@ -119,22 +71,20 @@ impl Outbounds {
     }
 
     fn visit_routable(&self, mut visit: impl FnMut(Node)) {
-        let mut shadowed = std::collections::HashMap::new();
+        let mut provided = Provided::default();
         let mut from_providers = Vec::new();
         for provider in self.providers() {
             for item in provider.nodes().winners() {
-                if let std::collections::hash_map::Entry::Vacant(slot) =
-                    shadowed.entry(item.name().clone())
+                let dropped = matches!(item, Item::Ghost(_));
+                if provided.takes(item.name(), dropped)
+                    && let Item::Live(node) = item
                 {
-                    slot.insert(matches!(item, Item::Ghost(_)));
-                    if let Item::Live(node) = item {
-                        from_providers.push(node.clone());
-                    }
+                    from_providers.push(node.clone());
                 }
             }
         }
         for name in self.node_order() {
-            if !shadowed.contains_key(name)
+            if !provided.has(name)
                 && let Some(Entry::Leaf(leaf)) = self.table().get(name)
             {
                 visit(Node::Leaf(leaf.clone()));
@@ -144,13 +94,11 @@ impl Outbounds {
             visit(node);
         }
         for group in self.groups() {
-            match shadowed.get(group.name()) {
-                None => visit(Node::Group(group.clone())),
+            if !provided.has(group.name()) {
+                visit(Node::Group(group.clone()));
+            } else if provided.has_dropped(group.name()) {
                 // A quarantined name hides the row but still settles the group's stale pick.
-                Some(true) => {
-                    group.now(&dummy_flow(Address::new("", 0), Network::Tcp));
-                }
-                Some(false) => {}
+                group.now(&dummy_flow(Address::new("", 0), Network::Tcp));
             }
         }
     }
@@ -159,15 +107,8 @@ impl Outbounds {
     /// `GLOBAL` first, and every routable name, where a provider's node wins a
     /// name it shares with a node of the profile.
     pub fn views(&self) -> ProxyViews {
-        let mut all: Vec<Arc<str>> = self
-            .groups()
-            .iter()
-            .filter(|group| !(self.builtin_global() && group.name().as_ref() == "GLOBAL"))
-            .map(|group| group.name().clone())
-            .collect();
-        if self.builtin_global() {
-            all.insert(0, Arc::from("GLOBAL"));
-        }
+        let groups = self.groups().iter().map(|group| group.name());
+        let all = ProxyViews::order(groups, self.builtin_global());
 
         let mut proxies: Vec<(Arc<str>, ProxyView)> = Vec::new();
         self.visit_routable(|item| match &item {

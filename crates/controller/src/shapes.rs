@@ -11,8 +11,9 @@ use concord_proto::types::{
     ConnectionInfo, DelayRecord, DnsQueryResult, DnsRecord, GeneralState, GroupInfo, LogLevel,
     Network, NodeInfo, ProviderInfo, ProxyGroups, ProxyState,
 };
+use serde::de::value::StrDeserializer;
 use serde::ser::SerializeSeq;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
@@ -20,18 +21,11 @@ use time::{OffsetDateTime, UtcOffset};
 /// Go's zero `time.Time`, which mihomo writes for a provider never updated.
 const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
 
-pub fn time(millis: i64) -> String {
-    OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
-        .ok()
-        .and_then(|at| at.format(&Rfc3339).ok())
-        .unwrap_or_else(|| ZERO_TIME.to_string())
-}
-
 fn history(records: &[DelayRecord]) -> Value {
     Value::Array(
         records
             .iter()
-            .map(|record| json!({ "time": time(record.time), "delay": record.delay }))
+            .map(|record| json!({ "time": Rfc3339Time(record.time), "delay": record.delay }))
             .collect(),
     )
 }
@@ -120,10 +114,7 @@ pub fn proxy_provider(info: &ProviderInfo, members: &[(NodeInfo, ProxyState)]) -
         "expectedStatus".into(),
         json!(info.expected_status.clone().unwrap_or_default()),
     );
-    map.insert(
-        "updatedAt".into(),
-        json!(info.updated_at.map_or_else(|| ZERO_TIME.to_string(), time)),
-    );
+    map.insert("updatedAt".into(), updated_at(info.updated_at));
     if let Some(sub) = &info.subscription_info {
         map.insert(
             "subscriptionInfo".into(),
@@ -226,7 +217,7 @@ impl Catalog {
     }
 
     /// mihomo's reserved `default` provider: the profile's own proxies and groups
-    /// (`config/config.go:967-976`).
+    /// (`config/config.go:969-978`).
     pub fn default_provider(&self) -> Value {
         let members = self.default_members().map(|member| self.shape(member));
         Value::Object(Map::from_iter([
@@ -261,7 +252,7 @@ pub fn rule_provider(info: &ProviderInfo) -> Value {
         "ruleCount": info.count,
         "type": "Rule",
         "vehicleType": info.vehicle_type,
-        "updatedAt": info.updated_at.map_or_else(|| ZERO_TIME.to_string(), time),
+        "updatedAt": updated_at(info.updated_at),
     })
 }
 
@@ -331,31 +322,14 @@ fn rule_seq<S: Serializer>(rules: &[RuleView], serializer: S) -> Result<S::Ok, S
     }))
 }
 
-fn level(level: LogLevel) -> &'static str {
-    match level {
-        LogLevel::Debug => "debug",
-        LogLevel::Info => "info",
-        LogLevel::Warning => "warning",
-        LogLevel::Error => "error",
-        LogLevel::Silent => "silent",
-    }
-}
-
 pub fn parse_level(text: &str) -> Option<LogLevel> {
-    match text {
-        "debug" => Some(LogLevel::Debug),
-        "info" => Some(LogLevel::Info),
-        "warning" => Some(LogLevel::Warning),
-        "error" => Some(LogLevel::Error),
-        "silent" => Some(LogLevel::Silent),
-        _ => None,
-    }
+    LogLevel::deserialize(StrDeserializer::<serde::de::value::Error>::new(text)).ok()
 }
 
 /// The structured form's `time` is local, as `hub/route/server.go:549` writes it.
 pub fn log(entry_level: LogLevel, millis: i64, text: &str, structured: bool) -> Value {
     if !structured {
-        return json!({ "type": level(entry_level), "payload": text });
+        return json!({ "type": entry_level, "payload": text });
     }
     let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
         .unwrap_or(OffsetDateTime::UNIX_EPOCH);
@@ -363,8 +337,8 @@ pub fn log(entry_level: LogLevel, millis: i64, text: &str, structured: bool) -> 
         .unwrap_or(UtcOffset::UTC);
     let at = at.to_offset(offset);
     let name = match entry_level {
-        LogLevel::Warning => "warn",
-        other => level(other),
+        LogLevel::Warning => json!("warn"),
+        other => json!(other),
     };
     json!({
         "time": format!("{:02}:{:02}:{:02}", at.hour(), at.minute(), at.second()),
@@ -413,7 +387,7 @@ pub fn configs(state: &GeneralState) -> Value {
         "inbound-mptcp": false,
         "mode": state.mode,
         "unified-delay": state.unified_delay,
-        "log-level": level(state.log_level),
+        "log-level": state.log_level,
         "ipv6": state.ipv6,
         "interface-name": state.interface_name,
         "routing-mark": state.routing_mark,
@@ -446,6 +420,10 @@ impl Serialize for DecimalStr {
     }
 }
 
+fn updated_at(millis: Option<i64>) -> Value {
+    millis.map_or_else(|| json!(ZERO_TIME), |millis| json!(Rfc3339Time(millis)))
+}
+
 struct Rfc3339Time(i64);
 
 impl Serialize for Rfc3339Time {
@@ -465,7 +443,7 @@ impl Serialize for Rfc3339Time {
 }
 
 /// `C.Metadata` in mihomo's field order: ports are strings, as mihomo keeps
-/// them for old dashboards (`constant/metadata.go:199-202`).
+/// them for old dashboards (`constant/metadata.go:204-207`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ConnectionMetadata<'a> {
@@ -740,7 +718,7 @@ pub(crate) mod tests {
             },
             "upload": info.upload,
             "download": info.download,
-            "start": time(info.start),
+            "start": Rfc3339Time(info.start),
             "chains": info.chains,
             "providerChains": info.provider_chains,
             "rule": info.rule,
@@ -761,6 +739,13 @@ pub(crate) mod tests {
             "connections": list,
             "memory": memory,
         })
+    }
+
+    fn time(millis: i64) -> String {
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+            .ok()
+            .and_then(|at| at.format(&Rfc3339).ok())
+            .unwrap_or_else(|| ZERO_TIME.to_string())
     }
 
     #[test]

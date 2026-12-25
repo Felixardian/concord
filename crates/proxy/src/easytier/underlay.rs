@@ -57,7 +57,7 @@ impl Reach {
         &self.env.resolver
     }
 
-    fn admits(&self, peer: SocketAddr) -> io::Result<()> {
+    pub(super) fn admits(&self, peer: SocketAddr) -> io::Result<()> {
         let Route::Device { claims } = &self.route else {
             return Ok(());
         };
@@ -115,10 +115,6 @@ impl Reach {
         self.env
             .sockets
             .listen_tcp(local, shared, &self.bind_opts())
-    }
-
-    pub(super) fn send_allowed(&self, peer: SocketAddr) -> bool {
-        self.admits(peer).is_ok()
     }
 
     /// The local address a packet to `dest` would leave from, found without sending one.

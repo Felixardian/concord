@@ -8,14 +8,14 @@ use concord_group::{
     SelectionStore, StatusRanges, TestUrl,
 };
 use serde_json::Value;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use super::config::Picked;
+use super::events::Changes;
 use super::{Engine, NOT_INITIALIZED, selected_file};
 use crate::error::Failure;
 use crate::ops;
 use crate::views::Selected;
-use std::sync::atomic::Ordering;
 
 const DEFAULT_DELAY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -37,14 +37,6 @@ impl From<Failure> for SelectFailure {
     fn from(failure: Failure) -> Self {
         SelectFailure::Unsaved(failure)
     }
-}
-
-/// A pick in force, with what is left of it to do outside the locks.
-struct Committed {
-    outbounds: Arc<concord_group::Outbounds>,
-    staged: concord_group::Staged,
-    file: Option<Arc<concord_platform::StringMapFile>>,
-    made: u64,
 }
 
 impl Engine {
@@ -86,70 +78,24 @@ impl Engine {
         let (group, proxy) = (group.to_owned(), proxy.to_owned());
         // Saved and put in force by a task that outlives its caller, so no pick is saved
         // without being in force.
-        let committed = self
-            .hand_over(async move { Ok(engine.commit_selection(origin, &group, &proxy).await) })
+        let picked = self
+            .hand_over(async move {
+                let tunnel = &engine.env.tunnel;
+                Ok(engine.config.pick(tunnel, origin, &group, &proxy).await)
+            })
             .await??;
-        let Committed {
+        let Picked {
             outbounds,
             staged,
             file,
             made,
-        } = committed;
+        } = picked;
         tokio::join!(
             outbounds.probe_selection(&staged),
             selected_file::flush(file)
         );
         let changed = outbounds.settle_selection(staged);
         Ok(Selected { changed, seq: made })
-    }
-
-    /// Checks the pick against the groups in force, saves it over the target the config in force
-    /// was accepted as, and puts it in force; the target's lock is held throughout, so an apply
-    /// does not replace either between the check and the publish. A pick takes no other lock an
-    /// apply holds while it prepares, so it is answered while an apply is still applying.
-    async fn commit_selection(
-        &self,
-        origin: Origin,
-        group: &str,
-        proxy: &str,
-    ) -> Result<Committed, SelectFailure> {
-        let mut accepted = match self.profile_controller.load(Ordering::Relaxed) {
-            true => None,
-            false => Some(self.accepted.lock().await),
-        };
-        let outbounds = self.outbounds().ok_or(SelectError::NoGroup)?;
-        let prepared = outbounds.prepare_selection(group, proxy)?;
-        if let Some(target) = accepted.as_deref_mut().and_then(Option::as_mut) {
-            let mut header = target.header.clone();
-            if proxy.is_empty() {
-                header.selection.remove(group);
-            } else {
-                header.selection.insert(group.to_owned(), proxy.to_owned());
-            }
-            target.commit(header).await?;
-        }
-        let mut seq = self.intent.lock().await;
-        let before = outbounds.selection(group);
-        let staged = outbounds.publish_selection(prepared);
-        let after = outbounds.selection(group);
-        if after != before {
-            let group = group.to_string();
-            self.publish_change(
-                &mut seq,
-                origin,
-                Change::Selected {
-                    group,
-                    proxy: after,
-                },
-            );
-        }
-        let file = self.selected_file.record(group, proxy);
-        Ok(Committed {
-            outbounds,
-            staged,
-            file,
-            made: *seq,
-        })
     }
 
     pub async fn proxy_definition(&self, name: String) -> Result<Option<Value>, Failure> {
@@ -159,8 +105,8 @@ impl Engine {
         {
             return Ok(definition.ok().map(Value::Object));
         }
-        if !self.profile_controller.load(Ordering::Relaxed) {
-            let Some(target) = self.accepted.lock().await.clone() else {
+        if !self.config.is_standalone() {
+            let Some(target) = self.config.target.lock().await.clone() else {
                 return Ok(None);
             };
             return ops::on_parse_stack(move || target.proxy_named(&name))
@@ -196,8 +142,8 @@ impl Engine {
     }
 
     pub fn prepare_delay(&self, url: &str, expected: StatusRanges, timeout_ms: u64) -> DelayTest {
-        let url = TestUrl::new(url)
-            .unwrap_or_else(|| self.shared.options.current.load().default_test_url());
+        let url =
+            TestUrl::new(url).unwrap_or_else(|| self.env.options.current.load().default_test_url());
         let timeout = match timeout_ms {
             0 => DEFAULT_DELAY_TIMEOUT,
             millis => Duration::from_millis(millis),
@@ -213,29 +159,28 @@ pub(super) async fn report_selection_changes(
     selections: Arc<SelectionStore>,
     outbounds: Arc<concord_group::Outbounds>,
     tunnel: concord_tunnel::Tunnel,
-    intent: Arc<Mutex<u64>>,
-    ordered_events: super::events::OrderedEvents,
+    changes: Changes,
     stop: CancellationToken,
 ) {
     loop {
-        let changes = tokio::select! {
+        let picks = tokio::select! {
             () = stop.cancelled() => return,
-            changes = selections.take_changes() => changes,
+            picks = selections.take_changes() => picks,
         };
-        let mut seq = intent.lock().await;
+        let mut numbering = changes.lock().await;
         if !tunnel
             .runtime()
             .is_some_and(|installed| Arc::ptr_eq(&installed.outbounds, &outbounds))
         {
             return;
         }
-        for (group, pick) in changes {
+        for (group, pick) in picks {
             if selections.get(&group) == pick {
                 let change = Change::Selected {
                     group: group.to_string(),
                     proxy: pick.as_deref().unwrap_or_default().to_owned(),
                 };
-                ordered_events.enqueue_state(&mut seq, Origin::Core, change);
+                numbering.publish(Origin::Core, change);
             }
         }
     }

@@ -1,56 +1,12 @@
 use std::sync::Arc;
 
 use concord_api::{ControlService, Delivery};
+use concord_message::{Call, Encoded, Reply, StreamReply, decode, encode};
 use concord_proto::ApiError;
-use concord_proto::types::WatchOptions;
 use futures_util::StreamExt;
-use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
-
-/// An event as it goes on the wire. Encoding happens when the stream is polled,
-/// so a subscription nobody pulls from encodes nothing.
-pub type Encoded = Delivery<Vec<u8>>;
-
-pub struct StreamReply {
-    pub options: WatchOptions,
-    pub snapshot: Option<Vec<u8>>,
-    pub events: BoxStream<'static, Encoded>,
-}
-
-pub enum Reply {
-    Unary(Vec<u8>),
-    Stream(StreamReply),
-}
-
-pub type Call = BoxFuture<'static, Result<Reply, ApiError>>;
-
-fn path_of(message: &str) -> Option<String> {
-    let start = message.find('`')? + 1;
-    let end = start + message[start..].find('`')?;
-    Some(message[start..end].to_string())
-}
-
-pub(crate) fn decode<P: DeserializeOwned>(raw: Option<&RawValue>) -> Result<P, ApiError> {
-    let text = match raw.map(|raw| raw.get().trim()) {
-        None | Some("null") => "{}",
-        Some(text) if text.starts_with('{') => text,
-        Some(_) => return Err(ApiError::invalid_params("params must be an object")),
-    };
-    serde_json::from_str(text).map_err(|err| {
-        let message = err.to_string();
-        match path_of(&message) {
-            Some(path) => ApiError::invalid_field(path, message),
-            None => ApiError::invalid_params(message),
-        }
-    })
-}
-
-fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, ApiError> {
-    serde_json::to_vec(value).map_err(|err| ApiError::internal(format!("encode result: {err}")))
-}
 
 fn encode_events<E: Serialize + Send + 'static>(
     events: BoxStream<'static, Delivery<E>>,
@@ -59,13 +15,13 @@ fn encode_events<E: Serialize + Send + 'static>(
         .filter_map(|delivery| {
             std::future::ready(match delivery {
                 Delivery::Event { data, dropped } => match serde_json::to_vec(&data) {
-                    Ok(data) => Some(Delivery::Event { data, dropped }),
+                    Ok(data) => Some(Encoded::Event { data, dropped }),
                     Err(err) => {
                         tracing::warn!("stream event dropped, it does not encode: {err}");
                         None
                     }
                 },
-                Delivery::Resync => Some(Delivery::Resync),
+                Delivery::Resync => Some(Encoded::Resync),
             })
         })
         .boxed()
@@ -102,6 +58,7 @@ macro_rules! invoke_one {
                 options,
                 snapshot,
                 events: encode_events(subscription.events),
+                due: subscription.due,
             }))
         })
     };
@@ -116,10 +73,13 @@ macro_rules! invoke_table {
             name: &str,
             raw: Option<Box<RawValue>>,
             room: usize,
-        ) -> Option<Call> {
+        ) -> Call {
             match name {
-                $($name => Some(invoke_one!($kind, service, $fun, $params, raw, room)),)*
-                _ => None,
+                $($name => invoke_one!($kind, service, $fun, $params, raw, room),)*
+                _ => {
+                    let error = ApiError::unsupported_method(name);
+                    Box::pin(async { Err(error) })
+                }
             }
         }
     };

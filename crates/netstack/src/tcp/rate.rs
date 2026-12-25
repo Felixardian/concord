@@ -1,10 +1,10 @@
 //! The delivery-rate estimator of `tcp_rate.c` and the BBR send pacing, as sing-tun's Go stack has
 //! them (`stack_go_tcp_rate.go`, `stack_go_tcp_output.go`), counted in bytes.
 
-use crate::bbr::{CaState, Flow, PACING_SHIFT, RateSample};
+use crate::bbr::{Flow, PACING_SHIFT, RateSample};
 use crate::seq::Seq;
 
-use super::{Phase, Sent, Tcb};
+use super::{Sent, Tcb};
 
 const PACING_UNPACED_SEGMENTS: u64 = 10;
 const PACING_TICK: u64 = 1_000;
@@ -165,11 +165,7 @@ impl Tcb {
             mss: self.mss,
             srtt: self.rtt.sampled.then_some(self.rtt.srtt),
             min_rtt: (self.rtt.min_rtt != u64::MAX).then_some(self.rtt.min_rtt),
-            state: match self.phase {
-                Phase::Open => CaState::Open,
-                Phase::Recovery => CaState::Recovery,
-                Phase::Loss => CaState::Loss,
-            },
+            state: self.phase,
             pace_next: self.pace_next / 1000,
             app_limited: self.delivery.app_limited != 0,
         }

@@ -374,7 +374,7 @@ fn run_icacls(args: &[String]) {
 }
 
 #[test]
-fn elevated_remove_dir_confined_and_remove_dir_never_follow_junctions() {
+fn elevated_remove_dir_confined_never_follows_junctions() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let outside_sub = outside.path().join("3");
@@ -397,10 +397,6 @@ fn elevated_remove_dir_confined_and_remove_dir_never_follow_junctions() {
             .kind(),
         io::ErrorKind::PermissionDenied
     );
-    assert_eq!(
-        home.remove_dir("profiles/providers/3").unwrap_err().kind(),
-        io::ErrorKind::PermissionDenied
-    );
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
 
     let real_parent = dir.path().join("profiles").join("providers_real");
@@ -417,9 +413,6 @@ fn elevated_remove_dir_confined_and_remove_dir_never_follow_junctions() {
         .unwrap();
     assert!(!real_sub.exists());
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
-
-    home.remove_dir("profiles/providers_real").unwrap();
-    assert!(!real_parent.exists());
 }
 
 #[test]

@@ -23,7 +23,14 @@ fn env() -> (tempfile::TempDir, ParseEnv) {
     let program = || sync_program(|_| Ok(ScriptResult::default()));
     let scripts = host_with(&resources_dir, vec![("a", program()), ("b", program())]);
     let resources = crate::rules::ResourceDir::from_dir(resources_dir);
-    (home, ParseEnv { resources, scripts })
+    (
+        home,
+        ParseEnv {
+            resources,
+            scripts,
+            ceilings: None,
+        },
+    )
 }
 
 /// Each list's views as its lines in order.
@@ -321,7 +328,13 @@ fn only_the_display_index_saturates_on_a_partly_applied_line() {
     assert_eq!(candidate.validation.views["hostname"][0].index, u32::MAX);
     assert_eq!(candidate.validation.issues["hostname"][0].index, u32::MAX);
     assert_eq!(
-        candidate.compiled.applied.section_errors()[0].line,
+        candidate
+            .compiled
+            .applied
+            .section_errors()
+            .next()
+            .unwrap()
+            .line,
         usize::MAX
     );
 }

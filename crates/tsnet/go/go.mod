@@ -2,7 +2,7 @@ module concord/tsnet
 
 go 1.26.0
 
-toolchain go1.27.3
+toolchain go1.27.5
 
 require (
 	github.com/sagernet/sing v0.9.7-0.20261206004715-de294b3b5cc2

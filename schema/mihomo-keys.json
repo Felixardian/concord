@@ -1,5 +1,5 @@
 {
-  "mihomo": "3c0d10a5",
+  "mihomo": "d46a8e8b",
   "keys": [
     "port",
     "socks-port",
@@ -86,6 +86,7 @@
     "fake-ip-range6",
     "fake-ip-filter",
     "fake-ip-filter-mode",
+    "fake-ip-disable-mapping",
     "fake-ip-ttl",
     "default-nameserver",
     "cache-algorithm",

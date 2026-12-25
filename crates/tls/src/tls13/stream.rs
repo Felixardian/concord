@@ -10,20 +10,15 @@ use crate::record::RecordStream;
 /// A TLS 1.3 connection (REALITY or JLS) past its handshake, on the shared record layer.
 pub struct Tls13Stream {
     inner: RecordStream,
-    group: u16,
 }
 
 impl Tls13Stream {
-    pub(crate) fn new(inner: RecordStream, group: u16) -> Self {
-        Self { inner, group }
+    pub(crate) fn new(inner: RecordStream) -> Self {
+        Self { inner }
     }
 
     pub fn negotiated_alpn(&self) -> Option<&[u8]> {
         self.inner.alpn()
-    }
-
-    pub fn key_exchange_group(&self) -> u16 {
-        self.group
     }
 
     pub fn raw_mut(&mut self) -> &mut BoxStream {

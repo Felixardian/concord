@@ -15,6 +15,7 @@ use futures_util::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
+use tokio::time::{MissedTickBehavior, interval_at};
 
 mod writer;
 
@@ -23,6 +24,7 @@ use super::MuxSession;
 use super::inbox::Inbox;
 use crate::h2io::{StreamGuard, reserve_stream};
 use crate::http1::invalid;
+use crate::session_pool::Pooled;
 
 const VERSION: u8 = 1;
 const FIRST_STREAM_ID: u32 = 3;
@@ -39,13 +41,18 @@ const CMD_UPD: u8 = 4;
 const MAX_FRAME: usize = 32768;
 const MAX_RECEIVE_BUFFER: i64 = 4 * 1024 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum Mode {
     /// Each stream sends its own FIN, and a dropped session closes the connection at once.
     Shared,
     /// A dropped session writes out every frame it accepted and ends the one stream with a
     /// FIN unless it already sent one.
-    Single { fin_sent: AtomicBool },
+    Single {
+        fin_sent: AtomicBool,
+        keep_alive: bool,
+    },
 }
 
 /// Where a served session puts the streams its peer opens.
@@ -69,6 +76,8 @@ struct Core {
     bucket: AtomicI64,
     bucket_notify: Notify,
     mode: Mode,
+    /// A frame came in since the keepalive last looked.
+    heard: AtomicBool,
     tasks: Tasks,
 }
 
@@ -160,9 +169,10 @@ impl SmuxSession {
     }
 
     /// A session for one stream, which it ends itself when dropped.
-    pub(super) fn single(io: BoxStream, tasks: &Tasks) -> Self {
+    pub(super) fn single(io: BoxStream, keep_alive: bool, tasks: &Tasks) -> Self {
         let mode = Mode::Single {
             fin_sent: AtomicBool::new(false),
+            keep_alive,
         };
         Self::start(io, mode, FIRST_STREAM_ID, None, tasks, Arc::default())
     }
@@ -186,6 +196,7 @@ impl SmuxSession {
             bucket: AtomicI64::new(MAX_RECEIVE_BUFFER),
             bucket_notify: Notify::new(),
             mode,
+            heard: AtomicBool::new(false),
             tasks: tasks.clone(),
         });
         let guard = CloseOnDrop(core.clone());
@@ -194,12 +205,39 @@ impl SmuxSession {
             tokio::select! {
                 _ = read_loop(core, read) => {}
                 () = poll_fn(|cx| core.writer.poll_drive(cx)) => {}
+                () = keep_alive(core), if matches!(core.mode, Mode::Single { keep_alive: true, .. }) => {}
             }
         });
         SmuxSession {
             reserved,
             core,
             task: Some(task),
+        }
+    }
+}
+
+/// smux's `keepalive` (`session.go:502-525`): ends once the peer has sent nothing for
+/// [`KEEP_ALIVE_TIMEOUT`], unless this end is what stopped reading.
+async fn keep_alive(core: &Core) {
+    let start = tokio::time::Instant::now();
+    let mut ping = interval_at(start + KEEP_ALIVE_INTERVAL, KEEP_ALIVE_INTERVAL);
+    let mut check = interval_at(start + KEEP_ALIVE_TIMEOUT, KEEP_ALIVE_TIMEOUT);
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ping.tick() => {
+                let sent = core.writer.send_control(|out| put_frame(out, CMD_NOP, 0, &[]));
+                if sent.is_err() {
+                    return;
+                }
+            }
+            _ = check.tick() => {
+                let heard = core.heard.swap(false, Ordering::Relaxed);
+                if !heard && core.bucket.load(Ordering::Relaxed) > 0 {
+                    return;
+                }
+            }
         }
     }
 }
@@ -218,6 +256,7 @@ async fn read_loop(core: &Arc<Core>, mut io: BoxRead) -> io::Result<()> {
         }
         let mut rest = [0u8; 7];
         io.read_exact(&mut rest).await?;
+        core.heard.store(true, Ordering::Relaxed);
         let [version] = first;
         let [cmd, l0, l1, s0, s1, s2, s3] = rest;
         if version != VERSION {
@@ -297,7 +336,7 @@ impl Drop for SmuxSession {
         let ended = self.core.end();
         let task = self.task.take();
         task.iter().for_each(JoinHandle::abort);
-        let Mode::Single { fin_sent } = &self.core.mode else {
+        let Mode::Single { fin_sent, .. } = &self.core.mode else {
             return;
         };
         if !ended {
@@ -307,7 +346,7 @@ impl Drop for SmuxSession {
         let id = FIRST_STREAM_ID;
         let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
         let writer = scopeguard::guard(self.core.writer.clone(), |writer| writer.close());
-        self.core.tasks.spawn_detached(async move {
+        self.core.tasks.spawn(async move {
             let _ = tokio::time::timeout_at(deadline, async {
                 if let Some(task) = task {
                     let _ = task.await;
@@ -322,11 +361,28 @@ impl Drop for SmuxSession {
     }
 }
 
-impl MuxSession for SmuxSession {
+impl Pooled for SmuxSession {
     fn reserve(&self) -> StreamGuard {
         reserve_stream(&self.reserved)
     }
 
+    fn streams(&self) -> usize {
+        lock(&self.core.live).as_ref().map_or(0, |live| {
+            live.streams.len() + self.reserved.load(Ordering::Relaxed)
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.core.is_closed()
+    }
+
+    fn close(&self) {
+        self.core.close();
+        self.task.iter().for_each(JoinHandle::abort);
+    }
+}
+
+impl MuxSession for SmuxSession {
     fn open_reserved(&self, guard: StreamGuard) -> BoxFuture<'_, io::Result<BoxStream>> {
         Box::pin(async move {
             if self.core.is_closed() {
@@ -361,21 +417,6 @@ impl MuxSession for SmuxSession {
             stream.write.port.queued();
             Ok(Box::new(stream) as BoxStream)
         })
-    }
-
-    fn streams(&self) -> usize {
-        lock(&self.core.live).as_ref().map_or(0, |live| {
-            live.streams.len() + self.reserved.load(Ordering::Relaxed)
-        })
-    }
-
-    fn is_closed(&self) -> bool {
-        self.core.is_closed()
-    }
-
-    fn close(&self) {
-        self.core.close();
-        self.task.iter().for_each(JoinHandle::abort);
     }
 
     fn can_take_new_request(&self) -> bool {
@@ -521,7 +562,7 @@ impl AsyncWrite for SmuxWrite {
         let shared = &*this.shared;
         shared.core.send_fin(id)?;
         shared.closed.store(true, Ordering::Relaxed);
-        if let Mode::Single { fin_sent } = &shared.core.mode {
+        if let Mode::Single { fin_sent, .. } = &shared.core.mode {
             fin_sent.store(true, Ordering::Relaxed);
         }
         shared.release();
@@ -1268,7 +1309,7 @@ mod tests {
         let stop = tokio_util::sync::CancellationToken::new();
         let tracker = tokio_util::task::TaskTracker::new();
         let tasks = Tasks::current(tracker.clone(), stop.clone());
-        let session = SmuxSession::single(Box::new(near), &tasks);
+        let session = SmuxSession::single(Box::new(near), false, &tasks);
         let stream = session.open().await.unwrap();
         // The far side reads nothing, so the drain cannot send its FIN.
         drop(session);
@@ -1901,7 +1942,7 @@ mod tests {
     async fn a_dropped_single_session_drains_its_queue_then_ends_the_stream() {
         let (near, mut far) = duplex(64);
         let tasks = Tasks::current(Default::default(), Default::default());
-        let session = SmuxSession::single(Box::new(near), &tasks);
+        let session = SmuxSession::single(Box::new(near), false, &tasks);
         let mut stream = session.open().await.unwrap();
         for byte in 1..=10 {
             stream.write_all(&[byte; 100]).await.unwrap();
@@ -1922,10 +1963,81 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_kept_alive_single_session_pings_and_ends_with_a_silent_peer() {
+        for (keep_alive, answered) in [(true, false), (true, true), (false, false)] {
+            let (near, far) = duplex(1 << 16);
+            let tasks = Tasks::current(Default::default(), Default::default());
+            let session = SmuxSession::single(Box::new(near), keep_alive, &tasks);
+            let mut stream = session.open().await.unwrap();
+            let (mut read, mut write) = tokio::io::split(far);
+            let mut syn = [0; 8];
+            read.read_exact(&mut syn).await.unwrap();
+            assert_eq!(syn.as_slice(), frame(CMD_SYN, FIRST_STREAM_ID, &[]));
+            if keep_alive {
+                let started = tokio::time::Instant::now();
+                let mut nop = [0; 8];
+                read.read_exact(&mut nop).await.unwrap();
+                assert_eq!(nop.as_slice(), frame(CMD_NOP, 0, &[]));
+                assert_eq!(started.elapsed(), KEEP_ALIVE_INTERVAL);
+            }
+            if answered {
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(KEEP_ALIVE_INTERVAL).await;
+                        if write.write_all(&frame(CMD_NOP, 0, &[])).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            let mut one = [0; 1];
+            let ended = tokio::time::timeout(KEEP_ALIVE_TIMEOUT * 4, stream.read(&mut one)).await;
+            assert_eq!(ended.is_ok(), keep_alive && !answered);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_alive_single_session_outlasts_a_suspended_process() {
+        let (near, mut far) = duplex(1 << 16);
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let session = SmuxSession::single(Box::new(near), true, &tasks);
+        let mut stream = session.open().await.unwrap();
+        far.write_all(&frame(CMD_NOP, 0, &[])).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::advance(KEEP_ALIVE_TIMEOUT * 10).await;
+        let mut one = [0; 1];
+        let ended = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut one)).await;
+        assert!(ended.is_err(), "{ended:?}");
+        drop((stream, session));
+        let mut wire = Vec::new();
+        far.read_to_end(&mut wire).await.unwrap();
+        let pings = wire.chunks(8).filter(|head| head[1] == CMD_NOP).count();
+        assert_eq!(pings, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_alive_single_session_waits_for_a_reader_that_stopped() {
+        let (near, mut far) = duplex(1 << 16);
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let session = SmuxSession::single(Box::new(near), true, &tasks);
+        let mut stream = session.open().await.unwrap();
+        let full = usize::try_from(MAX_RECEIVE_BUFFER).unwrap();
+        let data = frame(CMD_PSH, FIRST_STREAM_ID, &vec![7; MAX_FRAME]);
+        for _ in 0..full / MAX_FRAME {
+            far.write_all(&data).await.unwrap();
+        }
+        tokio::time::sleep(KEEP_ALIVE_TIMEOUT * 4 - Duration::from_secs(5)).await;
+        stream.read_exact(&mut vec![0; full]).await.unwrap();
+        let mut one = [0; 1];
+        let ended = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut one)).await;
+        assert!(ended.is_err(), "{ended:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_dropped_single_session_gives_up_the_drain_after_the_bound() {
         let (near, mut far) = duplex(8);
         let tasks = Tasks::current(Default::default(), Default::default());
-        let session = SmuxSession::single(Box::new(near), &tasks);
+        let session = SmuxSession::single(Box::new(near), false, &tasks);
         let mut stream = session.open().await.unwrap();
         for byte in 1..=5 {
             stream.write_all(&[byte; 100]).await.unwrap();
@@ -2186,7 +2298,7 @@ mod tests {
     async fn drained_past_the_task_budget(shut_down_first: bool) {
         let (near, mut far) = duplex(1 << 20);
         let tasks = Tasks::current(Default::default(), Default::default());
-        let session = SmuxSession::single(Box::new(near), &tasks);
+        let session = SmuxSession::single(Box::new(near), false, &tasks);
         let mut stream = session.open().await.unwrap();
         let mut want = frame(CMD_SYN, FIRST_STREAM_ID, &[]);
         for byte in 0..DEPTH {
@@ -2514,7 +2626,7 @@ mod tests {
             shut_while_polling: shut_while_polling.clone(),
         };
         let tasks = Tasks::current(Default::default(), Default::default());
-        let session = SmuxSession::single(Box::new(stalling), &tasks);
+        let session = SmuxSession::single(Box::new(stalling), false, &tasks);
         let mut stream = session.open().await.unwrap();
         stream.write_all(&[7; 100]).await.unwrap();
         while !polling.load(Ordering::SeqCst) {

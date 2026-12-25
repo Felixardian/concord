@@ -1,47 +1,63 @@
 //! An override's `http` lists and `cron` scripts, each item as Concord's definition.
 
+use std::collections::HashMap;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use serde_json::{Map, Value};
 
-use super::{item_line, text_of};
+use super::{child, item_line, line_of, text_of};
 use crate::mitm::module::loon::{Out, jq_path, unreadable};
 use crate::mitm::module::resource::InlineFile;
 use crate::mitm::module::rule::Refusal;
 use crate::mitm::module::surge::Reader;
 use crate::mitm::module::{HostLine, IgnoreReason, ModuleLine};
 use crate::mitm::modules::stored_name;
+use crate::mitm::rules::{mock_status, rewritable_header};
 use crate::mitm::text::quote;
 use crate::mitm::{
     BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef,
     MapLocalBody, MapLocalDef, ScriptBodyMode, ScriptDef, ScriptKind, UrlAction, UrlRewriteDef,
     host_items,
 };
-use crate::yaml::SourceLines;
+use crate::yaml::KeyLines;
+
+/// The lists of `http`, the last read as scripts.
+const LISTS: [&str; 8] = [
+    "mitm",
+    "force-http-engine",
+    "url-rewrite",
+    "rewrite",
+    "header-rewrite",
+    "body-rewrite",
+    "mock",
+    "script",
+];
 
 pub(super) fn read(
     reader: &mut Reader<'_>,
     http: &Map<String, Value>,
     scripts: &Map<String, Value>,
-    lines: &SourceLines,
+    lines: Option<&KeyLines>,
 ) {
+    let mut stored = HashMap::new();
     for (key, value) in http {
-        let line = lines.keys.get(&format!("http.{key}")).copied().unwrap_or(1);
-        let Value::Array(items) = value else {
-            let reason = match key.as_str() {
-                "ca" | "ca-passphrase" => IgnoreReason::ManagedCa,
-                _ => IgnoreReason::Setting,
-            };
-            reader.ignore(line, reason, Some(format!("http.{key}")));
-            continue;
+        let at = child(lines, key);
+        let line = line_of(at);
+        let items = match value {
+            Value::Array(items) if LISTS.contains(&key.as_str()) => items,
+            _ => {
+                let reason = match key.as_str() {
+                    "ca" | "ca-passphrase" => IgnoreReason::ManagedCa,
+                    _ => IgnoreReason::Setting,
+                };
+                reader.ignore(line, reason, Some(format!("http.{key}")));
+                continue;
+            }
         };
-        let item_lines = lines
-            .nested
-            .get(&format!("http.{key}"))
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let item_lines = at.map(|key| key.items.as_slice()).unwrap_or_default();
         for (at, item) in items.iter().enumerate() {
             let number = item_line(item_lines, at, line);
             let read = match key.as_str() {
@@ -60,12 +76,8 @@ pub(super) fn read(
                 "header-rewrite" => header_rewrite(&text_of(item)),
                 "body-rewrite" => body_rewrite(&text_of(item)),
                 "mock" => mock(item),
-                "script" => script(item, false, scripts)
-                    .and_then(|(def, payload)| locate(reader, def, payload, number)),
-                _ => {
-                    reader.ignore(number, IgnoreReason::Setting, Some(format!("http.{key}")));
-                    continue;
-                }
+                _ => script(item, false, scripts)
+                    .and_then(|(def, provided)| locate(reader, def, provided, &mut stored, number)),
             };
             place(reader, read, number);
         }
@@ -76,27 +88,24 @@ pub(super) fn cron(
     reader: &mut Reader<'_>,
     cron: &Map<String, Value>,
     scripts: &Map<String, Value>,
-    lines: &SourceLines,
+    lines: Option<&KeyLines>,
 ) {
+    let mut stored = HashMap::new();
     for (key, value) in cron {
-        let line = lines.keys.get(&format!("cron.{key}")).copied().unwrap_or(1);
-        let Value::Array(items) = value.clone() else {
-            reader.ignore(line, IgnoreReason::Setting, Some(format!("cron.{key}")));
-            continue;
+        let at = child(lines, key);
+        let line = line_of(at);
+        let items = match value {
+            Value::Array(items) if key == "script" => items,
+            _ => {
+                reader.ignore(line, IgnoreReason::Setting, Some(format!("cron.{key}")));
+                continue;
+            }
         };
-        if key != "script" {
-            reader.ignore(line, IgnoreReason::Setting, Some(format!("cron.{key}")));
-            continue;
-        }
-        let item_lines = lines
-            .nested
-            .get("cron.script")
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let item_lines = at.map(|key| key.items.as_slice()).unwrap_or_default();
         for (at, item) in items.iter().enumerate() {
             let number = item_line(item_lines, at, line);
             let read = script(item, true, scripts)
-                .and_then(|(def, payload)| locate(reader, def, payload, number));
+                .and_then(|(def, provided)| locate(reader, def, provided, &mut stored, number));
             place(reader, read, number);
         }
     }
@@ -172,8 +181,7 @@ fn header_rewrite(line: &str) -> Result<Option<Out>, Refusal> {
     };
     let rest = fields.next().unwrap_or_default().trim();
     let (response, edit) = phase(action)?;
-    let name = HeaderName::from_bytes(name.as_bytes())
-        .map_err(|_| unreadable(format!("invalid header name {}", quote(name))))?;
+    let name = rewritable_header(name).map_err(|err| unreadable(err.to_string()))?;
     let value = || {
         HeaderValue::from_str(rest)
             .map_err(|_| unreadable(format!("invalid header value {}", quote(rest))))
@@ -308,12 +316,9 @@ fn mock(item: &Value) -> Result<Option<Out>, Refusal> {
     };
     let status = match item.get("status-code") {
         None => StatusCode::OK,
-        Some(code) => text_of(code)
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .and_then(|code| StatusCode::from_u16(code).ok())
-            .ok_or_else(|| unreadable(format!("invalid status-code {}", text_of(code))))?,
+        Some(code) => {
+            mock_status(text_of(code).trim()).map_err(|err| unreadable(err.to_string()))?
+        }
     };
     let mut header = HeaderMap::new();
     header.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -345,12 +350,18 @@ fn mock(item: &Value) -> Result<Option<Out>, Refusal> {
     }))))
 }
 
-/// An `http.script` or `cron.script` item, with the script its provider carries as `payload`.
-fn script(
+/// Where a script provider keeps its script.
+enum Provided<'p> {
+    Path(&'p str),
+    Payload(&'p Value),
+}
+
+/// An `http.script` or `cron.script` item, and what its provider gives for its path.
+fn script<'p>(
     item: &Value,
     cron: bool,
-    providers: &Map<String, Value>,
-) -> Result<(ScriptDef, Option<String>), Refusal> {
+    providers: &'p Map<String, Value>,
+) -> Result<(ScriptDef, Provided<'p>), Refusal> {
     let field = |key: &str| item.get(key).map(text_of).filter(|text| !text.is_empty());
     let on = |key: &str| field(key).is_some_and(|text| text.eq_ignore_ascii_case("true"));
     let kind = match (cron, field("type").as_deref()) {
@@ -366,50 +377,60 @@ fn script(
         providers
             .get(&name)
             .and_then(|provider| provider.get(key))
-            .map(text_of)
-            .filter(|text| !text.is_empty())
+            .filter(|value| !value.is_null() && value.as_str() != Some(""))
     };
-    let (path, payload) = match (
-        provider("url").or_else(|| provider("path")),
-        provider("payload"),
-    ) {
-        (Some(path), _) => (path, None),
-        (None, Some(payload)) => (String::new(), Some(payload)),
-        (None, None) => return Err(unreadable(format!("no script provider {name}"))),
+    let provided = provider("url")
+        .or_else(|| provider("path"))
+        .and_then(Value::as_str)
+        .map(Provided::Path)
+        .or_else(|| provider("payload").map(Provided::Payload))
+        .ok_or_else(|| unreadable(format!("no script provider {name}")))?;
+    let invalid = |key: &str, text: &str| unreadable(format!("invalid {key} {}", quote(text)));
+    let max_size = match field("max-size") {
+        Some(text) => text
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|size| *size >= -1)
+            .ok_or_else(|| invalid("max-size", &text))?,
+        None => 0,
     };
-    let number = |key: &str| field(key).and_then(|text| text.trim().parse::<f64>().ok());
+    let timeout = match field("timeout") {
+        Some(text) => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+            .map(Some)
+            .ok_or_else(|| invalid("timeout", &text))?,
+        None => None,
+    };
     Ok((
         ScriptDef {
-            name,
-            path,
-            kind,
             pattern: if cron { None } else { field("match") },
-            conditions: HeadConditionsDef::default(),
             requires_body: on("require-body"),
             body_mode: ScriptBodyMode::binary_if(on("binary-mode")),
-            full_header: false,
-            max_size: field("max-size")
-                .and_then(|text| text.trim().parse::<i64>().ok())
-                .unwrap_or(0),
+            max_size,
             cronexp: if cron {
                 field("cron").unwrap_or_default()
             } else {
                 String::new()
             },
-            event: String::new(),
-            timeout: number("timeout").filter(|seconds| seconds.is_finite() && *seconds > 0.0),
+            timeout,
             argument: field("argument").map(Value::String),
+            ..ScriptDef::new(name, String::new(), kind)
         },
-        payload,
+        provided,
     ))
 }
 
 /// A script placed as every format's is, or one its provider carries in the text written out
-/// under the name its content gives.
+/// under the name its content gives, which `stored` keeps by provider.
 fn locate(
     reader: &mut Reader<'_>,
     mut def: ScriptDef,
-    payload: Option<String>,
+    provided: Provided<'_>,
+    stored: &mut HashMap<String, String>,
     number: u32,
 ) -> Result<Option<Out>, Refusal> {
     if def.pattern.is_none() && def.kind != ScriptKind::Cron {
@@ -419,18 +440,29 @@ fn locate(
         return Err(unreadable("a cron script needs cron"));
     }
     reader.def.declared_scripts.push(number);
-    let Some(content) = payload else {
-        return Ok(Some(Out::Script(def)));
+    let payload = match provided {
+        Provided::Path(path) => {
+            reader.arguments.expansion.charge(path.len())?;
+            def.path = path.to_string();
+            return Ok(Some(Out::Script(def)));
+        }
+        Provided::Payload(payload) => payload,
     };
-    let file = stored_name("inline.js", content.as_bytes());
-    let inline = &mut reader.def.inline_files;
-    if !inline.iter().any(|inline| inline.file == file) {
-        inline.push(InlineFile {
-            file: file.clone(),
-            content,
-        });
-    }
-    def.path = file;
+    def.path = match stored.get(&def.name) {
+        Some(file) => file.clone(),
+        None => {
+            let content = text_of(payload);
+            let file = stored_name("inline.js", content.as_bytes());
+            stored.insert(def.name.clone(), file.clone());
+            if reader.inline_names.insert(file.clone()) {
+                reader.def.inline_files.push(InlineFile {
+                    file: file.clone(),
+                    content,
+                });
+            }
+            file
+        }
+    };
     reader.def.lists.script.push(ModuleLine {
         line: number,
         def: Ok(def),

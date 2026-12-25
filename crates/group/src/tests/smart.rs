@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use concord_config::group::GroupKind;
+
 use super::*;
 use crate::{Policy, ProxyView};
 
@@ -96,9 +98,9 @@ async fn a_smart_group_is_named_smart_and_shows_its_pin_as_fixed() {
     assert_eq!(group.type_name(), "Smart");
     assert!(matches!(group.policy(), Policy::Smart { .. }));
     assert!(group.is_selectable());
-    assert_eq!(group.fixed(), "");
+    assert_eq!(group.fixed(&group.members()), "");
     assert_eq!(rig.out.select("s", "b").await, Ok(true));
-    assert_eq!(group.fixed(), "b");
+    assert_eq!(group.fixed(&group.members()), "b");
     let view = match rig
         .out
         .views()
@@ -109,7 +111,7 @@ async fn a_smart_group_is_named_smart_and_shows_its_pin_as_fixed() {
         Some((_, ProxyView::Group(view))) => view,
         _ => panic!("s is not a group view"),
     };
-    assert_eq!(view.kind, "Smart");
+    assert_eq!(view.kind, GroupKind::Smart);
     assert_eq!(view.fixed.as_deref(), Some("b"));
     assert_eq!(view.now.as_deref(), Some("b"));
     assert_eq!(view.test_url, TEST_URL);

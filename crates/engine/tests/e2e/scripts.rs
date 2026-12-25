@@ -16,7 +16,7 @@ const SCRIPTS: [(&str, &str); 3] = [
 async fn scripted(rules: &str) -> (Rig, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
     let (a_port, a) = upstream_socks().await;
     let (b_port, b) = upstream_socks().await;
-    let rig = Rig::new();
+    let rig = rig();
     let resources = rig.home.path().join("mitm/resources");
     std::fs::create_dir_all(&resources).unwrap();
     for (name, source) in SCRIPTS {
@@ -94,7 +94,7 @@ async fn a_dns_script_answers_and_one_that_fails_or_runs_out_of_time_leaves_the_
     let nameserver = super::mitm::nameserver_answering([10, 0, 0, 1]).await;
     let named = super::mitm::nameserver_answering([10, 0, 0, 2]).await;
     let port = port_to_bind_later();
-    let rig = Rig::new();
+    let rig = rig();
     let resources = rig.home.path().join("mitm/resources");
     std::fs::create_dir_all(&resources).unwrap();
     let pick = format!(
@@ -136,7 +136,7 @@ async fn a_dns_script_reaching_its_own_domain_does_not_wait_on_itself() {
     let nameserver = super::mitm::nameserver_answering([127, 0, 0, 1]).await;
     let (server, hits) = http_server(HashMap::from([("/ip", "192.0.2.9".to_string())])).await;
     let port = port_to_bind_later();
-    let rig = Rig::new();
+    let rig = rig();
     let resources = rig.home.path().join("mitm/resources");
     std::fs::create_dir_all(&resources).unwrap();
     let own = format!(

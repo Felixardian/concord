@@ -304,7 +304,7 @@ pub trait PacketSession: Send + Sync {
     /// True when [`poll_recv_batch`](Self::poll_recv_batch) takes several datagrams for
     /// the cost of one `poll_recv`. A session that says so implements
     /// [`next_recv_len`](Self::next_recv_len) too: without it, a TUN reply source reads only
-    /// while the slot pool has room for the longest reply.
+    /// while the slot pool has room for the longest reply, as every source does on macOS.
     fn recv_batches(&self) -> bool {
         false
     }
@@ -400,8 +400,7 @@ pub struct RecvBatch {
     from: [Option<Address>; RECV_MAX],
     filled: usize,
     want: usize,
-    /// The next receive's limit, then `RECV_MAX` again: the batch is shared by every session
-    /// on its thread.
+    /// `RECV_MAX` outside [`limited`](Self::limited): every session on a thread shares its batch.
     cap: usize,
     prepared: usize,
 }
@@ -432,15 +431,17 @@ impl RecvBatch {
         }
         self.filled = 0;
         self.prepared = self.want.min(self.cap);
-        self.cap = RECV_MAX;
         self.slots
             .get_mut(..self.prepared * RECV_SLOT)
             .unwrap_or_default()
     }
 
-    /// Lets the next receive take at most `most` datagrams, and at least one.
-    pub fn limit(&mut self, most: usize) {
+    /// Runs `receive`, in which each receive takes at most `most` datagrams, and at least one.
+    pub fn limited<T>(&mut self, most: usize, receive: impl FnOnce(&mut Self) -> T) -> T {
         self.cap = most.clamp(1, RECV_MAX);
+        let received = receive(self);
+        self.cap = RECV_MAX;
+        received
     }
 
     /// Records what a receive left in the first `count` slots; a slot without a source
@@ -582,15 +583,19 @@ mod tests {
     }
 
     #[test]
-    fn a_receive_limit_holds_for_one_receive_and_does_not_shrink_the_batch() {
+    fn a_receive_limit_holds_for_its_whole_scope_and_does_not_shrink_the_batch() {
         let mut batch = RecvBatch::default();
         batch.prepare();
         batch.received(RECV_MIN, |_| (1, None));
         let want = RECV_MIN * 2;
-        batch.limit(3);
-        assert_eq!(batch.prepare().len(), 3 * RECV_SLOT);
-        batch.received(3, |_| (1, None));
+        batch.limited(3, |batch| {
+            assert_eq!(batch.prepare().len(), 3 * RECV_SLOT);
+            assert_eq!(batch.prepare().len(), 3 * RECV_SLOT, "after an empty read");
+            batch.received(3, |_| (1, None));
+        });
         assert_eq!(batch.prepare().len(), want * RECV_SLOT);
+        batch.limited(3, |_| ());
+        assert_eq!(batch.prepare().len(), want * RECV_SLOT, "nothing received");
     }
 
     #[test]

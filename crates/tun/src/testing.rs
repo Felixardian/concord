@@ -13,13 +13,15 @@ use concord_netstack::wire::{
     L4Kind, PROTO_TCP, PROTO_UDP, Parsed, finish, parse_packet, pseudo_header, sum_bytes,
 };
 use futures_util::task::AtomicWaker;
+use tokio_util::sync::CancellationToken;
 
 use crate::device::{Device, Keeper};
 use crate::options::TunOptions;
-use crate::route::fake::Recorder;
+pub use crate::route::Op;
+pub use crate::route::fake::{Gate, Recorder};
 use crate::route::{IfaceInfo, Os};
 use crate::runner::{Platform, SelfExclusion, Starting, TunDeps, TunRunner};
-use crate::stack::{Congestion, FlowSink};
+use crate::stack::{Congestion, FlowSink, StackOptions};
 
 struct Ring {
     slots: Vec<Box<[u8]>>,
@@ -351,6 +353,16 @@ impl FlowSink for Discard {
         _reply: &Arc<dyn concord_common::UdpReply>,
     ) {
     }
+}
+
+/// The stack on `dev`, without waiting for it to be read.
+pub async fn run_stack(
+    options: StackOptions,
+    dev: impl Device,
+    sink: Arc<dyn FlowSink>,
+    stop: CancellationToken,
+) -> io::Result<()> {
+    crate::stack::prepare(options, dev, sink, stop)?.0.await
 }
 
 /// A generation on a fake device named `tun0`, with the Linux plan of `options` applied to

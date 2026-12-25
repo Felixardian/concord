@@ -164,56 +164,23 @@ impl StackOptions {
     }
 }
 
-pub trait IpStack: Send + 'static {
-    fn run<D: Device>(
-        self,
-        dev: D,
-        sink: Arc<dyn FlowSink>,
-        stop: CancellationToken,
-    ) -> impl Future<Output = io::Result<()>> + Send;
-}
-
-pub struct NetStack {
+/// The stack's work, and what completes once every queue of `dev` is being read.
+pub(crate) fn prepare<D: Device>(
     options: StackOptions,
-}
-
-impl NetStack {
-    pub fn new(options: StackOptions) -> Self {
-        NetStack { options }
-    }
-
-    pub(crate) fn prepare<D: Device>(
-        self,
-        dev: D,
-        sink: Arc<dyn FlowSink>,
-        stop: CancellationToken,
-    ) -> io::Result<(
-        impl Future<Output = io::Result<()>> + Send,
-        impl Future<Output = io::Result<()>> + Send,
-    )> {
-        let mut queues = driver::prepare(dev)?;
-        let ready: Vec<_> = queues.iter_mut().map(driver::Prepared::ready).collect();
-        Ok((
-            driver::run_prepared(self.options, queues, sink, stop),
-            async move {
-                for queue in ready {
-                    queue.await.map_err(io::Error::other)?;
-                }
-                Ok(())
-            },
-        ))
-    }
-}
-
-impl IpStack for NetStack {
-    fn run<D: Device>(
-        self,
-        dev: D,
-        sink: Arc<dyn FlowSink>,
-        stop: CancellationToken,
-    ) -> impl Future<Output = io::Result<()>> + Send {
-        driver::run(self.options, dev, sink, stop)
-    }
+    dev: D,
+    sink: Arc<dyn FlowSink>,
+    stop: CancellationToken,
+) -> io::Result<(
+    impl Future<Output = io::Result<()>> + Send,
+    impl Future<Output = io::Result<()>> + Send,
+)> {
+    let (queues, ready) = driver::prepare(dev)?;
+    Ok((driver::run(options, queues, sink, stop), async move {
+        for queue in ready {
+            queue.await.map_err(io::Error::other)?;
+        }
+        Ok(())
+    }))
 }
 
 pub(crate) fn flow_key(

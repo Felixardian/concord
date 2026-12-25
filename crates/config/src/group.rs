@@ -5,6 +5,7 @@ use indexmap::IndexMap;
 use serde_json::Value;
 
 use crate::Map;
+use crate::builtin::{Builtin, GLOBAL};
 use crate::error::{ConfigError, Result};
 use crate::filter::{self, CompiledFilter};
 use crate::lenient::{Fields, Ignored};
@@ -22,6 +23,18 @@ pub enum GroupKind {
 }
 
 impl GroupKind {
+    pub(crate) const ALL: [GroupKind; 5] = [
+        GroupKind::Select,
+        GroupKind::UrlTest,
+        GroupKind::Fallback,
+        GroupKind::LoadBalance,
+        GroupKind::Smart,
+    ];
+
+    fn from_name(name: &str) -> Option<GroupKind> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == name)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             GroupKind::Select => "select",
@@ -100,6 +113,27 @@ pub struct GroupDef {
     /// Keys a group does not have, which mihomo logs and drops.
     pub ignored: Vec<Ignored>,
     pub builtin_global: bool,
+}
+
+impl GroupDef {
+    /// `of_providers` are the URLs its providers are checked at, in their order.
+    pub fn test_url<'a>(
+        &'a self,
+        of_providers: impl IntoIterator<Item = &'a TestUrl>,
+        default: &'a TestUrl,
+    ) -> &'a TestUrl {
+        let url = self.url.as_ref();
+        url.or_else(|| of_providers.into_iter().next())
+            .unwrap_or(default)
+    }
+
+    /// The node that stands in while there is nothing to pick, and whether the group asks for it.
+    pub fn fallback(&self, is_node: impl Fn(&str) -> bool) -> (&str, bool) {
+        match is_node(&self.empty_fallback) {
+            true => (&self.empty_fallback, self.explicit_empty_fallback),
+            false => (Builtin::Compatible.name(), false),
+        }
+    }
 }
 
 fn format_error() -> ConfigError {
@@ -231,19 +265,15 @@ pub fn parse_with_filter(map: &Map) -> Result<(GroupDef, Option<CompiledFilter>)
         icon: f.string("icon").map_err(decode)?,
         ..GroupDef::default()
     };
-    def.kind = match type_name.as_str() {
-        "select" => GroupKind::Select,
-        "url-test" => GroupKind::UrlTest,
-        "fallback" => GroupKind::Fallback,
-        "load-balance" => GroupKind::LoadBalance,
-        "smart" => GroupKind::Smart,
-        "relay" => {
-            return Err(ConfigError::new(format!(
+    def.kind = GroupKind::from_name(&type_name).ok_or_else(|| {
+        ConfigError::new(if type_name == "relay" {
+            format!(
                 "unsupported type: The group [{name}] with relay type was removed, please using dialer-proxy instead"
-            )));
-        }
-        other => return Err(ConfigError::new(format!("unsupported type: {other}"))),
-    };
+            )
+        } else {
+            format!("unsupported type: {type_name}")
+        })
+    })?;
     match def.kind {
         GroupKind::UrlTest => {
             def.tolerance = u16::try_from(f.u32("tolerance")?).unwrap_or(u16::MAX);
@@ -315,12 +345,13 @@ impl GroupDef {
         members.extend(proxies.iter().map(|p| p.name.clone()));
         members.extend(groups.iter().map(|g| g.name.clone()));
         GroupDef {
-            name: "GLOBAL".to_string(),
+            name: GLOBAL.to_string(),
             proxies: members,
             interval_is_zero: true,
-            empty_fallback: "COMPATIBLE".to_string(),
+            empty_fallback: Builtin::Compatible.name().to_string(),
             lazy: true,
             expected_status: "*".to_string(),
+            hidden: true,
             builtin_global: true,
             ..GroupDef::default()
         }

@@ -75,7 +75,7 @@ fn an_arbitration_from_before_a_network_change_settles_nothing() {
     let old = timeout(&state, t0, "a", false)
         .arbitrate
         .expect("an arbitration starts");
-    state.reset_network(t0);
+    state.reset_network();
     pick(&state, t0, None, &cands(&names, &[10, 20]));
     let new = timeout(&state, t0, "a", false)
         .arbitrate

@@ -227,6 +227,19 @@ async fn a_cookie_reply_sets_mac2_on_the_next_initiation() {
 }
 
 #[test]
+fn a_peer_is_known_by_the_address_it_moves_to_and_the_one_it_left() {
+    let amnezia = Amnezia::new(settings(legacy()), &A, &[A, B]);
+    let [old, new, other] = [1, 2, 3].map(|port| SocketAddr::new(from().ip(), port));
+    amnezia.add_endpoint(0, old);
+    amnezia.add_endpoint(1, other);
+    amnezia.add_endpoint(0, new);
+    let known = |at| amnezia.peer(at).map(std::ptr::from_ref);
+    let first = amnezia.peers.first().map(std::ptr::from_ref);
+    assert_eq!((known(old), known(new)), (first, first));
+    assert_eq!(known(other), amnezia.peers.get(1).map(std::ptr::from_ref));
+}
+
+#[test]
 fn options_that_change_nothing_leave_the_tunnel_plain() {
     assert!(
         Settings::parse(&AmneziaWgOpts::default())

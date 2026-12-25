@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use concord_common::{Address, BoxStream, Network, OutboundKind};
-use concord_group::{FlowEnd, Outbounds, Resolved, SmartFlow};
+use concord_group::{FlowEnd, Outbounds, SmartFlow};
 use concord_net::{Direction, Meter, RelayEnd, RelayOutcome};
 use concord_platform::is_local_exhaustion;
 use tokio::time::{Instant, timeout_at};
@@ -94,23 +94,42 @@ impl Before {
     fn corroborated(self, inner: &Inner) -> bool {
         inner.table.total(true).1 > self.proxied
     }
+}
 
-    pub fn report_to_smart(
+/// An attempt to open a datagram session, whose failure the groups its chain went through hear of.
+pub(crate) struct Associating {
+    started: Instant,
+    before: Option<Before>,
+}
+
+impl Associating {
+    pub fn begin(inner: &Inner, outbounds: &Outbounds, decision: &Decision) -> Self {
+        Associating {
+            started: Instant::now(),
+            before: decision.smart.then(|| Before::now(inner, outbounds)),
+        }
+    }
+
+    pub fn failed(
         self,
         inner: &Inner,
         outbounds: &Outbounds,
-        chain: &[Arc<str>],
+        decision: &Decision,
         err: &io::Error,
-        elapsed: Duration,
     ) {
-        outbounds.smart_dial_failed(
-            self.epoch,
-            chain,
-            None,
-            err,
-            elapsed,
-            self.corroborated(inner),
-        );
+        let chain = &decision.chain;
+        if let Some(before) = self.before {
+            outbounds.smart_dial_failed(
+                before.epoch,
+                chain,
+                None,
+                err,
+                self.started.elapsed(),
+                before.corroborated(inner),
+            );
+        }
+        let kind = decision.leaf.info().kind;
+        outbounds.note_dial_failed(chain, kind, Network::Udp, err);
     }
 }
 
@@ -273,17 +292,7 @@ pub(crate) async fn dial(
         } else {
             None
         };
-        let Some((
-            Resolved::Route {
-                leaf,
-                chain,
-                provider_chain,
-                exit_group,
-                ..
-            },
-            member,
-        )) = next
-        else {
+        let Some((route, member)) = next else {
             attempt.settle(slow, false);
             if let Some(before) = quiet {
                 attempt.report_failure(&decision, &err, elapsed, before);
@@ -305,12 +314,7 @@ pub(crate) async fn dial(
                 before,
             });
         }
-        decision.direct = runtime.outbounds.counts_direct(leaf.as_ref());
-        decision.carried.take();
-        decision.leaf = leaf;
-        decision.chain = chain;
-        decision.provider_chain = provider_chain;
-        decision.exit_group = exit_group;
+        decision.reroute(&runtime.outbounds, route);
         tried.push(member);
     }
 }
@@ -440,7 +444,7 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']"
             ("y.org", "DIRECT"),
             ("z.org", "backup"),
         ] {
-            let mut flow = crate::tcp::inner_flow(&Address::new(site, 443), Network::Tcp, None);
+            let mut flow = crate::inner::inner_flow(&Address::new(site, 443), Network::Tcp, None);
             let (_, decision, _) =
                 crate::tcp::dial_traced(tunnel.inner(), &runtime, &mut flow, &Default::default())
                     .await
@@ -460,7 +464,7 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']"
         let group = runtime.outbounds.group("s").unwrap();
         let outer = runtime.outbounds.group("outer").unwrap();
         let mut meta =
-            crate::tcp::inner_flow(&Address::new("nested.org", 443), Network::Tcp, None).meta;
+            crate::inner::inner_flow(&Address::new("nested.org", 443), Network::Tcp, None).meta;
         meta.inbound.kind = concord_common::InboundKind::Socks5;
         let start = || {
             let inner = tunnel.inner().clone();
@@ -501,7 +505,8 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']"
     async fn a_retry_books_the_connect_time_on_the_winning_chain_in_both_smart_groups() {
         let (send, mut pending) = mpsc::unbounded_channel();
         let (tunnel, runtime) = smart_tunnel(Some(send)).await;
-        let mut flow = crate::tcp::inner_flow(&Address::new("nested.org", 443), Network::Tcp, None);
+        let mut flow =
+            crate::inner::inner_flow(&Address::new("nested.org", 443), Network::Tcp, None);
         let live = runtime.live();
         let dial = crate::tcp::dial_traced(tunnel.inner(), &runtime, &mut flow, &live);
         let (result, ()) = tokio::join!(dial, async {
@@ -532,7 +537,7 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']"
     async fn choice_after_a_refused_dial(network_changes: bool) -> String {
         let (send, mut pending) = mpsc::unbounded_channel();
         let (tunnel, runtime) = smart_tunnel_with(Some(send), ", max-failed-times: 1").await;
-        let mut flow = crate::tcp::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
+        let mut flow = crate::inner::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
         let live = runtime.live();
         let dial = crate::tcp::dial_traced(tunnel.inner(), &runtime, &mut flow, &live);
         let (result, ()) = tokio::join!(dial, async {
@@ -547,7 +552,7 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']"
             retry.send(Ok(tokio::io::duplex(64).0)).unwrap();
         });
         assert!(result.is_ok());
-        let fresh = crate::tcp::inner_flow(&Address::new("fresh.org", 443), Network::Tcp, None);
+        let fresh = crate::inner::inner_flow(&Address::new("fresh.org", 443), Network::Tcp, None);
         runtime.outbounds.group("s").unwrap().now(&fresh.meta)
     }
 
@@ -565,7 +570,7 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']"
         let (send, mut pending) = mpsc::unbounded_channel();
         let (tunnel, runtime) = smart_tunnel_with(Some(send), ", max-failed-times: 1").await;
         let live = runtime.live();
-        let mut flow = crate::tcp::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
+        let mut flow = crate::inner::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
         let dial = crate::tcp::dial_traced(tunnel.inner(), &runtime, &mut flow, &live);
         let (result, ()) = tokio::join!(dial, async {
             let sample = next_dial(&mut pending).await;
@@ -573,7 +578,7 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']"
             sample.send(Ok(tokio::io::duplex(64).0)).unwrap();
         });
         assert!(result.is_ok());
-        let mut flow = crate::tcp::inner_flow(&Address::new("y.org", 443), Network::Tcp, None);
+        let mut flow = crate::inner::inner_flow(&Address::new("y.org", 443), Network::Tcp, None);
         let dial = crate::tcp::dial_traced(tunnel.inner(), &runtime, &mut flow, &live);
         let (result, ()) = tokio::join!(dial, async {
             let _outlasted = next_dial(&mut pending).await;
@@ -584,7 +589,7 @@ rules: ['DOMAIN,nested.org,outer', 'MATCH,s']"
             retry.send(Ok(tokio::io::duplex(64).0)).unwrap();
         });
         assert!(result.is_ok());
-        let fresh = crate::tcp::inner_flow(&Address::new("fresh.org", 443), Network::Tcp, None);
+        let fresh = crate::inner::inner_flow(&Address::new("fresh.org", 443), Network::Tcp, None);
         runtime.outbounds.group("s").unwrap().now(&fresh.meta)
     }
 

@@ -376,13 +376,8 @@ impl Control {
 
     /// Reads messages until the final PUSH_REPLY segment. AUTH_PENDING replaces the wait with
     /// its own timeout from `established`; an unfinished continuation waits at most
-    /// `continuation` past the segment that announced it.
-    async fn read_push(
-        &mut self,
-        deadline: Option<Instant>,
-        established: Instant,
-        continuation: Duration,
-    ) -> io::Result<PushReply> {
+    /// [`REKEY_TIMEOUT`] past the segment that announced it.
+    async fn read_push(&mut self, established: Instant) -> io::Result<PushReply> {
         let mut reply: Option<PushReply> = None;
         let mut pending: Option<Instant> = None;
         let mut continued: Option<Instant> = None;
@@ -404,12 +399,11 @@ impl Control {
                         if last {
                             return Ok(reply.unwrap_or_default());
                         }
-                        continued.get_or_insert(Instant::now() + continuation);
+                        continued.get_or_insert(Instant::now() + REKEY_TIMEOUT);
                     }
                 }
             }
-            self.pump(earliest(deadline, earliest(pending, continued)))
-                .await?;
+            self.pump(earliest(pending, continued)).await?;
         }
     }
 
@@ -424,7 +418,7 @@ impl Control {
     }
 
     /// The first handshake: hard reset, TLS, key method 2 and the pushed options.
-    pub(super) async fn handshake(&mut self, deadline: Option<Instant>) -> io::Result<Established> {
+    pub(super) async fn handshake(&mut self) -> io::Result<Established> {
         let op = if self
             .config
             .wrap
@@ -438,12 +432,12 @@ impl Control {
         };
         self.send_message(op, Vec::new()).await?;
         while self.reliable.remote.is_none() {
-            self.pump(deadline).await?;
+            self.pump(None).await?;
         }
-        let (material, established) = self.key_exchange(deadline).await?;
+        let (material, established) = self.key_exchange(None).await?;
         self.write_tls(PUSH_REQUEST)?;
         self.flush().await?;
-        let push = self.read_push(deadline, established, REKEY_TIMEOUT).await?;
+        let push = self.read_push(established).await?;
         if push.prefixes.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

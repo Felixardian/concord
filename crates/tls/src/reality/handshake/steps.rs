@@ -26,16 +26,10 @@ use crate::tls13::schedule::{
 use crate::tls13::wire::put_u24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum JlsFallback {
-    Browser,
-    Native,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientAuthOutcome {
     Authenticated,
     RealityFallback,
-    JlsFallback(JlsFallback),
+    JlsFallback,
 }
 
 pub(crate) enum ClientHelloAuth {
@@ -274,7 +268,6 @@ impl<'a> Hello<'a> {
             name,
             suite,
             hash,
-            group: server_hello.group,
             secrets,
             transcript,
             client_key,
@@ -305,7 +298,6 @@ pub(crate) struct Handshake<'a> {
     pub(super) name: &'a ServerName<'static>,
     pub(crate) suite: Suite,
     pub(crate) hash: Hash,
-    pub(super) group: u16,
     pub(crate) secrets: HandshakeSecrets,
     pub(crate) transcript: Vec<u8>,
     pub(crate) client_key: RecordKey,

@@ -24,11 +24,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 
 use super::wire::{control_entry, datagram, read_control_entry, split_datagram};
-use super::{Settings, ShadowQuic, Shared, controller};
+use super::{Settings, ShadowPackets, ShadowQuic, Shared};
 use crate::addr_codec::SOCKS;
 use crate::ctx::BuildCtx;
 use crate::node::Egress;
-use crate::quic::{Crypto, LinkTransport, QuicLink};
+use crate::quic::{Crypto, LinkTransport, QuicLink, controller};
 use crate::testing::{HeldLookup, quic_server, quic_server_tuned, test_env};
 
 struct RouteTable {
@@ -298,16 +298,12 @@ fn outbound_with_controller(
         ),
         link: client_link(port, initial),
         settings,
-        current: crate::session_slot::SessionSlot::default(),
+        current: concord_common::session_slot::SessionSlot::default(),
     }
 }
 
 fn outbound(port: u16, settings: Settings) -> ShadowQuic {
-    outbound_with_controller(
-        port,
-        settings,
-        controller("", concord_quic::bbr_window(0), BbrProfile::Standard),
-    )
+    outbound_with_controller(port, settings, controller("", "", 0))
 }
 
 fn plain() -> Settings {
@@ -393,8 +389,8 @@ async fn a_connection_made_across_a_reset_is_not_kept() {
     node.connect(&cx, &address(target)).await.unwrap();
     assert_eq!(
         seen.accepted.load(Ordering::SeqCst),
-        2,
-        "the next request went over the connection made before the reset"
+        1,
+        "the dial the reset ended still reached the server"
     );
     assert!(outcome.is_err());
 }
@@ -521,6 +517,126 @@ async fn control_eof_wakes_udp_receiver_with_an_open_uni_stream() {
     assert_eq!(request_end, None);
     assert!(peer.close_reason().is_none());
     drop(reply);
+}
+
+/// An association over a bare connection, with the tasks it runs.
+async fn bare_association(
+    conn: &quinn::Connection,
+    over_stream: bool,
+) -> (ShadowPackets, tokio_util::task::TaskTracker) {
+    let tracker = tokio_util::task::TaskTracker::new();
+    let tasks =
+        concord_common::Tasks::current(tracker.clone(), tokio_util::sync::CancellationToken::new());
+    let (send, recv) = conn.open_bi().await.unwrap();
+    let session = ShadowPackets::new(
+        conn.clone(),
+        Arc::new(Shared::default()),
+        concord_quic::QuicStream::new(send, recv, Box::new(())),
+        over_stream,
+        Arc::new(()),
+        &tasks,
+    );
+    tracker.close();
+    (session, tracker)
+}
+
+async fn queue_one_each(session: ShadowPackets, targets: &[Address]) {
+    for target in targets {
+        let mut packet = PacketBuf::with_headroom(0);
+        packet.extend_from_slice(b"last words");
+        send_packet(&session, &mut packet, target).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_association_dropped_right_after_its_sends_delivers_them() {
+    let targets: Vec<Address> = (1..=20).map(|p| Address::new("127.0.0.1", p)).collect();
+    for over_stream in [false, true] {
+        let (client, server, _client_ep, _server_ep) =
+            crate::tuic::udp::test_quic_pair(|_| {}).await;
+        let (session, tracker) = bare_association(&client, over_stream).await;
+        queue_one_each(session, &targets).await;
+        let received = async {
+            let (_control, mut entries) = server.accept_bi().await.unwrap();
+            let mut introduced = Vec::new();
+            while let Ok((addr, id)) = read_control_entry(&mut entries).await {
+                introduced.push((id, addr));
+            }
+            for _ in &targets {
+                let id = if over_stream {
+                    let mut stream = server.accept_uni().await.unwrap();
+                    let id = stream.read_u16().await.unwrap();
+                    assert_eq!(stream.read_u16().await.unwrap(), 10);
+                    assert_eq!(stream.read_to_end(64).await.unwrap(), b"last words");
+                    id
+                } else {
+                    let message = server.read_datagram().await.unwrap();
+                    let (id, payload) = split_datagram(&message).unwrap();
+                    assert_eq!(payload, b"last words");
+                    id
+                };
+                assert!(introduced.iter().any(|(known, _)| *known == id), "{id}");
+            }
+            introduced
+                .into_iter()
+                .map(|(_, addr)| addr)
+                .collect::<Vec<_>>()
+        };
+        let limit = Duration::from_secs(5);
+        assert_eq!(
+            tokio::time::timeout(limit, received).await.unwrap(),
+            targets
+        );
+        tokio::time::timeout(limit, tracker.wait())
+            .await
+            .expect("the association's task outlived what it had to write");
+    }
+}
+
+#[tokio::test]
+async fn an_association_whose_stream_the_peer_stops_ends() {
+    let (client, server, _client_ep, _server_ep) = crate::tuic::udp::test_quic_pair(|_| {}).await;
+    let (session, tracker) = bare_association(&client, true).await;
+    let target = Address::new("127.0.0.1", 1);
+    let sending = async {
+        loop {
+            let mut packet = PacketBuf::from_slice(b"packet");
+            if send_packet(&session, &mut packet, &target).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(recv_packet(&session).await.is_err());
+        tracker.wait().await;
+    };
+    let stopping = async {
+        let mut stream = server.accept_uni().await.unwrap();
+        stream.stop(0u32.into()).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(sending, stopping)
+    })
+    .await
+    .expect("the association outlived its failed write");
+    assert!(client.close_reason().is_none());
+}
+
+#[tokio::test]
+async fn a_dropped_association_that_cannot_write_ends_with_the_connection() {
+    let (client, _server, _client_ep, _server_ep) = crate::tuic::udp::test_quic_pair(|t| {
+        t.max_concurrent_uni_streams(0u32.into());
+    })
+    .await;
+    let (session, tracker) = bare_association(&client, true).await;
+    queue_one_each(session, &[Address::new("127.0.0.1", 1)]).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(tracker.len(), 1, "it gave up what was queued");
+    client.close(0u32.into(), b"");
+    tokio::time::timeout(Duration::from_secs(5), tracker.wait())
+        .await
+        .expect("the association's task outlived its connection");
 }
 
 #[tokio::test]

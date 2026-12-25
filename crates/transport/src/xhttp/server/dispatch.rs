@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
+use concord_common::http_date::http_date;
 use concord_common::serve::HANDSHAKE_TIMEOUT;
 use concord_common::{BoxStream, Tasks};
 use h2::RecvStream;
@@ -25,7 +26,6 @@ use super::{
     XhttpServer,
 };
 use crate::http1::SimpleResponse;
-use crate::simple_obfs_server::rfc1123_utc;
 use concord_common::xhttp::XhttpServerOptions;
 
 pub(crate) enum Route {
@@ -388,7 +388,7 @@ fn append_stream_headers(headers: &mut Headers, sse: bool) {
 
 pub(crate) fn push_date_if_absent(headers: &mut Headers) {
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("date")) {
-        headers.push(("Date".to_string(), rfc1123_utc(SystemTime::now()).into()));
+        headers.push(("Date".to_string(), http_date(SystemTime::now()).into()));
     }
 }
 

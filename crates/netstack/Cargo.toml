@@ -23,6 +23,7 @@ futures-util = { workspace = true }
 socket2 = { workspace = true }
 
 [dev-dependencies]
+concord-netstack = { path = ".", features = ["testing"] }
 concord-test-support = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 

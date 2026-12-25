@@ -234,7 +234,7 @@ impl Prober {
         request.headers = vec![("User-Agent".to_string(), BROWSER_USER_AGENT.to_string())];
         request.timeout = timeout;
         request.max_body = MAX_BODY;
-        let result = self.run_probe(ctx, request).await?;
+        let result = self.run_probe(ctx, request).await;
         if result.error.is_some() || result.status != 200 || !mentions_ip(&result.body) {
             return None;
         }

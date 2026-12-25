@@ -8,6 +8,7 @@ use std::time::Duration;
 use concord_common::addr::unmap;
 use concord_common::packet::{PacketSession, recv_packet, send_packet};
 use concord_common::{Address, PacketBuf, Tasks};
+use concord_platform::is_unconnected_icmp_report;
 use rand::RngExt;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -244,11 +245,7 @@ impl PacketUnderlay {
     pub(super) async fn transmit(&self, datagram: &[u8]) -> io::Result<()> {
         match self.socket.send_to(datagram, self.server).await {
             Ok(_) => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                ) => {}
+            Err(err) if is_unconnected_icmp_report(&err) => {}
             Err(err) => return Err(err),
         }
         self.bytes
@@ -444,10 +441,7 @@ async fn read_loop(underlay: Arc<PacketUnderlay>) {
                 got = underlay.socket.recv_from(&mut buf) => {
                     let (len, from) = match got {
                         Ok(got) => got,
-                        Err(err) if matches!(
-                            err.kind(),
-                            io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                        ) => continue,
+                        Err(err) if is_unconnected_icmp_report(&err) => continue,
                         Err(err) => return Err(err),
                     };
                     if from.is_some_and(|from| {

@@ -14,8 +14,7 @@ Usage: concord -t -c <file> [--android] [--document]
 
 Prints {\"warnings\": [{\"level\", \"code\", \"path\", \"message\"}]} when the profile loads,
 with \"document\" and \"digest\" under --document, or {\"error\": \"...\"} and exit status 1 when
-it does not; under --document a recipe that fails also says at which step in \"reason\" and
-where in \"path\".
+it does not.
 ";
 
 #[derive(Debug, PartialEq)]
@@ -55,6 +54,7 @@ pub async fn run(options: Options) -> ExitCode {
         } else {
             concord_engine::Platform::TARGET
         },
+        mitm: None,
     };
     let checked = match options.document {
         true => check_document(scope, options.config, context)
@@ -71,26 +71,11 @@ pub async fn run(options: Options) -> ExitCode {
             println!("{printed}");
             ExitCode::SUCCESS
         }
-        Err(failure) if options.document => {
-            println!("{}", refused(&failure));
-            ExitCode::FAILURE
-        }
         Err(failure) => {
             println!("{}", json!({ "error": failure.to_string() }));
             ExitCode::FAILURE
         }
     }
-}
-
-fn refused(failure: &concord_engine::Failure) -> serde_json::Value {
-    let mut printed = json!({ "error": failure.to_string() });
-    if let concord_engine::Failure::Compose(err) = failure {
-        printed["reason"] = err.stage.code().into();
-        if let Some(path) = &err.error.path {
-            printed["path"] = path.as_str().into();
-        }
-    }
-    printed
 }
 
 #[cfg(test)]

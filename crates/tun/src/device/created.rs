@@ -4,7 +4,7 @@ use std::io;
 
 use super::TunDevice;
 #[cfg(windows)]
-use super::windows::{set_windows_dns, wintun_path};
+use super::windows::{in_step, set_windows_dns, wintun_path};
 use crate::options::TunOptions;
 
 pub(super) fn identity(device: &tun_rs::AsyncDevice) -> (String, Option<u32>) {
@@ -19,7 +19,7 @@ impl TunOptions {
         let named_by_unit = name
             .strip_prefix("utun")
             .is_some_and(|unit| !unit.is_empty() && unit.bytes().all(|byte| byte.is_ascii_digit()));
-        (os != crate::route::Os::MacOs || named_by_unit).then_some(name)
+        (os != crate::route::Os::Mac || named_by_unit).then_some(name)
     }
 }
 
@@ -77,6 +77,7 @@ impl TunDevice {
         {
             builder = builder
                 .device_guid_of(super::guid::of_name)
+                .wintun_log(super::windows::wintun_log)
                 .wintun_file(wintun_path(options)?);
             if options.auto_route {
                 builder = builder.metric(0);
@@ -102,6 +103,8 @@ impl TunDevice {
                 match device.add_address_v6(addr, prefix.len()) {
                     #[cfg(linux_host)]
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    #[cfg(windows)]
+                    Err(err) => return Err(in_step("add an IPv6 address", err)),
                     other => other?,
                 }
             }
@@ -149,11 +152,11 @@ mod tests {
             ..TunOptions::default()
         };
         for name in ["FlClash", "utun", "utunX", "Meta", "utun-1"] {
-            assert_eq!(named(name).device_name(Os::MacOs), None, "{name}");
+            assert_eq!(named(name).device_name(Os::Mac), None, "{name}");
             assert_eq!(named(name).device_name(Os::Linux), Some(name), "{name}");
         }
-        assert_eq!(named("utun7").device_name(Os::MacOs), Some("utun7"));
+        assert_eq!(named("utun7").device_name(Os::Mac), Some("utun7"));
         assert_eq!(named("").device_name(Os::Windows), None);
-        assert_eq!(TunOptions::default().device_name(Os::MacOs), None);
+        assert_eq!(TunOptions::default().device_name(Os::Mac), None);
     }
 }

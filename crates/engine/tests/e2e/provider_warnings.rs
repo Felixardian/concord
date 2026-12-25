@@ -172,3 +172,43 @@ async fn a_shutdown_takes_the_warnings_with_the_config() {
     rig.engine.shutdown().await;
     assert_eq!(rig.engine.warnings(), []);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refreshed_provider_is_read_by_what_its_host_can_carry_out() {
+    use concord_engine::HostProfile;
+
+    const PLAIN: &str = "proxies:\n  - {name: n, type: direct}\n";
+    const BOUND: &str =
+        "proxies:\n  - {name: n, type: direct, interface-name: en7, routing-mark: 7}\n";
+    for (host, keys) in [
+        (HostProfile::native(), &[][..]),
+        (HostProfile::android(), &[]),
+        (HostProfile::ios(), &["routing-mark"]),
+        (HostProfile::ohos(), &["interface-name", "routing-mark"]),
+    ] {
+        let platform = host.platform;
+        let rig = Rig::built(
+            tempfile::tempdir().unwrap(),
+            |config| Engine::new(EngineConfig { host, ..config }),
+            Arc::new(NativePlatform::new()),
+        );
+        let file = rig.home.path().join("nodes.yaml");
+        std::fs::write(&file, PLAIN).unwrap();
+        rig.apply(
+            "proxy-providers:\n  sub: {type: file, path: nodes.yaml}\n\
+             proxy-groups:\n  - {name: G, type: select, use: [sub]}\n\
+             rules:\n  - MATCH,G\n",
+        )
+        .await
+        .unwrap();
+        loaded(&rig).await;
+        assert_eq!(rig.engine.warnings(), [], "{platform:?}");
+
+        std::fs::write(&file, BOUND).unwrap();
+        rig.engine.providers().update("sub").await.unwrap();
+        let warnings = rig.engine.warnings();
+        let found: Vec<_> = warnings.iter().filter_map(|w| w.key()).collect();
+        assert_eq!(found, keys, "{platform:?}");
+        rig.engine.shutdown().await;
+    }
+}

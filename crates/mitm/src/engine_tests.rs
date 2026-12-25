@@ -596,6 +596,7 @@ async fn a_pinned_ca_decrypts_only_while_the_host_finds_it_trusted() {
         rig.mitm
             .engine()
             .unwrap()
+            .core
             .match_tcp(&flow("example.test", 443))
     };
     rig.config(pinned).await;
@@ -735,11 +736,11 @@ async fn decrypts_only_for_the_clients_listed() {
     }))
     .await;
     let engine = rig.mitm.engine().unwrap();
-    assert!(!engine.match_tcp(&flow("example.test", 443)));
-    assert!(!engine.match_tcp(&flow("example.test", 80)));
+    assert!(!engine.core.match_tcp(&flow("example.test", 443)));
+    assert!(!engine.core.match_tcp(&flow("example.test", 80)));
     let mut lan = flow("example.test", 443);
     lan.meta.src = "192.168.1.9:50000".parse().unwrap();
-    assert!(engine.match_tcp(&lan));
+    assert!(engine.core.match_tcp(&lan));
     let errors = rig
         .config(json!({"enable": true, "client-source-address": ["lan"]}))
         .await;
@@ -1023,7 +1024,7 @@ async fn reads_the_server_name_when_only_the_address_is_known() {
     let flow = flow_of(InboundKind::Tun, address);
     let engine = rig.mitm.engine().unwrap();
     assert!(
-        !engine.match_tcp(&flow_of(
+        !engine.core.match_tcp(&flow_of(
             InboundKind::Tun,
             Address::new("203.0.113.9", 8443)
         )),
@@ -1108,10 +1109,10 @@ async fn leaves_the_hosts_own_connections_alone() {
         ("other.test", 80),
     ] {
         let ordinary = flow_of(InboundKind::Http, Address::new(host, port));
-        assert!(engine.match_tcp(&ordinary), "{host}:{port}");
+        assert!(engine.core.match_tcp(&ordinary), "{host}:{port}");
         let mut own = ordinary.clone();
         own.meta.inbound.host = true;
-        assert!(!engine.match_tcp(&own), "{host}:{port}");
+        assert!(!engine.core.match_tcp(&own), "{host}:{port}");
     }
 }
 
@@ -1224,16 +1225,16 @@ async fn widens_a_bare_entry_to_a_port_it_sniffed_a_name_on() {
     let engine = rig.mitm.engine().unwrap();
     let mut sniffed = flow_of(InboundKind::Tun, Address::new("203.0.113.7", 8443));
     sniffed.name.sniff_unnamed("example.test");
-    assert!(engine.match_tcp(&sniffed));
+    assert!(engine.core.match_tcp(&sniffed));
     assert!(
-        !engine.match_tcp(&flow("example.test", 8443)),
+        !engine.core.match_tcp(&flow("example.test", 8443)),
         "a bare entry covers 8443 only for a sniffed name"
     );
     sniffed.name = FlowName::Sniffed {
         name: "skip.test".into(),
         dialed: None,
     };
-    assert!(!engine.match_tcp(&sniffed));
+    assert!(!engine.core.match_tcp(&sniffed));
 }
 
 #[tokio::test]
@@ -1256,8 +1257,8 @@ async fn rewrites_plain_http_without_decrypting_tls() {
     decrypt_off.config(config(false)).await;
     for rig in [&without_ca, &decrypt_off] {
         let engine = rig.mitm.engine().unwrap();
-        assert!(!engine.match_tcp(&flow("example.test", 443)));
-        assert!(engine.match_tcp(&flow("example.test", 80)));
+        assert!(!engine.core.match_tcp(&flow("example.test", 443)));
+        assert!(engine.core.match_tcp(&flow("example.test", 80)));
         let mut client = Client::plain(rig, "example.test", 80).await;
         let answer = client.get("/ad").await;
         assert_eq!(
@@ -1277,8 +1278,8 @@ async fn reads_plain_http_to_any_host_while_a_rule_acts_on_requests() {
         .await;
     let engine = rig.mitm.engine().unwrap();
     let ip = flow_of(InboundKind::Tun, Address::new("203.107.1.33", 80));
-    assert!(!engine.match_tcp(&ip), "no rule, no reason to read it");
-    assert!(!engine.match_tcp(&flow("other.test", 80)));
+    assert!(!engine.core.match_tcp(&ip), "no rule, no reason to read it");
+    assert!(!engine.core.match_tcp(&flow("other.test", 80)));
 
     rig.config(json!({
         "enable": true,
@@ -1288,10 +1289,10 @@ async fn reads_plain_http_to_any_host_while_a_rule_acts_on_requests() {
         ],
     })).await;
     let engine = rig.mitm.engine().unwrap();
-    assert!(engine.match_tcp(&ip));
-    assert!(engine.match_tcp(&flow("other.test", 80)));
-    assert!(!engine.match_tcp(&flow("other.test", 443)));
-    assert!(!engine.match_tcp(&flow("other.test", 8080)));
+    assert!(engine.core.match_tcp(&ip));
+    assert!(engine.core.match_tcp(&flow("other.test", 80)));
+    assert!(!engine.core.match_tcp(&flow("other.test", 443)));
+    assert!(!engine.core.match_tcp(&flow("other.test", 8080)));
     let wire = b"SSH-2.0-OpenSSH_9.9\r\n".to_vec();
     assert_eq!(declined(&rig, ip.clone(), &wire).await, wire);
 }
@@ -1307,10 +1308,18 @@ async fn plain_http_leaves_an_excluded_host_alone() {
     }))
     .await;
     let engine = rig.mitm.engine().unwrap();
-    assert!(!engine.match_tcp(&flow("www.bank.test", 80)));
-    assert!(!engine.match_tcp(&flow_of(InboundKind::Tun, Address::new("203.0.113.9", 80))));
-    assert!(engine.match_tcp(&flow("other.test", 80)));
-    assert!(engine.match_tcp(&flow_of(InboundKind::Tun, Address::new("203.0.113.10", 80))));
+    assert!(!engine.core.match_tcp(&flow("www.bank.test", 80)));
+    assert!(
+        !engine
+            .core
+            .match_tcp(&flow_of(InboundKind::Tun, Address::new("203.0.113.9", 80)))
+    );
+    assert!(engine.core.match_tcp(&flow("other.test", 80)));
+    assert!(
+        engine
+            .core
+            .match_tcp(&flow_of(InboundKind::Tun, Address::new("203.0.113.10", 80)))
+    );
 }
 
 #[tokio::test]
@@ -1334,6 +1343,22 @@ async fn plain_http_to_an_unlisted_host_is_not_peeked_without_a_rule() {
         Duration::ZERO,
         "a peek waits for the first byte, so the clock would have moved"
     );
+}
+
+#[tokio::test]
+async fn a_ca_another_process_wrote_is_used_once_the_host_asks_for_it() {
+    let (_server, mut rig) = rig(api_or_echo(), true, &["http/1.1"]).await;
+    rig.config(decrypting(json!({}))).await;
+    let old = rig.mitm.authority().current().unwrap();
+    let written = crate::ca::generate_ca(rig.mitm.authority().home()).unwrap();
+    assert!(Arc::ptr_eq(&old, &rig.mitm.authority().current().unwrap()));
+
+    let asked = rig.mitm.certificate().unwrap().unwrap();
+    assert_eq!(asked.fingerprint, written.fingerprint());
+    assert!(old.retired().is_cancelled());
+    let (_, pem) = x509_parser::pem::parse_x509_pem(asked.pem.as_bytes()).unwrap();
+    rig.root = rustls::pki_types::CertificateDer::from(pem.contents);
+    rig.client().await.get("/").await;
 }
 
 #[tokio::test]
@@ -1994,15 +2019,18 @@ async fn a_body_holding_budget_does_not_queue_for_more() {
     );
     let before = tokio::time::Instant::now();
     let refused = session
-        .top_up_body_lease(
-            &mut lease,
-            "example.test",
-            crate::body::Coding::Identity,
-            Some(64),
-            1024,
-        )
+        .top_up_body_lease(&mut lease, crate::body::Coding::Identity, Some(64), 1024)
         .await;
-    assert_eq!((refused, lease.accounted()), (false, 8));
+    assert_eq!(
+        (refused, lease.accounted()),
+        (Err(crate::shortage::Shortage::Bodies), 8)
+    );
+    let mut empty = lease.sibling();
+    let past_the_pool = i64::try_from(pool.limit()).unwrap() + 1;
+    let refused = session
+        .top_up_body_lease(&mut empty, crate::body::Coding::Gzip, None, past_the_pool)
+        .await;
+    assert_eq!(refused, Err(crate::shortage::Shortage::Size));
     assert_eq!(before.elapsed(), Duration::ZERO);
 }
 
@@ -2296,10 +2324,10 @@ async fn a_disabled_hostname_is_taken_out_of_the_list_as_written() {
         .await;
     assert!(errors.is_empty(), "{errors:?}");
     let engine = rig.mitm.engine().unwrap();
-    assert!(engine.match_tcp(&flow("a.test", 443)));
-    assert!(!engine.match_tcp(&flow("b.test", 443)));
+    assert!(engine.core.match_tcp(&flow("a.test", 443)));
+    assert!(!engine.core.match_tcp(&flow("b.test", 443)));
     assert!(
-        engine.match_tcp(&flow("x.c.test", 443)),
+        engine.core.match_tcp(&flow("x.c.test", 443)),
         "only an entry written the same is taken out"
     );
 }

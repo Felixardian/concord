@@ -7,7 +7,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use super::Rig;
-use crate::{Resolved, Touch};
+use crate::{Resolved, Route, Touch};
 
 struct Counting;
 
@@ -87,12 +87,12 @@ proxy-groups:
         let preview = || rig.out.preview(name, &flow, None);
         drop((resolve(), preview()));
         let (allocated, resolved) = counted(resolve);
-        let Resolved::Route {
+        let Resolved::Route(Route {
             chain: hops,
             provider_chain: providers,
             udp,
             ..
-        } = resolved
+        }) = resolved
         else {
             panic!("{name}: no route");
         };
@@ -101,12 +101,12 @@ proxy-groups:
         assert_eq!(udp, carries_udp, "{name}");
         assert_eq!(allocated, 2, "{name}");
         let (allocated, previewed) = counted(preview);
-        let Resolved::Route {
+        let Resolved::Route(Route {
             chain: hops,
             provider_chain: providers,
             udp: previewed_udp,
             ..
-        } = previewed
+        }) = previewed
         else {
             panic!("{name}: no route");
         };

@@ -6,6 +6,8 @@ use concord_proxy::stack::{Stack, StackDriver};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::probe::{Point, Probes};
+
 /// Bit-packed borrow counter: bit 0 marks `Detaching`, bits `1..` hold active borrow count.
 struct BorrowCount(AtomicUsize);
 
@@ -102,12 +104,11 @@ pub(super) struct InlineGate {
     state: Mutex<GateState>,
     in_flight: BorrowCount,
     drained: Notify,
-    #[cfg(test)]
-    on_detach_contended: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    probes: Probes,
 }
 
 impl InlineGate {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(probes: Probes) -> Self {
         let state = Mutex::new(GateState::Idle);
         // Pre-warm std::sync::Mutex so first foreign-thread try_lock allocates 0 bytes on macOS.
         drop(lock(&state));
@@ -115,8 +116,7 @@ impl InlineGate {
             state,
             in_flight: BorrowCount::new(),
             drained: Notify::new(),
-            #[cfg(test)]
-            on_detach_contended: std::sync::OnceLock::new(),
+            probes,
         }
     }
 
@@ -147,10 +147,7 @@ impl InlineGate {
     }
 
     pub(super) async fn wait_drained(&self) {
-        #[cfg(test)]
-        if let Some(hook) = self.on_detach_contended.get() {
-            hook();
-        }
+        self.probes.hit(Point::DetachWaits);
         loop {
             let notified = self.drained.notified();
             tokio::pin!(notified);
@@ -209,24 +206,23 @@ impl InlineGate {
         drop(removed);
         start
     }
+}
 
-    #[cfg(test)]
-    pub(super) fn set_on_detach_contended(&self, hook: impl Fn() + Send + Sync + 'static) {
-        let _ = self.on_detach_contended.set(Arc::new(hook));
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    #[cfg(test)]
-    pub(super) fn in_flight(&self) -> usize {
-        self.in_flight.0.load(Ordering::Acquire) >> 1
-    }
+    impl InlineGate {
+        pub(crate) fn in_flight(&self) -> usize {
+            self.in_flight.0.load(Ordering::Acquire) >> 1
+        }
 
-    #[cfg(test)]
-    pub(super) fn is_drained(&self) -> bool {
-        self.in_flight.is_drained()
-    }
+        pub(crate) fn is_drained(&self) -> bool {
+            self.in_flight.is_drained()
+        }
 
-    #[cfg(test)]
-    pub(super) fn is_idle(&self) -> bool {
-        matches!(*lock(&self.state), GateState::Idle)
+        pub(crate) fn is_idle(&self) -> bool {
+            matches!(*lock(&self.state), GateState::Idle)
+        }
     }
 }

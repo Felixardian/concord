@@ -47,8 +47,8 @@ pub(super) async fn connect_io(
         .body(())
         .map_err(io_error)?;
     let builder = client_builder_within(windows);
-    let (sender, _) = spawn_handshake(&builder, io, tasks, Some(PING_INTERVAL)).await?;
-    let mut sender = sender.ready().await.map_err(io_error)?;
+    let conn = spawn_handshake(&builder, io, tasks, Some(PING_INTERVAL)).await?;
+    let mut sender = conn.requests()?.ready().await.map_err(io_error)?;
     let (response, send) = sender.send_request(request, false).map_err(io_error)?;
     let response = response.await.map_err(io_error)?;
     if response.status() != http::StatusCode::OK {

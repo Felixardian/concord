@@ -95,7 +95,7 @@ impl Suite {
         }
     }
 
-    pub(crate) fn algorithm(self) -> &'static aws_lc_rs::aead::Algorithm {
+    pub fn algorithm(self) -> &'static aws_lc_rs::aead::Algorithm {
         match self {
             Suite::Aes128Gcm => &AES_128_GCM,
             Suite::Aes256Gcm => &AES_256_GCM,

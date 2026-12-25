@@ -3,10 +3,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use concord_common::Tasks;
+use concord_common::resets::{Resets, Ticket};
 use tokio::task::JoinHandle;
 
 use super::session::ClientSession;
-use crate::session_slot::{Resets, Ticket};
 use crate::util::lock;
 
 /// Idle sessions and every live one. Sessions report back here when they end
@@ -86,7 +86,7 @@ impl Pool {
     /// already closed, and the caller closes the session.
     pub(super) fn register(&self, session: ClientSession, ticket: Ticket) -> bool {
         let mut all = lock(&self.all);
-        if !all.resets.none_since(ticket) || session.is_closed() {
+        if !ticket.current() || session.is_closed() {
             return false;
         }
         all.sessions.insert(session.client_seq(), session);

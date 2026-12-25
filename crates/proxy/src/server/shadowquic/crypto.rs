@@ -506,7 +506,7 @@ fn build_packet_key(suite: JlsQuicSuite, secret: &[u8]) -> Option<Box<dyn Packet
     let key_bytes = suite.expand_quic_label(secret, "quic key", suite.key_len());
     let iv_bytes = suite.expand_quic_label(secret, "quic iv", IV_LEN);
     let iv: [u8; IV_LEN] = iv_bytes.try_into().ok()?;
-    let unbound = aead::UnboundKey::new(suite.aead_algorithm(), &key_bytes).ok()?;
+    let unbound = aead::UnboundKey::new(suite.algorithm(), &key_bytes).ok()?;
     let (confidentiality_limit, integrity_limit) = match suite {
         // RFC 9001 §6.6 AEAD usage limits for AES-GCM and ChaCha20-Poly1305.
         JlsQuicSuite::Aes128Gcm | JlsQuicSuite::Aes256Gcm => (1 << 23, 1 << 52),

@@ -5,9 +5,11 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use concord_netstack::frag::Reassembler;
+use concord_netstack::testing::parse_ip;
 use concord_netstack::wire::{
-    FLAG_ACK, FLAG_SYN, L4Checksum, PROTO_ICMP, PROTO_ICMPV6, TcpHeader, TcpOptions, emit_ip,
-    emit_tcp, finish, parse_ip, parse_tcp, pseudo_header, sum_bytes,
+    FLAG_ACK, FLAG_SYN, L4Checksum, PROTO_ICMP, PROTO_ICMPV6, Parsed, TcpHeader, TcpOptions,
+    emit_ip, emit_tcp, finish, parse_packet, parse_tcp, parse_udp, pseudo_header, sum_bytes,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -15,6 +17,13 @@ use tokio::net::{TcpListener, TcpStream};
 use super::*;
 
 mod checksum;
+
+impl StackSend {
+    pub(crate) fn channel(capacity: usize) -> (Self, mpsc::Receiver<Packet>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (Self { tx }, rx)
+    }
+}
 
 const ADDR: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
 const ADDR6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 2);
@@ -136,6 +145,46 @@ async fn a_stopped_stack_refuses_a_udp_send_it_has_room_for() {
         panic!("a stopped stack took a datagram");
     };
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn a_datagram_past_the_mtu_leaves_in_fragments_that_rebuild_it() {
+    let mtu = 1280;
+    let mut wired = Stack::start_within(
+        &StackConfig {
+            addrs: vec![ADDR.into(), ADDR6.into()],
+            mtu,
+            gso: false,
+        },
+        None,
+        &crate::testing::test_tasks(),
+    );
+    let port = wired.stack.bind_udp().unwrap();
+    let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+    for peer in [peer_at(53), SocketAddr::new(PEER6.into(), 53)] {
+        port.send_to(&data, peer).await.unwrap();
+        let mut reassembler = Reassembler::default();
+        let mut whole = Vec::new();
+        let mut rebuilt = false;
+        while !rebuilt {
+            let mut out = Vec::new();
+            let received = wired.recv.recv_many(&mut out, 8);
+            let received = tokio::time::timeout(Duration::from_secs(5), received).await;
+            received.expect("the datagram never left").unwrap();
+            for packet in &out {
+                assert!(packet.len() <= mtu);
+                let Ok(Parsed::Fragment(view)) = parse_packet(packet) else {
+                    panic!("expected a fragment");
+                };
+                rebuilt |= reassembler.push(&view, 0, &mut whole);
+            }
+        }
+        let Ok(Parsed::Packet(view)) = parse_packet(&whole) else {
+            panic!("expected a whole packet");
+        };
+        assert_eq!(view.dst, peer.ip());
+        assert_eq!(parse_udp(&view).unwrap().payload, &data[..]);
+    }
 }
 
 #[tokio::test]
@@ -1107,7 +1156,10 @@ async fn stop_while_driver_draining_closes_and_returns_only_after_drain_exits() 
     wired.driver.stop();
     let mut rx_return = wired.rx_return;
     assert!(
-        !wired.driver.wait_finished(Duration::from_millis(50)).await,
+        !wired
+            .driver
+            .wait_finished(Instant::now() + Duration::from_millis(50))
+            .await,
         "wait_finished must time out while driver is still inside drain_batches"
     );
     assert!(rx_return.try_recv().is_err());
@@ -1116,7 +1168,10 @@ async fn stop_while_driver_draining_closes_and_returns_only_after_drain_exits() 
 
     release_tx.send(()).unwrap();
     assert!(
-        wired.driver.wait_finished(Duration::from_secs(2)).await,
+        wired
+            .driver
+            .wait_finished(Instant::now() + Duration::from_secs(2))
+            .await,
         "wait_finished must resolve once drain_batches exits and Stopped::drop runs"
     );
     assert!(closed.load(Ordering::SeqCst));
@@ -1167,7 +1222,12 @@ async fn drain_panic_loses_the_direct_source_and_errs_rx_return() {
         .recv_timeout(Duration::from_secs(2))
         .expect("driver did not enter panicking drain_batches");
 
-    assert!(wired.driver.wait_finished(Duration::from_secs(2)).await);
+    assert!(
+        wired
+            .driver
+            .wait_finished(Instant::now() + Duration::from_secs(2))
+            .await
+    );
     assert!(wired.driver.is_finished());
     let mut rx_return = wired.rx_return;
     assert!(
@@ -1218,7 +1278,12 @@ async fn a_dropped_rx_return_still_closes_the_direct_source() {
     drop(wired.rx_return);
 
     wired.driver.stop();
-    assert!(wired.driver.wait_finished(Duration::from_secs(2)).await);
+    assert!(
+        wired
+            .driver
+            .wait_finished(Instant::now() + Duration::from_secs(2))
+            .await
+    );
     assert!(closed.load(Ordering::SeqCst));
     assert!(wired.driver.is_finished());
     assert!(!wired.stack.try_inline_rx());

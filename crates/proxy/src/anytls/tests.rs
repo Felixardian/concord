@@ -93,8 +93,8 @@ async fn a_session_made_across_a_reset_is_not_kept() {
     drop(outbound.connect(&cx, &target).await.unwrap());
     assert_eq!(
         accepted.load(Ordering::SeqCst),
-        2,
-        "the next stream went over the session made before the reset"
+        1,
+        "the dial the reset ended still reached the server"
     );
     assert!(outcome.is_err());
 }

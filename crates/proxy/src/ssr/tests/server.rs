@@ -5,59 +5,52 @@ use aes::Aes128;
 use aes::cipher::{BlockCipherDecrypt, KeyInit};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use bytes::{Buf, BytesMut};
-use concord_common::PacketBuf;
+use bytes::BytesMut;
 use concord_common::sync::lock;
+use concord_common::{BoxStream, PacketBuf, PeekedStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 
 use crate::addr_codec::SOCKS;
-use crate::ssr::chain::{Chain, rc4_for, udp_rand_len};
-use crate::ssr::cipher::{CipherLayer, SsrCipher, kdf};
+use crate::ssr::chain::{ChainDecoder, ChainEncoder, Half, rc4_for, udp_rand_len};
+use crate::ssr::cipher::{Decrypting, SsrCipher, kdf};
 use crate::ssr::protocol::{
-    Aes, Auth, Hash, Kind, PacketProtocol, ProtocolFactory, ProtocolLayer, Sha1V4, hmac, hmac_md5,
+    AesDecoder, AesEncoder, AesKeys, Hash, Kind, PacketProtocol, ProtocolFactory, Sha1V4Decoder,
+    Sha1V4Encoder, aes_salt, hmac, hmac_md5,
 };
-use crate::ssr::stream::{BoxLayer, CodecStream, Layer};
+use crate::ssr::stream::{Decode, Encode, codec};
 
 type SharedIv = Arc<Mutex<Vec<u8>>>;
 
-struct ServerCipher {
-    inner: CipherLayer,
+struct KeepsIv {
+    inner: Decrypting,
     iv_len: usize,
     peer_iv: SharedIv,
-    seen: bool,
 }
 
-impl Layer for ServerCipher {
-    fn encode(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
-        self.inner.encode(out, data)
-    }
-
-    fn decode(
-        &mut self,
-        input: &mut BytesMut,
-        decoded: &mut BytesMut,
-        reply: &mut Vec<u8>,
-    ) -> io::Result<()> {
-        if !self.seen {
-            if input.len() < self.iv_len {
-                return Ok(());
-            }
-            *lock(&self.peer_iv) = input[..self.iv_len].to_vec();
-            self.seen = true;
+impl Decode for KeepsIv {
+    fn decode(&mut self, input: &mut BytesMut, decoded: &mut BytesMut) -> io::Result<()> {
+        let mut peer_iv = lock(&self.peer_iv);
+        if peer_iv.is_empty() && input.len() >= self.iv_len {
+            peer_iv.extend_from_slice(&input[..self.iv_len]);
         }
-        self.inner.decode(input, decoded, reply)
-    }
-
-    fn split_decoder(&mut self) -> BoxLayer {
-        unreachable!("the test server is never split")
+        self.inner.decode(input, decoded)
     }
 }
 
-struct ServerProtocol {
-    factory: Arc<ProtocolFactory>,
-    peer_iv: SharedIv,
-    state: Option<ProtocolLayer>,
+/// The server's first chain frame carries two bytes in front of its payload.
+struct ServerChain {
+    inner: ChainEncoder,
+    started: bool,
+}
+
+impl Encode for ServerChain {
+    fn encode(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
+        if std::mem::replace(&mut self.started, true) {
+            return self.inner.encode(out, data);
+        }
+        self.inner.encode(out, &[&[0, 0], data].concat())
+    }
 }
 
 fn be16(bytes: &[u8]) -> usize {
@@ -72,149 +65,88 @@ fn rand_block(frame: &[u8], at: usize) -> usize {
     }
 }
 
-impl ServerProtocol {
-    fn open_header(&mut self, input: &mut BytesMut, decoded: &mut BytesMut) -> io::Result<()> {
-        let iv = lock(&self.peer_iv).clone();
-        let f = &self.factory;
-        let user_key = f.user.key.clone();
-        let key = f.base.key.clone();
-        let mut mac_key = iv.clone();
-        mac_key.extend_from_slice(&key);
-        match f.kind {
-            Kind::Origin => {
-                self.state = Some(ProtocolLayer::Origin);
-            }
-            Kind::Sha1V4 => {
-                if input.len() < 2 || input.len() < be16(input) {
-                    return Ok(());
-                }
-                let total = be16(input);
-                let frame = &input[..total];
-                let block = rand_block(frame, 6);
-                assert_eq!(
-                    hmac(Hash::Sha1, &mac_key, &frame[..total - 10])[..10],
-                    frame[total - 10..]
-                );
-                decoded.extend_from_slice(&frame[6 + block + 12..total - 10]);
-                input.advance(total);
-                self.state = Some(ProtocolLayer::Sha1V4(Sha1V4 {
-                    key,
-                    iv,
-                    auth: Auth {
-                        client_id: [0; 4],
-                        connection_id: 0,
-                    },
-                    now: 0,
-                    sent_header: true,
-                    raw: false,
-                }));
-            }
-            Kind::Aes(hash) => {
-                if input.len() < 7 + 4 + 16 + 4 {
-                    return Ok(());
-                }
-                let salt = if hash == Hash::Md5 {
-                    "auth_aes128_md5"
-                } else {
-                    "auth_aes128_sha1"
-                };
-                let secret = format!("{}{salt}", STANDARD.encode(&user_key));
-                let cipher = Aes128::new_from_slice(&kdf(secret.as_bytes(), 16)).unwrap();
-                let mut block = aes::Block::try_from(&input[11..27]).unwrap();
-                cipher.decrypt_block(&mut block);
-                let total = usize::from(u16::from_le_bytes([block[12], block[13]]));
-                let rand_len = usize::from(u16::from_le_bytes([block[14], block[15]]));
-                if input.len() < total {
-                    return Ok(());
-                }
-                let frame = &input[..total];
-                assert_eq!(
-                    hmac(hash, &user_key, &frame[..total - 4])[..4],
-                    frame[total - 4..]
-                );
-                decoded.extend_from_slice(&frame[7 + 4 + 16 + 4 + rand_len..total - 4]);
-                input.advance(total);
-                self.state = Some(ProtocolLayer::Aes(Box::new(Aes {
-                    hash,
-                    salt: if hash == Hash::Md5 {
-                        "auth_aes128_md5"
-                    } else {
-                        "auth_aes128_sha1"
-                    },
-                    key,
-                    overhead: f.base.overhead,
-                    user_key,
-                    user_id: f.user.id,
-                    iv,
-                    auth: Auth {
-                        client_id: [0; 4],
-                        connection_id: 0,
-                    },
-                    now: 0,
-                    sent_header: true,
-                    raw: false,
-                    pack_id: 1,
-                    recv_id: 1,
-                })));
-            }
-            Kind::Chain(kind) => {
-                if input.len() < 36 {
-                    return Ok(());
-                }
-                let hash0 = hmac_md5(&mac_key, &input[..4]);
-                assert_eq!(hash0[..8], input[4..12]);
-                let server_hash = hmac_md5(&user_key, &input[12..32]);
-                assert_eq!(server_hash[..4], input[32..36]);
-                let mut chain = Chain::new(
-                    kind,
-                    &f.base,
-                    &user_key,
-                    f.user.id,
-                    iv,
-                    Auth {
-                        client_id: [0; 4],
-                        connection_id: 0,
-                    },
-                    0,
-                    f.sizes.clone(),
-                );
-                chain.server = true;
-                chain.sent_header = true;
-                chain.tx.hash = server_hash;
-                chain.tx.rc4 = rc4_for(&user_key, &hash0);
-                chain.rx.hash = hash0;
-                chain.rx.rc4 = rc4_for(&user_key, &hash0);
-                input.advance(36);
-                self.state = Some(ProtocolLayer::Chain(Box::new(chain)));
-            }
-        }
-        Ok(())
-    }
+async fn read_to(io: &mut BoxStream, frame: &mut Vec<u8>, len: usize) -> io::Result<()> {
+    let have = frame.len();
+    frame.resize(len, 0);
+    io.read_exact(&mut frame[have..]).await.map(drop)
 }
 
-impl Layer for ServerProtocol {
-    fn encode(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
-        self.state.as_mut().unwrap().encode(out, data)
+/// Checks the client's first frame, then serves what it carried and the frames behind it.
+async fn accept_protocol(
+    f: &ProtocolFactory,
+    mut io: BoxStream,
+    peer_iv: &SharedIv,
+) -> io::Result<BoxStream> {
+    if f.kind == Kind::Origin {
+        return Ok(io);
     }
-
-    fn decode(
-        &mut self,
-        input: &mut BytesMut,
-        decoded: &mut BytesMut,
-        reply: &mut Vec<u8>,
-    ) -> io::Result<()> {
-        if self.state.is_none() {
-            self.open_header(input, decoded)?;
+    let user_key = &f.user.key;
+    let mut frame = Vec::new();
+    read_to(&mut io, &mut frame, 2).await?;
+    let mac_key = [lock(peer_iv).as_slice(), &f.base.key].concat();
+    let (payload, stream): (Vec<u8>, BoxStream) = match f.kind {
+        Kind::Origin => unreachable!(),
+        Kind::Sha1V4 => {
+            let total = be16(&frame);
+            read_to(&mut io, &mut frame, total).await?;
+            let block = rand_block(&frame, 6);
+            assert_eq!(
+                hmac(Hash::Sha1, &mac_key, &frame[..total - 10])[..10],
+                frame[total - 10..]
+            );
+            (
+                frame[6 + block + 12..total - 10].to_vec(),
+                Box::new(codec(io, Sha1V4Encoder(None), Sha1V4Decoder)),
+            )
         }
-        match self.state.as_mut() {
-            Some(state) => state.decode(input, decoded, reply),
-            None => Ok(()),
+        Kind::Aes(hash) => {
+            read_to(&mut io, &mut frame, 7 + 4 + 16 + 4).await?;
+            let secret = format!("{}{}", STANDARD.encode(user_key), aes_salt(hash));
+            let cipher = Aes128::new_from_slice(&kdf(secret.as_bytes(), 16)).unwrap();
+            let mut block = aes::Block::try_from(&frame[11..27]).unwrap();
+            cipher.decrypt_block(&mut block);
+            let total = usize::from(u16::from_le_bytes([block[12], block[13]]));
+            let rand_len = usize::from(u16::from_le_bytes([block[14], block[15]]));
+            read_to(&mut io, &mut frame, total).await?;
+            assert_eq!(
+                hmac(hash, user_key, &frame[..total - 4])[..4],
+                frame[total - 4..]
+            );
+            let encoder = AesEncoder {
+                keys: AesKeys::new(hash, user_key),
+                overhead: f.base.overhead,
+                head: None,
+            };
+            (
+                frame[7 + 4 + 16 + 4 + rand_len..total - 4].to_vec(),
+                Box::new(codec(io, encoder, AesDecoder(AesKeys::new(hash, user_key)))),
+            )
         }
-    }
-
-    fn split_decoder(&mut self) -> BoxLayer {
-        unreachable!("the test server is never split")
-    }
+        Kind::Chain(kind) => {
+            read_to(&mut io, &mut frame, 36).await?;
+            let client_hash = hmac_md5(&mac_key, &frame[..4]);
+            assert_eq!(client_hash[..8], frame[4..12]);
+            let server_hash = hmac_md5(user_key, &frame[12..32]);
+            assert_eq!(server_hash[..4], frame[32..36]);
+            let half = |hash| {
+                let rc4 = rc4_for(user_key, &client_hash);
+                Half::new(kind, f.base.overhead, user_key, f.sizes.clone(), hash, rc4)
+            };
+            let encoder = ServerChain {
+                inner: ChainEncoder {
+                    head: Vec::new(),
+                    half: half(server_hash),
+                },
+                started: false,
+            };
+            let decoder = ChainDecoder {
+                half: half(client_hash),
+                skip: 0,
+            };
+            (Vec::new(), Box::new(codec(io, encoder, decoder)))
+        }
+    };
+    Ok(Box::new(PeekedStream::new(payload, stream)))
 }
 
 pub(crate) struct Fixture {
@@ -239,24 +171,16 @@ pub(crate) async fn serve_tcp(listener: TcpListener, fixture: Arc<Fixture>) {
 
 async fn handle(socket: tokio::net::TcpStream, fixture: &Fixture) -> io::Result<()> {
     let peer_iv: SharedIv = Arc::default();
-    let obfs = CodecStream::new(socket, super::server_obfs::layer(&fixture.obfs));
-    let cipher = CodecStream::new(
-        obfs,
-        ServerCipher {
-            inner: fixture.cipher.layer().unwrap(),
+    let mut io = super::server_obfs::accept(&fixture.obfs, socket).await?;
+    if let Some((encrypting, inner)) = fixture.cipher.codecs()? {
+        let decrypting = KeepsIv {
+            inner,
             iv_len: fixture.cipher.iv_len(),
             peer_iv: peer_iv.clone(),
-            seen: false,
-        },
-    );
-    let mut stream = CodecStream::new(
-        cipher,
-        ServerProtocol {
-            factory: fixture.factory.clone(),
-            peer_iv,
-            state: None,
-        },
-    );
+        };
+        io = Box::new(codec(io, encrypting, decrypting));
+    }
+    let mut stream = accept_protocol(&fixture.factory, io, &peer_iv).await?;
     let mut head = Vec::new();
     let _target = loop {
         let mut byte = [0u8; 1];

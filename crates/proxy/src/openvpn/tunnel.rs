@@ -1,6 +1,5 @@
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -22,8 +21,8 @@ use super::link::{self, Link, Reader};
 use super::push::PushReply;
 use super::wire::{PING, is_control, is_data, key_id, opcode};
 use crate::node::Egress;
+use crate::stack::net::{StackTunnel, TunnelNet};
 use crate::stack::{Stack, StackConfig, StackDriver, StackRecv, StackSend};
-use crate::wireguard::dns::RemoteDns;
 
 const CONTROL_QUEUE: usize = 64;
 const LZO_NONE: u8 = 0xFA;
@@ -56,8 +55,7 @@ impl Activity {
 }
 
 pub(super) struct Tunnel {
-    pub(super) stack: Arc<Stack>,
-    pub(super) dns: RemoteDns,
+    net: TunnelNet,
     stop: CancellationToken,
     driver: StackDriver,
 }
@@ -75,11 +73,17 @@ struct Wiring {
     lzo: bool,
 }
 
-impl Tunnel {
-    pub(super) fn usable(&self) -> bool {
-        !self.stop.is_cancelled()
+impl StackTunnel for Tunnel {
+    fn net(&self) -> &TunnelNet {
+        &self.net
     }
 
+    fn usable(&self) -> bool {
+        !self.stop.is_cancelled()
+    }
+}
+
+impl Tunnel {
     pub(super) fn close(&self) {
         self.stop.cancel();
         self.driver.stop();
@@ -94,27 +98,17 @@ impl Tunnel {
         let (link, reader) = link::open(cx, egress, &config.server, config.tcp).await?;
         let link = Arc::new(link);
         let mut control = Control::new(config.clone(), link.clone(), reader);
-        let established = control.handshake(None).await?;
+        let established = control.handshake().await?;
         let push = &established.push;
-        let shown = |nets: &[ipnetwork::IpNetwork]| {
-            nets.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<String>>()
-        };
         tracing::debug!(
-            "openvpn handshake complete: prefixes={:?} routes={:?} peer-id={} dns={:?} redirect={} block-ipv6={}",
-            shown(&push.prefixes),
-            shown(&push.routes),
-            push.peer_id,
-            push.dns,
-            push.redirect,
-            push.block_ipv6
+            "openvpn handshake complete: prefixes={:?} peer-id={}",
+            push.prefixes,
+            push.peer_id
         );
-        let addrs: Vec<IpAddr> = push.prefixes.iter().map(|prefix| prefix.ip()).collect();
         let (ping, ping_restart) = keepalive_timers(config, push);
         let wired = Stack::start_within(
             &StackConfig {
-                addrs: addrs.clone(),
+                addrs: push.prefixes.iter().map(|prefix| prefix.ip()).collect(),
                 mtu: config.mtu,
                 gso: false,
             },
@@ -135,8 +129,12 @@ impl Tunnel {
             lzo: config.comp_lzo,
         });
         let tunnel = Arc::new(Tunnel {
-            stack: wired.stack,
-            dns: RemoteDns::new(config.dns.clone(), addrs.iter().any(IpAddr::is_ipv6)),
+            net: TunnelNet::new(
+                wired.stack,
+                &config.dns,
+                egress.version(),
+                config.congestion,
+            ),
             stop: tasks.child_token(),
             driver: wired.driver,
         });

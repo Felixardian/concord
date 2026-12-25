@@ -46,6 +46,10 @@ dto! {
         pub mitm: bool,
         pub ech: bool,
         pub system_stack: bool,
+        /// A `whole` apply holds the file to the `sha256` it gives. A core without this
+        /// field ignores the digest.
+        #[serde(default)]
+        pub checks_profile_sha256: bool,
     }
 
     pub struct HelloResult {
@@ -203,55 +207,9 @@ dto! {
 
     pub struct ConfigApplyResult {
         pub warnings: Vec<Warning>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub compose: Option<ComposeReport>,
         /// The SHA-256 of the profile a host's apply saved.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub digest: Option<String>,
-    }
-
-    #[derive(Default)]
-    pub struct ComposeReport {
-        /// Inbounds suppressed after the script whose settings the patch did not replace or delete.
-        pub inbounds: u64,
-        pub removed: Vec<String>,
-        pub host_effects: Vec<String>,
-        pub unresolved: Vec<String>,
-    }
-
-    pub struct ConfigComposeParams {
-        pub compose: Json,
-        #[serde(flatten)]
-        pub setup: ApplySetup,
-    }
-
-    pub struct ProfilePreviewParams {
-        pub compose: Json,
-        #[serde(default)]
-        pub sections: Vec<String>,
-        #[serde(default)]
-        pub document: bool,
-    }
-
-    pub struct ProfilePreview {
-        pub proxies: Vec<OutboundRef>,
-        pub proxy_groups: Vec<OutboundRef>,
-        pub rules: u64,
-        pub match_rules: Vec<String>,
-        pub sections: BTreeMap<String, SectionPreview>,
-        pub report: ComposeReport,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub document: Option<String>,
-        /// The `digest` an apply would answer; it covers the profile's text only.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub digest: Option<String>,
-    }
-
-    pub struct SectionPreview {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub value: Option<Json>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub error: Option<Issue>,
     }
 
     pub struct TunPatch {
@@ -354,16 +312,6 @@ dto! {
         pub proxy_groups: u64,
         pub rules: u64,
     }
-
-    pub struct OutboundRef {
-        pub name: String,
-        #[serde(rename = "type")]
-        pub kind: String,
-    }
-
-    pub struct ClearEffectParams {
-        pub profile_id: i64,
-    }
 }
 
 /// Where `config.apply` takes its profile. Every source but `replay` takes an [`ApplySetup`]
@@ -373,14 +321,13 @@ dto! {
 #[serde(rename_all = "camelCase")]
 pub enum ApplySource {
     /// A file that is the whole profile, inside the home directory for a core running elevated.
-    /// One that does not load leaves the built-in default, reported as rejected.
+    /// One that does not load leaves the built-in default, reported as rejected. With `sha256`,
+    /// the lowercase hex of the file's digest, a file that no longer has it answers `conflict`
+    /// `profile_changed` and changes nothing.
     Whole {
         path: String,
-        #[serde(flatten)]
-        setup: ApplySetup,
-    },
-    Compose {
-        compose: Json,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
         #[serde(flatten)]
         setup: ApplySetup,
     },

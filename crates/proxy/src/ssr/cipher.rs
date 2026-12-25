@@ -2,10 +2,11 @@ use std::io;
 
 use super::chacha::ChaCha64;
 use bytes::BytesMut;
+use concord_common::BoxStream;
 use shadowsocks::crypto::CipherKind;
 use shadowsocks::crypto::v1::{Cipher, openssl_bytes_to_key};
 
-use super::stream::{BoxLayer, Layer};
+use super::stream::{Decode, Encode, codec};
 use crate::ctx::BuildError;
 
 const KDF_LEN_DUMMY: usize = 16;
@@ -46,7 +47,7 @@ impl StreamKind {
     clippy::large_enum_variant,
     reason = "one per connection; boxing the existing cipher would add an allocation to existing protocols"
 )]
-enum KeyStream {
+pub(super) enum KeyStream {
     Crate(Cipher),
     Chacha(ChaCha64),
 }
@@ -142,20 +143,30 @@ impl SsrCipher {
         self.kind.map_or(0, StreamKind::iv_len)
     }
 
-    pub(crate) fn layer(&self) -> io::Result<CipherLayer> {
-        let mut iv = vec![0u8; self.iv_len()];
+    /// `io` under the cipher, and the IV it is written with.
+    pub(super) fn wrap(&self, io: BoxStream) -> io::Result<(BoxStream, Vec<u8>)> {
+        let Some((encrypting, decrypting)) = self.codecs()? else {
+            return Ok((io, Vec::new()));
+        };
+        let iv = encrypting.iv.clone();
+        Ok((Box::new(codec(io, encrypting, decrypting)), iv))
+    }
+
+    pub(super) fn codecs(&self) -> io::Result<Option<(Encrypting, Decrypting)>> {
+        let Some(kind) = self.kind else {
+            return Ok(None);
+        };
+        let mut iv = vec![0u8; kind.iv_len()];
         rand::fill(&mut iv[..]);
-        Ok(CipherLayer {
-            kind: self.kind,
-            key: self.key.clone(),
-            enc: self
-                .kind
-                .map(|kind| KeyStream::new(kind, &self.key, &iv))
-                .transpose()?,
+        let encrypting = Encrypting {
+            keys: KeyStream::new(kind, &self.key, &iv)?,
             iv,
-            wrote_iv: false,
-            dec: None,
-        })
+        };
+        let decrypting = Decrypting::BeforeIv {
+            kind,
+            key: self.key.clone(),
+        };
+        Ok(Some((encrypting, decrypting)))
     }
 
     /// A UDP packet is a fresh IV followed by the stream-encrypted payload.
@@ -198,60 +209,46 @@ fn is_aead(upper: &str) -> bool {
         || upper.starts_with("AEAD_")
 }
 
-pub(crate) struct CipherLayer {
-    kind: Option<StreamKind>,
-    key: Vec<u8>,
-    pub(super) iv: Vec<u8>,
-    enc: Option<KeyStream>,
-    wrote_iv: bool,
-    dec: Option<KeyStream>,
+pub(super) struct Encrypting {
+    /// Goes in front of the first write.
+    iv: Vec<u8>,
+    keys: KeyStream,
 }
 
-impl Layer for CipherLayer {
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one per connection, and it is the larger variant from its first bytes on"
+)]
+pub(super) enum Decrypting {
+    BeforeIv { kind: StreamKind, key: Vec<u8> },
+    Keyed(KeyStream),
+}
+
+impl Encode for Encrypting {
     fn encode(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
-        if !self.wrote_iv {
-            out.extend_from_slice(&self.iv);
-            self.wrote_iv = true;
-        }
+        out.append(&mut self.iv);
         let start = out.len();
         out.extend_from_slice(data);
-        if let (Some(enc), Some(tail)) = (self.enc.as_mut(), out.get_mut(start..)) {
-            enc.apply(tail, true)?;
-        }
-        Ok(())
+        self.keys
+            .apply(out.get_mut(start..).unwrap_or_default(), true)
     }
+}
 
-    fn decode(
-        &mut self,
-        input: &mut BytesMut,
-        decoded: &mut BytesMut,
-        _reply: &mut Vec<u8>,
-    ) -> io::Result<()> {
-        if let (None, Some(kind)) = (&self.dec, self.kind) {
+impl Decode for Decrypting {
+    fn decode(&mut self, input: &mut BytesMut, decoded: &mut BytesMut) -> io::Result<()> {
+        if let Decrypting::BeforeIv { kind, key } = self {
             let iv_len = kind.iv_len();
             if input.len() < iv_len {
                 return Ok(());
             }
-            let iv = input.split_to(iv_len);
-            self.dec = Some(KeyStream::new(kind, &self.key, &iv)?);
+            *self = Decrypting::Keyed(KeyStream::new(*kind, key, &input.split_to(iv_len))?);
         }
         let mut chunk = input.split();
-        if let Some(dec) = self.dec.as_mut() {
-            dec.apply(&mut chunk, false)?;
+        if let Decrypting::Keyed(keys) = self {
+            keys.apply(&mut chunk, false)?;
         }
         decoded.unsplit(chunk);
         Ok(())
-    }
-
-    fn split_decoder(&mut self) -> BoxLayer {
-        Box::new(CipherLayer {
-            kind: self.kind,
-            key: self.key.clone(),
-            iv: Vec::new(),
-            enc: None,
-            wrote_iv: true,
-            dec: self.dec.take(),
-        })
     }
 }
 

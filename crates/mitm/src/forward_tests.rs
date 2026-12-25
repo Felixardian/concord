@@ -1,9 +1,20 @@
 use super::*;
-use crate::body::{BodyState, Content, empty};
+use crate::body::{BodyState, Content, WholeBody, empty};
 use crate::body_pool::BodyLease;
+use crate::limits::JqGate;
 use crate::rules::parse_body_rewrite;
+use crate::shortage::Room;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+fn env<'a>(jq: &'a JqGate, tasks: &'a concord_common::Tasks) -> RewriteEnv<'a> {
+    static ROOM: std::sync::LazyLock<Arc<Room>> = std::sync::LazyLock::new(|| Room::new(None));
+    RewriteEnv {
+        jq,
+        room: &ROOM,
+        tasks,
+    }
+}
 
 async fn apply_off_runtime(
     data: Bytes,
@@ -21,6 +32,7 @@ async fn apply_off_runtime(
         tokio_util::task::TaskTracker::new(),
         tokio_util::sync::CancellationToken::new(),
     );
+    let jq = JqGate::new(2, crate::limits::JQ_MEMORY);
     let length = Some(data.len() as u64);
     let mut body = ExchangeBody::open(full(data), length, lease);
     rewrite_body(
@@ -30,9 +42,8 @@ async fn apply_off_runtime(
             limit: i64::try_from(max_bytes).unwrap(),
             rules,
             coding: crate::body::Coding::Identity,
-            jq: crate::limits::JqGate::new(2, crate::limits::JQ_MEMORY),
         },
-        &tasks,
+        env(&jq, &tasks),
         budget,
     )
     .await
@@ -189,7 +200,7 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
     };
     let expand_rule = rules(&[r"http-response ^http:// a bbbbbbbbbbbb"]);
     let (content, lease) = make_work(&pool, b"aaaa");
-    let (first_outcome, first_lease) = apply_rules(content, &expand_rule, 64, lease);
+    let (first_outcome, first_lease) = apply_rules(content, &expand_rule, 64, lease).unwrap();
     match first_outcome {
         RewriteOutcome::Rewritten(out) => assert_eq!(out.len(), 48),
         _ => panic!("first small body must acquire extra permits and expand"),
@@ -198,12 +209,12 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
     assert!(pool.available_permits() <= 16);
 
     let (content, lease) = make_work(&pool, b"aaaa");
-    let (second_outcome, second_lease) = apply_rules(content, &expand_rule, 64, lease);
-    assert!(
-        matches!(second_outcome, RewriteOutcome::Overflow),
+    assert_eq!(
+        apply_rules(content, &expand_rule, 64, lease).err(),
+        Some(Shortage::Bodies),
         "second concurrent growth must overflow once shared pool cannot cover capacity"
     );
-    drop((first_lease, second_lease));
+    drop(first_lease);
     assert_eq!(pool.available_permits(), 64);
 
     // 2. Chained rules: rule 1 rewrites, rule 2 overflows -> entire exchange overflows and
@@ -213,8 +224,8 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
         r"http-response ^http:// alpha ALPHA",
         r"http-response ^http:// beta 01234567890123456789",
     ]);
-    let (chained_over, _) = apply_rules(content, &chained, 16, lease);
-    assert!(matches!(chained_over, RewriteOutcome::Overflow));
+    let chained_over = apply_rules(content, &chained, 16, lease);
+    assert_eq!(chained_over.err(), Some(Shortage::Size));
 
     // 3. Timeout abandons waiting only; the work keeps BOTH its BodyLease permits AND its
     //    jq_slots concurrency permit until the dedicated "mitm-jq" thread actually exits.
@@ -236,14 +247,13 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
             ]),
             1024,
             BodyLease::from_permit(p),
+            env(&jq, &test_tasks),
             Duration::from_millis(1),
-            jq.clone(),
-            &test_tasks,
         ),
     )
     .await
     .expect("the caller stops waiting at its budget");
-    assert!(timed.is_none());
+    assert_eq!(timed.err(), Some(Shortage::Time));
     tokio::time::timeout(Duration::from_secs(10), entered)
         .await
         .expect("the jq thread reached its work")
@@ -270,13 +280,12 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
         rules(&[r"http-response-jq ^http:// '.'"]),
         64,
         lease,
+        env(&jq, &test_tasks),
         Duration::from_millis(20),
-        jq.clone(),
-        &test_tasks,
     )
     .await;
     assert!(
-        busy.is_none(),
+        busy.is_err(),
         "second jq rewrite must bypass when jq_slots are saturated"
     );
 
@@ -310,9 +319,8 @@ async fn small_known_length_concurrent_growth_and_chained_overflow_and_timeout_l
             rules(&[r"http-response-jq ^http:// '.'"]),
             16 * 1024,
             BodyLease::from_permit(permit),
+            env(&jq, &test_tasks),
             Duration::from_secs(5),
-            jq.clone(),
-            &test_tasks,
         )
         .await
         .expect("full accepted depth must succeed through production jq dispatcher");
@@ -328,7 +336,8 @@ async fn a_body_too_large_once_inflated_declares_no_trailer_that_never_came() {
     let length = wire.len() as u64;
     let lease = crate::body_pool::BodyLease::empty(crate::body_pool::BodyPool::new(8192));
     let mut body = ExchangeBody::open(crate::body::full(wire), Some(length), lease);
-    body.read_whole(Coding::Gzip, 128).await.unwrap();
+    let read = body.read_whole(Coding::Gzip, 128).await.unwrap();
+    assert_eq!(read.err(), Some(Shortage::Size));
     assert!(matches!(body.state, BodyState::Open(_)));
     let mut headers = HeaderMap::new();
     headers.insert(http::header::TRAILER, HeaderValue::from_static("x-sum"));
@@ -381,14 +390,13 @@ async fn an_overflow_frame_keeps_its_charge_after_eof() {
             limit: 64,
             rules: rules(&[r"http-response ^http:// a bbbbbbbbbbbb"]),
             coding: crate::body::Coding::Identity,
-            jq,
         },
-        &tasks,
+        env(&jq, &tasks),
         Duration::from_secs(5),
     )
     .await
     .unwrap();
-    assert!(!rewritten);
+    assert_eq!(rewritten, Rewrite::Undone(Shortage::Bodies));
     assert!(matches!(body.state, BodyState::Sealed(_)));
     assert_eq!(
         pool.used(),
@@ -446,16 +454,15 @@ async fn timeout_frame_keeps_its_charge() {
                 limit: 1024,
                 rules: rules(&[r"http-response ^http:// no-match replacement"]),
                 coding: crate::body::Coding::Identity,
-                jq,
             },
-            &tasks,
+            env(&jq, &tasks),
             Duration::from_millis(5),
         ),
     )
     .await
     .expect("the caller stops waiting at its budget")
     .unwrap();
-    assert!(!rewritten);
+    assert_eq!(rewritten, Rewrite::Undone(Shortage::Time));
     assert!(matches!(tbody.state, BodyState::Sealed(_)));
     assert_eq!(tracker.len(), 1, "the timed-out rewrite has yet to run");
     drop(release);
@@ -504,19 +511,18 @@ async fn an_unchanged_body_returns_its_charge_when_discarded() {
             limit: 256,
             rules: rules(&[r"http-response ^http:// no-match replacement"]),
             coding: crate::body::Coding::Identity,
-            jq,
         },
-        &tasks,
+        env(&jq, &tasks),
         Duration::from_secs(5),
     )
     .await
     .unwrap();
-    assert!(!rewritten);
+    assert_eq!(rewritten, Rewrite::Kept);
     match &ubody.state {
-        BodyState::Whole {
+        BodyState::Whole(WholeBody {
             content: Content::Plain(data),
             ..
-        } => assert_eq!(data, &ubytes),
+        }) => assert_eq!(data, &ubytes),
         _ => panic!("expected a whole plain body on Unchanged"),
     }
     assert_eq!(upool.used(), ubytes.len());
@@ -547,6 +553,7 @@ fn run_work_off_runtime_non_jq_registers_blocking_work_in_tasks_tracker() {
             tracker.clone(),
             tokio_util::sync::CancellationToken::new(),
         );
+        let jq = JqGate::new(1, crate::limits::JQ_MEMORY);
         let pool = crate::body_pool::BodyPool::new(1024);
         let payload = Bytes::from_static(b"hello world");
         let permit = pool.try_acquire(payload.len()).unwrap();
@@ -559,9 +566,8 @@ fn run_work_off_runtime_non_jq_registers_blocking_work_in_tasks_tracker() {
                 limit: 1024,
                 rules: rules(&[r"http-response ^http:// hello hi"]),
                 coding: crate::body::Coding::Identity,
-                jq: crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY),
             },
-            &tasks,
+            env(&jq, &tasks),
             Duration::from_millis(5),
         )
         .await
@@ -630,6 +636,7 @@ async fn body_lease_accounting_and_multiframe_rewritten_without_precopy() {
         tokio_util::task::TaskTracker::new(),
         tokio_util::sync::CancellationToken::new(),
     );
+    let jq = JqGate::new(1, crate::limits::JQ_MEMORY);
     let mut exchange = ExchangeBody::open(body, Some(16), BodyLease::from_permit(initial));
     let rewritten = rewrite_body(
         &mut HeaderMap::new(),
@@ -638,18 +645,17 @@ async fn body_lease_accounting_and_multiframe_rewritten_without_precopy() {
             limit: 128,
             rules: rules(&[r"http-response ^http:// beta BETA"]),
             coding: crate::body::Coding::Identity,
-            jq: crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY),
         },
-        &tasks,
+        env(&jq, &tasks),
         Duration::from_secs(5),
     )
     .await
     .unwrap();
-    assert!(rewritten);
-    let BodyState::Whole {
+    assert_eq!(rewritten, Rewrite::Changed);
+    let BodyState::Whole(WholeBody {
         content: Content::Plain(data),
         ..
-    } = &exchange.state
+    }) = &exchange.state
     else {
         panic!("expected a whole plain body");
     };
@@ -690,6 +696,7 @@ async fn an_unmatched_multiframe_body_gives_the_script_the_bytes_the_wire_carrie
         tokio_util::task::TaskTracker::new(),
         tokio_util::sync::CancellationToken::new(),
     );
+    let jq = JqGate::new(1, crate::limits::JQ_MEMORY);
     let pool = crate::body_pool::BodyPool::new(1024);
     let mut exchange = ExchangeBody::open(body, None, BodyLease::empty(pool.clone()));
     rewrite_body(
@@ -699,18 +706,17 @@ async fn an_unmatched_multiframe_body_gives_the_script_the_bytes_the_wire_carrie
             limit: 128,
             rules: rules(&[r"http-response ^http:// beta BETA"]),
             coding: crate::body::Coding::Identity,
-            jq: crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY),
         },
-        &tasks,
+        env(&jq, &tasks),
         Duration::from_secs(5),
     )
     .await
     .unwrap();
-    let BodyState::Whole {
+    let BodyState::Whole(WholeBody {
         content: Content::Plain(data),
         trailers: ended,
         ..
-    } = &exchange.state
+    }) = &exchange.state
     else {
         panic!("expected a whole plain body");
     };
@@ -742,7 +748,7 @@ fn body_lease_rejects_cross_pool_permit() {
 async fn first_field(
     jq: &crate::limits::JqGate,
     budget: Duration,
-) -> Option<(RewriteOutcome, BodyLease)> {
+) -> Result<(RewriteOutcome, BodyLease), Shortage> {
     let tasks = concord_common::Tasks::current(
         tokio_util::task::TaskTracker::new(),
         tokio_util::sync::CancellationToken::new(),
@@ -752,9 +758,8 @@ async fn first_field(
         rules(&[r"http-response-jq ^http:// '.a'"]),
         64,
         BodyLease::for_test(64),
+        env(jq, &tasks),
         budget,
-        jq.clone(),
-        &tasks,
     )
     .await
 }
@@ -763,8 +768,9 @@ async fn first_field(
 async fn a_jq_rewrite_waits_for_room_for_its_parse_tree() {
     let jq = crate::limits::JqGate::new(2, 1 << 20);
     let all = jq.memory.try_acquire(1 << 20).unwrap();
-    assert!(
-        first_field(&jq, Duration::from_millis(20)).await.is_none(),
+    assert_eq!(
+        first_field(&jq, Duration::from_millis(20)).await.err(),
+        Some(Shortage::Turn),
         "with no room the body goes on as it came"
     );
     assert_eq!(jq.slots.used(), 0, "giving up frees the slot");
@@ -776,14 +782,14 @@ async fn a_jq_rewrite_waits_for_room_for_its_parse_tree() {
     drop(all);
     assert!(matches!(
         waiting.await,
-        Some((RewriteOutcome::Rewritten(_), _))
+        Ok((RewriteOutcome::Rewritten(_), _))
     ));
 
     let smaller_than_the_tree = crate::limits::JqGate::new(2, 16);
     assert!(
         matches!(
             first_field(&smaller_than_the_tree, Duration::from_secs(10)).await,
-            Some((RewriteOutcome::Rewritten(_), _))
+            Ok((RewriteOutcome::Rewritten(_), _))
         ),
         "a tree larger than the whole quota runs alone"
     );
@@ -810,6 +816,7 @@ fn a_rewrite_whose_caller_goes_away_keeps_its_charge_until_the_work_ends() {
             tracker.clone(),
             tokio_util::sync::CancellationToken::new(),
         );
+        let jq = JqGate::new(1, crate::limits::JQ_MEMORY);
         let pool = crate::body_pool::BodyPool::new(1024);
         let mut body = ExchangeBody::open(
             full(Bytes::from_static(b"{}")),
@@ -824,9 +831,8 @@ fn a_rewrite_whose_caller_goes_away_keeps_its_charge_until_the_work_ends() {
                 limit: 1024,
                 rules: rules(&[r"http-response ^http:// no-match replacement"]),
                 coding: crate::body::Coding::Identity,
-                jq: crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY),
             },
-            &tasks,
+            env(&jq, &tasks),
             Duration::from_secs(600),
         ));
         assert!(futures_util::poll!(caller.as_mut()).is_pending());
@@ -853,22 +859,18 @@ async fn an_overflow_of_a_joined_body_sends_the_allocation_it_was_read_into() {
     let source: Body = http_body_util::StreamBody::new(stream::iter(frames)).boxed_unsync();
     let pool = crate::body_pool::BodyPool::new(256);
     let mut body = ExchangeBody::open(source, Some(8), BodyLease::empty(pool));
-    body.read_whole(crate::body::Coding::Identity, 16)
-        .await
-        .unwrap();
-    let BodyState::Whole {
-        content: Content::Plain(data),
-        ..
-    } = &body.state
-    else {
-        panic!("expected a whole plain body");
+    let read = body.read_whole(crate::body::Coding::Identity, 16).await;
+    let Ok(whole) = read.unwrap() else {
+        panic!("it fits");
     };
-    let read_into = data.as_ptr();
+    let read_into = whole.content.bytes().as_ptr();
+    body.state = BodyState::Whole(whole);
 
     let tasks = concord_common::Tasks::current(
         tokio_util::task::TaskTracker::new(),
         tokio_util::sync::CancellationToken::new(),
     );
+    let jq = JqGate::new(1, crate::limits::JQ_MEMORY);
     let rewritten = rewrite_body(
         &mut HeaderMap::new(),
         &mut body,
@@ -876,14 +878,13 @@ async fn an_overflow_of_a_joined_body_sends_the_allocation_it_was_read_into() {
             limit: 16,
             rules: rules(&[r"http-response ^http:// a bbbbbbbb"]),
             coding: crate::body::Coding::Identity,
-            jq: crate::limits::JqGate::new(1, crate::limits::JQ_MEMORY),
         },
-        &tasks,
+        env(&jq, &tasks),
         Duration::from_secs(600),
     )
     .await
     .unwrap();
-    assert!(!rewritten);
+    assert_eq!(rewritten, Rewrite::Undone(Shortage::Size));
     assert!(matches!(body.state, BodyState::Sealed(_)));
     let mut sent = body.into_body(&HeaderMap::new());
     let frame = sent.frame().await.unwrap().unwrap().into_data().unwrap();

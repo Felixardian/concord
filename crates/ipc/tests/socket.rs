@@ -13,8 +13,9 @@ use concord_engine::{Engine, EngineConfig};
 use concord_ipc::{
     AuthError, FramedChannel, FramedReader, FramedWriter, Token, dial, initiate, respond,
 };
+use concord_message::{Incoming, MessageChannel, MessageReader, MessageWriter, ServerConfig};
 use concord_platform::NativePlatform;
-use concord_rpc::{Incoming, MessageChannel, MessageReader, MessageWriter, Server, ServerConfig};
+use concord_rpc::Server;
 use concord_test_support::port_to_bind_later;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

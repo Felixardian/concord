@@ -1,5 +1,6 @@
 use std::io::Read;
 
+use crate::body::Coding;
 use crate::capture::Body;
 
 enum Decoded {
@@ -49,21 +50,11 @@ pub(crate) fn decode_body(data: Vec<u8>, truncated: bool, encoding: &str, limit:
 /// Returns what it read before the data or the limit ran out, so a cut body still shows its start.
 fn decode(coding: &str, data: &[u8], limit: i64) -> Option<Decoded> {
     let reader: Box<dyn Read + '_> = match coding {
-        "gzip" | "x-gzip" => Box::new(flate2::bufread::MultiGzDecoder::new(data)),
-        "deflate" if looks_like_zlib(data) => Box::new(flate2::read::ZlibDecoder::new(data)),
-        "deflate" => Box::new(flate2::read::DeflateDecoder::new(data)),
         "br" => Box::new(brotli_decompressor::Decompressor::new(data, 4096)),
         "zstd" => Box::new(ruzstd::decoding::StreamingDecoder::new(data).ok()?),
-        _ => return None,
+        coding => Coding::named(coding)?.decoder(data),
     };
     read_limited(reader, limit)
-}
-
-fn looks_like_zlib(data: &[u8]) -> bool {
-    match data {
-        [cmf, flg, ..] => cmf & 0x0f == 8 && (u16::from(*cmf) << 8 | u16::from(*flg)) % 31 == 0,
-        _ => false,
-    }
 }
 
 fn read_limited(reader: Box<dyn Read + '_>, limit: i64) -> Option<Decoded> {

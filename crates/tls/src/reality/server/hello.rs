@@ -268,16 +268,7 @@ mod tests {
     }
 
     fn decode_hex(hex: &str) -> Vec<u8> {
-        let cleaned: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-        let (pairs, rem) = cleaned.as_chunks::<2>();
-        assert!(rem.is_empty());
-        pairs
-            .iter()
-            .map(|pair| {
-                let s = std::str::from_utf8(pair).unwrap();
-                u8::from_str_radix(s, 16).unwrap()
-            })
-            .collect()
+        hex::decode(hex.split_whitespace().collect::<String>()).unwrap()
     }
 
     fn decode_array<const N: usize>(hex: &str) -> [u8; N] {

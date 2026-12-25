@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use concord_common::addr::unmap;
+use concord_common::addr::{is_lan, unmap};
 use concord_common::budget::DEFAULT_GEO_LIMIT;
 use concord_common::sync::lock;
 
@@ -210,6 +210,24 @@ struct DefaultGeoOpener;
 
 impl GeoOpener for DefaultGeoOpener {}
 
+pub enum Country {
+    Lan,
+    Code(Box<str>),
+}
+
+impl Country {
+    /// `codes` keeps what the database holds for `ip` from one condition to the next.
+    pub fn matches(&self, ip: IpAddr, geo: &GeoStore, codes: &mut Option<Vec<String>>) -> bool {
+        match self {
+            Country::Lan => is_lan(ip),
+            Country::Code(country) => codes
+                .get_or_insert_with(|| geo.country_codes(ip))
+                .iter()
+                .any(|code| **code == **country),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GeoMemory {
     pub ip_source_bytes: Option<usize>,
@@ -397,14 +415,16 @@ impl GeoStore {
         if loaded { Ok(()) } else { self.reload(file) }
     }
 
-    pub fn has_country(&self, ip: IpAddr, country: &str) -> bool {
-        self.mmdb
-            .load()
-            .as_ref()
-            .is_some_and(|db| db.any_code(ip, |code| code == country))
+    pub fn country(&self, name: &str) -> Result<Country, GeoError> {
+        let name = name.to_lowercase();
+        if name == "lan" {
+            return Ok(Country::Lan);
+        }
+        self.ensure(GeoFile::Mmdb)?;
+        Ok(Country::Code(name.into()))
     }
 
-    pub fn country_codes(&self, ip: IpAddr) -> Vec<String> {
+    pub(crate) fn country_codes(&self, ip: IpAddr) -> Vec<String> {
         let ip = unmap(ip);
         let mut codes = Vec::new();
         if let Some(db) = self.mmdb.load().as_ref() {
@@ -414,14 +434,6 @@ impl GeoStore {
             });
         }
         codes
-    }
-
-    pub fn asn_is(&self, ip: IpAddr, asn: &str) -> bool {
-        let ip = unmap(ip);
-        self.asn
-            .load()
-            .as_ref()
-            .is_some_and(|db| db.asn_is(ip, asn))
     }
 
     pub fn has_asn(&self) -> bool {

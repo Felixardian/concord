@@ -15,9 +15,9 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 
-use super::tests::running;
-use super::tests::running_as;
+use super::tests::{bare_engine, running, running_as};
 use crate::{Engine, EngineConfig};
 
 const PROFILE: &str = "global-ua: ua-of-the-profile\nrules:\n  - MATCH,DIRECT\n";
@@ -75,6 +75,22 @@ fn request(port: u16, path: &str, headers: &[(&str, &str)]) -> FetchRequest {
     }
 }
 
+fn self_signed() -> TlsAcceptor {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let tls_cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .unwrap();
+    TlsAcceptor::from(Arc::new(tls_cfg))
+}
+
 /// Test-only helper that streams `Fetcher::get_into` into a `Vec<u8>`.
 async fn fetch_collect(
     fetcher: &dyn Fetcher,
@@ -106,7 +122,7 @@ async fn a_download_asks_for_any_type_and_gzip_and_unpacks_the_gzip_it_asked_for
     )]))
     .await;
     let (engine, _, _home) = running(PROFILE).await;
-    let (head, body) = fetch_collect(&*engine.shared.fetcher, request(port, "/sub", &[]))
+    let (head, body) = fetch_collect(&**engine.resources.fetcher(), request(port, "/sub", &[]))
         .await
         .unwrap();
     assert_eq!(head.status, 200);
@@ -142,7 +158,7 @@ async fn headers_a_download_names_itself_win_and_its_gzip_stays_packed() {
         ("ACCEPT", "text/yaml"),
         ("Accept-Encoding", "gzip"),
     ];
-    let (head, body) = fetch_collect(&*engine.shared.fetcher, request(port, "/rules", &own))
+    let (head, body) = fetch_collect(&**engine.resources.fetcher(), request(port, "/rules", &own))
         .await
         .unwrap();
     assert_eq!(body, packed);
@@ -171,7 +187,7 @@ impl std::io::Write for Logged {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_plain_body_and_a_refusal_after_a_redirect_read_as_sent() {
+async fn a_plain_body_reads_as_sent_and_a_refusal_after_a_redirect_is_left_unread() {
     let (port, _) = server(BTreeMap::from([
         ("/plain", reply("200 OK", "", b"payload: 1\n")),
         ("/moved", reply("302 Found", "Location: /refused\r\n", b"")),
@@ -195,17 +211,17 @@ async fn a_plain_body_and_a_refusal_after_a_redirect_read_as_sent() {
     let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _logging = tracing::subscriber::set_default(subscriber);
     let (plain_head, plain_body) =
-        fetch_collect(&*engine.shared.fetcher, request(port, "/plain", &[]))
+        fetch_collect(&**engine.resources.fetcher(), request(port, "/plain", &[]))
             .await
             .unwrap();
     assert_eq!(plain_body, b"payload: 1\n");
     assert_eq!(plain_head.header("content-length"), Some("11"));
     let (refused_head, refused_body) =
-        fetch_collect(&*engine.shared.fetcher, request(port, "/moved", &[]))
+        fetch_collect(&**engine.resources.fetcher(), request(port, "/moved", &[]))
             .await
             .unwrap();
     assert_eq!(refused_head.status, 403);
-    assert_eq!(refused_body, b"<html>blocked</html>");
+    assert!(refused_body.is_empty());
     let logged = String::from_utf8(concord_common::sync::lock(&logged.0).clone()).unwrap();
     assert!(
         logged.contains("302 127.0.0.1 -> 403 127.0.0.1"),
@@ -277,6 +293,41 @@ async fn refused_redirect(location: &str, reason: &str) {
     engine.shutdown().await;
 }
 
+#[tokio::test]
+async fn the_user_and_password_of_a_url_go_to_its_origin_alone() {
+    let landed = || reply("200 OK", "", b"ok");
+    let (other, other_heads) = server(BTreeMap::from([("/to", landed())])).await;
+    let to = |location: String| reply("302 Found", &format!("Location: {location}\r\n"), b"");
+    let (port, heads) = server(BTreeMap::from([
+        ("/to", landed()),
+        ("/same", to("/to".into())),
+        ("/away", to(format!("http://127.0.0.1:{other}/to"))),
+        ("/named", to(format!("http://new:pw@127.0.0.1:{other}/to"))),
+    ]))
+    .await;
+    let (engine, _, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
+    let (given, new) = ("Basic YUBiOmPDqTpk", "Basic bmV3OnB3");
+    for (user, path, heads, expected) in [
+        ("a%40b:c%C3%A9:d@", "/to", &heads, Some(given)),
+        ("a%40b:c%C3%A9:d@", "/same", &heads, Some(given)),
+        ("a%40b:c%C3%A9:d@", "/away", &other_heads, None),
+        ("a%40b:c%C3%A9:d@", "/named", &other_heads, Some(new)),
+        ("user@", "/to", &heads, Some("Basic dXNlcjo=")),
+        ("", "/to", &heads, Some("Bearer own")),
+    ] {
+        let mut asked = request(port, path, &[("authorization", "Bearer own")]);
+        asked.url = format!("http://{user}127.0.0.1:{port}{path}");
+        fetch_collect(&**engine.resources.fetcher(), asked)
+            .await
+            .unwrap();
+        let sent = lines(lock(heads).last().unwrap());
+        let sent = sent.iter().filter(|(name, _)| name == "authorization");
+        let sent: Vec<_> = sent.map(|(_, value)| value.as_str()).collect();
+        assert_eq!(sent, Vec::from_iter(expected), "{user}{path}");
+    }
+    engine.shutdown().await;
+}
+
 fn find_budget_exceeded(
     err: &(dyn std::error::Error + 'static),
 ) -> Option<concord_common::budget::BudgetExceeded> {
@@ -305,7 +356,7 @@ async fn the_size_limit_holds_the_unpacked_body() {
     let mut limited = request(port, "/big", &[]);
     limited.limit = 1024;
     let home = concord_platform::HomeDir::new(home.path());
-    let err = download_spilled(&*engine.shared.fetcher, limited, &home, home.root())
+    let err = download_spilled(&**engine.resources.fetcher(), limited, &home, home.root())
         .await
         .err()
         .unwrap();
@@ -359,8 +410,8 @@ async fn gzip_delivers_fixed_size_chunks_within_single_http_frame() {
         writes: Vec::new(),
     };
     let head = engine
-        .shared
-        .fetcher
+        .resources
+        .fetcher()
         .get_into(request(port, "/stream-gz", &[]), &mut sink)
         .await
         .unwrap();
@@ -395,7 +446,7 @@ async fn high_ratio_gzip_bomb_stops_at_the_limit() {
     req.limit = concord_common::stream_buffer::COPY_BUFFER_SIZE as u64 + 1024;
     let limit = req.limit;
     let home = concord_platform::HomeDir::new(home.path());
-    let err = download_spilled(&*engine.shared.fetcher, req, &home, home.root())
+    let err = download_spilled(&**engine.resources.fetcher(), req, &home, home.root())
         .await
         .err()
         .unwrap();
@@ -414,7 +465,7 @@ async fn a_truncated_gzip_body_is_an_error() {
     )]))
     .await;
     let (engine, _, _home) = running(PROFILE).await;
-    let outcome = fetch_collect(&*engine.shared.fetcher, request(port, "/cut", &[])).await;
+    let outcome = fetch_collect(&**engine.resources.fetcher(), request(port, "/cut", &[])).await;
     assert!(outcome.is_err());
     engine.shutdown().await;
 }
@@ -430,7 +481,7 @@ async fn the_wire_budget_refuses_an_oversized_body() {
     let (engine, _, _home) = running(PROFILE).await;
     let mut req = request(port, "/wire", &[]);
     req.limit = 512;
-    let err = fetch_collect(&*engine.shared.fetcher, req)
+    let err = fetch_collect(&**engine.resources.fetcher(), req)
         .await
         .err()
         .unwrap();
@@ -535,7 +586,7 @@ async fn cross_origin_redirect_strips_credentials_and_custom_headers_stickily() 
 
     // 1. Same-origin redirect keeps all headers.
     let (_, same_body) = fetch_collect(
-        &*engine.shared.fetcher,
+        &**engine.resources.fetcher(),
         request(port_a, "/same", &auth_headers),
     )
     .await
@@ -559,7 +610,7 @@ async fn cross_origin_redirect_strips_credentials_and_custom_headers_stickily() 
 
     // 2. Cross-origin redirect (different port) strips credentials and custom auth headers.
     let (_, cross_body) = fetch_collect(
-        &*engine.shared.fetcher,
+        &**engine.resources.fetcher(),
         request(port_a, "/cross", &auth_headers),
     )
     .await
@@ -590,7 +641,7 @@ async fn cross_origin_redirect_strips_credentials_and_custom_headers_stickily() 
 
     // 3. Sticky stripping across A -> B -> A bounce: returning to the initial origin does not restore creds.
     let (_, bounce_body) = fetch_collect(
-        &*engine.shared.fetcher,
+        &**engine.resources.fetcher(),
         request(bounce_start_port, "/out", &auth_headers),
     )
     .await
@@ -614,14 +665,14 @@ async fn cross_origin_redirect_strips_credentials_and_custom_headers_stickily() 
     // 4. 304 Not Modified with Location must not follow redirect, and one that names gzip
     //    arrives with its headers and no content.
     let (not_mod_head, _) = fetch_collect(
-        &*engine.shared.fetcher,
+        &**engine.resources.fetcher(),
         request(port_a, "/not-modified", &[]),
     )
     .await
     .unwrap();
     assert_eq!(not_mod_head.status, 304);
     let (not_mod_gz_head, not_mod_gz_body) = fetch_collect(
-        &*engine.shared.fetcher,
+        &**engine.resources.fetcher(),
         request(port_a, "/not-modified-gzip", &[]),
     )
     .await
@@ -676,7 +727,7 @@ async fn cross_origin_redirect_strips_credentials_and_custom_headers_stickily() 
         }
     });
     let (_, cross_host_body) = fetch_collect(
-        &*engine.shared.fetcher,
+        &**engine.resources.fetcher(),
         request(same_port, "/host-start", &auth_headers),
     )
     .await
@@ -704,21 +755,7 @@ async fn cross_origin_redirect_strips_credentials_and_custom_headers_stickily() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scheme_only_redirect_on_same_host_and_port_strips_credentials() {
-    use tokio_rustls::TlsAcceptor;
-
-    let key = rcgen::KeyPair::generate().unwrap();
-    let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
-        .unwrap()
-        .self_signed(&key)
-        .unwrap();
-    let tls_cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-        )
-        .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+    let acceptor = self_signed();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -768,8 +805,8 @@ async fn scheme_only_redirect_on_same_host_and_port_strips_credentials() {
 
     let (engine, _, _home) = running("global-ua: ua\nrules:\n  - MATCH,DIRECT\n").await;
     engine
-        .shared
-        .fetcher
+        .resources
+        .fetcher()
         .options
         .store(Arc::new(concord_common::CoreOptions {
             skip_cert_verify: true,
@@ -789,7 +826,9 @@ async fn scheme_only_redirect_on_same_host_and_port_strips_credentials() {
         limit: concord_common::budget::DEFAULT_RESOURCE_LIMIT,
         timeout: Duration::from_secs(10),
     };
-    let (_, body) = fetch_collect(&*engine.shared.fetcher, req).await.unwrap();
+    let (_, body) = fetch_collect(&**engine.resources.fetcher(), req)
+        .await
+        .unwrap();
     assert_eq!(body, b"ok");
     let captured = lock(&seen).clone();
     assert_eq!(captured.len(), 2);
@@ -966,7 +1005,10 @@ async fn exercise_oversized_rule_cache_warning() {
     let home = Arc::new(HomeDir::new(dir.path()));
     let events = Arc::new(Events(Mutex::new(Vec::new())));
     let sink: Arc<dyn EventSink> = events.clone();
-    let route = Arc::new(crate::route::RouteCounters::new(sink.clone()));
+    let route = Arc::new(crate::route::RouteCounters::new(
+        sink.clone(),
+        Default::default(),
+    ));
     let geo_store = Arc::new(GeoStore::new(dir.path()));
     let geo = crate::resources::GeoUpdater::new(
         geo_store,
@@ -1114,7 +1156,10 @@ async fn compile_rule_set_remote_oversized_mrs_returns_limit_error_and_preserves
     std::fs::write(&dest, b"kept-existing-rules").unwrap();
 
     let url = format!("http://127.0.0.1:{port}/big.mrs");
-    let err = engine.compile_rule_set("bigset", &url).await.unwrap_err();
+    let err = engine
+        .compile_rule_set("bigset", &url, false)
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             err,
@@ -1267,7 +1312,7 @@ async fn config_apply_rejection_preserves_budget_exceeded_source() {
         .set_len(DEFAULT_GEO_LIMIT + 1)
         .unwrap();
     let geo_err = engine
-        .setup(crate::SetupRequest {
+        .host_setup(crate::SetupRequest {
             source: crate::ProfileSource::Working,
             selected: Default::default(),
             options: Default::default(),
@@ -1292,4 +1337,24 @@ async fn config_apply_rejection_preserves_budget_exceeded_source() {
     );
 
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_core_no_config_was_applied_to_reads_a_remote_rule_set() {
+    let rules = b"payload:\n  - '+.example.com'\n";
+    let (port, _) = server(BTreeMap::from([("/r", reply("200 OK", "", rules))])).await;
+    let url = format!("http://127.0.0.1:{port}/r");
+    for compiles in [false, true] {
+        let (engine, home) = (bare_engine(), tempfile::tempdir().unwrap());
+        let path = home.path().to_str().unwrap();
+        engine.init_async(path, 0).await.unwrap();
+        let read = if compiles {
+            engine.compile_rule_set("r", &url, false).await
+        } else {
+            engine.inspect_rule_set("r", &url, false).await
+        };
+        assert_eq!(read.unwrap().behavior, "domain");
+        assert!(home.path().join("providers/rules/r").exists());
+        engine.shutdown().await;
+    }
 }

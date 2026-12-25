@@ -192,7 +192,7 @@ async fn a_confirmed_slow_dial_moves_the_default_once_in_each_direction_without_
     let (rig, stop) = started(&smart(""), &[("a", 20), ("b", 60)]).await;
     let before = rig.moved.count();
     for host in ["x.org", "y.org"] {
-        let Resolved::Route { chain, .. } =
+        let Resolved::Route(Route { chain, .. }) =
             rig.out.resolve("s", &Rig::flow(host), None, Touch::Yes)
         else {
             panic!("no route");

@@ -9,11 +9,11 @@ use ipnetwork::IpNetwork;
 
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
-use crate::quic::{Crypto, LinkTransport, QuicLink};
-use crate::wireguard::config::{DnsServer, dns_server};
+use crate::quic::{Crypto, LinkTransport, QuicLink, controller_of};
+use crate::stack::options;
+use crate::stack::remote_dns::{DnsServer, DnsTransport, dns_server};
 
 const INITIAL_PACKET_SIZE: u16 = 1242;
-const INITIAL_WINDOW: u64 = 32 * INITIAL_PACKET_SIZE as u64;
 const KEEP_ALIVE: Duration = Duration::from_secs(30);
 const DATAGRAM_FRAME: u64 = 16_383;
 
@@ -73,7 +73,7 @@ impl Config {
         if !(40..=65535).contains(&mtu) {
             return Err(BuildError::invalid("masque MTU must fit an IP packet"));
         }
-        let congestion = stack_congestion(opts)?;
+        let congestion = options::congestion(&opts.ip_stack_congestion_controller)?;
         let dns = remote_dns(opts, l4)?;
         let mut transport = transport(opts);
         concord_quic::limit_windows(&mut transport, ctx.quic_windows);
@@ -125,20 +125,6 @@ fn local_addrs(opts: &MasqueOpts, l4: bool) -> Result<Vec<IpAddr>, BuildError> {
     Ok(addrs)
 }
 
-fn stack_congestion(opts: &MasqueOpts) -> Result<Congestion, BuildError> {
-    let name = opts.ip_stack_congestion_controller.to_ascii_lowercase();
-    let (congestion, implemented) = Congestion::parse(&name);
-    if !implemented {
-        if name != "bbr3" {
-            return Err(BuildError::invalid(
-                "invalid MASQUE IP stack congestion controller",
-            ));
-        }
-        tracing::warn!("MASQUE IP stack bbr3 is unavailable; using cubic");
-    }
-    Ok(congestion)
-}
-
 fn remote_dns(opts: &MasqueOpts, l4: bool) -> Result<Vec<DnsServer>, BuildError> {
     let dns = if opts.remote_dns_resolve {
         opts.dns
@@ -157,7 +143,7 @@ fn remote_dns(opts: &MasqueOpts, l4: bool) -> Result<Vec<DnsServer>, BuildError>
     if l4
         && dns
             .iter()
-            .any(|server| server.transport != crate::wireguard::config::DnsTransport::Tcp)
+            .any(|server| server.transport != DnsTransport::Tcp)
     {
         return Err(BuildError::unsupported(
             "MASQUE L4 remote DNS requires tcp:// servers",
@@ -168,31 +154,15 @@ fn remote_dns(opts: &MasqueOpts, l4: bool) -> Result<Vec<DnsServer>, BuildError>
 
 fn transport(opts: &MasqueOpts) -> quinn::TransportConfig {
     let mut transport = concord_quic::transport_config();
-    let mut cubic = quinn::congestion::CubicConfig::default();
-    cubic.initial_window(INITIAL_WINDOW);
-    transport.congestion_controller_factory(Arc::new(cubic));
     transport
         .initial_mtu(INITIAL_PACKET_SIZE)
         .keep_alive_interval(Some(KEEP_ALIVE));
     concord_quic::configure_datagrams(&mut transport, DATAGRAM_FRAME);
-    let cwnd = concord_quic::or_default(opts.cwnd, concord_quic::DEFAULT_CWND);
-    match opts.congestion_controller.as_str() {
-        "new_reno" => {
-            let mut reno = quinn::congestion::NewRenoConfig::default();
-            reno.initial_window(INITIAL_WINDOW);
-            transport.congestion_controller_factory(Arc::new(reno));
-        }
-        "bbr" | "bbr_meta_v1" | "bbr_meta_v2" => {
-            transport.congestion_controller_factory(concord_quic::bbr_factory(
-                concord_quic::BbrProfile::parse(&opts.bbr_profile),
-                cwnd * if opts.congestion_controller == "bbr_meta_v1" {
-                    concord_quic::INITIAL_PACKET_SIZE
-                } else {
-                    u64::from(INITIAL_PACKET_SIZE)
-                },
-            ));
-        }
-        _ => {}
-    }
+    let packet = match opts.congestion_controller.as_str() {
+        "bbr_meta_v1" => concord_quic::INITIAL_PACKET_SIZE,
+        _ => u64::from(INITIAL_PACKET_SIZE),
+    };
+    let (name, profile) = (&opts.congestion_controller, &opts.bbr_profile);
+    transport.congestion_controller_factory(controller_of(name, profile, opts.cwnd, packet));
     transport
 }

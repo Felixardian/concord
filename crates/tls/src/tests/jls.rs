@@ -261,7 +261,7 @@ async fn jls_tcp_browses_a_verified_http2_fallback() {
 
 #[test]
 fn jls_native_hello_matches_the_go_capture() {
-    // Go 1.27.3 darwin/arm64, mihomo 3c0d10a5 / jls-tls 67adc0e2f796: the first record a
+    // Go 1.27.3 darwin/arm64, mihomo d46a8e8b / jls-tls 67adc0e2f796: the first record a
     // transport/jls NewClient (server name example.com, user name/secret, ALPN h2 and http/1.1)
     // writes into a net.Pipe, with the random, session ID and every key share zeroed.
     let alpn = ["h2".to_owned(), "http/1.1".to_owned()];

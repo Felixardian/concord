@@ -258,9 +258,10 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::InlineSlot;
+    use crate::testing::parse_ip;
     use crate::wire::{
         DropReason, FLAG_ACK, FLAG_RST, FLAG_SYN, L4Checksum, TcpHeader, TcpOptions, emit_tcp,
-        parse_ip, parse_tcp,
+        parse_tcp,
     };
     use crate::{Admit, Congestion, Egress, NetStream, StackConfig, TcpInput, TcpStack};
 

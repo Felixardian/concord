@@ -7,10 +7,7 @@ use std::time::{Duration, Instant};
 use concord_common::sync::lock;
 
 use crate::rx_ring::{RawRxLayout, RawRxRing};
-use crate::{
-    ABI_VERSION, Callbacks, IO_READ, IO_WRITE, LIBRARY_NAME, Library, LoadError, Waker,
-    kept_on_error,
-};
+use crate::{ABI_VERSION, Callbacks, IO_READ, IO_WRITE, LIBRARY_NAME, Library, LoadError, Waker};
 
 /// Callbacks for an in-process stub `Library` that exercises real `Node::start` / `Node::drop`
 /// (`cts_start`, `cts_rx_ring_acquire`, `cts_rx_ring_release`, `cts_stop`) without loading Go.
@@ -182,7 +179,7 @@ pub fn install_stub_library(hooks: StubFfiHooks) -> Result<&'static Library, Loa
             cause: "unexpected symbol".to_string(),
         }),
     })?;
-    let leaked: &'static Library = Box::leak(Box::new(bound.with_optional_lib(None)));
+    let leaked: &'static Library = Box::leak(Box::new(bound));
     Ok(*LIB.get_or_init(|| leaked))
 }
 
@@ -205,8 +202,7 @@ impl Library {
         // library handle is leaked so the Go runtime is never unloaded.
         let raw = unsafe { libloading::Library::new(path) }
             .map_err(|err| LoadError::Stage(err.to_string()))?;
-        let (bound, raw) = kept_on_error(raw, Library::bind)?;
-        Ok(Box::leak(Box::new(bound.into_library(raw.into()))))
+        Ok(Box::leak(Box::new(Library::keep(raw.into())?)))
     }
 
     /// Compiles `crates/tsnet/go` with `ctstest` and the shipped `omit-tags.txt` into an

@@ -198,7 +198,7 @@ func TestSplitRouteSharingDefaultServerAddressStaysIsolated(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Part A1 (§13.2(b)(1)): identical single-server DefaultResolvers and split Routes ([shared] vs [shared])
+	// Part A1: identical single-server DefaultResolvers and split Routes ([shared] vs [shared])
 	// must still serve the explicit split route and reject unheld domains without touching default resolvers.
 	identicalCfg := dns.Config{
 		AcceptDNS:        true,

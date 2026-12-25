@@ -11,16 +11,16 @@ impl Engine {
     /// last one whole; a field left unknown stays unknown. New connections
     /// route by it; established ones keep their route.
     pub fn set_network_identity(&self, identity: NetworkIdentity) {
-        self.shared
+        self.env
             .network
             .store(Some(Arc::new(identity.normalized())));
     }
 
     /// The identity in force, the host's report or the platform's reading.
     pub fn network_identity(&self) -> Option<Arc<NetworkIdentity>> {
-        self.shared
+        self.env
             .network
             .load_full()
-            .or_else(|| self.shared.platform.network_identity().map(Arc::new))
+            .or_else(|| self.env.platform.network_identity().map(Arc::new))
     }
 }

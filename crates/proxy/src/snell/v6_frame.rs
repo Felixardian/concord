@@ -3,12 +3,12 @@ use std::io;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::aead::AES_128_GCM;
 use bytes::BytesMut;
 use concord_common::stream_buffer::BufferRequirements;
 
 use super::codec::{Decode, Encode};
-use super::frame::{Chunk, derive};
+use super::frame::{Aead, Chunk};
 use super::v6_profile::Profile;
 use crate::util::{invalid_data, unix_secs};
 
@@ -45,52 +45,6 @@ impl Mode {
 
     fn is_raw(&self) -> bool {
         matches!(self, Self::Raw)
-    }
-}
-
-struct Aead {
-    key: LessSafeKey,
-    nonce: [u8; 12],
-}
-
-impl Aead {
-    fn new(psk: &[u8], salt: &[u8]) -> io::Result<Self> {
-        let key = UnboundKey::new(&AES_128_GCM, &derive(psk, salt, 16)?)
-            .map_err(|_| io::Error::other("snell v6 key"))?;
-        Ok(Self {
-            key: LessSafeKey::new(key),
-            nonce: [0; 12],
-        })
-    }
-    fn step(&mut self) -> Nonce {
-        let nonce = Nonce::assume_unique_for_key(self.nonce);
-        for byte in &mut self.nonce {
-            *byte = byte.wrapping_add(1);
-            if *byte != 0 {
-                break;
-            }
-        }
-        nonce
-    }
-    fn seal(&mut self, data: &mut [u8], aad: &[u8]) -> io::Result<()> {
-        let len = data
-            .len()
-            .checked_sub(TAG)
-            .ok_or_else(|| invalid_data("snell v6 tag space"))?;
-        let (plain, tag_space) = data.split_at_mut(len);
-        let nonce = self.step();
-        let tag = self
-            .key
-            .seal_in_place_separate_tag(nonce, Aad::from(aad), plain)
-            .map_err(|_| io::Error::other("snell v6 seal"))?;
-        tag_space.copy_from_slice(tag.as_ref());
-        Ok(())
-    }
-    fn open<'a>(&mut self, data: &'a mut [u8], aad: &[u8]) -> io::Result<&'a mut [u8]> {
-        let nonce = self.step();
-        self.key
-            .open_in_place(nonce, Aad::from(aad), data)
-            .map_err(|_| invalid_data("snell v6 authentication failed"))
     }
 }
 
@@ -131,7 +85,7 @@ impl Sealer {
         rand::fill(&mut salt[..]);
         Ok(Self(SendState::Encrypted(Encrypted {
             shape,
-            aead: Aead::new(psk, &salt)?,
+            aead: Aead::new(&AES_128_GCM, psk, &salt)?,
             salt,
             salt_sent: false,
         })))
@@ -140,7 +94,7 @@ impl Sealer {
     #[cfg(test)]
     pub(super) fn set_test_salt(&mut self, psk: &[u8], salt: [u8; SALT]) -> io::Result<()> {
         if let SendState::Encrypted(state) = &mut self.0 {
-            state.aead = Aead::new(psk, &salt)?;
+            state.aead = Aead::new(&AES_128_GCM, psk, &salt)?;
             state.salt = salt;
         }
         Ok(())
@@ -347,7 +301,7 @@ impl Opener {
         {
             self.salt = Some(salt);
         }
-        self.aead = Some(Aead::new(&self.psk, &salt)?);
+        self.aead = Some(Aead::new(&AES_128_GCM, &self.psk, &salt)?);
         Ok(true)
     }
 

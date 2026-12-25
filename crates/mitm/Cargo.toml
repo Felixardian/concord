@@ -63,6 +63,10 @@ rquickjs = { workspace = true, optional = true }
 [target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]
 rquickjs = { workspace = true, optional = true, features = ["bindgen"] }
 
+# The iOS library's global allocator gives freed memory back to the system; libc's does not.
+[target.'cfg(target_os = "ios")'.dependencies]
+rquickjs = { workspace = true, optional = true, features = ["bindgen", "rust-alloc"] }
+
 [dev-dependencies]
 concord-test-support = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }

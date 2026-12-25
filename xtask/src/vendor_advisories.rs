@@ -283,6 +283,13 @@ mod tests {
             })
             .collect();
         let document = Document::parse(manifest.as_str()).unwrap();
+        let sources = document.as_item()["patch"].as_table_like().unwrap();
+        for (_, patches) in sources.iter().filter(|(source, _)| *source != "crates-io") {
+            for (name, patch) in patches.as_table_like().unwrap().iter() {
+                assert_eq!(patch["path"].as_str(), Some(&*format!("vendor/{name}")));
+                patched.push(format!("vendor/{name}"));
+            }
+        }
         let mut excluded: Vec<String> = document.as_item()["workspace"]["exclude"]
             .as_array()
             .unwrap()

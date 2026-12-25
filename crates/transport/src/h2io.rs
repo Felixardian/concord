@@ -15,15 +15,16 @@ use tokio::time::{Instant, Sleep, sleep, sleep_until};
 use crate::ended::Ended;
 
 mod checked;
+mod conn;
 mod drive;
 mod opening;
 mod slot;
 pub use checked::checked_handshake;
+pub use conn::H2Conn;
 pub(crate) use drive::spawn_checked_connection;
 pub use drive::{Activity, spawn_handshake};
-pub(crate) use slot::{ClientSlot, SafeSender, StreamGuard, reserve_stream};
-#[cfg(test)]
-use slot::{Live, sender_max_streams};
+pub(crate) use slot::ClientSlot;
+pub use slot::{StreamGuard, reserve_stream};
 
 /// Least and most padding of the empty END_STREAM DATA frame ahead of the reset, as Chromium's
 /// `SpdySession::EnqueueResetStreamFrame` picks it.
@@ -70,7 +71,16 @@ pub(crate) fn windows_within(
 }
 
 pub fn client_builder_within(limit: Option<H2WindowLimit>) -> h2::client::Builder {
-    let (stream, connection) = windows_within(STREAM_WINDOW, CONN_WINDOW, limit);
+    client_builder_with(0, limit)
+}
+
+/// As [`client_builder_within`], for a chosen stream window; 0 is the default one.
+pub(crate) fn client_builder_with(
+    stream: u32,
+    limit: Option<H2WindowLimit>,
+) -> h2::client::Builder {
+    let stream = if stream == 0 { STREAM_WINDOW } else { stream };
+    let (stream, connection) = windows_within(stream, CONN_WINDOW, limit);
     let mut builder = h2::client::Builder::new();
     builder
         .initial_window_size(stream)

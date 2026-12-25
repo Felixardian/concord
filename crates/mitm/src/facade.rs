@@ -1,13 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::capture::ExchangeQuery;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
-use concord_common::exchange_query::ExchangeQuery;
+use concord_common::budget::BudgetExceeded;
 use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamDialer};
 use concord_common::{BoxStream, EventSink, Tasks};
 use concord_config::mitm::MitmDef;
-use concord_config::mitm::module::ModuleInput;
+use concord_config::mitm::module::{ModuleInput, ModuleLimit};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 
@@ -20,10 +21,11 @@ use crate::config::{
 use crate::cron::LocalClock;
 use crate::engine::{MitmEngine, Shared};
 use crate::leave::{HostPin, Section};
-use crate::limits::{JQ_MEMORY, JqGate, Limits, Pressure, ScriptPool};
+use crate::limits::{HostCeilings, JQ_MEMORY, JqGate, Limits, Pressure, ScriptPool};
 use crate::module_view::{ModuleView, view_module};
 use crate::rules::{Pins, PreparedResources};
 use crate::script::{EVENT_ENGINE_STARTED, EVENT_PROFILE_RELOADED, ScriptHost, ScriptRuntime};
+use crate::shortage::Room;
 use crate::task::{ScriptOutput, ScriptRunError};
 
 /// Input to the single [`Mitm::prepare`] transition path. Construct via [`PrepareTarget::from_def`]
@@ -66,7 +68,9 @@ pub struct MitmEnv {
     pub trust: Arc<TrustStore>,
     pub dialer: Arc<dyn UpstreamDialer>,
     pub clock: Arc<dyn LocalClock>,
-    pub runtime: Option<Arc<dyn ScriptRuntime>>,
+    pub ceilings: Option<HostCeilings>,
+    /// Scripts and body rewrites run only where what they need keeps the process below this.
+    pub memory: Option<u64>,
     /// Where scripts' notifications go.
     pub events: Arc<dyn EventSink>,
     /// Where the engines of the sections committed before the next `commit` run.
@@ -122,12 +126,13 @@ impl PreparedMitm {
         self
     }
 
-    fn errors(&self) -> Vec<SectionError> {
-        match &self.kind {
-            PreparedKind::Disable => Vec::new(),
-            PreparedKind::KeepUnchanged { applied } => applied.section_errors(),
-            PreparedKind::Enable { compiled, .. } => compiled.applied.section_errors(),
-        }
+    fn errors(&self) -> impl Iterator<Item = &SectionError> {
+        let applied = match &self.kind {
+            PreparedKind::Disable => None,
+            PreparedKind::KeepUnchanged { applied } => Some(&**applied),
+            PreparedKind::Enable { compiled, .. } => Some(&compiled.applied),
+        };
+        applied.into_iter().flat_map(Applied::section_errors)
     }
 }
 
@@ -141,6 +146,7 @@ pub struct Mitm {
     #[cfg(feature = "script")]
     quickjs: Option<Arc<crate::quickjs::QuickJs>>,
     shared: Arc<Shared>,
+    ceilings: Option<HostCeilings>,
     state: Mutex<State>,
     current: Arc<ArcSwapOption<MitmEngine>>,
 }
@@ -249,22 +255,32 @@ impl Mitm {
         })
     }
 
+    #[cfg(feature = "script")]
     pub fn new(env: MitmEnv) -> Mitm {
+        let store = env
+            .ceilings
+            .map_or(crate::quickjs::MAX_STORE, |ceilings| ceilings.store);
+        let quickjs = crate::quickjs::QuickJs::new(env.home.clone(), store);
+        let mut mitm = Self::with_runtime(env, Some(quickjs.clone()));
+        mitm.quickjs = Some(quickjs);
+        mitm
+    }
+
+    #[cfg(not(feature = "script"))]
+    pub fn new(env: MitmEnv) -> Mitm {
+        Self::with_runtime(env, None)
+    }
+
+    pub(crate) fn with_runtime(env: MitmEnv, runtime: Option<Arc<dyn ScriptRuntime>>) -> Mitm {
         let trust = Arc::new(ArcSwap::new(env.trust));
+        let ceilings = env.ceilings;
         let defaults = Limits::defaults();
         let script_pool =
             ScriptPool::new(defaults.script_memory as usize, defaults.script_concurrency);
-        #[cfg(feature = "script")]
-        let quickjs = env
-            .runtime
-            .is_none()
-            .then(|| crate::quickjs::QuickJs::new(env.home.clone(), trust.clone()));
-        #[cfg(feature = "script")]
-        let runtime = env
-            .runtime
-            .or_else(|| quickjs.clone().map(|js| js as Arc<dyn ScriptRuntime>));
-        #[cfg(not(feature = "script"))]
-        let runtime = env.runtime;
+        let jq = match ceilings {
+            Some(_) => JqGate::sharing(script_pool.slots(), JQ_MEMORY),
+            None => JqGate::new(defaults.script_concurrency, JQ_MEMORY),
+        };
         let pressure = Arc::new(Pressure::default());
         let shared = Arc::new(Shared {
             authority: Arc::new(Authority::new(env.home)),
@@ -276,15 +292,18 @@ impl Mitm {
             clock: env.clock,
             events: env.events,
             script_pool,
-            jq: JqGate::new(defaults.script_concurrency, JQ_MEMORY),
+            jq,
+            room: Room::new(env.memory),
+            upstream_windows: ceilings.map(|ceilings| ceilings.upstream_windows),
             bodies: crate::body_pool::BodyPool::new(
                 usize::try_from(defaults.body_buffer).unwrap_or(1),
             ),
         });
         Mitm {
             #[cfg(feature = "script")]
-            quickjs,
+            quickjs: None,
             shared,
+            ceilings,
             state: Mutex::default(),
             current: Arc::new(ArcSwapOption::empty()),
         }
@@ -318,6 +337,7 @@ impl Mitm {
                 self.shared.authority.resources_dir(),
             ),
             scripts: self.shared.scripts.clone(),
+            ceilings: self.ceilings,
         }
     }
 
@@ -335,7 +355,7 @@ impl Mitm {
     }
 
     pub fn certificate(&self) -> Result<Option<CertificateInfo>, CaError> {
-        match self.shared.authority.current() {
+        match self.shared.authority.reload() {
             Ok(ca) => Ok(Some(ca.info())),
             Err(CaError::Missing) => Ok(None),
             Err(err) => Err(err),
@@ -354,12 +374,16 @@ impl Mitm {
         check_def(&MitmDef::read(raw), &self.parse_env())
     }
 
+    pub fn module_limit(&self) -> ModuleLimit {
+        self.ceilings.map(|host| host.module).unwrap_or_default()
+    }
+
     pub fn read_module(
         &self,
         text: &str,
         input: &ModuleInput<'_>,
         stored: impl Fn(&str) -> Option<String>,
-    ) -> ModuleView {
+    ) -> Result<ModuleView, BudgetExceeded> {
         view_module(text, input, &self.parse_env(), &stored)
     }
 
@@ -410,15 +434,15 @@ impl Mitm {
 
     /// The errors `prepared` reports that the section in force does not.
     pub fn new_errors(&self, prepared: &PreparedMitm) -> Vec<SectionError> {
-        let current = lock(&self.state)
-            .applied
-            .as_ref()
-            .map(|applied| applied.section_errors())
-            .unwrap_or_default();
+        let applied = lock(&self.state).applied.clone();
+        let current: HashSet<&SectionError> = applied
+            .iter()
+            .flat_map(|applied| applied.section_errors())
+            .collect();
         prepared
             .errors()
-            .into_iter()
             .filter(|error| !current.contains(error))
+            .cloned()
             .collect()
     }
 
@@ -482,6 +506,7 @@ impl Mitm {
                     return CommitOutcome { errors, all_errors };
                 }
                 state.applied = Some(applied);
+                self.shared.apply_limits(&config.limits);
                 let engine = Arc::new(MitmEngine::new(config, self.shared.clone(), trust, tasks));
                 self.current.store(Some(engine.clone()));
                 if let Some(previous) = &previous {

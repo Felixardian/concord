@@ -906,6 +906,12 @@ where
                     // Received trailers, no more data expected
                     return Poll::Ready(Ok(None));
                 }
+                // Concord: an empty DATA frame is legal anywhere in a body and does not end it. Yielding
+                // at each keeps a peer that sends nothing else from holding the task.
+                Ok(Some(Frame::Data(PayloadLen(0)))) => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 Ok(Some(Frame::Data { .. })) => (),
                 Ok(Some(other_frame)) => {
                     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1

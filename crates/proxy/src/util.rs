@@ -1,3 +1,4 @@
+pub(crate) use concord_common::dial::bounded;
 pub(crate) use concord_common::sync::lock;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -1,6 +1,7 @@
 use super::crypto::{Aead, Ctr};
 use super::wire::{x25519_agree, x25519_from_raw, x25519_public};
 use super::*;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use concord_common::Stream;
 use rand::RngExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -107,13 +108,13 @@ async fn records_match_wire_chunking_and_survive_split_backpressure() {
             let session = record::Session {
                 united: united.clone(),
                 send: Aead::new(b"upload", &united, aes).unwrap(),
-                recv: Some(Aead::new(b"download", &united, aes).unwrap()),
-                aes,
+                receive: record::Receive::Keyed {
+                    aead: Aead::new(b"download", &united, aes).unwrap(),
+                    iv: [8; 16],
+                    padding: Some(16),
+                },
                 iv: [9; 16],
-                recv_iv: Some([8; 16]),
-                padding: Some(16),
                 prewrite: Vec::new(),
-                resume: None,
                 random,
             };
             let io = Encrypted::new(Box::new(near), session);
@@ -331,13 +332,13 @@ async fn tampered_padding_records_and_truncated_records_never_release_plaintext(
         let session = record::Session {
             united: Arc::from(&b"united"[..]),
             send: Aead::new(b"send", b"united", true).unwrap(),
-            recv: Some(Aead::new(b"recv", b"united", true).unwrap()),
-            aes: true,
+            receive: record::Receive::Keyed {
+                aead: Aead::new(b"recv", b"united", true).unwrap(),
+                iv: [0; 16],
+                padding: Some(16),
+            },
             iv: [0; 16],
-            recv_iv: Some([0; 16]),
-            padding: Some(16),
             prewrite: Vec::new(),
-            resume: None,
             random: false,
         };
         let mut io = Encrypted::new(Box::new(near), session);
@@ -509,13 +510,13 @@ async fn vision_direct_drains_decrypted_tail_and_keeps_random_header_mask() {
         let session = record::Session {
             united: Arc::from(&b"united"[..]),
             send: Aead::new(b"send", b"united", true).unwrap(),
-            recv: Some(Aead::new(b"recv", b"united", true).unwrap()),
-            aes: true,
+            receive: record::Receive::Keyed {
+                aead: Aead::new(b"recv", b"united", true).unwrap(),
+                iv: [9; 16],
+                padding: Some(16),
+            },
             iv: [8; 16],
-            recv_iv: Some([9; 16]),
-            padding: Some(16),
             prewrite: Vec::new(),
-            resume: None,
             random,
         };
         let (read, write) = Encrypted::new(Box::new(near), session).into_halves();
@@ -687,13 +688,13 @@ async fn record_body_length_accepts_17_and_17000_and_rejects_adjacent_values() {
         let session = record::Session {
             united: Arc::from(&b"united"[..]),
             send: Aead::new(b"send", b"united", true).unwrap(),
-            recv: Some(Aead::new(b"recv", b"united", true).unwrap()),
-            aes: true,
+            receive: record::Receive::Keyed {
+                aead: Aead::new(b"recv", b"united", true).unwrap(),
+                iv: [0; 16],
+                padding: Some(16),
+            },
             iv: [0; 16],
-            recv_iv: Some([0; 16]),
-            padding: Some(16),
             prewrite: Vec::new(),
-            resume: None,
             random: false,
         };
         let mut io = Encrypted::new(Box::new(near), session);
@@ -737,13 +738,13 @@ async fn zero_padding_session_starts_at_record_header() {
             let session = record::Session {
                 united: united.clone(),
                 send: Aead::new(b"send", &united, aes).unwrap(),
-                recv: Some(Aead::new(b"recv", &united, aes).unwrap()),
-                aes,
+                receive: record::Receive::Keyed {
+                    aead: Aead::new(b"recv", &united, aes).unwrap(),
+                    iv: [4; 16],
+                    padding: None,
+                },
                 iv: [3; 16],
-                recv_iv: Some([4; 16]),
-                padding: None,
                 prewrite: Vec::new(),
-                resume: None,
                 random,
             };
             let mut io = Encrypted::new(Box::new(near), session);
@@ -770,13 +771,13 @@ async fn zero_padding_session_starts_at_record_header() {
             let declared_zero = record::Session {
                 united: united.clone(),
                 send: Aead::new(b"send", &united, aes).unwrap(),
-                recv: Some(Aead::new(b"recv", &united, aes).unwrap()),
-                aes,
+                receive: record::Receive::Keyed {
+                    aead: Aead::new(b"recv", &united, aes).unwrap(),
+                    iv: [4; 16],
+                    padding: Some(0),
+                },
                 iv: [3; 16],
-                recv_iv: Some([4; 16]),
-                padding: Some(0),
                 prewrite: Vec::new(),
-                resume: None,
                 random,
             };
             let mut io = Encrypted::new(Box::new(near), declared_zero);

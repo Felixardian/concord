@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::sync::lock;
-use concord_common::{Address, RouteStamp};
+use concord_common::{Address, BoxStream, RouteStamp};
 use concord_tls::TrustStore;
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,6 +26,8 @@ pub struct FakeEnv {
     /// The chains a dial to a target reports, where the proxy alone does not decide them.
     pub routes: Mutex<HashMap<String, Vec<String>>>,
     pub refuse: AtomicBool,
+    /// What the next dial hands over in place of a connection.
+    pub given: Mutex<Option<BoxStream>>,
 }
 
 impl FakeEnv {
@@ -39,6 +41,7 @@ impl FakeEnv {
             hosts: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
             refuse: AtomicBool::new(false),
+            given: Mutex::new(None),
         })
     }
 
@@ -58,6 +61,13 @@ impl ProbeEnv for FakeEnv {
         lock(&self.dials).push((target.to_string(), proxy.map(str::to_string)));
         if self.refuse.load(Ordering::SeqCst) {
             return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"));
+        }
+        if let Some(stream) = lock(&self.given).take() {
+            return Ok(Dialed {
+                stream,
+                chains: Vec::new(),
+                route: None,
+            });
         }
         let addr = match target {
             Address::Socket(addr) => *addr,

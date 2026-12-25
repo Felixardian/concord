@@ -9,12 +9,11 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::probe::{Point, Probes};
+
 /// Upper bound for a replaced or halted tsnet node to finish `cts_stop` and drain its per-attempt
 /// task scope (matches sing-box `FatalStopTimeout = 10 s`, `824dbcf` `constant/timeout.go:18`).
 pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(10);
-
-#[cfg(any(test, feature = "test-support"))]
-pub type WaitDrainingHook = Arc<dyn Fn(&TaskTracker) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AdmitResult {
@@ -49,8 +48,7 @@ pub(crate) async fn wait_stopped(draining: Vec<LifecycleReceipt>) {
 #[derive(Clone, Default)]
 pub(crate) struct DirReceipts {
     map: Arc<Mutex<HashMap<PathBuf, Vec<ReceiptEntry>>>>,
-    #[cfg(any(test, feature = "test-support"))]
-    on_wait_draining: Arc<Mutex<Option<WaitDrainingHook>>>,
+    probes: Probes,
 }
 
 impl DirReceipts {
@@ -66,13 +64,7 @@ impl DirReceipts {
 
     /// Waits for `entry` until its recorded deadline; false if it passed it.
     async fn settle(&self, entry: &ReceiptEntry) -> bool {
-        #[cfg(any(test, feature = "test-support"))]
-        if !entry.receipt.is_empty() {
-            let hook = lock(&self.on_wait_draining).clone();
-            if let Some(hook) = hook {
-                hook(&entry.receipt);
-            }
-        }
+        self.probes.tell(Point::StopWaits, || entry.receipt.clone());
         tokio::time::timeout_at(entry.deadline, entry.receipt.wait())
             .await
             .is_ok()
@@ -90,22 +82,6 @@ impl DirReceipts {
             !list.is_empty()
         });
         out
-    }
-
-    #[cfg(test)]
-    pub(crate) fn snapshot(&self, canonical_dir: &Path) -> Vec<LifecycleReceipt> {
-        self.pending(Some(canonical_dir))
-            .into_iter()
-            .map(|(_, entry)| entry.receipt)
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn all_pending(&self) -> Vec<LifecycleReceipt> {
-        self.pending(None)
-            .into_iter()
-            .map(|(_, entry)| entry.receipt)
-            .collect()
     }
 
     /// Sole directory admission gate for starting a new Go node on `canonical_dir`: `Ready` once
@@ -156,9 +132,8 @@ impl DirReceipts {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_on_wait_draining(&self, hook: Option<WaitDrainingHook>) {
-        *lock(&self.on_wait_draining) = hook;
+    pub(crate) fn probes(&self) -> &Probes {
+        &self.probes
     }
 }
 
@@ -229,6 +204,27 @@ impl NodeIdentity {
             },
             dir: canonical_dir.to_path_buf(),
             root_cas: root_cas.to_vec(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl DirReceipts {
+        pub(crate) fn snapshot(&self, canonical_dir: &Path) -> Vec<LifecycleReceipt> {
+            self.pending(Some(canonical_dir))
+                .into_iter()
+                .map(|(_, entry)| entry.receipt)
+                .collect()
+        }
+
+        pub(crate) fn all_pending(&self) -> Vec<LifecycleReceipt> {
+            self.pending(None)
+                .into_iter()
+                .map(|(_, entry)| entry.receipt)
+                .collect()
         }
     }
 }

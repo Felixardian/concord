@@ -30,7 +30,7 @@ pub struct ServiceFault {
 
 impl ServiceFault {
     /// mihomo only logs a profile listener that does not start (`listener/listener.go:640`
-    /// at `3c0d10a5`); the host is told of it too, since its user sees faults and not the log.
+    /// at `d46a8e8b`); the host is told of it too, since its user sees faults and not the log.
     pub(crate) fn listener(
         id: &ListenerId,
         address: String,

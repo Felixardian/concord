@@ -3,13 +3,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use concord_common::BoxStream;
+use concord_common::resets::{Resets, Ticket};
 use concord_common::sync::lock;
 use concord_tls::{TlsConnector, TlsOptions};
 use hickory_proto::op::Message;
 
 use crate::client::{Client, Params, by_deadline, exchange_framed, host_port, with_random_id};
 use crate::dialer::{Connector, Cx};
-use crate::resets::{Resets, Ticket};
 
 const MAX_IDLE: usize = 8;
 
@@ -65,27 +65,27 @@ impl DotClient {
             reuse: !params.is_true("disable-reuse"),
             idle: Mutex::new(IdlePool {
                 conns: Vec::new(),
-                resets: Resets::new(),
+                resets: Resets::default(),
             }),
         })
     }
 
     /// An idle connection, or what to dial one under.
-    fn take_idle(&self) -> Result<(BoxStream, Ticket), (Resets, Ticket)> {
+    fn take_idle(&self) -> Result<(BoxStream, Ticket), Ticket> {
         let mut idle = lock(&self.idle);
         let ticket = idle.resets.ticket();
         match idle.conns.pop() {
             Some(conn) => Ok((conn, ticket)),
-            None => Err((idle.resets.clone(), ticket)),
+            None => Err(ticket),
         }
     }
 
-    fn put_idle(&self, conn: BoxStream, ticket: Ticket) {
+    fn put_idle(&self, conn: BoxStream, ticket: &Ticket) {
         if !self.reuse {
             return;
         }
         let mut idle = lock(&self.idle);
-        if !idle.resets.none_since(ticket) {
+        if !ticket.current() {
             return;
         }
         if idle.conns.len() >= MAX_IDLE {
@@ -110,15 +110,15 @@ impl Client for DotClient {
             loop {
                 let (mut conn, ticket, reused) = match self.take_idle() {
                     Ok((conn, ticket)) => (conn, ticket, true),
-                    Err((resets, ticket)) => {
-                        let conn = resets.dial(ticket, self.dial(cx)).await?;
+                    Err(ticket) => {
+                        let conn = ticket.dial(self.dial(cx)).await?;
                         (conn, ticket, false)
                     }
                 };
                 match exchange_framed(&mut conn, &req).await {
                     Ok(mut resp) => {
                         resp.metadata.id = original;
-                        self.put_idle(conn, ticket);
+                        self.put_idle(conn, &ticket);
                         return Ok(resp);
                     }
                     Err(err) if !reused => return Err(err),

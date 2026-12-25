@@ -265,14 +265,11 @@ proxy-groups:
         )
         .expect("p1 is routable");
     assert_eq!(&*chosen, "p1");
-    let Resolved::Route {
+    let Route {
         chain,
         provider_chain,
         ..
-    } = resolved
-    else {
-        panic!("expected Route");
-    };
+    } = resolved;
     assert_eq!(
         chain.iter().map(|n| &**n).collect::<Vec<_>>(),
         ["p1", "s", "o"]
@@ -1084,7 +1081,7 @@ proxy-groups:
     }
     assert_batch_eq(&full_rig, &dirty_rig, "select-set-via-store").await;
     for rig in both {
-        rig.store.set("sel", "");
+        rig.store.remove("sel");
     }
     assert_batch_eq(&full_rig, &dirty_rig, "select-empty-via-store").await;
 

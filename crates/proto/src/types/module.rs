@@ -19,6 +19,10 @@ dto! {
         /// The language requirement expressions read, as `zh-Hans`.
         #[serde(default)]
         pub language: String,
+        /// The system's version requirement expressions read, as
+        /// `Version 17.4.1 (Build 21E236)`; empty when it is not known.
+        #[serde(default)]
+        pub system_version: String,
     }
 
     /// Every line of a module that takes effect is in `views`, `rules`, `ruleSets`,
@@ -183,7 +187,7 @@ pub enum MitmModuleFormat {
 pub enum MitmModuleOff {
     /// `#!requirement` does not hold.
     Requirement,
-    /// `#!requirement` cannot be read.
+    /// `#!requirement` cannot be read, or turns on a value Concord does not know.
     RequirementUnreadable,
 }
 
@@ -249,7 +253,8 @@ pub enum MitmIgnoreReason {
     ManagedCa,
     /// A line requirement that does not hold.
     Requirement,
-    /// A line requirement that cannot be read.
+    /// A line requirement that cannot be read, or that turns on a value Concord does not know,
+    /// which `detail` then names.
     RequirementUnreadable,
     /// A `dns` or `rule` script.
     ScriptType,

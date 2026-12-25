@@ -1,106 +1,104 @@
-//! One run of a node, from starting it in the library to the library confirming it has stopped:
-//! its handles, its user-space stack and what it has reported. All of it goes at once when the
-//! run is revoked; connections that outlive it find it closed.
+//! One run of a node: an easytier-core instance in TUN mode with Concord's user-space stack as
+//! its device. All of it goes at once when the run is revoked; connections that outlive it find
+//! it closed.
 
-use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::Ipv4Addr;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use concord_common::dial::{DnsHop, THROUGH};
+use anyhow::Error;
+use async_trait::async_trait;
+use concord_common::Tasks;
 use concord_common::sync::{lock, read, write};
-use concord_common::{HostResolver, Initiator, IpVersion, Tasks};
-use concord_easytier_host::{Event, Host, Io, Lookup, Notifier, Open};
+use easytier_core::config::toml::{ConfigLoader as _, TomlConfig};
+use easytier_core::connectivity::composite::ConnectorHostAdapter;
+use easytier_core::gateway::dhcp::{DhcpAddresses, DhcpApplyOutcome, DhcpHost};
+use easytier_core::host::packet::{HostPacket, HostPacketReceiver};
+use easytier_core::instance::{
+    CoreHostAdapters, CoreInstance, CorePacketPlane, InstanceRuntimeHost, PacketEgressHost,
+};
+use easytier_core::process_runtime::CoreProcessRuntime;
+use futures_util::FutureExt as _;
 use gotatun::packet::PacketBufPool;
 use gotatun::tun::{IpRecv, IpSend};
-use hickory_proto::op::{Message, Query};
-use hickory_proto::rr::{Name, RData, RecordType};
-use tokio::sync::{Notify, mpsc, watch};
-use tokio::task::AbortHandle;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
-use super::handles::Handles;
+use super::host::{Environment, Host};
+use super::lifecycle::Spec;
 use super::overlay::OverlayNode;
 use super::underlay::Reach;
 use crate::stack::{Stack, StackConfig, StackDriver, StackRecv, StackSend};
 
-/// Packets from the node waiting for the stack to take them, one batch of the library's.
-const INBOUND_PACKETS: usize = 128;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Phase {
-    Starting,
-    Running([u8; 16]),
-    Ended(Arc<str>),
-}
+type Instance = CoreInstance<ConnectorHostAdapter<Host, Environment>>;
 
 struct Live {
-    handles: Arc<Handles>,
     address: watch::Sender<Option<Ipv4Addr>>,
-    lookups: Mutex<HashMap<i64, AbortHandle>>,
-    to_stack: mpsc::Sender<Vec<u8>>,
     driver: StackDriver,
-    peers: Mutex<Arc<[OverlayNode]>>,
-    pumps: Mutex<Vec<AbortHandle>>,
+    instance: Option<Arc<Instance>>,
 }
 
 pub(super) struct Generation {
-    notifier: Notifier,
+    /// These end with `over`, not when the outbound stops: the instance needs them to stop itself.
     tasks: Tasks,
+    over: CancellationToken,
     reach: Arc<Reach>,
     pub(super) stack: Arc<Stack>,
-    phase: watch::Sender<Phase>,
-    writable: Notify,
-    packets_refused: AtomicBool,
     live: RwLock<Option<Live>>,
-    me: Weak<Generation>,
 }
 
 impl Generation {
-    pub(super) fn new(
-        notifier: Notifier,
+    /// A run, and what brings its instance up: the instance's id, or why there is none.
+    pub(super) fn start(
         reach: Arc<Reach>,
-        mtu: usize,
-        buffers: Option<crate::stack::TcpBufferCeilings>,
-        ipv4: Option<Ipv4Addr>,
-        tasks: &Tasks,
-    ) -> (Arc<Generation>, StackRecv) {
+        spec: &Spec,
+    ) -> (
+        Arc<Generation>,
+        impl Future<Output = Result<Uuid, Arc<str>>> + Send + use<>,
+    ) {
         let wired = Stack::start_within(
             &StackConfig {
-                addrs: ipv4.into_iter().map(Into::into).collect(),
-                mtu,
+                addrs: spec.ipv4.into_iter().map(Into::into).collect(),
+                mtu: spec.mtu,
                 gso: false,
             },
-            buffers,
-            tasks,
+            spec.buffers,
+            &spec.tasks,
         );
-        let (to_stack, incoming) = mpsc::channel(INBOUND_PACKETS);
-        let generation = Arc::new_cyclic(|me: &Weak<Generation>| {
-            let pump = tasks.spawn(into_stack(me.clone(), incoming, wired.send));
-            Generation {
-                notifier,
-                tasks: tasks.clone(),
-                reach: reach.clone(),
-                stack: wired.stack,
-                phase: watch::Sender::new(Phase::Starting),
-                writable: Notify::new(),
-                packets_refused: AtomicBool::new(false),
-                live: RwLock::new(Some(Live {
-                    handles: Handles::new(notifier, reach, tasks.clone()),
-                    address: watch::Sender::new(ipv4),
-                    lookups: Mutex::default(),
-                    to_stack,
-                    driver: wired.driver,
-                    peers: Mutex::new(Arc::from([])),
-                    pumps: Mutex::new(vec![pump.abort_handle()]),
-                })),
-                me: me.clone(),
-            }
+        let over = CancellationToken::new();
+        let node = Arc::new(Generation {
+            tasks: spec.tasks.with_stop(over.clone()),
+            over,
+            reach,
+            stack: wired.stack,
+            live: RwLock::new(Some(Live {
+                address: watch::Sender::new(spec.ipv4),
+                driver: wired.driver,
+                instance: None,
+            })),
         });
-        (generation, wired.recv)
+        let owner = Arc::downgrade(&node);
+        let (toml, id) = (spec.toml.clone(), spec.load_id());
+        let up = outcome(async move {
+            let instance = build(owner, wired.send, wired.recv, &toml, id)?;
+            instance.start().await?;
+            Ok(instance.instance_id())
+        });
+        (node, up)
     }
 
-    pub(super) fn phase(&self) -> watch::Receiver<Phase> {
-        self.phase.subscribe()
+    pub(super) async fn ended(&self) -> Arc<str> {
+        let ended = outcome(async {
+            if let Some(instance) = self.instance() {
+                instance.wait().await;
+            }
+            Ok(())
+        });
+        match ended.await {
+            Ok(()) => Arc::from("the node stopped"),
+            Err(why) => why,
+        }
     }
 
     /// Closed when the run is revoked, and absent once it has been.
@@ -110,298 +108,139 @@ impl Generation {
             .map(|live| live.address.subscribe())
     }
 
-    pub(super) fn peers(&self) -> Arc<[OverlayNode]> {
-        read(&self.live)
-            .as_ref()
-            .map_or_else(|| Arc::from([]), |live| lock(&live.peers).clone())
+    fn set_address(&self, address: Option<Ipv4Addr>) {
+        if let Some(live) = read(&self.live).as_ref() {
+            self.stack.set_v4(address);
+            live.address.send_replace(address);
+        }
+    }
+
+    pub(super) fn instance(&self) -> Option<Arc<Instance>> {
+        read(&self.live).as_ref()?.instance.clone()
+    }
+
+    /// This node, then every node it has a route to.
+    pub(super) async fn peers(&self) -> Vec<OverlayNode> {
+        let Some(instance) = self.instance() else {
+            return Vec::new();
+        };
+        let own = instance.node_snapshot().await;
+        let routes = instance.route_snapshots().await;
+        let own = OverlayNode {
+            hostname: own.hostname,
+            ipv4: own.ipv4_addr.map(|inet| inet.address()),
+        };
+        let others = routes.into_iter().map(|route| OverlayNode {
+            hostname: route.hostname,
+            ipv4: route
+                .ipv4_addr
+                .and_then(|inet| inet.address)
+                .map(|addr| Ipv4Addr::from(addr.addr)),
+        });
+        std::iter::once(own).chain(others).collect()
     }
 
     pub(super) fn is_live(&self) -> bool {
         read(&self.live).is_some()
     }
 
-    pub(super) fn attach(self: &Arc<Self>, recv: StackRecv) {
-        let live = read(&self.live);
-        let Some(live) = live.as_ref() else { return };
-        let pump = self
+    /// Stops the instance while its sockets still work: it withdraws its routes from its peers,
+    /// waits for their word, and ends its tasks. False if it could not.
+    pub(super) async fn stop(&self) -> bool {
+        let Some(instance) = self.instance() else {
+            return true;
+        };
+        let stopped = self
             .tasks
-            .spawn(from_stack(Arc::downgrade(self), recv, self.notifier));
-        lock(&live.pumps).push(pump.abort_handle());
+            .spawn_to_end_join(async move { instance.stop().await });
+        stopped.await.is_ok()
     }
 
-    /// Closes everything this run holds. Returns at once; the library is stopped separately.
+    /// Closes everything this run holds, at once.
     pub(super) fn revoke(&self) {
         let Some(live) = write(&self.live).take() else {
             return;
         };
-        for task in lock(&live.pumps).drain(..) {
-            task.abort();
-        }
-        for (_, lookup) in lock(&live.lookups).drain() {
-            lookup.abort();
-        }
+        self.over.cancel();
         live.driver.stop();
-        live.handles.close_all();
-        self.writable.notify_waiters();
-        self.notifier.packets_ready();
-    }
-
-    pub(super) fn handles(&self) -> Option<Arc<Handles>> {
-        read(&self.live).as_ref().map(|live| live.handles.clone())
     }
 }
 
-impl Host for Generation {
-    fn open(&self, what: Open, addr: SocketAddr) -> Option<(i64, SocketAddr)> {
-        let live = read(&self.live);
-        let handles = &live.as_ref()?.handles;
-        let opened = match what {
-            Open::Connect => return Some(handles.connect(addr)),
-            Open::Listen { .. } if self.reach.via() => {
-                tracing::warn!(
-                    "[EasyTier]({}) listeners are unavailable through a dialer-proxy",
-                    self.reach.name()
-                );
-                return None;
-            }
-            Open::Listen { shared } | Open::Reserve { shared } => handles.listen(addr, shared),
-            Open::Udp => handles.udp(addr),
-        };
-        opened
-            .inspect_err(|err| {
-                tracing::warn!("[EasyTier]({}) can't bind {addr}: {err}", self.reach.name());
-            })
-            .ok()
-    }
-
-    fn connected(&self, handle: i64) -> Io<(SocketAddr, SocketAddr)> {
-        let live = read(&self.live);
-        live.as_ref()
-            .map_or(Io::Closed, |live| live.handles.connected(handle))
-    }
-
-    fn accept(&self, handle: i64) -> Io<(i64, SocketAddr, SocketAddr)> {
-        let live = read(&self.live);
-        live.as_ref()
-            .map_or(Io::Closed, |live| live.handles.accept(handle))
-    }
-
-    fn read(&self, handle: i64, buf: &mut [u8]) -> Io<(usize, Option<SocketAddr>)> {
-        let live = read(&self.live);
-        live.as_ref()
-            .map_or(Io::Closed, |live| live.handles.read(handle, buf))
-    }
-
-    fn write(&self, handle: i64, data: &[u8], to: Option<SocketAddr>) -> Io<usize> {
-        let live = read(&self.live);
-        live.as_ref()
-            .map_or(Io::Closed, |live| live.handles.write(handle, data, to))
-    }
-
-    fn flush(&self, handle: i64) -> Io<()> {
-        let live = read(&self.live);
-        live.as_ref()
-            .map_or(Io::Closed, |live| live.handles.flush(handle))
-    }
-
-    fn shutdown(&self, handle: i64) -> Io<()> {
-        let live = read(&self.live);
-        live.as_ref()
-            .map_or(Io::Closed, |live| live.handles.shutdown(handle))
-    }
-
-    fn release(&self, handle: i64) {
-        if let Some(handles) = self.handles() {
-            handles.release(handle);
-        }
-    }
-
-    fn local_addr_for(&self, dest: SocketAddr) -> Option<SocketAddr> {
-        let live = read(&self.live);
-        live.as_ref()?;
-        let _context = self.tasks.enter();
-        self.reach.local_addr_for(dest).ok()
-    }
-
-    fn lookup(&self, request: i64, what: Lookup, name: &str) -> bool {
-        let live = read(&self.live);
-        let Some(live) = live.as_ref() else {
-            return false;
-        };
-        let mut lookups = lock(&live.lookups);
-        let owner = self.me.clone();
-        let resolver = self.reach.resolver().clone();
-        let path: Arc<[DnsHop]> = Arc::from([DnsHop::Outbound(self.reach.name().clone())]);
-        let name = name.to_owned();
-        let task = self.tasks.spawn(THROUGH.scope(path, async move {
-            let answer = resolve(&*resolver, what, &name).await;
-            let Some(owner) = owner.upgrade() else { return };
-            let live = read(&owner.live);
-            let Some(live) = live.as_ref() else { return };
-            if lock(&live.lookups).remove(&request).is_none() {
-                return;
-            }
-            match answer {
-                Ok(text) => owner.notifier.answer(request, Ok(&text)),
-                Err(why) => owner.notifier.answer(request, Err(&why.to_string())),
-            }
-        }));
-        lookups.insert(request, task.abort_handle());
-        true
-    }
-
-    fn cancel_lookup(&self, request: i64) {
-        let live = read(&self.live);
-        let Some(live) = live.as_ref() else { return };
-        if let Some(task) = lock(&live.lookups).remove(&request) {
-            task.abort();
-        }
-    }
-
-    fn packets(&self, packets: &[&[u8]]) -> Io<usize> {
-        let live = read(&self.live);
-        let Some(live) = live.as_ref() else {
-            return Io::Closed;
-        };
-        let mut taken = 0;
-        for packet in packets {
-            if live.to_stack.try_send(packet.to_vec()).is_err() {
-                break;
-            }
-            taken += 1;
-        }
-        if taken > 0 || packets.is_empty() {
-            return Io::Done(taken);
-        }
-        self.packets_refused.store(true, Ordering::SeqCst);
-        // The pump may have made room between the refusal and the flag.
-        if live.to_stack.capacity() > 0 && self.packets_refused.swap(false, Ordering::SeqCst) {
-            self.notifier.packets_ready();
-        }
-        Io::Again
-    }
-
-    fn event(&self, event: Event<'_>) {
-        let live = read(&self.live);
-        let Some(live) = live.as_ref() else { return };
-        match event {
-            Event::Started(id) => {
-                self.phase.send_replace(Phase::Running(id));
-            }
-            Event::Failed(why) => {
-                self.phase.send_replace(Phase::Ended(Arc::from(why)));
-            }
-            Event::Ended => {
-                self.phase
-                    .send_replace(Phase::Ended(Arc::from("the node stopped")));
-            }
-            Event::Address(address) => {
-                self.stack.set_v4(address);
-                live.address.send_replace(address);
-            }
-            Event::Peers(text) => *lock(&live.peers) = OverlayNode::parse_all(text),
-            Event::Writable => self.writable.notify_waiters(),
-        }
-    }
-}
-
-async fn resolve(resolver: &dyn HostResolver, what: Lookup, name: &str) -> std::io::Result<String> {
-    let version = match what {
-        Lookup::V4 => IpVersion::Ipv4,
-        Lookup::V6 => IpVersion::Ipv6,
-        Lookup::Both => IpVersion::Dual,
-        Lookup::Txt => return txt(resolver, name).await,
-        Lookup::Srv => return srv(resolver, name).await,
-    };
-    let found = resolver.lookup(name, version, Initiator::Proxy).await?;
-    let ips = match version {
-        IpVersion::Ipv4 => found.v4,
-        IpVersion::Ipv6 => found.v6,
-        _ => found.v4.into_iter().chain(found.v6).collect(),
-    };
-    let lines: Vec<String> = ips.iter().map(ToString::to_string).collect();
-    Ok(lines.join("\n"))
-}
-
-async fn records(
-    resolver: &dyn HostResolver,
-    name: &str,
-    kind: RecordType,
-) -> std::io::Result<Vec<RData>> {
-    let Some(server) = resolver.dns_server() else {
-        return Err(std::io::Error::other(format!(
-            "no DNS server answers {kind} queries"
-        )));
-    };
-    let mut message = Message::query();
-    message.metadata.recursion_desired = true;
-    let owner = Name::from_utf8(format!("{}.", name.trim_end_matches('.')))
-        .map_err(std::io::Error::other)?;
-    message.add_query(Query::query(owner, kind));
-    let query = message.to_vec().map_err(std::io::Error::other)?;
-    let Some(reply) = server.answer(&query).await else {
-        return Err(std::io::Error::other(format!("no answer for {name}")));
-    };
-    let reply = Message::from_vec(&reply).map_err(std::io::Error::other)?;
-    Ok(reply
-        .answers
-        .into_iter()
-        .map(|record| record.data)
-        .collect())
-}
-
-async fn txt(resolver: &dyn HostResolver, name: &str) -> std::io::Result<String> {
-    let records = records(resolver, name, RecordType::TXT).await?;
-    records
-        .iter()
-        .find_map(|data| match data {
-            RData::TXT(txt) => Some(
-                txt.txt_data
-                    .iter()
-                    .map(|part| String::from_utf8_lossy(part))
-                    .collect::<String>(),
-            ),
-            _ => None,
-        })
-        .ok_or_else(|| std::io::Error::other(format!("no TXT record for {name}")))
-}
-
-async fn srv(resolver: &dyn HostResolver, name: &str) -> std::io::Result<String> {
-    let records = records(resolver, name, RecordType::SRV).await?;
-    let lines: Vec<String> = records
-        .iter()
-        .filter_map(|data| match data {
-            RData::SRV(srv) => Some(format!(
-                "{} {} {} {}",
-                srv.priority,
-                srv.weight,
-                srv.port,
-                srv.target.to_utf8()
-            )),
-            _ => None,
-        })
-        .collect();
-    if lines.is_empty() {
-        return Err(std::io::Error::other(format!("no SRV record for {name}")));
-    }
-    Ok(lines.join("\n"))
-}
-
-async fn into_stack(
+fn build(
     owner: Weak<Generation>,
-    mut incoming: mpsc::Receiver<Vec<u8>>,
-    mut send: StackSend,
-) {
-    let pool: PacketBufPool = PacketBufPool::new(0);
-    while let Some(payload) = incoming.recv().await {
-        if let Some(owner) = owner.upgrade()
-            && owner.packets_refused.swap(false, Ordering::SeqCst)
-        {
-            owner.notifier.packets_ready();
+    send: StackSend,
+    recv: StackRecv,
+    toml: &str,
+    id: Option<Uuid>,
+) -> anyhow::Result<Arc<Instance>> {
+    let closed = || Error::msg("the node was closed");
+    // A parse error quotes the line it stopped at, which can be the network secret.
+    let config = TomlConfig::new_from_str(toml)
+        .map_err(|_| Error::msg("the EasyTier configuration was not accepted"))?;
+    if let Some(id) = id {
+        config.set_id(id);
+    }
+    let node = owner.upgrade().ok_or_else(closed)?;
+    let host = Arc::new(Host {
+        reach: node.reach.clone(),
+        over: node.over.clone(),
+        tasks: node.tasks.clone(),
+    });
+    let environment = Arc::new(Environment);
+    let mut adapters = CoreHostAdapters::new_with_packet_egress(
+        Arc::new(ConnectorHostAdapter::new(host.clone(), environment)),
+        host,
+        Arc::new(ToStack {
+            owner: owner.clone(),
+            send,
+        }),
+        CoreProcessRuntime::new(),
+    );
+    // A user-space TCP stack serves the subnet proxy and exit node, as in mihomo's build.
+    adapters.config.set_smoltcp_stack(true);
+    adapters.instance_runtime = Arc::new(FromStack {
+        owner,
+        recv: Mutex::new(Some(recv)),
+    });
+    let instance = Instance::from_toml(config, adapters)?;
+    let mut live = write(&node.live);
+    live.as_mut().ok_or_else(closed)?.instance = Some(instance.clone());
+    Ok(instance)
+}
+
+pub(super) async fn outcome<T>(
+    work: impl Future<Output = anyhow::Result<T>>,
+) -> Result<T, Arc<str>> {
+    match AssertUnwindSafe(work).catch_unwind().await {
+        Ok(done) => done.map_err(|err| Arc::from(format!("{err:#}"))),
+        Err(_) => Err(Arc::from("the EasyTier instance panicked")),
+    }
+}
+
+struct ToStack {
+    owner: Weak<Generation>,
+    send: StackSend,
+}
+
+#[async_trait]
+impl PacketEgressHost for ToStack {
+    async fn start(&self, receiver: HostPacketReceiver) -> anyhow::Result<()> {
+        if let Some(owner) = self.owner.upgrade() {
+            owner.tasks.spawn(into_stack(receiver, self.send.clone()));
         }
+        Ok(())
+    }
+
+    async fn stop(&self) {}
+}
+
+async fn into_stack(mut receiver: HostPacketReceiver, mut send: StackSend) {
+    let pool: PacketBufPool = PacketBufPool::new(0);
+    while let Some(packet) = receiver.recv().await {
+        let payload = packet.payload();
         let mut buf = pool.get();
         buf.buf_mut().resize(payload.len(), 0);
-        buf.copy_from_slice(&payload);
+        buf.copy_from_slice(payload);
         let Ok(ip) = buf.try_into_ip() else { continue };
         if send.send(ip).await.is_err() {
             return;
@@ -409,27 +248,53 @@ async fn into_stack(
     }
 }
 
-async fn from_stack(owner: Weak<Generation>, mut recv: StackRecv, notifier: Notifier) {
+struct FromStack {
+    owner: Weak<Generation>,
+    recv: Mutex<Option<StackRecv>>,
+}
+
+#[async_trait]
+impl InstanceRuntimeHost for FromStack {
+    async fn prepare(
+        &self,
+        plane: Arc<CorePacketPlane>,
+    ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
+        let recv = lock(&self.recv).take();
+        if let (Some(owner), Some(recv)) = (self.owner.upgrade(), recv) {
+            let name = owner.reach.name().clone();
+            owner.tasks.spawn(from_stack(recv, plane, name));
+        }
+        Ok(Some(Arc::new(Dhcp(self.owner.clone()))))
+    }
+
+    async fn shutdown(&self) {}
+}
+
+async fn from_stack(mut recv: StackRecv, plane: Arc<CorePacketPlane>, name: Arc<str>) {
     let mut pool = PacketBufPool::new(0);
-    loop {
-        let Ok(packets) = recv.recv(&mut pool).await else {
-            return;
-        };
-        let packets: Vec<_> = packets.map(|packet| packet.into_bytes()).collect();
-        let mut done = 0;
-        while done < packets.len() {
-            let Some(owner) = owner.upgrade() else { return };
-            let mut writable = std::pin::pin!(owner.writable.notified());
-            writable.as_mut().enable();
-            let sent = {
-                let rest: Vec<&[u8]> = packets.iter().skip(done).map(|p| &p[..]).collect();
-                notifier.send(&rest)
-            };
-            match sent {
-                Io::Done(taken) => done += taken,
-                Io::Again => writable.await,
-                _ => return,
+    while let Ok(packets) = recv.recv(&mut pool).await {
+        for packet in packets {
+            let packet = packet.into_bytes();
+            let packet = HostPacket::copy_from_payload(&packet);
+            if let Err(err) = plane.send_ip_packet(packet).await {
+                tracing::debug!("[EasyTier]({name}) packet not routed: {err}");
             }
         }
+    }
+}
+
+struct Dhcp(Weak<Generation>);
+
+#[async_trait]
+impl DhcpHost for Dhcp {
+    fn take_interface_closed(&self) -> bool {
+        false
+    }
+
+    async fn apply_dhcp(&self, next: DhcpAddresses) -> DhcpApplyOutcome {
+        if let Some(owner) = self.0.upgrade() {
+            owner.set_address(next.ipv4.map(|inet| inet.address()));
+        }
+        DhcpApplyOutcome::applied(next)
     }
 }

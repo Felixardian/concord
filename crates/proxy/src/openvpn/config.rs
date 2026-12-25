@@ -11,12 +11,10 @@ use super::data::Cipher;
 use super::keys::{Digest, options_string, peer_info};
 use super::wrap::{STATIC_KEY_LEN, StaticKey, Wrap};
 use crate::ctx::BuildError;
-use crate::stack::Congestion;
-use crate::wireguard::config::{DnsServer, dns_server};
+use crate::stack::remote_dns::{DnsServer, dns_servers};
+use crate::stack::{Congestion, options};
 
 const DEFAULT_MTU: usize = 1500;
-const MIN_MTU: usize = 1280;
-const MAX_MTU: usize = 65_495;
 const TRANSITION_WINDOW: Duration = Duration::from_secs(3600);
 const TLS_CRYPT_V2_LABEL: &str = "OpenVPN tls-crypt-v2 client key";
 
@@ -114,44 +112,6 @@ fn wrap(opts: &OpenVpnOpts, digest: Digest) -> Result<Option<Arc<Wrap>>, BuildEr
     })))
 }
 
-fn congestion(opts: &OpenVpnOpts) -> Result<Congestion, BuildError> {
-    let name = opts.ip_stack_congestion_controller.to_ascii_lowercase();
-    let (congestion, implemented) = Congestion::parse(&name);
-    if !implemented {
-        if name != "bbr3" {
-            return Err(invalid(format!(
-                "invalid IP stack congestion controller {name:?}; expected cubic, reno, bbr, or bbr3"
-            )));
-        }
-        tracing::warn!("openvpn congestion-controller {name} is not available, using cubic");
-    }
-    Ok(congestion)
-}
-
-fn remote_dns(opts: &OpenVpnOpts) -> Result<Vec<DnsServer>, BuildError> {
-    if !opts.remote_dns_resolve || opts.dns.is_empty() {
-        return Ok(Vec::new());
-    }
-    let servers: Vec<DnsServer> = opts
-        .dns
-        .iter()
-        .enumerate()
-        .filter_map(|(index, text)| {
-            let parsed = dns_server(text);
-            if parsed.is_none() {
-                tracing::warn!("openvpn dns[{index}] is not supported, skipped");
-            }
-            parsed
-        })
-        .collect();
-    if servers.is_empty() {
-        return Err(BuildError::unsupported(
-            "none of the openvpn dns servers is a plain udp or tcp server",
-        ));
-    }
-    Ok(servers)
-}
-
 fn seconds(secs: u64) -> Option<Duration> {
     (secs != 0).then(|| Duration::from_secs(secs))
 }
@@ -174,10 +134,6 @@ impl Config {
         } else {
             data_ciphers.clone()
         };
-        let mtu = match opts.mtu {
-            0 => DEFAULT_MTU,
-            value => usize::try_from(value).unwrap_or(DEFAULT_MTU),
-        };
         Ok(Config {
             tcp_buffers,
             server: Address::new(&opts.server, opts.port),
@@ -199,9 +155,9 @@ impl Config {
                 .tran_window
                 .map_or(TRANSITION_WINDOW, Duration::from_secs),
             handshake_timeout: seconds(opts.handshake_timeout),
-            mtu: mtu.clamp(MIN_MTU, MAX_MTU),
-            congestion: congestion(opts)?,
-            dns: remote_dns(opts)?,
+            mtu: options::mtu(opts.mtu, DEFAULT_MTU),
+            congestion: options::congestion(&opts.ip_stack_congestion_controller)?,
+            dns: dns_servers(opts.remote_dns_resolve, &opts.dns)?,
         })
     }
 

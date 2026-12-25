@@ -1,6 +1,8 @@
+use concord_common::xhttp::{DataPlacement, IdPlacement, PaddingPlacement};
+
 use super::*;
 
-pub(super) fn smux_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<Option<SmuxOpts>> {
+pub(super) fn smux_opts(f: &mut Fields<'_>) -> R<Option<SmuxOpts>> {
     if f.raw("smux").is_some_and(|smux| !smux.is_object()) {
         f.ignore("smux", "it is not a map");
         return Ok(None);
@@ -15,10 +17,13 @@ pub(super) fn smux_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<Option<Smu
         min_streams: s.loose("min-streams", 0)?,
         max_streams: s.loose("max-streams", 0)?,
         padding: s.boolean("padding")?,
-        statistic: s.boolean("statistic")?,
         only_tcp: s.boolean("only-tcp")?,
         brutal: None,
     };
+    s.ignore_switch(
+        "statistic",
+        "the connections that carry the streams are not listed",
+    );
     if let Some(mut b) = s.sub("brutal-opts")? {
         out.brutal = Some(BrutalOpts {
             enabled: b.boolean("enabled")?,
@@ -26,16 +31,11 @@ pub(super) fn smux_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<Option<Smu
             down: b.string("down")?,
         });
     }
-    if out.enabled {
-        if !caps.smux {
-            return quarantine("option 'smux' is not implemented yet");
-        }
-        if !matches!(out.protocol.as_str(), "" | "smux" | "yamux" | "h2mux") {
-            return Err(Fail::Hard(ConfigError::new(format!(
-                "'smux.protocol': unknown smux protocol: {}",
-                out.protocol
-            ))));
-        }
+    if out.enabled && !matches!(out.protocol.as_str(), "" | "smux" | "yamux" | "h2mux") {
+        return Err(Fail::Hard(ConfigError::new(format!(
+            "'smux.protocol': unknown smux protocol: {}",
+            out.protocol
+        ))));
     }
     Ok(Some(out))
 }
@@ -72,7 +72,25 @@ fn opt_text(f: &mut Fields<'_>, key: &str) -> R<Option<String>> {
     Ok(f.opt_string(key)?)
 }
 
-fn xhttp_download(mut d: Fields<'_>, caps: &Capabilities) -> R<XhttpDownload> {
+fn receive_buffer(f: &mut Fields<'_>, side: &str) -> R<Option<u32>> {
+    let key = "max-receive-buffer-per-stream";
+    if !f.has(key) {
+        return Ok(None);
+    }
+    let bytes: i128 = f.loose(key, 0)?;
+    // A flow-control window holds no more (RFC 9113 §6.9.1).
+    let window = i32::try_from(bytes)
+        .ok()
+        .and_then(|n| u32::try_from(n).ok());
+    match window {
+        Some(window) => Ok(Some(window)),
+        None => Err(Fail::Hard(ConfigError::new(format!(
+            "xhttp {side}{key} must be between 0 and 2147483647 bytes"
+        )))),
+    }
+}
+
+fn xhttp_download(mut d: Fields<'_>) -> R<XhttpDownload> {
     if restls_asked(&mut d)? {
         return quarantine("option 'download-settings.restls-opts' is not supported by this core");
     }
@@ -91,6 +109,7 @@ fn xhttp_download(mut d: Fields<'_>, caps: &Capabilities) -> R<XhttpDownload> {
         path: opt_text(&mut d, "path")?,
         host: opt_text(&mut d, "host")?,
         headers,
+        max_receive_buffer_per_stream: receive_buffer(&mut d, "download-settings.")?,
         reuse: reuse_settings(&mut d, "reuse-settings")?,
         server: opt_text(&mut d, "server")?,
         port: d.opt_u16("port")?,
@@ -105,12 +124,20 @@ fn xhttp_download(mut d: Fields<'_>, caps: &Capabilities) -> R<XhttpDownload> {
         private_key: opt_text(&mut d, "private-key")?,
         server_name: opt_text(&mut d, "servername")?,
         client_fingerprint: opt_text(&mut d, "client-fingerprint")?,
-        ech: ech_opts(&mut d, caps)?,
+        ech: ech_opts(&mut d)?,
         shadow_tls: shadow_tls_layer(&mut d)?,
     })
 }
 
-fn xhttp_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<XhttpOpts> {
+fn placement<T>(o: &mut Fields<'_>, key: &str, parse: fn(&str) -> Option<T>) -> R<T> {
+    let raw = o.string(key)?;
+    parse(&raw).map_or_else(
+        || quarantine(format!("invalid xhttp-opts {key}: {raw}")),
+        Ok,
+    )
+}
+
+fn xhttp_opts(f: &mut Fields<'_>) -> R<XhttpOpts> {
     let Some(mut o) = f.sub("xhttp-opts")? else {
         return Ok(XhttpOpts::default());
     };
@@ -124,35 +151,36 @@ fn xhttp_opts(f: &mut Fields<'_>, caps: &Capabilities) -> R<XhttpOpts> {
         x_padding_obfs_mode: o.boolean("x-padding-obfs-mode")?,
         x_padding_key: o.string("x-padding-key")?,
         x_padding_header: o.string("x-padding-header")?,
-        x_padding_placement: o.string("x-padding-placement")?,
+        x_padding_placement: placement(&mut o, "x-padding-placement", PaddingPlacement::parse)?,
         x_padding_method: o.string("x-padding-method")?,
         uplink_http_method: o.string("uplink-http-method")?,
-        session_placement: o.string("session-placement")?,
+        session_placement: placement(&mut o, "session-placement", IdPlacement::parse)?,
         session_key: o.string("session-key")?,
         session_table: o.string("session-table")?,
         session_length: o.string("session-length")?,
-        seq_placement: o.string("seq-placement")?,
+        seq_placement: placement(&mut o, "seq-placement", IdPlacement::parse)?,
         seq_key: o.string("seq-key")?,
-        uplink_data_placement: o.string("uplink-data-placement")?,
+        uplink_data_placement: placement(&mut o, "uplink-data-placement", DataPlacement::parse)?,
         uplink_data_key: o.string("uplink-data-key")?,
         uplink_chunk_size: o.string("uplink-chunk-size")?,
         sc_max_each_post_bytes: o.string("sc-max-each-post-bytes")?,
         sc_min_posts_interval_ms: o.string("sc-min-posts-interval-ms")?,
+        max_receive_buffer_per_stream: receive_buffer(&mut o, "")?.unwrap_or(0),
         reuse: reuse_settings(&mut o, "reuse-settings")?,
         download: match o.sub("download-settings")? {
-            Some(d) => Some(Box::new(xhttp_download(d, caps)?)),
+            Some(d) => Some(Box::new(xhttp_download(d)?)),
             None => None,
         },
     };
     Ok(out)
 }
 
-pub(super) fn transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) -> R<Transport> {
+pub(super) fn transport(f: &mut Fields<'_>, network: &str) -> R<Transport> {
     // A shared template can carry options for inactive transports.
     for key in ["ws-opts", "h2-opts", "http-opts", "grpc-opts", "xhttp-opts"] {
         f.has(key);
     }
-    let transport = network_transport(f, network, caps)?;
+    let transport = network_transport(f, network)?;
     f.ignore("ws-path", "it was removed. WebSocket uses ws-opts.path");
     f.ignore(
         "ws-headers",
@@ -161,14 +189,10 @@ pub(super) fn transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) 
     Ok(transport)
 }
 
-fn network_transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) -> R<Transport> {
+fn network_transport(f: &mut Fields<'_>, network: &str) -> R<Transport> {
     let network = network.to_ascii_lowercase();
     if T2_NETWORKS.contains(&network.as_str()) {
         return quarantine(format!("network '{network}' is not supported by this core"));
-    }
-    let known = T0_NETWORKS.contains(&network.as_str()) || T1_NETWORKS.contains(&network.as_str());
-    if known && !caps.transports.contains(&network.as_str()) {
-        return quarantine(format!("network '{network}' is not implemented yet"));
     }
     Ok(match network.as_str() {
         "ws" => Transport::Ws(ws_opts(f, false)?),
@@ -202,7 +226,7 @@ fn network_transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) -> 
             }
             Transport::Http(out)
         }
-        "xhttp" => Transport::Xhttp(Box::new(xhttp_opts(f, caps)?)),
+        "xhttp" => Transport::Xhttp(Box::new(xhttp_opts(f)?)),
         _ => Transport::Tcp,
     })
 }
@@ -210,10 +234,9 @@ fn network_transport(f: &mut Fields<'_>, network: &str, caps: &Capabilities) -> 
 pub(super) fn shadow_tls_opts(mut o: Fields<'_>, node: &str) -> R<ShadowTlsOpts> {
     let host = o.req_string("host")?;
     let version = o.opt_u16("version")?.unwrap_or(2);
-    let version = u8::try_from(version).unwrap_or(0);
-    if !(1..=3).contains(&version) {
+    let Some(version) = u8::try_from(version).ok().filter(|v| (1..=3).contains(v)) else {
         return quarantine(format!("{node} shadow-tls version error: {version}"));
-    }
+    };
     let alpn = if o.has("alpn") {
         o.strings("alpn")?
     } else {

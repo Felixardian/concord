@@ -4,17 +4,21 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use concord_common::session_slot::SessionSlot;
 use concord_common::{
     Address, ConnStep, DialCx, Initiator, PacketBuf, SockOpts, SocketFactory, Tasks,
 };
+use quinn::congestion::ControllerFactory;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime};
 use rand::seq::IndexedRandom;
 
+use concord_config::congestion::{self, Congestion};
 use concord_config::proxy::TlsOpts;
 use concord_quic::{
-    Hop, Inbox, ObfsSpec, QuicConn, SessionSocket, SocketOpener, SwitchFactory, TrackedRuntime,
-    Transport, close_on_stop, io_error, wrap_socket,
+    BbrProfile, Hop, INITIAL_PACKET_SIZE, Inbox, ObfsSpec, QuicConn, SessionSocket, SocketOpener,
+    SwitchFactory, TrackedRuntime, Transport, bbr_factory, bbr_window_of, close_on_stop, io_error,
+    wrap_socket,
 };
 use concord_tls::{EchFailure, QuicOffer, QuicTls, TlsOptions, TrustStore, redial_once};
 use concord_transport::DialScope;
@@ -24,7 +28,6 @@ use crate::tlsmap::{TlsSpec, tls_options};
 use concord_net::dial_each;
 
 use crate::node::{Egress, resolve_server};
-use crate::session_slot::SessionSlot;
 use crate::util::lock;
 
 /// Single-owner open/closed state around a QUIC session [`Inbox`].
@@ -160,6 +163,39 @@ pub(crate) fn quic_crypto(
     )?))
 }
 
+/// mihomo's `common.SetCongestionController`: any other name keeps quic-go's Cubic.
+pub(crate) fn controller(
+    name: &str,
+    bbr_profile: &str,
+    cwnd: u32,
+) -> Arc<dyn ControllerFactory + Send + Sync> {
+    controller_of(name, bbr_profile, cwnd, INITIAL_PACKET_SIZE)
+}
+
+pub(crate) fn controller_of(
+    name: &str,
+    bbr_profile: &str,
+    cwnd: u32,
+    packet: u64,
+) -> Arc<dyn ControllerFactory + Send + Sync> {
+    match Congestion::parse(name) {
+        Some(Congestion::Cubic) | None => Arc::new(concord_quic::cubic(packet)),
+        Some(Congestion::NewReno) => Arc::new(concord_quic::new_reno(packet)),
+        Some(Congestion::Bbr) => {
+            bbr_factory(self::bbr_profile(bbr_profile), bbr_window_of(cwnd, packet))
+        }
+    }
+}
+
+/// Any name mihomo does not know is `standard`.
+pub(crate) fn bbr_profile(name: &str) -> BbrProfile {
+    match congestion::BbrProfile::parse(name) {
+        Some(congestion::BbrProfile::Conservative) => BbrProfile::Conservative,
+        Some(congestion::BbrProfile::Aggressive) => BbrProfile::Aggressive,
+        Some(congestion::BbrProfile::Standard) | None => BbrProfile::Standard,
+    }
+}
+
 /// The server name and crypto of a QUIC node whose `sni` falls back to its server and whose
 /// `alpn` falls back to `default_alpn`.
 pub(crate) fn node_crypto(
@@ -168,11 +204,7 @@ pub(crate) fn node_crypto(
     default_alpn: &str,
     ctx: &BuildCtx,
 ) -> Result<(String, Crypto), BuildError> {
-    let server_name = if tls.server_name.is_empty() {
-        server.to_string()
-    } else {
-        tls.server_name.clone()
-    };
+    let server_name = tls.server_name_or(server).to_string();
     let alpn = if tls.alpn.is_empty() {
         vec![default_alpn.to_string()]
     } else {

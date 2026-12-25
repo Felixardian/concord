@@ -53,7 +53,7 @@ dto! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub response_head: Option<String>,
         pub replacements: Vec<MitmBodyReplacement>,
-        /// The expression as compiled, without the quotes around it.
+        /// The expression without the quotes around it, or the name of the file that holds it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub jq: Option<String>,
     }

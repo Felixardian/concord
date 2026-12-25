@@ -3,14 +3,14 @@ use std::sync::Arc;
 
 use concord_common::addr::is_lan;
 use concord_common::cidr::IpCidrSet;
-use concord_common::domain::lowercase;
-use concord_config::domain::wildcard_match;
+use concord_common::domain::{has_suffix, lowercase};
+use concord_config::domain::{after_prefix, listed_names, wildcard_match};
 use concord_config::filter::{Matcher, compile_pattern};
 use concord_config::net::IpCidr;
 use concord_config::rule::{Cond, RuleDef};
 
 use crate::trie::DomainSet;
-use crate::{DnsError, DomainMatch, GeoIpLookup, IpMatch, RuleEnv};
+use crate::{DnsError, DomainMatch, IpMatch, RuleEnv};
 
 pub struct CidrSet {
     set: IpCidrSet,
@@ -38,35 +38,15 @@ impl IpMatch for CidrSet {
     }
 }
 
-/// `fallback-filter.geoip`: true for an address outside `code`, which is the
+/// `fallback-filter.geoip`: true for an address outside `country`, which is the
 /// answer that should not be trusted from the main servers.
 pub struct GeoFallback {
-    lookup: Arc<dyn GeoIpLookup>,
-    code: String,
-}
-
-impl GeoFallback {
-    pub fn new(lookup: Arc<dyn GeoIpLookup>, code: &str) -> Self {
-        GeoFallback {
-            lookup,
-            code: code.to_ascii_lowercase(),
-        }
-    }
+    pub country: Arc<dyn IpMatch>,
 }
 
 impl IpMatch for GeoFallback {
     fn matches(&self, ip: IpAddr) -> bool {
-        if is_lan(ip) {
-            return false;
-        }
-        if self.code == "lan" {
-            return true;
-        }
-        !self
-            .lookup
-            .country_codes(ip)
-            .iter()
-            .any(|code| code.eq_ignore_ascii_case(&self.code))
+        !is_lan(ip) && !self.country.matches(ip)
     }
 }
 
@@ -84,12 +64,7 @@ impl DomainCond {
     pub(crate) fn matches(&self, host: &str) -> bool {
         match self {
             DomainCond::Exact(domain) => host == domain,
-            DomainCond::Suffix(suffix) => {
-                host == suffix
-                    || host
-                        .strip_suffix(suffix.as_str())
-                        .is_some_and(|head| head.ends_with('.'))
-            }
+            DomainCond::Suffix(suffix) => has_suffix(host, suffix),
             DomainCond::Keyword(word) => host.contains(word.as_str()),
             DomainCond::Regex(re) => re.is_match(host),
             DomainCond::Wildcard(pattern) => {
@@ -141,10 +116,6 @@ impl FilterRule {
     }
 }
 
-fn split_names(rest: &str) -> impl Iterator<Item = &str> {
-    rest.split(',')
-}
-
 /// Splits `geosite:a,b`, `rule-set:a,b` and domain patterns the way
 /// `parseDomain` does.
 pub fn domain_matchers(
@@ -155,20 +126,14 @@ pub fn domain_matchers(
     let mut out: Vec<Arc<dyn DomainMatch>> = Vec::new();
     let mut set = DomainSet::new();
     for (index, entry) in entries.iter().enumerate() {
-        let lower = entry.to_lowercase();
-        let named = |prefix: &str| {
-            lower
-                .starts_with(prefix)
-                .then(|| entry.get(prefix.len()..).unwrap_or_default())
-        };
-        if let Some(rest) = named("geosite:") {
-            for name in split_names(rest) {
+        if let Some(rest) = after_prefix(entry, "geosite:") {
+            for name in listed_names(rest) {
                 out.push(env.geosite(name).map_err(|err| {
                     DnsError::rule(format!("{what}[{index}] {entry:?}: {err}"), err)
                 })?);
             }
-        } else if let Some(rest) = named("rule-set:") {
-            for name in split_names(rest) {
+        } else if let Some(rest) = after_prefix(entry, "rule-set:") {
+            for name in listed_names(rest) {
                 out.push(env.domain_rule_set(name).map_err(|err| {
                     DnsError::rule(format!("{what}[{index}] {entry:?}: {err}"), err)
                 })?);
@@ -184,31 +149,6 @@ pub fn domain_matchers(
     Ok(out)
 }
 
-/// `geoip:` of `skip-src-address`/`skip-dst-address`: the plain GEOIP rule, so
-/// `lan` is the private ranges and anything else is a country-code hit.
-pub(crate) struct GeoIpIs {
-    lookup: Arc<dyn GeoIpLookup>,
-    code: String,
-}
-
-impl GeoIpIs {
-    pub(crate) fn new(lookup: Arc<dyn GeoIpLookup>, code: String) -> Self {
-        GeoIpIs { lookup, code }
-    }
-}
-
-impl IpMatch for GeoIpIs {
-    fn matches(&self, ip: IpAddr) -> bool {
-        if self.code == "lan" {
-            return is_lan(ip);
-        }
-        self.lookup
-            .country_codes(ip)
-            .iter()
-            .any(|code| code.eq_ignore_ascii_case(&self.code))
-    }
-}
-
 /// Builds the matchers `parseIPCIDR` does: one per `geoip:` code and per
 /// `rule-set:` name, then one for all the plain CIDRs.
 pub fn ip_matchers(
@@ -219,14 +159,10 @@ pub fn ip_matchers(
 ) -> Result<Vec<Arc<dyn IpMatch>>, DnsError> {
     let mut out: Vec<Arc<dyn IpMatch>> = Vec::new();
     for code in geoip {
-        let code = code.to_ascii_lowercase();
-        let lookup = if code == "lan" {
-            Arc::new(NoCountry) as Arc<dyn GeoIpLookup>
-        } else {
-            env.geoip()
-                .map_err(|err| DnsError::rule(err.to_string(), err))?
-        };
-        out.push(Arc::new(GeoIpIs::new(lookup, code)));
+        out.push(
+            env.geoip(code)
+                .map_err(|err| DnsError::rule(err.to_string(), err))?,
+        );
     }
     for name in rule_sets {
         out.push(
@@ -238,14 +174,6 @@ pub fn ip_matchers(
         out.push(Arc::new(CidrSet::new(cidrs)));
     }
     Ok(out)
-}
-
-pub(crate) struct NoCountry;
-
-impl GeoIpLookup for NoCountry {
-    fn country_codes(&self, _: IpAddr) -> Vec<String> {
-        Vec::new()
-    }
 }
 
 pub enum Skipper {
@@ -283,15 +211,11 @@ mod tests {
     use super::*;
     use crate::RuleError;
 
-    struct Codes;
+    struct China;
 
-    impl GeoIpLookup for Codes {
-        fn country_codes(&self, ip: IpAddr) -> Vec<String> {
-            if ip == "1.2.3.4".parse::<IpAddr>().unwrap() {
-                vec!["cn".into()]
-            } else {
-                Vec::new()
-            }
+    impl IpMatch for China {
+        fn matches(&self, ip: IpAddr) -> bool {
+            ip == "1.2.3.4".parse::<IpAddr>().unwrap()
         }
     }
 
@@ -306,8 +230,8 @@ mod tests {
             Err(name.into())
         }
 
-        fn geoip(&self) -> Result<Arc<dyn GeoIpLookup>, RuleError> {
-            Ok(Arc::new(Codes))
+        fn geoip(&self, _: &str) -> Result<Arc<dyn IpMatch>, RuleError> {
+            Ok(Arc::new(China))
         }
 
         fn ip_rule_set(&self, name: &str) -> Result<Arc<dyn IpMatch>, RuleError> {
@@ -316,30 +240,44 @@ mod tests {
     }
 
     #[test]
-    fn ip_matchers_build_geoip_lan_and_cidrs() {
+    fn ip_matchers_build_geoip_and_cidrs() {
         let cidr = IpCidr {
             addr: "9.9.9.0".parse().unwrap(),
             prefix: 24,
         };
-        let matchers = ip_matchers(vec![cidr], &["CN".into(), "lan".into()], &[], &Env).unwrap();
-        assert_eq!(matchers.len(), 3);
+        let matchers = ip_matchers(vec![cidr], &["CN".into()], &[], &Env).unwrap();
+        assert_eq!(matchers.len(), 2);
         let hit = |ip: &str| {
             let ip: IpAddr = ip.parse().unwrap();
             matchers.iter().any(|m| m.matches(ip))
         };
         assert!(hit("1.2.3.4"));
-        assert!(hit("192.168.1.1"));
         assert!(hit("9.9.9.9"));
         assert!(!hit("8.8.8.8"));
         assert!(ip_matchers(Vec::new(), &[], &["nope".into()], &Env).is_err());
     }
 
     #[test]
-    fn a_raw_mapped_lan_address_is_lan_to_the_matchers_as_in_the_rules() {
-        let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
-        assert!(!GeoFallback::new(Arc::new(Codes), "cn").matches(mapped));
-        let lan = ip_matchers(Vec::new(), &["lan".into()], &[], &Env).unwrap();
-        assert!(lan.iter().any(|m| m.matches(mapped)));
+    fn a_domain_list_ends_at_a_second_colon() {
+        for entry in ["geosite:cn:x", "Rule-Set:cn:x"] {
+            let err = domain_matchers(&[entry.into()], "dns.fake-ip-filter", &Env)
+                .err()
+                .unwrap();
+            assert!(
+                err.to_string().ends_with(&format!("{entry:?}: cn")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_fallback_filter_trusts_a_raw_mapped_lan_address() {
+        let filter = GeoFallback {
+            country: Arc::new(China),
+        };
+        assert!(!filter.matches("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(!filter.matches("1.2.3.4".parse().unwrap()));
+        assert!(filter.matches("8.8.8.8".parse().unwrap()));
     }
 
     #[test]
@@ -356,14 +294,6 @@ mod tests {
             assert!(!skipper.should_skip("οδος"), "{kind}");
             assert!(skipper.should_skip("ΟΔΟΣ"), "{kind}");
         }
-    }
-
-    #[test]
-    fn suffix_needs_a_label_boundary() {
-        let cond = DomainCond::Suffix("example.com".into());
-        assert!(cond.matches("example.com"));
-        assert!(cond.matches("a.example.com"));
-        assert!(!cond.matches("badexample.com"));
     }
 
     #[test]

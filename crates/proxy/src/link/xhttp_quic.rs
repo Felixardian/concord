@@ -2,11 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::Address;
+use concord_common::dial::{POOL_DIALS, enter_dial};
 use concord_config::proxy::TlsOpts;
 use concord_quic::{ObfsSpec, transport_config};
 use concord_transport::{QuicDialFn, current_dial_scope};
 
-use super::{POOL_DIALS, pool_chain};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, quic_crypto};
@@ -30,18 +30,10 @@ pub(super) fn dial(
     if tls.jls.is_some() {
         return Err(BuildError::invalid("xhttp HTTP/3 does not support JLS"));
     }
-    if tls
-        .reality
-        .as_ref()
-        .is_some_and(|r| !r.public_key.is_empty())
-    {
+    if tls.is_reality() {
         return Err(BuildError::invalid("xhttp HTTP/3 does not support REALITY"));
     }
-    let sni = if tls.server_name.is_empty() {
-        server.to_string()
-    } else {
-        tls.server_name.clone()
-    };
+    let sni = tls.server_name_or(server).to_string();
     let options = tls_options(
         tls,
         TlsSpec {
@@ -68,7 +60,7 @@ pub(super) fn dial(
     Ok(Arc::new(move || {
         let link = link.clone();
         Box::pin(async move {
-            let chain = pool_chain(link.egress.name())?;
+            let chain = enter_dial(&POOL_DIALS, link.egress.name())?;
             let scope = current_dial_scope().unwrap_or_default();
             let cx = scope.cx()?;
             POOL_DIALS

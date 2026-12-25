@@ -40,10 +40,8 @@ if not manual:
 asset_version = version + ("." + build if build else "")
 sha = os.environ["GITHUB_SHA"]
 if building:
-    require(re.fullmatch("[0-9a-f]+", sha), "Expected a commit hash")
     print("CONCORD_VERSION=" + version)
     print("ASSET_VERSION=" + asset_version)
-    print(f"CONCORD_BUILD_ID={sha}-{asset_version}")
     sys.exit(0)
 
 repo = os.environ["GITHUB_REPOSITORY"]

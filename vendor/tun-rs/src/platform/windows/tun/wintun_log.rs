@@ -1,56 +1,23 @@
-#![allow(dead_code)]
-use log::*;
-
+use crate::platform::windows::ffi::encode_utf16;
 use crate::platform::windows::tun::wintun_raw;
-use widestring::U16CStr;
 
-/// Sets the logger wintun will use when logging. Maps to the WintunSetLogger C function
-pub fn set_logger(win_tun: &wintun_raw::wintun, f: wintun_raw::WINTUN_LOGGER_CALLBACK) {
-    unsafe { win_tun.WintunSetLogger(f) };
-}
-
-pub fn reset_logger(win_tun: &wintun_raw::wintun) {
-    set_logger(win_tun, None);
-}
-
-/// The logger that is active by default. Logs messages to the log crate
-///
-/// # Safety
-/// `message` must be a valid pointer that points to an aligned null terminated UTF-16 string
-#[cfg(target_pointer_width = "32")]
-pub unsafe extern "stdcall" fn default_logger(
-    level: wintun_raw::WINTUN_LOGGER_LEVEL,
-    _timestamp: wintun_raw::DWORD64,
-    message: *const wintun_raw::WCHAR,
-) {
-    default_logger_(level, message)
-}
-/// The logger that is active by default. Logs messages to the log crate
-///
-/// # Safety
-/// `message` must be a valid pointer that points to an aligned null terminated UTF-16 string
+// Concord: the host's own callback replaces the one that wrote to the `log` crate.
+/// Receives wintun's messages, and this crate's on each adapter it creates with a timestamp of 0,
+/// as `(level, timestamp, message)`: `WINTUN_LOGGER_CALLBACK` in `wintun.h`. Wintun calls it from
+/// any thread; `message` is a NUL-terminated UTF-16 string that lives for the call.
 #[cfg(target_pointer_width = "64")]
-pub unsafe extern "C" fn default_logger(
-    level: wintun_raw::WINTUN_LOGGER_LEVEL,
-    _timestamp: wintun_raw::DWORD64,
-    message: *const wintun_raw::WCHAR,
-) {
-    default_logger_(level, message)
-}
-fn default_logger_(level: wintun_raw::WINTUN_LOGGER_LEVEL, message: *const wintun_raw::WCHAR) {
-    //Cant wait for RFC 2585
-    #[allow(unused_unsafe)]
-    //Wintun will always give us a valid UTF16 null termineted string
-    let msg = unsafe { U16CStr::from_ptr_str(message) };
-    let utf8_msg = msg.to_string_lossy();
-    match level {
-        wintun_raw::WINTUN_LOGGER_LEVEL_WINTUN_LOG_INFO => info!("WinTun: {utf8_msg}"),
-        wintun_raw::WINTUN_LOGGER_LEVEL_WINTUN_LOG_WARN => warn!("WinTun: {utf8_msg}"),
-        wintun_raw::WINTUN_LOGGER_LEVEL_WINTUN_LOG_ERR => error!("WinTun: {utf8_msg}"),
-        _ => error!("WinTun: {utf8_msg} (with invalid log level {level})"),
-    }
-}
+pub type WintunLogger = unsafe extern "C" fn(i32, u64, *const u16);
+/// See the 64-bit definition.
+#[cfg(target_pointer_width = "32")]
+pub type WintunLogger = unsafe extern "stdcall" fn(i32, u64, *const u16);
 
-pub(crate) fn set_default_logger_if_unset(win_tun: &wintun_raw::wintun) {
-    set_logger(win_tun, Some(default_logger));
+pub(crate) const INFO: i32 = wintun_raw::WINTUN_LOGGER_LEVEL_WINTUN_LOG_INFO;
+pub(crate) const WARN: i32 = wintun_raw::WINTUN_LOGGER_LEVEL_WINTUN_LOG_WARN;
+
+pub(crate) fn report(logger: Option<WintunLogger>, level: i32, message: &str) {
+    if let Some(logger) = logger {
+        let message = encode_utf16(message);
+        // SAFETY: `message` is NUL-terminated and outlives the call.
+        unsafe { logger(level, 0, message.as_ptr()) }
+    }
 }

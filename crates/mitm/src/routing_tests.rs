@@ -178,10 +178,10 @@ async fn plain_http_is_read_while_the_rules_read_requests() {
     rig.config(json!({"enable": true, "hostname": ["listed.test"]}))
         .await;
     let engine = rig.mitm.engine().unwrap();
-    assert!(!engine.match_tcp(&flow("anywhere.test", 80)));
+    assert!(!engine.core.match_tcp(&flow("anywhere.test", 80)));
     rig.dialer.route_url("/to-other", "B", Some(other.addr));
-    assert!(engine.match_tcp(&flow("anywhere.test", 80)));
-    assert!(!engine.match_tcp(&flow("anywhere.test", 8080)));
+    assert!(engine.core.match_tcp(&flow("anywhere.test", 80)));
+    assert!(!engine.core.match_tcp(&flow("anywhere.test", 8080)));
     let mut client = Client::plain(&rig, "anywhere.test", 80).await;
     assert_eq!(client.get("/to-other").await.text(), "other|/to-other");
     assert_eq!(client.get("/home").await.text(), "origin|/home");

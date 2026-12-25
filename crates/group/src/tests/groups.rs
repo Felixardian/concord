@@ -70,11 +70,11 @@ async fn select_refuses_a_missing_group_or_proxy_and_a_group_without_picks() {
 }
 
 #[tokio::test]
-async fn clearing_a_selector_stores_an_empty_pick_and_lands_on_the_first_member() {
+async fn clearing_a_selector_forgets_its_pick_and_lands_on_the_first_member() {
     let rig = Rig::new(&config("  - {name: g, type: select, proxies: [a, b]}\n"));
     rig.out.select("g", "b").await.unwrap();
     assert_eq!(rig.out.select("g", "").await, Ok(true));
-    assert_eq!(rig.store.get("g").as_deref(), Some(""));
+    assert_eq!(rig.store.get("g"), None);
     assert_eq!(rig.leaf("g"), "a");
 }
 
@@ -350,7 +350,8 @@ async fn a_url_test_group_skips_dead_members_and_honors_a_pin() {
     assert_eq!(rig.leaf("u"), "c");
     rig.out.select("u", "b").await.unwrap();
     assert_eq!(rig.leaf("u"), "b");
-    assert_eq!(rig.out.group("u").unwrap().fixed(), "b");
+    let group = rig.out.group("u").unwrap();
+    assert_eq!(group.fixed(&group.members()), "b");
 }
 
 #[tokio::test]
@@ -375,7 +376,7 @@ async fn consistent_hashing_sticks_to_the_host_and_prefers_the_override() {
         host,
         Touch::Yes,
     ) {
-        Resolved::Route { leaf, .. } => leaf.info().name.to_string(),
+        Resolved::Route(Route { leaf, .. }) => leaf.info().name.to_string(),
         _ => String::new(),
     };
     let first = at("www.example.com", None);
@@ -393,9 +394,9 @@ async fn a_load_balancer_is_its_own_exit_identity_and_stops_udp_consulting() {
         "  - {name: lb, type: load-balance, proxies: [a, b]}\n  - {name: s, type: select, proxies: [lb]}\n",
     ));
     let resolved = rig.resolve("s");
-    let Resolved::Route {
+    let Resolved::Route(Route {
         exit_group, udp, ..
-    } = &resolved
+    }) = &resolved
     else {
         panic!("route");
     };
@@ -412,7 +413,7 @@ async fn disable_udp_on_a_group_blocks_udp_below_it() {
     let rig = Rig::new(&config(
         "  - {name: g, type: select, disable-udp: true, proxies: [a]}\n  - {name: h, type: select, proxies: [a]}\n",
     ));
-    let udp = |name: &str| matches!(rig.resolve(name), Resolved::Route { udp: true, .. });
+    let udp = |name: &str| matches!(rig.resolve(name), Resolved::Route(Route { udp: true, .. }));
     assert!(!udp("g"));
     assert!(udp("h"));
 }
@@ -422,7 +423,7 @@ async fn udp_support_stops_at_a_load_balancer_and_follows_the_pick_elsewhere() {
     let rig = Rig::new(&config(
         "  - {name: off, type: select, disable-udp: true, proxies: [a]}\n  - {name: lb, type: load-balance, proxies: [off]}\n  - {name: lbo, type: load-balance, disable-udp: true, proxies: [a]}\n  - {name: top, type: select, proxies: [lb]}\n  - {name: fb, type: fallback, proxies: [off], url: 'http://t.test/'}\n",
     ));
-    let udp = |name: &str| matches!(rig.resolve(name), Resolved::Route { udp: true, .. });
+    let udp = |name: &str| matches!(rig.resolve(name), Resolved::Route(Route { udp: true, .. }));
     assert!(udp("lb"));
     assert!(udp("top"));
     assert!(!udp("lbo"));
@@ -487,6 +488,23 @@ proxy-groups:
     assert_eq!(rig.leaf("g"), "a");
     rig.store.set("g", "ts");
     assert_eq!(rig.leaf("g"), "<rejected>");
+}
+
+#[tokio::test]
+async fn a_saved_pick_of_a_dropped_node_is_restored_and_refused() {
+    let rig = Rig::new(
+        "proxies:
+  - {name: a, type: direct}
+  - {name: ts, type: zerotier}
+proxy-groups:
+  - {name: g, type: select, proxies: [a, ts]}
+",
+    );
+    rig.out.restore_selections([("g".into(), "ts".into())]);
+    assert_eq!(rig.leaf("g"), "<rejected>");
+    assert_eq!(rig.out.select("g", "ts").await, Err(SelectError::NoProxy));
+    rig.out.select("g", "a").await.unwrap();
+    assert_eq!(rig.leaf("g"), "a");
 }
 
 #[tokio::test]
@@ -582,7 +600,7 @@ async fn udp_state_and_smart_retry_follow_the_outermost_udp_decision() {
     for (name, expected) in [("off", false), ("lb", true), ("top", true), ("s", false)] {
         let states = rig.out.node_states(Some(&[name.to_string()]));
         assert_eq!(states[0].udp, expected, "{name}");
-        let Resolved::Route { chain, udp, .. } = rig.resolve(name) else {
+        let Resolved::Route(Route { chain, udp, .. }) = rig.resolve(name) else {
             panic!("no route through {name}");
         };
         assert_eq!(udp, expected, "{name}");
@@ -591,10 +609,7 @@ async fn udp_state_and_smart_retry_follow_the_outermost_udp_decision() {
             .out
             .smart_retry(&chain, &Rig::flow("example.com"), None, &[member])
             .unwrap();
-        assert!(
-            matches!(retry, Resolved::Route { udp, .. } if udp == expected),
-            "{name}"
-        );
+        assert!(retry.udp == expected, "{name}");
     }
 }
 
@@ -610,9 +625,9 @@ proxy-groups:
     ));
     let first = rig.resolve("lb");
     let expected_exit = rig.out.exit_identity(&first).unwrap();
-    let Resolved::Route {
+    let Resolved::Route(Route {
         chain, udp: true, ..
-    } = first
+    }) = first
     else {
         panic!("expected a UDP-capable route");
     };
@@ -631,15 +646,12 @@ proxy-groups:
                 std::slice::from_ref(&member),
             )
             .unwrap();
-        let Resolved::Route {
+        let Route {
             chain: retried,
             udp,
             exit_group,
             ..
-        } = retry
-        else {
-            panic!("expected a retry");
-        };
+        } = retry;
         let names: Vec<_> = retried.iter().map(ToString::to_string).collect();
         assert_eq!(
             (udp, exit_group.as_deref(), rig.out.exit_of_chains(&names)),

@@ -10,16 +10,15 @@ mod transport;
 
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 
-use concord_common::sync::lock;
 use concord_common::{BoxStream, Stream, Tasks};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio_util::task::AbortOnDropHandle;
 
 use config::{Draw, Mode, SessionIds, Settings, effective_mode, session_id_generator};
-pub use config::{XhttpOptions, XhttpReuse};
+pub use config::{XhttpOptions, XhttpReuse, XhttpSide};
 use packet_up::PacketUp;
 use request::RequestFactory;
 pub use server::XhttpServer;
@@ -48,12 +47,7 @@ pub(crate) type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
 /// request shape and connections.
 #[derive(Clone)]
 pub struct XhttpDownload {
-    pub host: String,
-    pub path: String,
-    pub headers: Vec<(String, String)>,
-    pub reuse: Option<XhttpReuse>,
-    pub keep_alive_period: i64,
-    pub http1: bool,
+    pub side: XhttpSide,
     pub dial: XhttpDial,
 }
 
@@ -102,28 +96,35 @@ pub struct XhttpClient {
 }
 
 fn side(
-    opts: &XhttpOptions,
+    opts: XhttpOptions,
     settings: Settings,
     browser: &browser::Browser,
     dial: XhttpDial,
     tasks: &Tasks,
     windows: Option<concord_common::H2WindowLimit>,
 ) -> io::Result<Side> {
-    let (http1, period) = (opts.http1, opts.keep_alive_period);
+    let XhttpSide {
+        http1,
+        keep_alive_period: period,
+        stream_window,
+        ..
+    } = opts.side;
     let tasks = tasks.clone();
     let make: Maker = match dial {
-        XhttpDial::Tcp(dial) => {
-            Arc::new(move || Transport::within(http1, dial.clone(), period, tasks.clone(), windows))
-        }
+        XhttpDial::Tcp(dial) => Arc::new(move || {
+            let (dial, tasks) = (dial.clone(), tasks.clone());
+            Transport::within(http1, dial, period, tasks, windows, stream_window)
+        }),
         XhttpDial::Quic(dial) => Arc::new(move || Transport::h3(dial.clone(), tasks.clone())),
     };
     let manager = opts
+        .side
         .reuse
         .as_ref()
         .map(|reuse| ReuseManager::new(reuse, make.clone()))
         .transpose()?;
     Ok(Side {
-        factory: Arc::new(RequestFactory::new(opts.clone(), settings, browser.clone())),
+        factory: Arc::new(RequestFactory::new(opts, settings, browser.clone())),
         make,
         manager,
     })
@@ -146,33 +147,17 @@ impl XhttpClient {
         let settings = Settings::resolve(&opts)?;
         let ids = session_id_generator(&opts)?;
         let browser = browser::Browser::new();
-        let up = side(
-            &opts,
-            settings.clone(),
-            &browser,
-            dial.into(),
-            &tasks,
-            windows,
-        )?;
+        let build = |opts, dial| side(opts, settings.clone(), &browser, dial, &tasks, windows);
         let down = download
             .map(|download| {
-                let mut down_opts = opts.clone();
-                down_opts.host = download.host;
-                down_opts.path = download.path;
-                down_opts.headers = download.headers;
-                down_opts.reuse = download.reuse;
-                down_opts.keep_alive_period = download.keep_alive_period;
-                down_opts.http1 = download.http1;
-                side(
-                    &down_opts,
-                    settings.clone(),
-                    &browser,
-                    download.dial,
-                    &tasks,
-                    windows,
-                )
+                let opts = XhttpOptions {
+                    side: download.side,
+                    ..opts.clone()
+                };
+                build(opts, download.dial)
             })
             .transpose()?;
+        let up = build(opts, dial.into())?;
         Ok(Arc::new(XhttpClient {
             mode,
             settings,
@@ -193,10 +178,10 @@ impl XhttpClient {
 
     pub fn reset_sessions(&self) {
         if let Some(manager) = &self.up.manager {
-            manager.close();
+            manager.reset();
         }
         if let Some(manager) = self.down.as_ref().and_then(|d| d.manager.as_ref()) {
-            manager.close();
+            manager.reset();
         }
     }
 
@@ -244,7 +229,7 @@ impl XhttpClient {
             .stream_request(self.up.factory.uplink_method(), &session, true);
         let upload = up_lease.as_ref().unwrap_or(&down_lease);
         let (writer, response) = upload.stream(&req, scope).await?;
-        let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let failure = Arc::new(OnceLock::new());
         let watch = failure.clone();
         let task = self.tasks.spawn(async move {
             let outcome = match response.await {
@@ -254,13 +239,15 @@ impl XhttpClient {
                         while matches!(body.read(&mut sink).await, Ok(n) if n > 0) {}
                         None
                     } else {
-                        Some(format!("xhttp stream-up upload bad status: {status}"))
+                        Some(io::Error::other(format!(
+                            "xhttp stream-up upload bad status: {status}"
+                        )))
                     }
                 }
-                Err(err) => Some(err.to_string()),
+                Err(err) => Some(err),
             };
-            if let Some(message) = outcome {
-                *lock(&watch) = Some(message);
+            if let Some(err) = outcome {
+                let _ = watch.set(Arc::new(err));
             }
         });
         let writer: BoxWrite = Box::new(Guarded {
@@ -315,13 +302,13 @@ fn checked(pending: Pending, what: &'static str, ok: fn(u16) -> bool) -> Pending
 
 struct Guarded {
     inner: BoxWrite,
-    failure: Arc<Mutex<Option<String>>>,
+    failure: Arc<OnceLock<Arc<io::Error>>>,
 }
 
 impl Guarded {
     fn check(&self) -> io::Result<()> {
-        match lock(&self.failure).as_ref() {
-            Some(message) => Err(io::Error::other(message.clone())),
+        match self.failure.get() {
+            Some(failure) => Err(concord_common::shared(failure)),
             None => Ok(()),
         }
     }
@@ -350,7 +337,7 @@ impl AsyncWrite for Guarded {
 enum Incoming {
     Waiting(Pending),
     Body(BoxRead),
-    Failed(io::ErrorKind, String),
+    Failed(Arc<io::Error>),
 }
 
 /// Keeps the connection leases alive until both halves are gone; never locked.
@@ -400,14 +387,11 @@ impl AsyncRead for XhttpRead {
             match &mut this.incoming {
                 Incoming::Waiting(pending) => match ready!(pending.as_mut().poll(cx)) {
                     Ok((_, body)) => this.incoming = Incoming::Body(body),
-                    Err(err) => {
-                        this.incoming = Incoming::Failed(err.kind(), err.to_string());
-                        return Poll::Ready(Err(err));
-                    }
+                    Err(err) => this.incoming = Incoming::Failed(Arc::new(err)),
                 },
                 Incoming::Body(body) => return Pin::new(body).poll_read(cx, buf),
-                Incoming::Failed(kind, message) => {
-                    return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
+                Incoming::Failed(failure) => {
+                    return Poll::Ready(Err(concord_common::shared(failure)));
                 }
             }
         }
@@ -575,10 +559,13 @@ mod tests {
             })
         };
         let opts = XhttpOptions {
-            host: "example.com".into(),
-            path: "/xh".into(),
+            side: XhttpSide {
+                host: "example.com".into(),
+                path: "/xh".into(),
+                reuse: Some(XhttpReuse::default()),
+                ..XhttpSide::default()
+            },
             mode: "packet-up".into(),
-            reuse: Some(XhttpReuse::default()),
             ..XhttpOptions::default()
         };
         let client = XhttpClient::with_windows(

@@ -1,0 +1,274 @@
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+
+use concord_common::packet::{PacketBuf, PacketSession, UdpTarget};
+use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
+use concord_common::waiters::Ticket;
+use concord_common::{Address, BoxRead, BoxStream, BoxWrite, Stream};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_util::sync::WaitForCancellationFutureOwned;
+
+use crate::table::Registration;
+
+/// A stream, or one of its halves, whose bytes count for the connection it belongs to and which
+/// ends when that connection is closed.
+pub(crate) struct Metered<T> {
+    inner: T,
+    registration: Arc<Registration>,
+    cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl Metered<BoxStream> {
+    pub(crate) fn new(inner: BoxStream, registration: Registration) -> Self {
+        Metered::over(inner, Arc::new(registration))
+    }
+}
+
+impl<T> Metered<T> {
+    fn over(inner: T, registration: Arc<Registration>) -> Self {
+        let cancel = registration.tracked().record.cancel.clone();
+        Metered {
+            inner,
+            registration,
+            cancelled: Box::pin(cancel.cancelled_owned()),
+        }
+    }
+
+    fn check_closed(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        match self.cancelled.as_mut().poll(cx) {
+            Poll::Ready(()) => Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+            Poll::Pending => Ok(()),
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.check_closed(cx)?;
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+        let bytes = buf.filled().len().saturating_sub(before) as u64;
+        if bytes > 0 {
+            this.registration.tracked().downloaded(bytes);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        this.check_closed(cx)?;
+        let written = ready!(Pin::new(&mut this.inner).poll_write(cx, buf))?;
+        this.registration.tracked().uploaded(written as u64);
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl Stream for Metered<BoxStream> {
+    concord_common::stream_policy!(inner;
+        forward: read_requirements, write_requirements, peer_addr;
+        own: into_split, poll_read_buffer, poll_write_buffer;
+        default: tcp, needs_handshake, direct, into_tcp);
+
+    fn poll_read_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        options: ReadBufferOptions,
+    ) -> Poll<io::Result<StreamBuffer>> {
+        self.check_closed(cx)?;
+        let buffer = ready!(self.inner.poll_read_buffer(cx, options))?;
+        if !buffer.is_empty() {
+            self.registration.tracked().downloaded(buffer.len() as u64);
+        }
+        Poll::Ready(Ok(buffer))
+    }
+
+    fn poll_write_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut StreamBuffer,
+    ) -> Poll<io::Result<usize>> {
+        self.check_closed(cx)?;
+        let written = ready!(self.inner.poll_write_buffer(cx, buffer))?;
+        self.registration.tracked().uploaded(written as u64);
+        Poll::Ready(Ok(written))
+    }
+
+    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
+        let (read, write) = self.inner.into_split();
+        let write = Metered::over(write, self.registration.clone());
+        let read = Metered {
+            inner: read,
+            registration: self.registration,
+            cancelled: self.cancelled,
+        };
+        (Box::new(read), Box::new(write))
+    }
+}
+
+pub(crate) struct MeteredSession {
+    pub inner: Arc<dyn PacketSession>,
+    pub registration: Registration,
+    /// Sends to the original target must keep the address and exit permission chosen together.
+    pub aimed: (Address, UdpTarget<Address>),
+}
+
+impl PacketSession for MeteredSession {
+    fn poll_send_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        let bytes = pkt.len() as u64;
+        let (original, target) = &self.aimed;
+        let sent = ready!(if dst != original {
+            self.inner.poll_send_with(cx, ticket, pkt, dst)
+        } else if let Address::Socket(addr) = target.addr {
+            let exit = target.exit;
+            self.inner
+                .poll_target_with(cx, ticket, pkt, UdpTarget { addr, exit })
+        } else {
+            self.inner.poll_send_with(cx, ticket, pkt, &target.addr)
+        });
+        if sent.is_ok() {
+            self.registration.tracked().uploaded(bytes);
+        }
+        Poll::Ready(sent)
+    }
+
+    fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
+        let received = ready!(self.inner.poll_recv(cx, buf));
+        if received.is_ok() {
+            self.registration.tracked().downloaded(buf.len() as u64);
+        }
+        Poll::Ready(received)
+    }
+
+    fn headroom(&self) -> usize {
+        self.inner.headroom()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use concord_common::{
+        FlowMeta, InboundInfo, InboundKind, Network, NullSink, PacketSessionExt as _,
+    };
+
+    use super::*;
+    use crate::flow::FlowState;
+    use crate::table::ConnTable;
+
+    /// A send that never completes: it keeps a waker without a ticket until a wake that
+    /// never comes.
+    #[derive(Default)]
+    struct Kept(concord_common::waiters::Waiters);
+
+    impl PacketSession for Kept {
+        fn poll_send_with(
+            &self,
+            cx: &mut Context<'_>,
+            ticket: Option<&mut Ticket>,
+            _pkt: &mut PacketBuf,
+            _dst: &Address,
+        ) -> Poll<io::Result<()>> {
+            self.0.register(ticket, cx.waker());
+            Poll::Pending
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _buf: &mut PacketBuf,
+        ) -> Poll<io::Result<Address>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_send_withdraws_its_waiter_through_the_meter() {
+        struct Unwoken;
+        #[allow(
+            clippy::manual_noop_waker,
+            reason = "the test counts who holds the waker"
+        )]
+        impl std::task::Wake for Unwoken {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+        let socket = Address::new("192.0.2.1", 53);
+        let named = Address::new("example.com", 53);
+        for (aimed, dst) in [
+            (socket.clone(), socket.clone()),
+            (named.clone(), named.clone()),
+            (socket, named),
+        ] {
+            let state = FlowState::new(FlowMeta {
+                dscp: 0,
+                network: Network::Udp,
+                inbound: InboundInfo::new(InboundKind::Inner),
+                src: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                dst: aimed.clone(),
+            });
+            let record = Arc::new(concord_common::ConnRecord::new(
+                state.conn_meta(String::new()),
+                Box::new([]),
+                Box::new([]),
+                Arc::from(""),
+                Arc::from(""),
+                false,
+                0,
+            ));
+            let session = MeteredSession {
+                inner: Arc::new(Kept::default()),
+                registration: table.register(record, 0),
+                aimed: (
+                    aimed.clone(),
+                    UdpTarget {
+                        addr: aimed,
+                        exit: false,
+                    },
+                ),
+            };
+            let waiter = Arc::new(Unwoken);
+            let waker = std::task::Waker::from(waiter.clone());
+            let mut pkt = PacketBuf::from_slice(b"waits");
+            let mut send = session.send(&mut pkt, &dst);
+            assert!(
+                send.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert!(Arc::strong_count(&waiter) > 2);
+            drop((send, waker));
+            assert_eq!(Arc::strong_count(&waiter), 1);
+        }
+    }
+}

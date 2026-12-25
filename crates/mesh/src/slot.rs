@@ -12,7 +12,9 @@ use concord_proxy::stack::Retired;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::attempt::{Revoked, Teardown};
 use crate::launch::{Attempt, Launch};
+use crate::probe::{Point, Probes};
 use crate::remembered::SuffixWrite;
 pub use crate::slot_view::StagedGuard;
 pub(crate) use crate::slot_view::{
@@ -22,11 +24,13 @@ pub(crate) use crate::slot_view::{
     TunnelUpdate, ViewPermit, ViewStatus,
 };
 use crate::slot_view::{
-    ClaimsState, ClosePlan, FailedClaims, LiveClaims, NodeIdentity, SlotEffect, SlotPhase,
-    StepOutcome, TunnelState, advance_target_ver, bump_watch,
+    ClosePlan, NodeIdentity, SlotEffect, SlotPhase, StepOutcome, TunnelState, advance_target_ver,
+    bump_watch,
 };
 use crate::tailnet::Tailnet;
 use crate::tunnel::Tunnel;
+
+pub(crate) const START_REFUSED: &str = "start refused";
 
 /// Per-profile tailnet generation: sole lifecycle authority binding node phase, tunnel readiness,
 /// shutdown receipts, DNS claims, DNS exchange, and the built-in `TAILSCALE` outbound.
@@ -81,7 +85,6 @@ impl SlotState {
             generation: self.generation,
             rev: self.rev,
             ready_stack_id,
-            claims: self.phase.claims_state(),
             authority,
             waiting_guarded,
             needs_login,
@@ -93,7 +96,7 @@ impl SlotState {
 
     /// Bumps the slot's view revision (`rev`) and writes it `SeqCst` into the active attempt's
     /// `NodeSlot` gate under `SlotInner.state`, returning the active `NodeSlot` for off-lock
-    /// Stage 2 `drain()` invalidation (`§13.7 ③.2`, 三审 3).
+    /// Stage 2 `drain()` invalidation.
     fn bump_rev(&mut self) -> (u64, Option<Arc<crate::attempt::NodeSlot>>) {
         self.rev = self.rev.wrapping_add(1);
         let node = match &self.phase {
@@ -155,20 +158,15 @@ impl SlotState {
         }
     }
 
-    /// Single helper settling `Failed { PendingRestart }` when the last staged lease ends.
+    /// A failed slot waits for a restart only while a staged lease can still bring one.
     fn maybe_settle_pending(&mut self) -> bool {
-        if self.staged_leases == 0
-            && let SlotPhase::Failed {
-                claims: claims @ FailedClaims::PendingRestart,
-                ..
-            } = &mut self.phase
-        {
-            self.tailnet.settle_failed();
-            *claims = FailedClaims::Settled;
-            true
-        } else {
-            false
+        let settles = self.staged_leases == 0
+            && matches!(self.phase, SlotPhase::Failed { .. })
+            && self.tailnet.snapshot().is_unsettled();
+        if settles {
+            self.tailnet.settle();
         }
+        settles
     }
 
     fn take_phase(&mut self) -> SlotPhase {
@@ -206,7 +204,7 @@ impl SlotState {
     /// Step 1 of teardown (under slot lock): moves `Active` to `Closing` with its plan and reason
     /// without republishing the view. Competing callers may upgrade the plan to retirement
     /// and log a competing exit reason.
-    fn declare_teardown(&mut self, event: TeardownEvent) -> (Option<Attempt>, bool, Retired) {
+    fn declare_teardown(&mut self, event: TeardownEvent) -> (Teardown, bool, Retired) {
         let (target, reason, match_attempt) = match event {
             TeardownEvent::Admin { target, reason } => (target, reason, None),
             TeardownEvent::AttemptFail {
@@ -234,22 +232,20 @@ impl SlotState {
                 authority,
                 attempt,
                 launch,
-                claims,
                 ..
             } = self.take_phase()
             else {
                 unreachable!()
             };
-            let out = attempt.clone();
+            let teardown = attempt.teardown();
             self.phase = SlotPhase::Closing {
                 authority,
                 attempt,
                 launch,
                 plan,
                 reason,
-                claims,
             };
-            return (Some(out), true, revoked);
+            return (teardown, true, revoked);
         }
         let is_matching_closing = matches!(
             &self.phase,
@@ -269,28 +265,29 @@ impl SlotState {
                     why.into_message()
                 );
             }
-            return (Some(attempt.clone()), false, Retired::default());
+            return (attempt.teardown(), false, Retired::default());
         }
-        (None, false, Retired::default())
+        (Teardown::default(), false, Retired::default())
     }
 
-    /// Rule M2: a commit the slot refused while closing toward `Stopped` leaves it `Failed`
+    /// A commit the slot refuses while closing toward `Stopped` leaves it `Failed`
     /// with that refusal once the close finishes; any other end of the close stands.
-    pub(crate) fn fail_after_close(&mut self, why: &'static str) {
+    fn refuse(&mut self, why: &'static str) -> StepOutcome {
         if let SlotPhase::Closing { plan, reason, .. } = &mut self.phase
             && let ClosePlan::Stopped(kept) = plan
         {
             *plan = ClosePlan::Failed(kept.clone());
             *reason = Some(ExitReason::Refused(why));
         }
+        StepOutcome::plain(ApplyResult::Refused(why), SlotEffect::None)
     }
 
     /// Step 3 of teardown (under slot lock, idempotent): publishes the phase and its authority
     /// from the closing plan.
-    fn finish_close(&mut self, attempt_id: u64) -> StepOutcome {
+    fn finish_close(&mut self, revoked: Revoked) -> StepOutcome {
         let matches = matches!(
             &self.phase,
-            SlotPhase::Closing { attempt, .. } if attempt.id == attempt_id
+            SlotPhase::Closing { attempt, .. } if revoked.is(attempt)
         );
         if !matches {
             return StepOutcome::plain(ApplyResult::Applied, SlotEffect::None);
@@ -300,7 +297,6 @@ impl SlotState {
             launch,
             plan,
             reason,
-            claims,
             ..
         } = self.take_phase()
         else {
@@ -323,25 +319,19 @@ impl SlotState {
                     reason: msg,
                 }
             }
-            ClosePlan::Stopped(authority) => SlotPhase::Stopped { authority, claims },
+            ClosePlan::Stopped(authority) => SlotPhase::Stopped { authority },
             ClosePlan::Failed(kept) => {
-                let failed_claims = if self.staged_leases > 0 {
-                    self.tailnet.set_pending_restart();
-                    FailedClaims::PendingRestart
-                } else {
-                    self.tailnet.settle_failed();
-                    FailedClaims::Settled
-                };
+                self.tailnet.set_pending_restart();
                 let msg = reason
                     .unwrap_or(ExitReason::SupervisorDropped)
                     .into_message();
                 SlotPhase::Failed {
                     authority: kept,
                     reason: msg,
-                    claims: failed_claims,
                 }
             }
         };
+        let _ = self.maybe_settle_pending();
         StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
             .with_teardown(Some(attempt.stop), launch)
     }
@@ -349,7 +339,9 @@ impl SlotState {
     fn prepare_start_current(&mut self, env: &DialEnv, opts: &SockOpts) -> SameSlotDecision {
         match &self.phase {
             SlotPhase::Retired { .. } | SlotPhase::Sealed { .. } => SameSlotDecision::Terminal,
-            SlotPhase::Closing { attempt, .. } => SameSlotDecision::AssistTeardown(attempt.clone()),
+            SlotPhase::Closing { attempt, .. } => {
+                SameSlotDecision::AssistTeardown(attempt.teardown())
+            }
             SlotPhase::Active { gen_env, .. } => {
                 gen_env.swap(env, opts);
                 SameSlotDecision::Kept
@@ -372,7 +364,7 @@ impl SlotState {
         match &self.phase {
             SlotPhase::Retired { .. } => (SameSlotDecision::Terminal, false, Retired::default()),
             SlotPhase::Closing { attempt, .. } => (
-                SameSlotDecision::AssistTeardown(attempt.clone()),
+                SameSlotDecision::AssistTeardown(attempt.teardown()),
                 false,
                 Retired::default(),
             ),
@@ -383,14 +375,16 @@ impl SlotState {
                 (SameSlotDecision::Kept, false, Retired::default())
             }
             SlotPhase::Active { .. } => {
-                let (attempt, transitioned, revoked) =
+                let (teardown, transitioned, revoked) =
                     self.declare_teardown(TeardownEvent::Admin {
                         target: ClosingTarget::Stopped,
                         reason: None,
                     });
-                let decision =
-                    attempt.map_or(SameSlotDecision::Ready, SameSlotDecision::AssistTeardown);
-                (decision, transitioned, revoked)
+                (
+                    SameSlotDecision::AssistTeardown(teardown),
+                    transitioned,
+                    revoked,
+                )
             }
             SlotPhase::Stopped { .. } if can_keep && target == CommitTarget::Stopped => {
                 self.consume_lease(lease);
@@ -403,13 +397,13 @@ impl SlotState {
     }
 
     fn apply_fail(&mut self, attempt_id: u64, generation: u64, reason: ExitReason) -> StepOutcome {
-        let (declared, transitioned, revoked) = self.declare_teardown(TeardownEvent::AttemptFail {
+        let (teardown, transitioned, revoked) = self.declare_teardown(TeardownEvent::AttemptFail {
             attempt_id,
             generation,
             reason,
         });
         if transitioned {
-            let stop = declared.map(|attempt| attempt.stop);
+            let stop = teardown.into_stop();
             StepOutcome::plain(ApplyResult::Applied, SlotEffect::Notify)
                 .with_teardown(stop, None)
                 .with_revoked(revoked)
@@ -423,16 +417,13 @@ impl SlotState {
             self.consume_lease(lease);
         }
         if !self.phase.allows_entry() {
-            return StepOutcome::rejected();
+            return match req.lease {
+                StartLease::Candidate(_) => self.refuse(START_REFUSED),
+                StartLease::Current => StepOutcome::rejected(),
+            };
         }
-        let reset_tailnet = !matches!(
-            self.phase,
-            SlotPhase::Staged { .. }
-                | SlotPhase::Stopped {
-                    claims: LiveClaims::Unsettled,
-                    ..
-                }
-        );
+        let reset_tailnet = matches!(self.phase, SlotPhase::Failed { .. })
+            || !self.tailnet.snapshot().is_unsettled();
         let authority = self.phase.authority();
         let authority = if reset_tailnet {
             let frozen = self.freeze();
@@ -457,7 +448,6 @@ impl SlotState {
             gen_env: req.gen_env,
             tunnel_ver: 0,
             tunnel: TunnelState::Starting,
-            claims: LiveClaims::Unsettled,
         };
         StepOutcome::plain(
             ApplyResult::Started {
@@ -481,7 +471,6 @@ impl SlotState {
                 gen_env,
                 tunnel_ver,
                 tunnel,
-                claims,
             } if attempt.id == id && generation == self.generation => {
                 self.phase = SlotPhase::Active {
                     authority,
@@ -490,7 +479,6 @@ impl SlotState {
                     gen_env,
                     tunnel_ver,
                     tunnel,
-                    claims,
                 };
                 StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
             }
@@ -543,14 +531,6 @@ impl SlotState {
             Ok(persist) => persist,
             Err(err) => return StepOutcome::plain(ApplyResult::BadDigest(err), SlotEffect::None),
         };
-        let next = if self.tailnet.is_unsettled() {
-            LiveClaims::Unsettled
-        } else {
-            LiveClaims::Settled
-        };
-        if let Some(claims) = self.phase.claims_mut() {
-            *claims = next;
-        }
         let snapshot = self.tailnet.snapshot();
         let confirmed = self.maybe_confirm();
         let effect = if confirmed || snapshot.digest.effective_state() == MeshState::NeedsLogin {
@@ -564,15 +544,13 @@ impl SlotState {
     fn apply_configure_stopped(&mut self, lease: &AtomicBool) -> StepOutcome {
         self.consume_lease(lease);
         if !self.phase.allows_entry() {
-            return StepOutcome::rejected();
+            return self.refuse("stop refused");
         }
-        let _ = self.maybe_settle_pending();
-        let claims = match self.phase.claims_state() {
-            ClaimsState::Unsettled | ClaimsState::PendingRestart => LiveClaims::Unsettled,
-            ClaimsState::Settled | ClaimsState::Frozen => LiveClaims::Settled,
-        };
+        if matches!(self.phase, SlotPhase::Failed { .. }) {
+            self.tailnet.settle();
+        }
         let authority = self.phase.authority();
-        self.phase = SlotPhase::Stopped { authority, claims };
+        self.phase = SlotPhase::Stopped { authority };
         StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
     }
 
@@ -589,7 +567,7 @@ impl SlotState {
 
     fn apply_reopen(&mut self, lease: &AtomicBool) -> StepOutcome {
         if !self.phase.is_sealed_terminal() || !self.consume_lease(lease) {
-            return StepOutcome::rejected();
+            return self.refuse("reopen refused");
         }
         let SlotPhase::Sealed { frozen, .. } = self.take_phase() else {
             unreachable!()
@@ -600,7 +578,6 @@ impl SlotState {
                 frozen,
                 origin: GuardOrigin::Handover,
             },
-            claims: LiveClaims::Unsettled,
         };
         StepOutcome::plain(ApplyResult::Applied, SlotEffect::RepublishAndNotify)
     }
@@ -615,17 +592,10 @@ impl SlotState {
         )
     }
 
-    fn retire(&mut self) -> (Arc<FrozenClaims>, StepOutcome) {
+    fn retire(&mut self, revoked: Revoked) -> (Arc<FrozenClaims>, StepOutcome) {
+        let closed = self.finish_close(revoked);
         match &self.phase {
-            SlotPhase::Retired { frozen } => (
-                frozen.clone(),
-                StepOutcome::plain(ApplyResult::Applied, SlotEffect::None),
-            ),
-            SlotPhase::Closing {
-                plan: ClosePlan::Retired(frozen),
-                attempt,
-                ..
-            } => (frozen.clone(), self.finish_close(attempt.id)),
+            SlotPhase::Retired { frozen } => (frozen.clone(), closed),
             SlotPhase::Staged { .. }
             | SlotPhase::Stopped { .. }
             | SlotPhase::Failed { .. }
@@ -706,21 +676,14 @@ struct SlotInner {
     traffic: ArcSwap<(u64, Vec<crate::control::Traffic>)>,
     traffic_sampling: Arc<Semaphore>,
     tasks: Tasks,
-    #[cfg(any(test, feature = "test-support"))]
-    settled_waiters: std::sync::atomic::AtomicUsize,
-    #[cfg(any(test, feature = "test-support"))]
-    settled_waiter_notify: Notify,
-    #[cfg(test)]
-    before_publish_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    after_drain_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    probes: Probes,
 }
 
 #[path = "slot_access.rs"]
 mod access;
 #[path = "slot_inbound.rs"]
 mod inbound;
-pub(crate) use access::{ScopedClaims, SlotDeferred, TunnelGenErr};
+pub(crate) use access::{SlotDeferred, TunnelGenErr};
 pub use inbound::Inbound;
 
 #[path = "slot_names.rs"]

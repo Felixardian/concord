@@ -17,7 +17,7 @@ use tokio::time::timeout;
 
 use super::support::{Ca, Sealer, key_pem_of, pem_of};
 use crate::policy::provider;
-use crate::record::{test_decrypter, test_encrypter};
+use crate::record::keys::{decrypter, encrypter};
 use crate::server::{
     Certs, ClientAuth, EchCerts, EchKeys, ServerOptions, ServerTls, TcpCerts, TlsServer,
 };
@@ -146,11 +146,11 @@ async fn open_raw_ech_session(
     let (secrets, kernel) = conn.dangerous_into_kernel_connection().unwrap();
     let suite = kernel.negotiated_cipher_suite();
     let sealer = Sealer {
-        encrypter: test_encrypter(suite, secrets.tx.1, secrets.tx.0).unwrap(),
+        encrypter: encrypter(suite, secrets.tx.1, secrets.tx.0).unwrap(),
         seq: secrets.tx.0,
     };
     let opener = Opener {
-        decrypter: test_decrypter(suite, secrets.rx.1).unwrap(),
+        decrypter: decrypter(suite, secrets.rx.1).unwrap(),
         seq: secrets.rx.0,
     };
     (tcp, sealer, opener, kernel, suite, served)
@@ -168,7 +168,7 @@ async fn send_key_update(
         .await
         .unwrap();
     let (_, next_tx) = kernel.update_tx_secret().unwrap();
-    sealer.encrypter = test_encrypter(suite, next_tx, 0).unwrap();
+    sealer.encrypter = encrypter(suite, next_tx, 0).unwrap();
     sealer.seq = 0;
 }
 
@@ -198,7 +198,7 @@ async fn ordinary_ech_accept_replies_to_key_update_before_rekeying() {
     assert_eq!(typ, ContentType::Handshake);
     assert_eq!(payload, [u8::from(HandshakeType::KeyUpdate), 0, 0, 1, 0]);
     let (_, next_rx) = kernel.update_rx_secret().unwrap();
-    opener.decrypter = test_decrypter(suite, next_rx).unwrap();
+    opener.decrypter = decrypter(suite, next_rx).unwrap();
     opener.seq = 0;
     let (typ, payload) = opener.read_record(&mut tcp).await;
     assert_eq!(typ, ContentType::ApplicationData);
@@ -596,7 +596,7 @@ async fn ech_server_disables_session_resumption_while_rustls_resumes() {
     let (secrets, kernel) = conn.dangerous_into_kernel_connection().unwrap();
     let suite = kernel.negotiated_cipher_suite();
     let mut opener = Opener {
-        decrypter: test_decrypter(suite, secrets.rx.1).unwrap(),
+        decrypter: decrypter(suite, secrets.rx.1).unwrap(),
         seq: secrets.rx.0,
     };
     s.write_all(b"ok").await.unwrap();
@@ -670,7 +670,7 @@ async fn ech_server_disables_session_resumption_while_rustls_resumes() {
         let (secrets, kernel) = conn.dangerous_into_kernel_connection().unwrap();
         let suite = kernel.negotiated_cipher_suite();
         let mut opener = Opener {
-            decrypter: test_decrypter(suite, secrets.rx.1).unwrap(),
+            decrypter: decrypter(suite, secrets.rx.1).unwrap(),
             seq: secrets.rx.0,
         };
         s.write_all(b"ok").await.unwrap();

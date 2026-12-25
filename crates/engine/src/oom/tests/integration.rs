@@ -51,7 +51,7 @@ async fn watchdog_critical_evicts_the_production_smux_session_and_allows_a_new_o
     let source = ControllableSource::new(false, sample(10 * MIB, None));
     let (watchdog, tracker) = fx.watchdog(source.clone());
     watchdog.apply(Some(limit(100 * MIB)));
-    let runtime = fx.engine.shared.tunnel.runtime().unwrap();
+    let runtime = fx.engine.env.tunnel.runtime().unwrap();
     let outbound = match runtime.outbounds.node("muxnode").unwrap() {
         concord_group::Node::Leaf(leaf) => leaf.outbound().clone(),
         concord_group::Node::Group(_) => panic!("muxnode must be a leaf"),
@@ -206,7 +206,7 @@ async fn watchdog_closes_connections_resets_outbounds_clears_dns_and_drains_pool
     )
     .await;
 
-    let runtime = fx.engine.shared.tunnel.runtime().unwrap();
+    let runtime = fx.engine.env.tunnel.runtime().unwrap();
     let ips1 = runtime
         .dns
         .lookup(

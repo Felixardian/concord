@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::conn::ConnRecord;
 use crate::options::{FindProcessMode, LogLevel, TunnelMode};
 
@@ -111,6 +113,30 @@ impl<R: Fn(ResourcePhase)> Fetch<R> {
         self.open = false;
         (self.report)(phase);
     }
+}
+
+/// Reports once the apply that made the provider has `answered`: the host knows of it then.
+pub async fn first_load<T, E: std::fmt::Display>(
+    load: impl Future<Output = Result<T, E>>,
+    answered: &CancellationToken,
+    report: impl Fn(ResourcePhase),
+) -> Result<T, E> {
+    let mut load = std::pin::pin!(load);
+    let early = tokio::select! {
+        loaded = &mut load => Some(loaded),
+        () = answered.cancelled() => None,
+    };
+    answered.cancelled().await;
+    let fetch = Fetch::start(report);
+    let loaded = match early {
+        Some(loaded) => loaded,
+        None => load.await,
+    };
+    fetch.finish(match &loaded {
+        Ok(_) => ResourcePhase::Updated,
+        Err(err) => ResourcePhase::Failed(err.to_string()),
+    });
+    loaded
 }
 
 impl<R: Fn(ResourcePhase)> Drop for Fetch<R> {

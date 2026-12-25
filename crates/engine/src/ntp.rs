@@ -248,27 +248,6 @@ pub(crate) fn start(
 }
 
 #[cfg(test)]
-fn start_with(
-    handle: &tokio::runtime::Handle,
-    settings: NtpSettings,
-    env: Arc<DialEnv>,
-    clock: Arc<ClockOffset>,
-    write: SystemClockWriter,
-    stop: CancellationToken,
-) {
-    handle.spawn(
-        Service {
-            settings,
-            env,
-            clock,
-            write,
-            stop,
-        }
-        .run(),
-    );
-}
-
-#[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -286,6 +265,26 @@ mod tests {
     use concord_common::sync::lock;
 
     const HOUR: i64 = 3_600_000_000_000;
+
+    fn start_with(
+        handle: &tokio::runtime::Handle,
+        settings: NtpSettings,
+        env: Arc<DialEnv>,
+        clock: Arc<ClockOffset>,
+        write: SystemClockWriter,
+        stop: CancellationToken,
+    ) {
+        handle.spawn(
+            Service {
+                settings,
+                env,
+                clock,
+                write,
+                stop,
+            }
+            .run(),
+        );
+    }
 
     struct NoResolver;
 

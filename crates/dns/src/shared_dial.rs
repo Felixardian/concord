@@ -2,11 +2,10 @@ use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use concord_common::resets::overtaken;
 use concord_common::shared;
 use concord_common::sync::lock;
 use tokio::sync::watch;
-
-use crate::resets::overtaken;
 
 #[derive(Clone)]
 enum Outcome {

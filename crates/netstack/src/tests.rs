@@ -1448,7 +1448,7 @@ async fn a_newer_syn_in_time_wait_respects_a_reassigned_owner() {
     .await;
     let _client = closed.await.unwrap();
     link.step();
-    assert!(link.client.is_bound(client_addr, server_addr), "TIME_WAIT");
+    assert!(link.client.owns(client_addr, server_addr), "TIME_WAIT");
 
     let fin = link
         .delivered
@@ -1488,7 +1488,7 @@ async fn a_newer_syn_in_time_wait_respects_a_reassigned_owner() {
         });
     assert_eq!(result, TcpInput::Refused);
     assert_eq!(link.client.len(), 0);
-    assert!(!link.client.is_bound(client_addr, server_addr));
+    assert!(!link.client.owns(client_addr, server_addr));
     link.client.poll(&mut link.to_server);
     assert_eq!(
         link.to_server.packets.len(),

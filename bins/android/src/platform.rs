@@ -5,7 +5,7 @@ use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use concord_common::{FlowKey, Network, ProcessInfo, RawSocket};
 use concord_platform::owner::procnet;
-use concord_platform::{FdPressure, InterfaceInfo, Platform, Protection};
+use concord_platform::{FdPressure, Platform, Protection};
 
 const PROCFS_FROM_SDK: i32 = 29;
 const IPPROTO_TCP: i32 = 6;
@@ -93,14 +93,6 @@ impl<C: PlatformHost> Platform for AndroidPlatform<C> {
                 None
             }
         }
-    }
-
-    fn default_interface(&self) -> Option<InterfaceInfo> {
-        None
-    }
-
-    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
-        Some(Vec::new())
     }
 
     fn fd_pressure(&self) -> bool {

@@ -6,6 +6,9 @@ mod direct;
 pub mod dns;
 mod egress;
 mod inbound;
+pub(crate) mod net;
+pub(crate) mod options;
+pub(crate) mod remote_dns;
 mod session;
 mod stream;
 use buffers::tcp_config;
@@ -17,6 +20,7 @@ pub use egress::{GSO_MAX_SEGMENTS, OUTBOUND_QUEUE, Outbound, StackRecv, TAILSCAL
 pub use inbound::Retired;
 pub use session::{SessionTunnel, StackSession};
 use std::collections::{HashMap, VecDeque};
+use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -38,7 +42,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use crate::util::lock;
+use crate::util::{bounded, lock};
 
 pub use concord_netstack::{Congestion, INLINE_RX_SUPPORTED, NetStream};
 
@@ -161,12 +165,12 @@ impl Inner {
             L4Kind::Tcp => {
                 let (listeners, inbound) = (&self.listeners, &self.inbound);
                 let own = [self.v4, self.v6];
-                let mut out = self.tx.out();
+                let out = &mut self.tx;
                 self.tcp.input_gathered(
                     view.src,
                     view.dst,
                     view.l4,
-                    &mut out,
+                    out,
                     |remote, local| {
                         if listeners.contains_key(&local.port()) {
                             Admit::Accept(u32::from(local.port()))
@@ -199,8 +203,8 @@ impl Inner {
             }
             L4Kind::Icmp if [self.v4, self.v6].contains(&Some(view.dst)) => {
                 self.tcp.flush(gather);
-                let mut out = self.tx.out();
-                if !self.tcp.icmp_error(view, &mut out) {
+                let out = &mut self.tx;
+                if !self.tcp.icmp_error(view, out) {
                     // Pings of the stack's own address, as the peer's `ping` expects.
                     out.send(&mut |buf| build_echo_reply(buf, view));
                 }
@@ -210,13 +214,13 @@ impl Inner {
     }
 
     fn poll_tcp(&mut self) -> Option<Instant> {
-        let mut out = self.tx.out();
-        let next = self.tcp.poll(&mut out);
+        let out = &mut self.tx;
+        let next = self.tcp.poll(out);
         while let Some(accepted) = self.tcp.take_accepted() {
             if inbound::is_tag(accepted.tag) {
                 let (local, remote) = (accepted.local, accepted.remote);
                 if !self.inbound.established(accepted) {
-                    self.tcp.abort(local, remote, &mut out);
+                    self.tcp.abort(local, remote, out);
                 }
                 continue;
             }
@@ -295,11 +299,7 @@ impl StackDriver {
         *self.done.borrow()
     }
 
-    pub async fn wait_finished(&self, timeout: Duration) -> bool {
-        self.wait_finished_until(Instant::now() + timeout).await
-    }
-
-    pub async fn wait_finished_until(&self, deadline: Instant) -> bool {
+    pub async fn wait_finished(&self, deadline: Instant) -> bool {
         let mut done = self.done.clone();
         tokio::time::timeout_at(deadline, done.wait_for(|done| *done))
             .await
@@ -333,14 +333,6 @@ impl StackSend {
     /// Queues `packet` for the stack without waiting; a full queue drops it.
     pub(crate) fn offer(&self, packet: Packet) {
         let _ = self.tx.try_send(packet);
-    }
-}
-
-#[cfg(test)]
-impl StackSend {
-    pub(crate) fn channel(capacity: usize) -> (Self, mpsc::Receiver<Packet>) {
-        let (tx, rx) = mpsc::channel(capacity);
-        (Self { tx }, rx)
     }
 }
 
@@ -457,6 +449,10 @@ impl Stack {
         lock(&self.inner).v4 = addr.map(IpAddr::V4);
     }
 
+    fn has_ipv6(&self) -> bool {
+        lock(&self.inner).v6.is_some()
+    }
+
     pub(crate) fn active(&self) -> usize {
         self.active.load(Ordering::Relaxed)
     }
@@ -483,6 +479,18 @@ impl Stack {
         self.wake.notify_one();
     }
 
+    /// [`Self::connect_tcp`], failing with `TimedOut` when `remote` has not answered in `wait`.
+    pub async fn connect(
+        self: &Arc<Self>,
+        remote: SocketAddr,
+        congestion: Congestion,
+        wait: Option<Duration>,
+    ) -> io::Result<TcpConn> {
+        let mut conn = self.connect_tcp(remote, congestion)?;
+        bounded(wait, poll_fn(|cx| conn.poll_established(cx))).await?;
+        Ok(conn)
+    }
+
     pub fn connect_tcp(
         self: &Arc<Self>,
         remote: SocketAddr,
@@ -492,7 +500,7 @@ impl Stack {
         inner.live()?;
         let ip = inner.local_for(remote.ip())?;
         let mut local = SocketAddr::new(ip, inner.port());
-        while inner.tcp.is_bound(local, remote) {
+        while inner.tcp.owns(local, remote) {
             local.set_port(inner.port());
         }
         let stream = inner.tcp.connect(local, remote, congestion)?;

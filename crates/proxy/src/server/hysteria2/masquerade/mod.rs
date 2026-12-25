@@ -8,17 +8,17 @@ mod gunzip;
 mod reverse;
 
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use bytes::Bytes;
 use concord_common::serve::InboundCx;
 use concord_config::listener::Masquerade as Config;
+use concord_net::file_server::{Body, FileServer, Reply};
 use concord_platform::HomeDir;
-use concord_platform::file_server::{Body, FileServer, Reply, http_date};
+use concord_transport::server::stamp_date;
 use futures_util::future::BoxFuture;
 use h3::server::RequestStream;
 use http::header;
-use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use http::{HeaderValue, Method, Request, Response, StatusCode};
 
 use super::dispatch::Bidi;
 use crate::server::ServerError;
@@ -28,16 +28,6 @@ use crate::server::ServerError;
 const SMALL_RESPONSE: usize = 4096;
 
 pub(super) type H3Stream = RequestStream<Bidi<Bytes>, Bytes>;
-
-/// The `Date` quic-go gives every final response that has none, as net/http does
-/// (`http3/response_writer.go:100-105`).
-pub(super) fn stamp_date(headers: &mut HeaderMap) {
-    if !headers.contains_key(header::DATE)
-        && let Some(Ok(now)) = http_date(SystemTime::now()).map(HeaderValue::try_from)
-    {
-        headers.insert(header::DATE, now);
-    }
-}
 
 pub(super) enum Masquerade {
     NotFound,

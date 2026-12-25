@@ -1,5 +1,3 @@
-#[cfg(test)]
-use std::cell::Cell;
 use std::io::{self, IoSliceMut};
 use std::ops::{Deref, DerefMut, Range};
 use std::pin::Pin;
@@ -12,24 +10,14 @@ use rustls::crypto::cipher::{InboundOpaqueMessage, MessageDecrypter};
 use rustls::{ContentType, HandshakeType, ProtocolVersion};
 use tokio::io::{AsyncRead, ReadBuf};
 
-use crate::record_io::{RECORD_HEADER_LEN, RecordIo, Socket};
+use crate::record_io::{RECORD_HEADER_LEN, RecordIo, Socket, record_body_len};
 
 use super::keys::{Shared, invalid, tls_error};
 use super::{
     ALERT_CLOSE_NOTIFY, ALERT_LEVEL_WARNING, ALERT_USER_CANCELED, KEY_UPDATE_NOT_REQUESTED,
-    KEY_UPDATE_REQUESTED, MAX_CIPHERTEXT, MAX_HANDSHAKE_MESSAGE, MAX_KEY_UPDATES, MAX_PLAINTEXT,
+    KEY_UPDATE_REQUESTED, MAX_HANDSHAKE_MESSAGE, MAX_KEY_UPDATES, MAX_PLAINTEXT,
     MAX_USELESS_RECORDS, MAX_WIRE_RECORD,
 };
-
-#[cfg(test)]
-thread_local! {
-    static RECORD_BUFFER_TAKES: Cell<usize> = const { Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn record_buffer_takes() -> usize {
-    RECORD_BUFFER_TAKES.with(Cell::get)
-}
 
 pub(super) enum RecordBuffer {
     Empty,
@@ -39,8 +27,6 @@ pub(super) enum RecordBuffer {
 
 impl RecordBuffer {
     fn take() -> io::Result<Self> {
-        #[cfg(test)]
-        RECORD_BUFFER_TAKES.with(|count| count.set(count.get() + 1));
         let options = ReadBufferOptions::for_copy(Default::default(), Default::default())?;
         // Reserve enough tail to complete the last record without moving its ciphertext.
         let mut buffer = options.take_for_read(COPY_BUFFER_SIZE, MAX_WIRE_RECORD)?;
@@ -184,14 +170,10 @@ impl Recv {
     /// The length of the record at `start`, once its header is in.
     fn record_len(&self) -> io::Result<Option<usize>> {
         let filled = self.buf.get(self.start..self.end).unwrap_or_default();
-        let Some(&[typ, major, _, hi, lo]) = filled.get(..RECORD_HEADER_LEN) else {
+        let Some(header) = filled.first_chunk() else {
             return Ok(None);
         };
-        let body = usize::from(u16::from_be_bytes([hi, lo]));
-        if !(20..=24).contains(&typ) || major != 3 || body > MAX_CIPHERTEXT {
-            return Err(invalid("not a tls record"));
-        }
-        Ok(Some(RECORD_HEADER_LEN + body))
+        Ok(Some(RECORD_HEADER_LEN + record_body_len(*header)?))
     }
 
     /// Decrypts one whole record if the buffer holds one.

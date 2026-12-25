@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use concord_api::{Control, ControlOptions, ControlService, EventBus};
-use concord_engine::{Engine, EngineConfig, HostProfile, Platform, TunOwner};
+use concord_engine::{Engine, EngineConfig, HostProfile, Platform};
 use concord_platform::NativePlatform;
 use concord_proto::ErrorData;
 use concord_proto::types::*;
@@ -36,12 +36,11 @@ async fn hello_names_the_host_profiles_platform() {
 }
 
 #[tokio::test]
-async fn a_host_owned_tun_takes_no_device_name_on_any_platform() {
-    for platform in Platform::ALL {
+async fn a_host_owned_tun_takes_no_device_name() {
+    for platform in Platform::ALL.into_iter().filter(|it| it.host_owns_tun()) {
         let home = tempfile::tempdir().unwrap();
         let control = control(HostProfile {
             platform,
-            tun: TunOwner::Host,
             ..HostProfile::native()
         });
         control

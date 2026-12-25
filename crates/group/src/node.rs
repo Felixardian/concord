@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use concord_common::{Outbound, OutboundInfo};
+use concord_config::members::Candidate;
 
 use crate::group::Group;
 use crate::health::NodeHealth;
@@ -72,6 +73,16 @@ impl Item {
             Item::Live(node) => node.type_name(),
             Item::Ghost(ghost) => &ghost.kind,
         }
+    }
+}
+
+impl Candidate for Item {
+    fn name(&self) -> &str {
+        Item::name(self)
+    }
+
+    fn type_name(&self) -> &str {
+        Item::type_name(self)
     }
 }
 

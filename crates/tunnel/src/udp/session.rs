@@ -4,10 +4,11 @@ use concord_common::PacketSessionExt as _;
 use concord_net::LoopbackGuard;
 use dashmap::mapref::entry::Entry;
 
+use super::assoc::AssocScope;
 use super::recv::start_receiving;
 use super::*;
 use crate::runtime::LiveOptions;
-use crate::smart::Before;
+use crate::smart::Associating;
 use crate::target::Via;
 
 pub(super) struct SessionSpec<'a> {
@@ -17,10 +18,10 @@ pub(super) struct SessionSpec<'a> {
     /// The options `decision` was routed under.
     pub(super) live: &'a LiveOptions,
     pub(super) reply: &'a Arc<dyn UdpReply>,
-    pub(super) scope: Option<&'a CancellationToken>,
+    pub(super) scope: Option<&'a Arc<AssocScope>>,
     pub(super) target: UdpTarget,
     pub(super) via: Via,
-    pub(super) closes: u64,
+    pub(super) closing: &'a CancellationToken,
     /// When the attempt that made the spec runs out.
     pub(super) deadline: Instant,
 }
@@ -93,16 +94,13 @@ pub(super) async fn session_for(
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
     };
-    let started = Instant::now();
-    let before = spec
-        .decision
-        .smart
-        .then(|| Before::now(inner, &runtime.outbounds));
+    let associating = Associating::begin(inner, &runtime.outbounds, spec.decision);
     let (associated, target) = match associate(inner, runtime, spec).await {
         Ok(session) => session,
         Err(AssociateError::PreDial(err)) => return Err(err),
         Err(AssociateError::Dial(err)) => {
-            report_dial_failed(inner, runtime, spec, &err, started, before);
+            associating.failed(inner, &runtime.outbounds, spec.decision, &err);
+            list_failed(inner, spec, &err);
             return Err(err);
         }
     };
@@ -177,16 +175,15 @@ fn create(inner: &Arc<Inner>, keyed: Keyed<'_>, mut wire: PendingWire) -> Option
 
     let destination = server_host(&leaf.info().addr);
     let mut record = new_record(state, decision, destination, Some(spec.target.addr.ip()));
-    let scope = spec.scope.cloned();
-    if let Some(scope) = &scope {
+    if let Some(scope) = spec.scope {
         let record = Arc::get_mut(&mut record).expect("a new record has one owner");
-        record.cancel = scope.child_token();
+        record.cancel = scope.0.child_token();
     }
-    let registration = inner.table.register_since(record, spec.closes)?;
+    let registration = inner.table.register_under(record, spec.closing)?;
     let reply = SessionReply::open(reply);
     let now = inner.nat.now();
     Some(Arc::new(Session {
-        scope,
+        scope: spec.scope.map(Arc::downgrade),
         key,
         _leaf: Arc::downgrade(leaf),
         inner: wire.0.take().expect("the new session takes the wire once"),
@@ -257,30 +254,8 @@ pub(super) async fn associate(
     Ok((session, UdpTarget { addr, exit }))
 }
 
-fn report_dial_failed(
-    inner: &Inner,
-    runtime: &Runtime,
-    spec: &SessionSpec<'_>,
-    err: &io::Error,
-    started: Instant,
-    before: Option<Before>,
-) {
+fn list_failed(inner: &Inner, spec: &SessionSpec<'_>, err: &io::Error) {
     let (state, decision) = (spec.state, spec.decision);
-    if let Some(before) = before {
-        before.report_to_smart(
-            inner,
-            &runtime.outbounds,
-            &decision.chain,
-            err,
-            started.elapsed(),
-        );
-    }
-    runtime.outbounds.note_dial_failed(
-        &decision.chain,
-        decision.leaf.info().kind,
-        concord_common::Network::Udp,
-        err,
-    );
     tracing::warn!(
         "[UDP] dial {} {} --> {} error: {err}",
         decision.dial_label(),
@@ -441,12 +416,13 @@ pub(super) fn hand_over(
     unsent: impl DoubleEndedIterator<Item = (Queued, UdpTarget)>,
 ) {
     if session.overflow.hand_over(unsent) {
-        let task = drain_overflow(inner.clone(), session.clone());
+        let scope = session.scope.as_ref().and_then(Weak::upgrade);
+        let task = drain_overflow(inner.clone(), session.clone(), scope);
         inner.tasks.spawn_to_end(task);
     }
 }
 
-async fn drain_overflow(inner: Arc<Inner>, session: Arc<Session>) {
+async fn drain_overflow(inner: Arc<Inner>, session: Arc<Session>, _scope: Option<Arc<AssocScope>>) {
     let closed = session.registration.tracked().record.cancel.clone();
     loop {
         let Some((queued, target)) = session.overflow.pop() else {

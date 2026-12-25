@@ -24,6 +24,8 @@ impl From<&str> for Unreadable {
 }
 
 mod arguments;
+#[cfg(test)]
+mod limits_tests;
 mod loon;
 mod network;
 mod qx;
@@ -39,20 +41,58 @@ mod surge;
 mod surge_tests;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use concord_common::budget::{BudgetExceeded, ByteBudget, DEFAULT_RESOURCE_LIMIT};
 use serde::Serialize;
 
 use super::hosts::{HostEntryDef, SourceEntryDef};
 use super::rules::{BodyRewriteDef, HeaderRewriteDef, MapLocalDef, UrlRewriteDef};
 use super::script::ScriptDef;
+use super::text::shown_start;
 use super::{Items, MitmDef, MitmLine, Read};
+use crate::report::Platform;
 
 pub use arguments::{ArgumentDef, ArgumentKind};
 pub use network::{DomainEntry, ListEdit, NetworkDef};
-pub use requirement::{Environment, evaluate};
+pub use requirement::Environment;
 pub(crate) use resource::is_url;
 pub use resource::{InlineFile, ResourceDef, ResourceKind};
 pub use rule::{InlineRule, ModuleRule, Policy, ProviderKind, RuleSetDef, RuleSetSource};
+
+const MODULE_LIMIT: u64 = DEFAULT_RESOURCE_LIMIT;
+const IOS_MODULE_LIMIT: u64 = 8 << 20;
+
+/// Holds for the module's text, and again for what reading it adds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleLimit(u64);
+
+impl Default for ModuleLimit {
+    fn default() -> Self {
+        ModuleLimit(MODULE_LIMIT)
+    }
+}
+
+impl ModuleLimit {
+    pub fn of(platform: Platform) -> Self {
+        match platform {
+            Platform::Ios => ModuleLimit(IOS_MODULE_LIMIT),
+            _ => ModuleLimit::default(),
+        }
+    }
+
+    pub fn bytes(self) -> u64 {
+        self.0
+    }
+
+    fn check(self, text: &str) -> Result<(), BudgetExceeded> {
+        self.budget().charge_usize(text.len())
+    }
+
+    fn budget(self) -> ByteBudget {
+        ByteBudget::new(self.0)
+    }
+}
 
 /// What [read_module] reads besides the text.
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +103,7 @@ pub struct ModuleInput<'a> {
     /// stored it as.
     pub attachments: &'a BTreeMap<String, String>,
     pub environment: &'a Environment,
+    pub limit: ModuleLimit,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -97,7 +138,7 @@ pub struct ModuleMeta {
 pub enum ModuleOff {
     /// `#!requirement` does not hold.
     Requirement,
-    /// `#!requirement` cannot be read.
+    /// Also when it turns on a value Concord does not know.
     RequirementUnreadable,
 }
 
@@ -153,7 +194,6 @@ pub enum IgnoreReason {
     ManagedCa,
     /// A line requirement that does not hold.
     Requirement,
-    /// A line requirement that cannot be read.
     RequirementUnreadable,
     /// A script of a type Concord does not run.
     ScriptType,
@@ -228,17 +268,13 @@ impl ModuleDef {
     /// The module's lists as a section in force, each line as the module wrote it, numbered
     /// by its module line: what the engine compiles and views. `text` is the module read.
     pub fn section(&self, text: &str) -> MitmDef {
-        self.section_from_lines(&lines(text))
-    }
-
-    /// Like [ModuleDef::section], reusing the pre-split trimmed [lines] of the module.
-    pub fn section_from_lines(&self, lines: &[&str]) -> MitmDef {
+        let lines = &lines(text);
         let lists = &self.lists;
         let skip = lists.skip_server_cert_verify.as_ref().map(|line| {
             let (index, text) = line_at(lines, line.line);
             MitmLine {
                 index,
-                text,
+                text: shown_start(text).into(),
                 read: Items {
                     items: line.def.clone(),
                     error: None,
@@ -266,38 +302,21 @@ impl ModuleDef {
 
     /// `force-http-engine-hosts` as a section's `hostname` list, for viewing.
     pub fn force_http_section(&self, text: &str) -> MitmDef {
-        if self.lists.force_http_hostname.is_empty() {
-            return MitmDef {
-                enable: true,
-                ..MitmDef::default()
-            };
-        }
-        self.force_http_section_from_lines(&lines(text))
-    }
-
-    /// Like [ModuleDef::force_http_section], reusing pre-split trimmed [lines].
-    pub fn force_http_section_from_lines(&self, lines: &[&str]) -> MitmDef {
-        if self.lists.force_http_hostname.is_empty() {
-            return MitmDef {
-                enable: true,
-                ..MitmDef::default()
-            };
-        }
         MitmDef {
             enable: true,
-            hostname: each_line(&self.lists.force_http_hostname, lines, Clone::clone),
+            hostname: each_line(&self.lists.force_http_hostname, &lines(text), Clone::clone),
             ..MitmDef::default()
         }
     }
 }
 
-fn line_at(lines: &[&str], line: u32) -> (usize, String) {
+fn line_at<'a>(lines: &[&'a str], line: u32) -> (usize, &'a str) {
     let index = line as usize;
     let text = lines
         .get(index.saturating_sub(1))
         .copied()
         .unwrap_or_default();
-    (index, text.to_string())
+    (index, text)
 }
 
 fn each_line<T, U>(
@@ -305,9 +324,15 @@ fn each_line<T, U>(
     lines: &[&str],
     map: impl Fn(&T) -> U,
 ) -> Vec<MitmLine<U>> {
+    let mut last: Option<(usize, Arc<str>)> = None;
     list.iter()
         .map(|line| {
             let (index, text) = line_at(lines, line.line);
+            let text = match &last {
+                Some((at, shared)) if *at == index => shared.clone(),
+                _ => shown_start(text).into(),
+            };
+            last = Some((index, text.clone()));
             MitmLine {
                 index,
                 text,
@@ -325,16 +350,12 @@ pub fn lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Reads `text` in the format it is written in.
-pub fn read_module(text: &str, input: &ModuleInput<'_>) -> ModuleDef {
+pub fn read_module(text: &str, input: &ModuleInput<'_>) -> Result<ModuleDef, BudgetExceeded> {
+    input.limit.check(text)?;
     let lines = lines(text);
-    read_module_lines(text, &lines, input)
-}
-
-/// Reads `text` using its pre-split trimmed [lines].
-pub fn read_module_lines(text: &str, lines: &[&str], input: &ModuleInput<'_>) -> ModuleDef {
-    match stash::document(text, lines) {
-        Some(document) => stash::read(&document, text, input),
-        None => surge::read_lines(lines, input),
-    }
+    Ok(if stash::is_override(text) {
+        stash::read(text, &lines, input)
+    } else {
+        surge::read_lines(&lines, input)
+    })
 }

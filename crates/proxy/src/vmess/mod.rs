@@ -12,8 +12,7 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use concord_common::waiters::Ticket;
 use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketBuf, PacketSession,
-    Tasks,
+    Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketBuf, PacketSession, Tasks,
 };
 use concord_config::proxy::{ProxyDef, VmessOpts};
 
@@ -244,9 +243,12 @@ pub(crate) fn build(
         ctx.clock.clone(),
     );
     Ok(Arc::new(Vmess {
-        info: link
-            .egress
-            .info(OutboundKind::Vmess, &opts.server, opts.port, def.common.udp),
+        info: link.egress.info(
+            def.kind.outbound_kind(),
+            &opts.server,
+            opts.port,
+            def.common.udp,
+        ),
         link,
         cfg: Arc::new(cfg),
         mode: udp_mode(opts),

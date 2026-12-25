@@ -23,7 +23,7 @@ use crate::record_io::RecordIo;
 /// How long the client has for its Finished once the server's flight is out.
 pub(crate) const FINISHED_TIMEOUT: Duration = Duration::from_secs(15);
 /// Go's `maxCiphertextTLS13` (`common.go:67`).
-const MAX_CIPHERTEXT: usize = 16384 + 256;
+const MAX_TLS13_CIPHERTEXT: usize = 16384 + 256;
 const SSL2: u8 = 0x80;
 const FATAL: u8 = 2;
 const UNEXPECTED_MESSAGE: u8 = 10;
@@ -56,7 +56,6 @@ impl Finished {
         self,
         client: BoxStream,
         suite: Suite,
-        group: u16,
         alpn: Option<Vec<u8>>,
     ) -> io::Result<Tls13Stream> {
         let keys = tls13_keys(
@@ -68,7 +67,7 @@ impl Finished {
         )?;
         let records =
             RecordStream::new(RecordIo::new(client), keys, alpn, self.leftover, Vec::new());
-        Ok(Tls13Stream::new(records.serving(), group))
+        Ok(Tls13Stream::new(records.serving()))
     }
 }
 
@@ -258,7 +257,7 @@ fn record_header(raw: &[u8]) -> Result<Option<([u8; HEADER], usize)>, Refusal> {
     if kind == SSL2 || [major, minor] != TLS12.to_be_bytes() {
         return Err(refused(PROTOCOL_VERSION, "TLS 1.3: client record version"));
     }
-    if len > MAX_CIPHERTEXT {
+    if len > MAX_TLS13_CIPHERTEXT {
         return Err(refused(RECORD_OVERFLOW, "TLS 1.3: client record overflow"));
     }
     Ok(Some((header, len)))

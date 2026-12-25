@@ -1,16 +1,23 @@
+use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 
-use concord_common::{Address, DialCx};
+use bytes::Bytes;
+use concord_common::{Address, BoxStream, DialCx, Tasks};
 use concord_tls::TlsConnector;
+use http::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, HOST, USER_AGENT};
+use http::request::Builder;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::punch::Metadata;
 use crate::node::Egress;
 
-const MAX_ERROR_BODY: usize = 64 * 1024;
-const MAX_HEAD: usize = 10 << 20;
+const MAX_BODY: usize = 64 * 1024;
 
 pub(super) struct Reply {
     pub(super) addresses: Vec<SocketAddr>,
@@ -21,6 +28,7 @@ pub(super) struct Control {
     url: String,
     token: String,
     tls: TlsConnector,
+    tasks: Tasks,
 }
 
 pub(crate) struct Target {
@@ -132,105 +140,68 @@ fn parse_reply(body: &[u8]) -> io::Result<Reply> {
     })
 }
 
-/// One `Connection: close` exchange: the status and the body, however the
-/// server framed it.
-async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
-    io: &mut S,
-    request: &[u8],
-) -> io::Result<(u16, Vec<u8>)> {
-    io.write_all(request).await?;
-    io.flush().await?;
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let head_end = loop {
-        if let Some(end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
-            break end;
+impl Target {
+    pub(crate) fn request(&self, method: Method, path: &str, bearer: &str) -> Builder {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.prefix))
+            .header(HOST, &self.authority)
+            .header(USER_AGENT, "concord")
+            .header(ACCEPT_ENCODING, "identity");
+        if bearer.is_empty() {
+            return request;
         }
-        if buf.len() > MAX_HEAD {
-            return Err(io::Error::other("response head too large"));
-        }
-        let read = io.read(&mut chunk).await?;
-        if read == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        buf.extend_from_slice(chunk.get(..read).unwrap_or_default());
-    };
-    let head = String::from_utf8_lossy(buf.get(..head_end).unwrap_or_default()).into_owned();
-    let mut lines = head.split("\r\n");
-    let status = lines
-        .next()
-        .and_then(|line| line.split(' ').nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| io::Error::other("malformed HTTP response"))?;
-    let header = |name: &str| {
-        lines
-            .clone()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.trim().to_string())
-    };
-    let chunked = header("transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
-    let length = header("content-length").and_then(|value| value.parse::<usize>().ok());
-    let mut body = buf.get(head_end + 4..).unwrap_or_default().to_vec();
-    if chunked {
-        loop {
-            if let Some(decoded) = dechunk(&body)? {
-                return Ok((status, decoded));
-            }
-            let read = io.read(&mut chunk).await?;
-            if read == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            body.extend_from_slice(chunk.get(..read).unwrap_or_default());
-        }
+        request.header(AUTHORIZATION, format!("Bearer {bearer}"))
     }
-    while length.is_none_or(|length| body.len() < length) {
-        let read = io.read(&mut chunk).await?;
-        if read == 0 {
-            if length.is_some() {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            break;
-        }
-        body.extend_from_slice(chunk.get(..read).unwrap_or_default());
-    }
-    if let Some(length) = length {
-        body.truncate(length);
-    }
-    Ok((status, body))
 }
 
-/// The decoded body once the last chunk is in, `None` while more is needed.
-fn dechunk(data: &[u8]) -> io::Result<Option<Vec<u8>>> {
-    let mut out = Vec::new();
-    let mut rest = data;
-    loop {
-        let Some(line_end) = rest.windows(2).position(|window| window == b"\r\n") else {
-            return Ok(None);
-        };
-        let line = String::from_utf8_lossy(rest.get(..line_end).unwrap_or_default()).into_owned();
-        let size = line.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(size, 16)
-            .map_err(|_| io::Error::other("malformed chunked response"))?;
-        let start = line_end + 2;
-        if size == 0 {
-            return Ok(Some(out));
-        }
-        let Some(chunk) = rest.get(start..start + size) else {
-            return Ok(None);
-        };
-        if rest.get(start + size..start + size + 2).is_none() {
-            return Ok(None);
-        }
-        out.extend_from_slice(chunk);
-        rest = rest.get(start + size + 2..).unwrap_or_default();
+/// Sends the one request of a connection, which ends with the answer's body.
+pub(crate) async fn send(
+    io: BoxStream,
+    request: Builder,
+    body: Bytes,
+    tasks: &Tasks,
+) -> io::Result<Response<Incoming>> {
+    let failed =
+        |step: &str, err: &dyn fmt::Display| io::Error::other(format!("realm {step}: {err}"));
+    let request = if body.is_empty() {
+        request
+    } else {
+        request.header(CONTENT_TYPE, "application/json")
+    };
+    let request = request.body(Full::new(body));
+    let request = request.map_err(|err| failed("build request", &err))?;
+    let (mut sender, connection) = http1::Builder::new()
+        .title_case_headers(true)
+        .handshake(TokioIo::new(io))
+        .await
+        .map_err(|err| failed("http1 handshake", &err))?;
+    tasks.spawn(async move {
+        let _ = connection.await;
+    });
+    let response = sender.send_request(request).await;
+    response.map_err(|err| failed("send request", &err))
+}
+
+/// The status and the body, which a refusal may lack.
+pub(crate) async fn read(response: Response<Incoming>) -> io::Result<(StatusCode, Bytes)> {
+    let status = response.status();
+    let body = Limited::new(response.into_body(), MAX_BODY).collect().await;
+    match body {
+        Ok(body) => Ok((status, body.to_bytes())),
+        Err(_) if !status.is_success() => Ok((status, Bytes::new())),
+        Err(err) => Err(io::Error::other(format!("realm read body: {err}"))),
     }
 }
 
 impl Control {
-    pub(super) fn new(url: String, token: String, tls: TlsConnector) -> Self {
-        Control { url, token, tls }
+    pub(super) fn new(url: String, token: String, tls: TlsConnector, tasks: Tasks) -> Self {
+        Control {
+            url,
+            token,
+            tls,
+            tasks,
+        }
     }
 
     async fn post(
@@ -238,32 +209,18 @@ impl Control {
         cx: &DialCx<'_>,
         egress: &Egress,
         path: &str,
-        body: &[u8],
-    ) -> io::Result<(u16, Vec<u8>)> {
+        body: Bytes,
+    ) -> io::Result<(StatusCode, Bytes)> {
         let target = target(&self.url)?;
         let address = Address::new(&target.host, target.port);
-        let mut request = format!(
-            "POST {}{path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: concord\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-            target.prefix,
-            target.authority,
-            body.len()
-        );
-        if !self.token.is_empty() {
-            request.push_str(&format!("Authorization: Bearer {}\r\n", self.token));
-        }
-        request.push_str("\r\n");
-        let mut bytes = request.into_bytes();
-        bytes.extend_from_slice(body);
-        if target.https {
-            let mut tls = self
-                .tls
-                .connect_dialing(|| egress.dial(cx, &address), &target.host)
-                .await?;
-            exchange(&mut tls, &bytes).await
+        let io: BoxStream = if target.https {
+            let dial = || egress.dial(cx, &address);
+            Box::new(self.tls.connect_dialing(dial, &target.host).await?)
         } else {
-            let mut tcp = egress.dial(cx, &address).await?;
-            exchange(&mut tcp, &bytes).await
-        }
+            egress.dial(cx, &address).await?
+        };
+        let request = target.request(Method::POST, path, &self.token);
+        read(send(io, request, body, &self.tasks).await?).await
     }
 
     /// Asks the control server to tell the registered server about us and
@@ -283,15 +240,10 @@ impl Control {
         });
         let path = format!("/v1/{}/connect", path_escape(realm_id));
         let (status, reply) = self
-            .post(cx, egress, &path, body.to_string().as_bytes())
+            .post(cx, egress, &path, Bytes::from(body.to_string()))
             .await?;
-        if !(200..300).contains(&status) {
-            return Err(status_error(
-                status,
-                reply
-                    .get(..MAX_ERROR_BODY.min(reply.len()))
-                    .unwrap_or_default(),
-            ));
+        if !status.is_success() {
+            return Err(status_error(status.as_u16(), &reply));
         }
         parse_reply(&reply)
     }
@@ -303,6 +255,8 @@ impl Control {
     reason = "the tests talk to loopback sockets directly"
 )]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
 
     #[test]
@@ -379,21 +333,6 @@ mod tests {
         assert!(parse_reply(bad.to_string().as_bytes()).is_err());
     }
 
-    #[test]
-    fn chunked_bodies_wait_for_the_last_chunk() {
-        assert_eq!(
-            dechunk(b"5\r\nhello\r\n0\r\n\r\n").unwrap(),
-            Some(b"hello".to_vec())
-        );
-        assert_eq!(
-            dechunk(b"3\r\nabc\r\n2;ext=1\r\nde\r\n0\r\n\r\n").unwrap(),
-            Some(b"abcde".to_vec())
-        );
-        assert_eq!(dechunk(b"5\r\nhel").unwrap(), None);
-        assert_eq!(dechunk(b"5\r\nhello\r\n").unwrap(), None);
-        assert!(dechunk(b"zz\r\n").is_err());
-    }
-
     async fn serve(response: &'static [u8]) -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -424,33 +363,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exchange_reads_a_content_length_body() {
-        let (addr, server) = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}EXTRA").await;
-        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let (status, body) = exchange(&mut conn, b"POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .unwrap();
-        assert_eq!((status, body.as_slice()), (200, &b"{}"[..]));
-        server.await.unwrap();
+    async fn an_answer_is_read_however_it_is_framed() {
+        for (answer, status, body) in [
+            (
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}EXTRA"[..],
+                200,
+                "{}",
+            ),
+            (b"HTTP/1.1 404 Not Found\r\n\r\nnope", 404, "nope"),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
+                200,
+                "hi",
+            ),
+        ] {
+            let (addr, server) = serve(answer).await;
+            let io = Box::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+            let target = target(&format!("http://{addr}")).unwrap();
+            let request = target.request(Method::POST, "/v1/r/connect", "secret");
+            let tasks = Tasks::current(Default::default(), Default::default());
+            let response = send(io, request, Bytes::from("{}"), &tasks).await.unwrap();
+            let (got, read) = read(response).await.unwrap();
+            assert_eq!((got.as_u16(), &read[..]), (status, body.as_bytes()));
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
-    async fn exchange_reads_until_close_and_chunked() {
-        let (addr, server) = serve(b"HTTP/1.1 404 Not Found\r\n\r\nnope").await;
-        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let (status, body) = exchange(&mut conn, b"POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .unwrap();
-        assert_eq!((status, body.as_slice()), (404, &b"nope"[..]));
-        server.await.unwrap();
-        let (addr, server) =
-            serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n")
-                .await;
-        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let (status, body) = exchange(&mut conn, b"POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .unwrap();
-        assert_eq!((status, body.as_slice()), (200, &b"hi"[..]));
-        server.await.unwrap();
+    async fn an_answer_past_the_limit_is_an_error() {
+        let body = "x".repeat(MAX_BODY + 1);
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (addr, server) = serve(answer.leak().as_bytes()).await;
+        let io = Box::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+        let target = target(&format!("http://{addr}")).unwrap();
+        let request = target.request(Method::POST, "/v1/r/connect", "");
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let response = send(io, request, Bytes::from("{}"), &tasks).await.unwrap();
+        assert!(read(response).await.is_err());
+        server.abort();
     }
 }

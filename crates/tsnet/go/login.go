@@ -212,9 +212,7 @@ func (n *node) restartOptions(asked bool, heldURL string, current *ipn.Prefs) (i
 	prefs.Hostname = n.server.Hostname
 	prefs.ControlURL = n.server.ControlURL
 	if current.LoggedOut {
-		if mp := n.prefs(); mp != nil {
-			prefs.ApplyEdits(mp)
-		}
+		prefs.ApplyEdits(n.prefs())
 	}
 	return ipn.Options{UpdatePrefs: prefs}, true
 }

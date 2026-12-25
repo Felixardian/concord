@@ -240,6 +240,22 @@ pub fn process_memory_footprint() -> Option<u64> {
 
 #[cfg(target_vendor = "apple")]
 pub fn process_memory_footprint() -> Option<u64> {
+    task_memory().map(|(footprint, _)| footprint)
+}
+
+/// What [`process_memory_footprint`] may come to without another allocation. Apple's systems
+/// leave pages an allocator marked reusable out of the footprint, and count them in again when
+/// they compress the process's memory.
+pub fn process_memory_reach() -> Option<u64> {
+    #[cfg(target_vendor = "apple")]
+    return task_memory().map(|(footprint, reusable)| footprint.saturating_add(reusable));
+    #[cfg(not(target_vendor = "apple"))]
+    process_memory_footprint()
+}
+
+/// The footprint and the reusable pages outside it.
+#[cfg(target_vendor = "apple")]
+fn task_memory() -> Option<(u64, u64)> {
     const TASK_VM_INFO: u32 = 22;
 
     // Prefix of `struct task_vm_info` through rev1 (`phys_footprint`) from `<mach/task_info.h>`.
@@ -291,7 +307,7 @@ pub fn process_memory_footprint() -> Option<u64> {
             std::ptr::from_mut(&mut info).cast(),
             &raw mut count,
         );
-        (kr == 0 && count >= REV1_COUNT).then_some(info.phys_footprint)
+        (kr == 0 && count >= REV1_COUNT).then_some((info.phys_footprint, info.reusable))
     }
 }
 
@@ -308,11 +324,6 @@ pub fn process_memory_footprint() -> Option<u64> {
 )))]
 pub fn process_memory_footprint() -> Option<u64> {
     None
-}
-
-#[cfg(any(target_os = "ios", test))]
-fn apple_available_from(value: usize) -> Option<u64> {
-    Some(value as u64)
 }
 
 #[cfg(target_os = "ios")]
@@ -369,7 +380,7 @@ pub fn available_memory() -> Option<u64> {
     let func = resolve_os_proc_available_memory()?;
     // SAFETY: `os_proc_available_memory` takes no arguments and returns available bytes (`0` is
     // a valid exhausted-memory reading on iOS).
-    apple_available_from(unsafe { func() })
+    Some(unsafe { func() } as u64)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios", windows)))]
@@ -524,8 +535,6 @@ mod tests {
         std::fs::remove_file(cg.join("memory.current")).unwrap();
         assert_eq!(available_memory_in(&cg, &meminfo), Some(0));
 
-        assert_eq!(apple_available_from(0), Some(0));
-        assert_eq!(apple_available_from(4096), Some(4096));
         assert_eq!(parse_meminfo_available("MemTotal: 100 kB\n"), None);
     }
 

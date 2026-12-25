@@ -2,6 +2,7 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 pub use concord_common::{H2WindowLimit, QuicWindowLimit};
 pub use concord_config::Platform;
+pub use concord_mitm::{HostCeilings, Limits as MitmLimits};
 pub use concord_tun::TcpBufferCeilings;
 
 /// What the embedding host's platform lets the core do, and what it does for the core.
@@ -9,21 +10,9 @@ pub use concord_tun::TcpBufferCeilings;
 pub struct HostProfile {
     /// Which platform's rules a profile is read and reported by, and what `core.hello` names.
     pub platform: Platform,
-    pub tun: TunOwner,
+    /// Off where the core's own sockets are kept out of the TUN by the host.
     pub loopback_guard: bool,
-    pub can_set_clock: bool,
-    /// Whether a profile's `mitm` section may run. Where it may not, the section is read and
-    /// validated as always and then applied as off.
-    pub mitm: bool,
     pub resources: ResourceProfile,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TunOwner {
-    /// The core opens the device and a config reload reconciles it.
-    Core,
-    /// The host's VPN service hands the core a descriptor, and a config reload leaves it alone.
-    Host,
 }
 
 /// What the core's tables and buffers may grow to. The default is what a process with no
@@ -45,10 +34,10 @@ pub struct ResourceProfile {
     pub events: Option<EventCapacities>,
     /// On the QUIC connections an outbound dials.
     pub quic_windows: Option<QuicWindowLimit>,
-    /// On the HTTP/2 sessions a naive outbound dials.
-    pub naive_h2_windows: Option<H2WindowLimit>,
-    /// On the HTTP/2 connections of an outbound's transport or multiplexer.
+    /// On the HTTP/2 connections an outbound dials.
     pub h2_windows: Option<H2WindowLimit>,
+    /// On what decryption and scripts take.
+    pub mitm: Option<HostCeilings>,
     /// Set where the system kills the process at a memory limit.
     pub memory: Option<MemoryBudget>,
 }
@@ -72,6 +61,17 @@ const IOS_POOL_CHUNKS: usize = 8;
 const IOS_DNS_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 const IOS_STREAM_WINDOW: NonZeroU32 = NonZeroU32::new(1 << 20).unwrap();
 const IOS_CONNECTION_WINDOW: NonZeroU32 = NonZeroU32::new(4 << 20).unwrap();
+const IOS_MITM_BODY: i64 = 1 << 20;
+const IOS_MITM_BODIES: i64 = 2 * IOS_MITM_BODY;
+const IOS_MITM_CERTIFICATES: usize = 128;
+const IOS_MITM_SESSIONS: usize = 48;
+const IOS_MITM_SCRIPTS: usize = 1;
+const IOS_MITM_SCRIPT_HEAP: u64 = 12 * IOS_MITM_BODY as u64;
+const IOS_MITM_CAPTURE_ENTRIES: usize = 500;
+const IOS_MITM_CAPTURE_BYTES: i64 = 2 << 20;
+const IOS_MITM_STORE: usize = 1 << 20;
+const IOS_MITM_STREAM_WINDOW: u32 = 512 << 10;
+const IOS_MITM_CONNECTION_WINDOW: u32 = 1 << 20;
 
 const LOG_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 const DNS_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
@@ -108,6 +108,15 @@ impl ResourceProfile {
         }
     }
 
+    /// What MITM work may take the process to: a margin below where the watchdog acts.
+    pub(crate) fn mitm_memory(&self) -> Option<u64> {
+        let MemoryBudget {
+            limit,
+            safety_margin,
+        } = self.memory?;
+        Some(limit.get().saturating_sub(2 * safety_margin.get()))
+    }
+
     pub(crate) fn stack_limits(&self) -> concord_tun::StackLimits {
         concord_tun::StackLimits {
             tcp_flows: self.tcp_flows,
@@ -123,10 +132,7 @@ impl HostProfile {
     pub fn native() -> Self {
         HostProfile {
             platform: Platform::TARGET,
-            tun: TunOwner::Core,
             loopback_guard: true,
-            can_set_clock: true,
-            mitm: true,
             resources: ResourceProfile::default(),
         }
     }
@@ -135,10 +141,7 @@ impl HostProfile {
     pub fn android() -> Self {
         HostProfile {
             platform: Platform::Android,
-            tun: TunOwner::Host,
             loopback_guard: false,
-            can_set_clock: false,
-            mitm: true,
             resources: ResourceProfile::default(),
         }
     }
@@ -158,10 +161,7 @@ impl HostProfile {
         let (stream, connection) = (IOS_STREAM_WINDOW, IOS_CONNECTION_WINDOW);
         HostProfile {
             platform: Platform::Ios,
-            tun: TunOwner::Host,
             loopback_guard: false,
-            can_set_clock: false,
-            mitm: false,
             resources: ResourceProfile {
                 tcp_flows: Some(IOS_TCP_FLOWS),
                 udp_flows: Some(IOS_UDP_FLOWS),
@@ -172,8 +172,8 @@ impl HostProfile {
                 pool_chunks: Some(IOS_POOL_CHUNKS),
                 dns_cache_entries: Some(IOS_DNS_CACHE_ENTRIES),
                 quic_windows: Some(QuicWindowLimit { stream, connection }),
-                naive_h2_windows: H2WindowLimit::new(stream.get(), connection.get()),
                 h2_windows: H2WindowLimit::new(stream.get(), connection.get()),
+                mitm: ios_mitm(),
                 memory: Some(MemoryBudget {
                     limit: IOS_MEMORY_LIMIT,
                     safety_margin: IOS_SAFETY_MARGIN,
@@ -182,40 +182,31 @@ impl HostProfile {
             },
         }
     }
+}
 
-    pub(crate) fn mitm_section(
-        &self,
-        mut section: concord_config::MitmDef,
-    ) -> concord_config::MitmDef {
-        if section.enable && !self.mitm {
-            tracing::warn!(
-                "this host does not run MITM; the profile's mitm section is applied as off"
-            );
-            section.enable = false;
-        }
-        section
-    }
+fn ios_mitm() -> Option<HostCeilings> {
+    let upstream_windows = H2WindowLimit::new(IOS_MITM_STREAM_WINDOW, IOS_MITM_CONNECTION_WINDOW)?;
+    Some(HostCeilings {
+        limits: MitmLimits {
+            max_body_size: IOS_MITM_BODY,
+            body_buffer: IOS_MITM_BODIES,
+            certificate_cache: IOS_MITM_CERTIFICATES,
+            max_sessions: IOS_MITM_SESSIONS,
+            script_concurrency: IOS_MITM_SCRIPTS,
+            script_memory: IOS_MITM_SCRIPT_HEAP,
+            capture_entries: IOS_MITM_CAPTURE_ENTRIES,
+            capture_bytes: IOS_MITM_CAPTURE_BYTES,
+            script_body: IOS_MITM_BODY,
+        },
+        store: IOS_MITM_STORE,
+        module: concord_config::mitm::module::ModuleLimit::of(Platform::Ios),
+        upstream_windows,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_host_owns_the_tun_exactly_where_its_platform_says_so() {
-        for host in [
-            HostProfile::android(),
-            HostProfile::ohos(),
-            HostProfile::ios(),
-        ] {
-            assert_eq!(
-                host.platform.host_owns_tun(),
-                host.tun == TunOwner::Host,
-                "{:?}",
-                host.platform
-            );
-        }
-    }
 
     fn ios_h2_windows() -> Option<H2WindowLimit> {
         H2WindowLimit::new(IOS_STREAM_WINDOW.get(), IOS_CONNECTION_WINDOW.get())
@@ -233,13 +224,6 @@ mod tests {
     }
 
     #[test]
-    fn the_ios_profile_limits_the_naive_h2_windows() {
-        let limit = ios_h2_windows();
-        assert!(limit.is_some());
-        assert_eq!(HostProfile::ios().resources.naive_h2_windows, limit);
-    }
-
-    #[test]
     fn the_ios_profile_limits_the_h2_transport_windows() {
         let limit = ios_h2_windows();
         assert!(limit.is_some());
@@ -249,7 +233,6 @@ mod tests {
     #[test]
     fn the_ios_profile_limits_what_a_reference_limits_and_leaves_the_rest_alone() {
         let ios = HostProfile::ios();
-        assert!(!ios.mitm);
         let resources = &ios.resources;
         assert_eq!(resources.tcp_flows, Some(IOS_TCP_FLOWS));
         assert_eq!(resources.udp_flows, Some(IOS_UDP_FLOWS));
@@ -263,6 +246,12 @@ mod tests {
             })
         );
         assert!(resources.memory.is_some());
+        assert_eq!(resources.mitm, ios_mitm());
+        assert!(resources.mitm.is_some());
+        assert_eq!(resources.mitm_memory(), Some(32 << 20));
+        let mut smaller = resources.clone();
+        smaller.memory.as_mut().unwrap().limit = NonZeroU64::new(30 << 20).unwrap();
+        assert_eq!(smaller.mitm_memory(), Some(18 << 20));
         let leaves = ResourceProfile {
             tcp_flows: None,
             udp_flows: None,
@@ -270,8 +259,8 @@ mod tests {
             pool_chunks: None,
             dns_cache_entries: None,
             quic_windows: None,
-            naive_h2_windows: None,
             h2_windows: None,
+            mitm: None,
             memory: None,
             ..resources.clone()
         };
@@ -281,18 +270,7 @@ mod tests {
             HostProfile::android(),
             HostProfile::ohos(),
         ] {
-            assert!(host.mitm);
+            assert_eq!(host.resources, ResourceProfile::default());
         }
-    }
-
-    #[test]
-    fn a_host_that_runs_no_mitm_applies_an_enabled_section_as_off() {
-        let section = concord_config::MitmDef {
-            enable: true,
-            ..Default::default()
-        };
-        assert!(HostProfile::native().mitm_section(section.clone()).enable);
-        let off = HostProfile::ios().mitm_section(section);
-        assert!(!off.enable);
     }
 }

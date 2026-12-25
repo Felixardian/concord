@@ -16,7 +16,7 @@ async fn engine_drop_with_active_watchdog_clears_published_pressure() {
     fx.engine.start_listeners().await;
     wait_for_pressure(MemoryPressure::Critical).await;
     let engine = Arc::downgrade(&fx.engine);
-    let arbiter = Arc::downgrade(&fx.engine.pressure);
+    let arbiter = Arc::downgrade(fx.engine.memory.pressure());
     drop(fx);
     assert!(engine.upgrade().is_none());
     assert_eq!(
@@ -108,7 +108,7 @@ async fn concurrent_init_and_shutdown_serialize_and_allow_reinitializing() {
         .await
         .unwrap();
     fx.engine.set_pressure(2);
-    let held_tun = fx.engine.lock_tun_for_test().await;
+    let held_tun = fx.engine.hold_tun_close().await;
     let mut shutdown = Box::pin(fx.engine.shutdown());
     assert!(poll_once(&mut shutdown).await.is_pending());
 
@@ -117,7 +117,7 @@ async fn concurrent_init_and_shutdown_serialize_and_allow_reinitializing() {
     assert_eq!(fx.engine.sdk_version(), 0);
     assert!(fx.engine.life_ticket().is_err());
 
-    drop(held_tun);
+    held_tun.release.notify_one();
     let (result, ()) = tokio::time::timeout(PATIENCE, async { tokio::join!(init, shutdown) })
         .await
         .unwrap();

@@ -15,6 +15,7 @@ mod ui;
 
 use std::convert::Infallible;
 use std::io;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,10 +31,6 @@ use tokio_util::task::TaskTracker;
 
 use crate::routes::Routes;
 
-/// After an accept error that is not about one connection, such as running out of file
-/// descriptors, the wait starts here and doubles up to the cap.
-const FIRST_ACCEPT_BACKOFF: Duration = Duration::from_millis(5);
-const MAX_ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 /// Connections served at once, WebSockets included; more wait to be accepted.
 const MAX_SESSIONS: usize = 256;
 /// For a request's head, an idle keep-alive wait and a request's body.
@@ -47,7 +44,7 @@ pub async fn serve(control: Arc<Control>, stop: CancellationToken) {
     loop {
         let current = settings.borrow_and_update().clone();
         if !current.address.is_empty() {
-            match TcpListener::bind(listen_address(&current.address)).await {
+            match listen(&current.address).await {
                 Ok(listener) => {
                     let tracker = TaskTracker::new();
                     let ended = stop.child_token();
@@ -79,12 +76,17 @@ pub async fn serve(control: Arc<Control>, stop: CancellationToken) {
     }
 }
 
-/// Go reads `:9090` as every interface.
-fn listen_address(address: &str) -> String {
-    if address.starts_with(':') {
-        format!("0.0.0.0{address}")
-    } else {
-        address.to_string()
+/// `:9090` and `[::]:9090` are every interface of both families, as Go listens on them.
+async fn listen(address: &str) -> io::Result<TcpListener> {
+    let address = match address.strip_prefix(':') {
+        Some(port) => format!("[::]:{port}"),
+        None => address.to_owned(),
+    };
+    match address.parse::<SocketAddr>() {
+        Ok(addr) if addr.ip() == Ipv6Addr::UNSPECIFIED => {
+            concord_platform::listen_wildcard(addr.port())
+        }
+        _ => TcpListener::bind(address).await,
     }
 }
 
@@ -115,26 +117,17 @@ async fn run(
         control,
         sessions: sessions.clone(),
     });
-    let mut backoff = Duration::ZERO;
     let slots = Arc::new(Semaphore::new(MAX_SESSIONS));
-    loop {
+    let accept = || async {
         let Ok(slot) = slots.clone().acquire_owned().await else {
             unreachable!("the semaphore is never closed");
         };
-        let (socket, _) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(err) if connection_error(&err) => continue,
-            Err(err) => {
-                backoff = (backoff * 2).clamp(FIRST_ACCEPT_BACKOFF, MAX_ACCEPT_BACKOFF);
-                tracing::warn!("external controller accept: {err}; retrying in {backoff:?}");
-                tokio::time::sleep(backoff).await;
-                continue;
-            }
-        };
-        backoff = Duration::ZERO;
+        let (socket, _) = listener.accept().await?;
+        Ok(Guarded::new(socket, Arc::new(slot)))
+    };
+    concord_platform::accept_loop("external controller", accept, |socket| {
         let (routes, in_force, bound) = (routes.clone(), in_force.clone(), settings.clone());
         sessions.spawn(async move {
-            let socket = Guarded::new(socket, Arc::new(slot));
             let service = service_fn(move |request| {
                 let (routes, in_force, bound) = (routes.clone(), in_force.clone(), bound.clone());
                 async move {
@@ -149,16 +142,8 @@ async fn run(
                 .with_upgrades();
             let _ = connection.await;
         });
-    }
-}
-
-fn connection_error(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-    )
+    })
+    .await
 }
 
 /// `bound` is what the listener was opened for.

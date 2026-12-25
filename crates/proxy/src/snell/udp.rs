@@ -168,20 +168,24 @@ fn put_destination(out: &mut Vec<u8>, dst: &Address) -> io::Result<()> {
         }
         Address::Socket(addr) => {
             out.push(0);
-            match addr.ip() {
-                IpAddr::V4(ip) => {
-                    out.push(0x04);
-                    out.extend_from_slice(&ip.octets());
-                }
-                IpAddr::V6(ip) => {
-                    out.push(0x06);
-                    out.extend_from_slice(&ip.octets());
-                }
-            }
-            out.extend_from_slice(&addr.port().to_be_bytes());
+            put_ip(out, addr.ip(), addr.port());
         }
     }
     Ok(())
+}
+
+fn put_ip(out: &mut Vec<u8>, ip: IpAddr, port: u16) {
+    match ip {
+        IpAddr::V4(ip) => {
+            out.push(0x04);
+            out.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            out.push(0x06);
+            out.extend_from_slice(&ip.octets());
+        }
+    }
+    out.extend_from_slice(&port.to_be_bytes());
 }
 
 fn parse_source(packet: &[u8]) -> io::Result<(SocketAddr, &[u8])> {
@@ -221,17 +225,7 @@ fn put_udp_response(out: &mut Vec<u8>, from: &Address, payload: &[u8]) -> io::Re
     let Address::Socket(addr) = from else {
         return Err(invalid_data("snell UDP response address invalid"));
     };
-    match addr.ip().to_canonical() {
-        IpAddr::V4(ip) => {
-            out.push(0x04);
-            out.extend_from_slice(&ip.octets());
-        }
-        IpAddr::V6(ip) => {
-            out.push(0x06);
-            out.extend_from_slice(&ip.octets());
-        }
-    }
-    out.extend_from_slice(&addr.port().to_be_bytes());
+    put_ip(out, addr.ip().to_canonical(), addr.port());
     out.extend_from_slice(payload);
     Ok(())
 }
@@ -261,38 +255,9 @@ fn parse_udp_request(packet: &[u8]) -> io::Result<(Address, &[u8])> {
         };
         return Ok((dst, packet.get(offset + 2..).unwrap_or_default()));
     }
-    let (ip, rest): (IpAddr, &[u8]) = match packet.get(2) {
-        Some(0x04) => {
-            let octets: [u8; 4] = packet
-                .get(3..7)
-                .and_then(|b| b.try_into().ok())
-                .ok_or_else(|| invalid_data("snell invalid UDP IPv4 request"))?;
-            (
-                Ipv4Addr::from(octets).into(),
-                packet.get(7..).unwrap_or_default(),
-            )
-        }
-        Some(0x06) => {
-            let octets: [u8; 16] = packet
-                .get(3..19)
-                .and_then(|b| b.try_into().ok())
-                .ok_or_else(|| invalid_data("snell invalid UDP IPv6 request"))?;
-            (
-                Ipv6Addr::from(octets).to_canonical(),
-                packet.get(19..).unwrap_or_default(),
-            )
-        }
-        _ => return Err(invalid_data("snell invalid UDP address type")),
-    };
-    let port = rest
-        .get(..2)
-        .and_then(|b| <[u8; 2]>::try_from(b).ok())
-        .map(u16::from_be_bytes)
-        .ok_or_else(|| invalid_data("snell invalid UDP IP request"))?;
-    Ok((
-        Address::Socket(SocketAddr::new(ip, port)),
-        rest.get(2..).unwrap_or_default(),
-    ))
+    let (addr, payload) = parse_source(packet.get(2..).unwrap_or_default())?;
+    let dst = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+    Ok((Address::Socket(dst), payload))
 }
 
 impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {

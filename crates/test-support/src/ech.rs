@@ -1,4 +1,4 @@
-//! Independent test keypairs from mihomo 3c0d10a5 `generate ech-keypair public.ech.test`.
+//! Independent test keypairs from mihomo d46a8e8b `generate ech-keypair public.ech.test`.
 //! The second and third captures change the config ID in both encodings.
 
 pub const FIRST: (&str, &str) = (

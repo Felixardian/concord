@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::{DirectIo, OwnedTcp};
+use concord_netstack::testing::parse_ip;
 use concord_netstack::wire::{
     FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN, L4Checksum, TcpHeader, TcpOptions, build_udp, emit_tcp,
-    parse_ip, parse_tcp,
+    parse_tcp,
 };
 use concord_netstack::{Admit, Congestion, Egress, NetStream, StackConfig, TcpConfig, TcpStack};
 use tokio::net::TcpStream;

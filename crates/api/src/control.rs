@@ -1,8 +1,7 @@
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use concord_common::mesh::MeshControl;
-use concord_common::sync::lock;
 use concord_engine::{ControllerCors, Engine, Failure, LifeTicket};
 use concord_proto::ApiError;
 use concord_proto::types::*;
@@ -16,7 +15,6 @@ use crate::stream::Subscription;
 #[cfg(unix)]
 use crate::fds::AdoptedFds;
 
-mod compose;
 mod config;
 mod lifecycle;
 pub(crate) mod mesh;
@@ -60,9 +58,8 @@ pub struct Control {
     mesh: Arc<dyn MeshControl>,
     bus: Arc<EventBus>,
     options: ControlOptions,
-    status: watch::Sender<EngineStatus>,
     /// The last failure and the lifetime it happened in; it shows only while that lifetime lasts.
-    failed: Mutex<Option<(Option<LifeTicket>, String)>>,
+    failed: watch::Sender<Option<(Option<LifeTicket>, String)>>,
     controller: watch::Sender<ControllerSettings>,
     #[cfg(unix)]
     fds: AdoptedFds,
@@ -91,31 +88,16 @@ impl Control {
     ) -> Arc<Self> {
         bus.attach(&engine);
         engine.set_profile_controller(options.profile_controller);
-        let (status, _) = watch::channel(EngineStatus {
-            state: EngineState::Created,
-            kind: None,
-            faults: Vec::new(),
-        });
-        Arc::new_cyclic(|control: &std::sync::Weak<Control>| {
-            let this = control.clone();
-            let control = control.clone();
-            engine.observe_lifecycle(move || {
-                if let Some(control) = control.upgrade() {
-                    control.refresh();
-                }
-            });
-            Control {
-                this,
-                engine,
-                mesh,
-                bus,
-                options,
-                status,
-                failed: Mutex::new(None),
-                controller: watch::Sender::new(ControllerSettings::default()),
-                #[cfg(unix)]
-                fds: AdoptedFds::default(),
-            }
+        Arc::new_cyclic(|control| Control {
+            this: control.clone(),
+            engine,
+            mesh,
+            bus,
+            options,
+            failed: watch::Sender::default(),
+            controller: watch::Sender::new(ControllerSettings::default()),
+            #[cfg(unix)]
+            fds: AdoptedFds::default(),
         })
     }
 
@@ -164,18 +146,19 @@ impl Control {
     pub async fn shutdown(&self) {
         self.engine.shutdown().await;
     }
+
     fn state(&self) -> EngineStatus {
-        let failed = lock(&self.failed)
-            .clone()
-            .filter(|(lifetime, _)| *lifetime == self.engine.life_ticket().ok())
+        let standing = self.engine.read_standing();
+        let failed = (self.failed.borrow().clone())
+            .filter(|(lifetime, _)| *lifetime == standing.lifetime)
             .map(|(_, kind)| kind);
         let state = if failed.is_some() {
             EngineState::Failed
-        } else if self.engine.is_running() {
+        } else if standing.running {
             EngineState::Running
-        } else if self.configured() {
+        } else if standing.configured {
             EngineState::Configured
-        } else if self.engine.is_initialized() {
+        } else if standing.initialized {
             EngineState::Initialized
         } else {
             EngineState::Created
@@ -183,46 +166,22 @@ impl Control {
         EngineStatus {
             state,
             kind: failed,
-            faults: self
-                .engine
-                .faults()
-                .into_iter()
-                .map(convert::fault)
-                .collect(),
+            faults: standing.faults.into_iter().map(convert::fault).collect(),
         }
-    }
-
-    /// For hosts that change the engine behind the protocol's back, such as a VPN service.
-    pub fn refresh_state(&self) {
-        self.refresh();
-    }
-
-    /// Reads the state under the channel's lock, so a reading never lands after a later one.
-    fn refresh(&self) {
-        self.status.send_if_modified(|current| {
-            let next = self.state();
-            if *current == next {
-                return false;
-            }
-            *current = next;
-            true
-        });
     }
 
     /// Records how a request of `lifetime` ended, only while `lifetime` is current: the check
     /// holds the failure lock, and a later lifetime begins after it, so that lifetime's own
     /// record lands after this one. A success still clears its own lifetime's failure.
     fn publish(&self, lifetime: Option<LifeTicket>, failure: Option<&ApiError>) {
-        let mut failed = lock(&self.failed);
-        if failure.is_none() && failed.as_ref().is_some_and(|(of, _)| *of == lifetime) {
-            *failed = None;
-        }
-        if self.engine.life_ticket().ok() != lifetime {
-            return;
-        }
-        if let Some(error) = failure {
-            *failed = Some((lifetime, error.data.kind().to_string()));
-        }
+        self.failed.send_if_modified(|failed| match failure {
+            None => failed.take_if(|(of, _)| *of == lifetime).is_some(),
+            Some(_) if self.engine.life_ticket().ok() != lifetime => false,
+            Some(error) => {
+                *failed = Some((lifetime, error.data.kind().to_string()));
+                true
+            }
+        });
     }
 
     /// The first thing a request that changes config or running state does, before it waits
@@ -267,7 +226,6 @@ impl Control {
     }
 
     fn write_output(&self, file: &str, bytes: &[u8]) -> Result<u64, ApiError> {
-        self.require_initialized()?;
         let home = self
             .engine
             .home()

@@ -180,7 +180,7 @@ fn payloads_follow_the_conventions() {
         "unknownField": true
     }))
     .unwrap();
-    let ApplySource::Whole { path, setup } = params.source else {
+    let ApplySource::Whole { path, setup, .. } = params.source else {
         panic!("a whole source");
     };
     assert_eq!(

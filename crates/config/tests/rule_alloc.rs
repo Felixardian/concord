@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use concord_config::{parse_raw, parse_rule, raw_to_yaml};
+use concord_config::{parse_rule, read_document};
 
 struct Counting;
 
@@ -41,9 +41,9 @@ fn writing_rules_out_does_not_allocate_per_rule() {
     let lines: String = (0..1000)
         .map(|i| format!("  - DOMAIN-SUFFIX,host{i}.example.com,DIRECT\n"))
         .collect();
-    let raw = parse_raw(format!("rules:\n{lines}").as_bytes()).unwrap();
+    let document = read_document(format!("rules:\n{lines}").as_bytes()).unwrap();
     ALLOCATIONS.set(0);
-    let text = raw_to_yaml(&raw);
+    let text = document.to_text();
     let allocations = ALLOCATIONS.get();
     assert!(text.contains("host999.example.com"));
     assert!(allocations < 500, "{allocations}");

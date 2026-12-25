@@ -27,10 +27,6 @@ pub struct JlsQuicOptions {
 pub use crate::tls13::schedule::Suite as JlsQuicSuite;
 
 impl JlsQuicSuite {
-    pub fn aead_algorithm(self) -> &'static aws_lc_rs::aead::Algorithm {
-        self.algorithm()
-    }
-
     /// Expands a QUIC traffic secret using RFC 9001 §5.1 HKDF-Expand-Label (`"tls13 " + label`).
     pub fn expand_quic_label(self, secret: &[u8], label: &str, len: usize) -> Vec<u8> {
         let prk = prk_from_secret(self.hash(), secret);
@@ -62,7 +58,6 @@ pub enum JlsQuicError {
 /// Server flight and traffic secrets produced once a QUIC JLS ClientHello authenticates.
 pub struct JlsQuicFlight {
     pub user: Arc<str>,
-    pub alpn: Option<Vec<u8>>,
     pub peer_transport_params: Vec<u8>,
     pub suite: JlsQuicSuite,
     /// JLS-sealed ServerHello handshake message (sent at QUIC Initial encryption level).
@@ -120,7 +115,6 @@ impl JlsQuicServer {
         let app = answer.awaiting.application_secrets();
         let flight = JlsQuicFlight {
             user: answer.user,
-            alpn: answer.alpn.map(String::into_bytes),
             peer_transport_params: answer.peer_transport_params,
             suite: answer.suite,
             server_hello: answer.server_hello,
@@ -145,7 +139,6 @@ enum State {
     },
     AwaitClientFinished {
         awaiting: AwaitingFinished,
-        hash_len: usize,
         buf: Vec<u8>,
     },
     Established {
@@ -192,19 +185,13 @@ impl JlsQuicHandshake {
                     return Ok(None);
                 }
                 let (flight, awaiting) = self.server.process_client_hello(&buf, &server_tp)?;
-                let hash_len = flight.suite.hash().len();
                 self.state = State::AwaitClientFinished {
                     awaiting,
-                    hash_len,
                     buf: Vec::new(),
                 };
                 Ok(Some(flight))
             }
-            State::AwaitClientFinished {
-                awaiting,
-                hash_len,
-                mut buf,
-            } => {
+            State::AwaitClientFinished { awaiting, mut buf } => {
                 if buf.len().saturating_add(data.len()) > MAX_HANDSHAKE + 4 {
                     return Err(JlsQuicError::Protocol("ClientFinished too large".into()));
                 }
@@ -212,15 +199,12 @@ impl JlsQuicHandshake {
                 if !whole_message(&buf, HS_FINISHED)
                     .map_err(|()| JlsQuicError::Protocol("expected only ClientFinished".into()))?
                 {
-                    self.state = State::AwaitClientFinished {
-                        awaiting,
-                        hash_len,
-                        buf,
-                    };
+                    self.state = State::AwaitClientFinished { awaiting, buf };
                     return Ok(None);
                 }
+                let hash = awaiting.hash();
                 awaiting.client_finished(&buf).map_err(protocol)?;
-                let ticket = build_new_session_ticket(hash_len).map_err(protocol)?;
+                let ticket = build_new_session_ticket(hash.len()).map_err(protocol)?;
                 self.state = State::Established {
                     pending_ticket: Some(ticket),
                 };
@@ -268,8 +252,7 @@ mod tests {
     use crate::fingerprints::{GROUP_X25519, GROUP_X25519_MLKEM768};
     use crate::tls13::schedule::{finished_verify_data, handshake_secrets};
     use crate::tls13::share::testing::client;
-    use crate::tls13::wire::TLS13;
-    use crate::tls13::wire::put_u24;
+    use crate::tls13::wire::{EXT_KEY_SHARE, ServerHelloView, TLS13, put_u24};
 
     /// Valid RFC 9000 client QUIC transport parameters: `initial_max_data = 1` (0x04) and
     /// `initial_source_connection_id` (0x0f, required by RFC 9000 §7.3/§18.2 and `jls-quic-go`
@@ -458,7 +441,6 @@ mod tests {
             assert!(hs.read_handshake(&ch[7..25]).unwrap().is_none());
             let flight = hs.read_handshake(&ch[25..]).unwrap().unwrap();
             assert_eq!(&*flight.user, "alice");
-            assert_eq!(flight.alpn.as_deref(), Some(b"h3".as_slice()));
             assert_eq!(flight.peer_transport_params, VALID_QUIC_TP);
             assert_eq!(flight.suite, JlsQuicSuite::Aes128Gcm);
             assert!(auth.verify(&flight.server_hello).unwrap());
@@ -955,7 +937,13 @@ mod tests {
             };
             let ch = sealed(&auth, &spec);
             match (server.core.answer(&ch, JlsTransport::Quic(&[])), want) {
-                (Ok(answer), Some(want)) => assert_eq!(answer.group, want, "{groups:x?}"),
+                (Ok(answer), Some(want)) => {
+                    let hello =
+                        ServerHelloView::parse_outbound_tls13(&answer.server_hello, &[0; 32]);
+                    let mut exts = hello.unwrap().extensions().map(Result::unwrap);
+                    let (_, share) = exts.find(|(kind, _)| *kind == EXT_KEY_SHARE).unwrap();
+                    assert_eq!(share[..2], want.to_be_bytes(), "{groups:x?}");
+                }
                 (Err(AdmitReject::Unauthenticated), None) => {}
                 _ => panic!("{groups:x?}: expected {want:x?}"),
             }

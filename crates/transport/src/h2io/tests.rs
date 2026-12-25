@@ -10,6 +10,10 @@ use tokio::time::Instant;
 use super::*;
 use crate::RESET_DRAIN;
 
+fn parts(conn: H2Conn) -> (h2::client::SendRequest<Bytes>, Arc<Activity>) {
+    (conn.requests().unwrap(), conn.activity().clone())
+}
+
 mod cancellation;
 mod direct_write;
 mod opening;
@@ -64,16 +68,65 @@ async fn client_slot_reports_dead_for_poisoned_sender_even_before_activity_ends(
     release.notify_one();
     assert!(driver.await.is_err());
 
-    let slot = ClientSlot::new();
+    let slot = ClientSlot::default();
     let live_activity = Activity::new();
     assert!(!live_activity.ended());
-    *concord_common::sync::lock(&slot.live) = Some(Live::new(sender, live_activity));
+    let poisoned = async { Ok(Arc::new(H2Conn::new(sender, live_activity))) };
+    let held = slot.conn.offer_unless(false, |_| true, poisoned, drop);
+    drop(held.await.unwrap());
     assert!(slot.is_dead());
-    assert_eq!(slot.peer_max_streams(), INITIAL_MAX_SEND_STREAMS);
-    assert!(slot.current().is_none());
+    assert!(!slot.has_capacity());
+    let refused = async { Err(io::ErrorKind::ConnectionRefused.into()) };
+    let redialled = slot
+        .conn
+        .offer_unless(false, H2Conn::takes_streams, refused, drop);
+    assert!(redialled.await.is_err());
     assert!(!slot.is_dead());
     server.abort();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop((response, send))));
+}
+
+#[tokio::test]
+async fn a_reset_ends_a_request_the_peer_has_no_room_for() {
+    let (near, far) = duplex(1 << 16);
+    tokio::spawn(async move {
+        let mut conn = h2::server::Builder::new()
+            .max_concurrent_streams(1)
+            .handshake::<_, Bytes>(far)
+            .await
+            .unwrap();
+        let mut held = Vec::new();
+        while let Some(Ok(request)) = conn.accept().await {
+            held.push(request);
+        }
+    });
+    let near = std::sync::Mutex::new(Some(near));
+    let dial: crate::DialFn = Arc::new(move || {
+        let near = concord_common::sync::lock(&near).take().unwrap();
+        Box::pin(async move { Ok(Box::new(near) as concord_common::BoxStream) })
+    });
+    let slot = ClientSlot::default();
+    let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+    let builder = client_builder_within(None);
+    let mut sender = slot
+        .ready_sender_for(&dial, &builder, &tasks, None, &Default::default())
+        .await
+        .unwrap();
+    let limited = async {
+        while slot.has_capacity_for(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let limited = tokio::time::timeout(Duration::from_secs(5), limited).await;
+    limited.expect("the peer's limit never came");
+    let mut queue = sender.clone();
+    let (open, _open_body) = sender.send_request(http::Request::new(()), false).unwrap();
+    let (queued, _queued_body) = queue.send_request(http::Request::new(()), false).unwrap();
+    slot.reset();
+    for response in [open, queued] {
+        let ended = tokio::time::timeout(Duration::from_secs(5), response).await;
+        assert!(ended.expect("a request outlived the reset").is_err());
+    }
 }
 
 #[tokio::test]
@@ -82,19 +135,20 @@ async fn initial_and_unadvertised_peer_stream_limits_match_go() {
     let (sender, conn) = handshake_split(&client_builder_within(None), Box::new(near))
         .await
         .unwrap();
-    assert_eq!(sender_max_streams(&sender), Some(INITIAL_MAX_SEND_STREAMS));
+    let held = H2Conn::new(sender, Activity::new());
+    assert_eq!(held.max_streams(), Some(INITIAL_MAX_SEND_STREAMS));
 
     let driver = tokio::spawn(conn);
     far.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
     far.flush().await.unwrap();
     for _ in 0..40 {
-        if sender_max_streams(&sender) == Some(DEFAULT_MAX_SEND_STREAMS) {
+        if held.max_streams() == Some(DEFAULT_MAX_SEND_STREAMS) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(sender_max_streams(&sender), Some(DEFAULT_MAX_SEND_STREAMS));
-    drop(sender);
+    assert_eq!(held.max_streams(), Some(DEFAULT_MAX_SEND_STREAMS));
+    drop(held);
     driver.abort();
 }
 
@@ -315,6 +369,27 @@ async fn client_builder_advertises_no_more_than_its_window_limit() {
     assert_eq!(update, (4 << 20) - 65_535);
     drop(sender);
     driver.abort();
+}
+
+#[tokio::test]
+async fn a_chosen_stream_window_is_advertised_within_the_limit() {
+    let limit = concord_common::H2WindowLimit::new(512 << 10, 4 << 20).unwrap();
+    for (chosen, limit, stream) in [
+        (0, None, 4 << 20),
+        (8 << 20, None, 8 << 20),
+        (8 << 20, Some(limit), 512 << 10),
+        (64 << 10, Some(limit), 64 << 10),
+    ] {
+        let (near, mut far) = duplex(1 << 16);
+        let observed = tokio::spawn(async move { client_settings(&mut far).await });
+        let io = Box::new(near) as BoxStream;
+        let builder = client_builder_with(chosen, limit);
+        let (_sender, conn) = builder.handshake::<_, Bytes>(io).await.unwrap();
+        let driver = tokio::spawn(conn);
+        let (settings, _) = observed.await.unwrap();
+        assert_eq!(settings.get(&4), Some(&stream), "{chosen}");
+        driver.abort();
+    }
 }
 
 async fn wait_buffered(reader: &mut H2Reader, want: usize) {
@@ -668,10 +743,11 @@ async fn a_peer_that_only_sends_window_updates_is_not_pinged_to_death() {
         }
     });
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-    let (_sender, activity) =
+    let (_sender, activity) = parts(
         checked_handshake(&client_builder_within(None), Box::new(near), &tasks)
             .await
-            .unwrap();
+            .unwrap(),
+    );
     for _ in 0..8 {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         activity.before_stream();
@@ -1041,14 +1117,16 @@ async fn a_ping_waits_a_full_interval_after_the_last_frame_read() {
     let peer = tokio::spawn(silent_after_a_window_update(far));
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let interval = Some(Duration::from_secs(30));
-    let (_sender, _) = spawn_handshake(
-        &client_builder_within(None),
-        Box::new(near),
-        &tasks,
-        interval,
-    )
-    .await
-    .unwrap();
+    let (_sender, _) = parts(
+        spawn_handshake(
+            &client_builder_within(None),
+            Box::new(near),
+            &tasks,
+            interval,
+        )
+        .await
+        .unwrap(),
+    );
     assert_eq!(peer.await.unwrap(), (32, 47));
 }
 
@@ -1057,14 +1135,16 @@ async fn reset_and_close_each_wake_the_ping_driver() {
     let (near, mut far) = duplex(1 << 16);
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let interval = Some(Duration::from_secs(30));
-    let (_sender, activity) = spawn_handshake(
-        &client_builder_within(None),
-        Box::new(near),
-        &tasks,
-        interval,
-    )
-    .await
-    .unwrap();
+    let (_sender, activity) = parts(
+        spawn_handshake(
+            &client_builder_within(None),
+            Box::new(near),
+            &tasks,
+            interval,
+        )
+        .await
+        .unwrap(),
+    );
     far.write_all(&SETTINGS).await.unwrap();
     far.read_exact(&mut [0; 24]).await.unwrap();
     while !matches!(read_raw_frame(&mut far).await.unwrap(), (4, 1, _)) {}

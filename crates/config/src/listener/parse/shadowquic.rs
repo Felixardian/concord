@@ -2,6 +2,7 @@ use std::net::IpAddr;
 
 use super::jls::jls_user;
 use super::{R, mux_option, skip, user_list};
+use crate::congestion::{bbr_profile, congestion_controller};
 use crate::error::ConfigError;
 use crate::lenient::Fields;
 use crate::listener::{ShadowQuicJlsUpstream, ShadowQuicServer};
@@ -22,7 +23,7 @@ pub(super) fn shadowquic_server(f: &mut Fields<'_>) -> R<ShadowQuicServer> {
     let quic_versions = f.strings("quic-versions")?;
     check_quic_versions(&quic_versions)?;
     let zero_rtt = f.boolean("zero-rtt")?;
-    let congestion = f.string("congestion-controller")?;
+    let congestion = congestion_controller(f)?;
     let up = f.string("up")?;
     let down = f.string("down")?;
     let ignore_client_bandwidth = f.boolean("ignore-client-bandwidth")?;
@@ -32,7 +33,7 @@ pub(super) fn shadowquic_server(f: &mut Fields<'_>) -> R<ShadowQuicServer> {
     let recv_window: u64 = f.loose("recv-window", 0)?;
     let disable_mtu_discovery = f.boolean("disable-mtu-discovery")?;
     let cwnd: u32 = f.loose("cwnd", 0)?;
-    let bbr_profile = f.string("bbr-profile")?;
+    let bbr_profile = bbr_profile(f)?;
     let mux = mux_option(f)?;
 
     if users.is_empty() {

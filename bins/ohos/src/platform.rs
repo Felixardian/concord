@@ -1,11 +1,10 @@
 use std::ffi::c_void;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use concord_common::{FlowKey, ProcessInfo, RawSocket};
-use concord_platform::{FdPressure, InterfaceInfo, Platform, Protection};
+use concord_platform::{FdPressure, Platform, Protection};
 
 /// The VPN extension's side as C callbacks, called with `context` from any core thread.
 #[repr(C)]
@@ -82,14 +81,6 @@ impl Platform for OhosPlatform {
 
     async fn find_owner(&self, _flow: &FlowKey) -> Option<ProcessInfo> {
         None
-    }
-
-    fn default_interface(&self) -> Option<InterfaceInfo> {
-        None
-    }
-
-    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
-        Some(Vec::new())
     }
 
     fn fd_pressure(&self) -> bool {

@@ -143,7 +143,7 @@ async fn a_profile_rejected_while_one_runs_closes_its_connections_and_refuses_ev
 async fn a_fallback_the_host_asks_for_refuses_every_connection() {
     let rig = Rig::new();
     rig.engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: ProfileSource::Fallback {
                 reason: "the script failed".into(),
             },
@@ -168,7 +168,7 @@ async fn a_replayed_fallback_refuses_every_connection_on_the_ports_it_saved() {
 
     let next = Rig::at(home);
     next.engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: ProfileSource::Replay { legacy: None },
             selected: BTreeMap::new(),
             options: CoreOptions::default(),

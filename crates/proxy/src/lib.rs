@@ -26,9 +26,9 @@ mod openvpn;
 mod quic;
 mod reject;
 mod rematch;
+mod reply_head;
 #[cfg(feature = "server")]
 pub mod server;
-mod session_slot;
 mod shadowquic;
 mod smux;
 mod snell;
@@ -39,6 +39,7 @@ mod ssr;
 pub mod stack;
 mod tlsmap;
 mod trojan;
+mod trusttunnel;
 mod tuic;
 mod uot;
 mod util;

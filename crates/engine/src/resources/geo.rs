@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -26,91 +25,14 @@ const GEO_TIMEOUT: Duration = Duration::from_secs(90);
 /// Rounds of fetching geo files and parsing again; each round can only add the files a rule-set needs.
 pub(super) const GEO_REPARSES: usize = 2;
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct GeoUrls {
-    pub mmdb: String,
-    pub asn: String,
-    pub geosite: String,
-}
-
-impl GeoUrls {
-    pub fn from_config(config: &GeoConfig) -> Self {
-        GeoUrls {
-            mmdb: config.mmdb_url.clone(),
-            asn: config.asn_url.clone(),
-            geosite: config.geosite_url.clone(),
-        }
-    }
-
-    /// Each URL under its `geox-url` key.
-    pub fn entries(&self) -> [(&'static str, &str); 3] {
-        [
-            ("mmdb", &self.mmdb),
-            ("asn", &self.asn),
-            ("geosite", &self.geosite),
-        ]
-    }
-
-    pub fn url(&self, file: GeoFile) -> &str {
-        match file {
-            GeoFile::Mmdb => &self.mmdb,
-            GeoFile::Asn => &self.asn,
-            GeoFile::GeoSite => &self.geosite,
-        }
-    }
-
-    pub fn set(&mut self, kind: &str, link: String) -> bool {
-        let Some(file) = GeoFile::from_kind(&kind.to_ascii_uppercase()) else {
-            return false;
-        };
-        if !link.is_empty() {
-            *match file {
-                GeoFile::Mmdb => &mut self.mmdb,
-                GeoFile::Asn => &mut self.asn,
-                GeoFile::GeoSite => &mut self.geosite,
-            } = link;
-        }
-        true
-    }
-
-    /// What `links` changes, each file once under its own `geox-url` key: a link left empty
-    /// changes nothing, and an unknown key is left out.
-    pub fn changes(links: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-        let mut changes = BTreeMap::new();
-        for (kind, link) in links {
-            match GeoFile::from_kind(&kind.to_ascii_uppercase()) {
-                None => tracing::warn!("geox-url: unknown geo resource {kind:?}"),
-                Some(_) if link.is_empty() => {}
-                Some(file) => {
-                    changes.insert(file.kind().to_ascii_lowercase(), link.clone());
-                }
-            }
-        }
-        changes
-    }
-
-    /// These URLs with `changes`, as [`GeoUrls::changes`] makes them, set over them.
-    pub fn with(mut self, changes: &BTreeMap<String, String>) -> Self {
-        for (kind, link) in changes {
-            self.set(kind, link.clone());
-        }
-        self
-    }
-
-    /// Sets `changes` over the URLs `config` names, so a build fetches from them.
-    pub fn set_over(config: &mut GeoConfig, changes: &BTreeMap<String, String>) {
-        let urls = GeoUrls::from_config(config).with(changes);
-        *config = GeoConfig {
-            mmdb_url: urls.mmdb,
-            asn_url: urls.asn,
-            geosite_url: urls.geosite,
-        };
-    }
-}
-
-fn geo_request(url: &str) -> FetchRequest {
+fn geo_request(file: GeoFile, urls: &GeoConfig) -> FetchRequest {
+    let url = match file {
+        GeoFile::Mmdb => &urls.mmdb_url,
+        GeoFile::Asn => &urls.asn_url,
+        GeoFile::GeoSite => &urls.geosite_url,
+    };
     FetchRequest {
-        url: url.to_string(),
+        url: url.clone(),
         headers: Vec::new(),
         via_proxy: None,
         limit: DEFAULT_GEO_LIMIT,
@@ -121,7 +43,7 @@ fn geo_request(url: &str) -> FetchRequest {
 /// Geo data outlives configs, and one resource updates at a time.
 pub(crate) struct GeoUpdater {
     pub store: Arc<GeoStore>,
-    pub urls: ArcSwap<GeoUrls>,
+    pub urls: ArcSwap<GeoConfig>,
     /// The newest update of each file. It holds the file while its channel is open and empty.
     outcomes: Mutex<[Option<watch::Receiver<Outcome>>; GeoFile::ALL.len()]>,
     home: Mutex<Option<Arc<HomeDir>>>,
@@ -188,7 +110,7 @@ impl GeoUpdater {
     ) -> Arc<Self> {
         Arc::new(GeoUpdater {
             store,
-            urls: ArcSwap::from_pointee(GeoUrls::default()),
+            urls: ArcSwap::from_pointee(GeoConfig::default()),
             outcomes: Mutex::default(),
             home: Mutex::new(None),
             events,
@@ -283,7 +205,7 @@ impl GeoUpdater {
     pub async fn fetch_missing(
         &self,
         file: GeoFile,
-        urls: &GeoUrls,
+        urls: &GeoConfig,
         fetcher: &dyn Fetcher,
     ) -> Result<(), GeoUpdateError> {
         tracing::info!("Can't find {file}, start download");
@@ -293,12 +215,12 @@ impl GeoUpdater {
     async fn download_geo(
         &self,
         file: GeoFile,
-        urls: &GeoUrls,
+        urls: &GeoConfig,
         what: String,
         fetcher: &dyn Fetcher,
     ) -> Result<(Arc<HomeDir>, Spilled), GeoUpdateError> {
         let home = self.home()?;
-        let request = geo_request(urls.url(file));
+        let request = geo_request(file, urls);
         let spilled = download_spilled_ok(fetcher, request, &home, home.root())
             .await
             .map_err(|source| GeoUpdateError::Download { what, source })?;
@@ -317,7 +239,7 @@ impl GeoUpdater {
     async fn download_and_install(
         &self,
         file: GeoFile,
-        urls: &GeoUrls,
+        urls: &GeoConfig,
         fetcher: &dyn Fetcher,
     ) -> Result<(), GeoUpdateError> {
         let fetch = self.fetch(file, None);
@@ -337,8 +259,7 @@ impl GeoUpdater {
         }
     }
 
-    /// The one way a download reaches the disk and the store: one that cannot serve what is in
-    /// use replaces nothing.
+    /// A download that cannot serve what is in use replaces nothing.
     fn installation(
         &self,
         file: GeoFile,
@@ -347,6 +268,7 @@ impl GeoUpdater {
     ) -> impl FnOnce() -> Result<(), GeoUpdateError> + Send + 'static {
         let label = file.label();
         let store = self.store.clone();
+        let route = self.route.clone();
         move || {
             if spilled.is_empty() {
                 return Err(GeoUpdateError::NoData { label });
@@ -365,7 +287,7 @@ impl GeoUpdater {
                     let candidate = spilled.reader().map_err(|err| invalid(err.into()))?;
                     store
                         .replace_sites(candidate, replace)
-                        .map_err(|err| invalid(err.into()))?
+                        .map_err(|err| invalid(err.into()))??;
                 }
                 GeoFile::Mmdb | GeoFile::Asn => {
                     let bytes = spilled
@@ -375,9 +297,11 @@ impl GeoUpdater {
                         .map_err(|err| invalid(err.into()))?;
                     drop(bytes);
                     replace()?;
-                    Ok(store.reload(file)?)
+                    store.reload(file)?;
                 }
             }
+            route.moved();
+            Ok(())
         }
     }
 
@@ -425,7 +349,7 @@ impl GeoUpdater {
     pub async fn replace_invalid(
         &self,
         file: GeoFile,
-        urls: &GeoUrls,
+        urls: &GeoConfig,
         fetcher: &dyn Fetcher,
     ) -> Result<(), GeoUpdateError> {
         tracing::warn!("{file} invalid, download a replacement");
@@ -466,7 +390,7 @@ impl GeoUpdater {
                 let rest = move || {
                     let outcome = updater.refresh(file, home, spilled);
                     let updated = matches!(outcome, Ok(Refresh::Updated));
-                    settle(kind, outcome, &updater.route, fetch);
+                    settle(kind, outcome, fetch);
                     if updated {
                         concord_platform::release_free_memory();
                     }
@@ -475,7 +399,7 @@ impl GeoUpdater {
                     tracing::error!("updateGeoData({kind}) error: {err}");
                 }
             }
-            Err(err) => settle(kind, Err(err), &self.route, fetch),
+            Err(err) => settle(kind, Err(err), fetch),
         }
     }
 
@@ -589,13 +513,12 @@ fn finished<R: Fn(ResourcePhase)>(
 fn settle<R: Fn(ResourcePhase)>(
     kind: &str,
     outcome: Result<Refresh, GeoUpdateError>,
-    route: &RouteCounters,
     fetch: Fetch<R>,
 ) {
-    match &outcome {
-        Ok(Refresh::Updated) => route.moved(),
-        Ok(Refresh::Unchanged) | Err(GeoUpdateError::Superseded) => {}
-        Err(err) => tracing::error!("updateGeoData({kind}) error: {err}"),
+    if let Err(err) = &outcome
+        && !matches!(err, GeoUpdateError::Superseded)
+    {
+        tracing::error!("updateGeoData({kind}) error: {err}");
     }
     fetch.finish(ResourcePhase::of(&outcome));
 }
@@ -628,7 +551,7 @@ mod tests {
         let geo = GeoUpdater::new(
             Arc::new(GeoStore::new(dir.path())),
             sink.clone(),
-            Arc::new(RouteCounters::new(sink)),
+            Arc::new(RouteCounters::new(sink, Default::default())),
             tasks.clone(),
         );
         geo.set_home(Arc::new(HomeDir::new(dir.path())));
@@ -662,7 +585,7 @@ mod tests {
         let geo = GeoUpdater::new(
             Arc::new(GeoStore::new(dir.path())),
             sink.clone(),
-            Arc::new(RouteCounters::new(sink)),
+            Arc::new(RouteCounters::new(sink, Default::default())),
             TaskTracker::new(),
         );
         geo.set_home(Arc::new(HomeDir::new(dir.path())));
@@ -691,7 +614,7 @@ mod tests {
         let geo = GeoUpdater::new(
             Arc::new(GeoStore::new(dir.path())),
             sink.clone(),
-            Arc::new(RouteCounters::new(sink)),
+            Arc::new(RouteCounters::new(sink, Default::default())),
             tasks.clone(),
         );
         geo.sync_auto(true, 1, Arc::new(Unanswered));
@@ -823,7 +746,7 @@ mod tests {
         let geo = GeoUpdater::new(
             store.clone(),
             events.clone(),
-            Arc::new(RouteCounters::new(events.clone())),
+            Arc::new(RouteCounters::new(events.clone(), Default::default())),
             tasks.clone(),
         );
         geo.set_home(Arc::new(HomeDir::new(dir.path())));
@@ -860,7 +783,7 @@ mod tests {
         let geo = GeoUpdater::new(
             store.clone(),
             events.clone(),
-            Arc::new(RouteCounters::new(events.clone())),
+            Arc::new(RouteCounters::new(events.clone(), Default::default())),
             tasks.clone(),
         );
         geo.set_home(Arc::new(HomeDir::new(dir.path())));
@@ -909,7 +832,7 @@ mod tests {
         });
         let tasks = TaskTracker::new();
         let store = Arc::new(GeoStore::new(dir.path()));
-        let route = Arc::new(RouteCounters::new(events.clone()));
+        let route = Arc::new(RouteCounters::new(events.clone(), Default::default()));
         route.watch(true);
         let geo = GeoUpdater::new(store, events.clone(), route, tasks.clone());
         geo.set_home(Arc::new(HomeDir::new(dir.path())));
@@ -940,7 +863,7 @@ mod tests {
         let geo = GeoUpdater::new(
             store.clone(),
             events.clone(),
-            Arc::new(RouteCounters::new(events.clone())),
+            Arc::new(RouteCounters::new(events.clone(), Default::default())),
             TaskTracker::new(),
         );
         geo.set_home(Arc::new(HomeDir::new(dir.path())));
@@ -948,7 +871,7 @@ mod tests {
         let _cn = store.site_slot("cn").unwrap();
 
         let bad = Body(site("CN", "b.cn."));
-        geo.replace_invalid(GeoFile::GeoSite, &GeoUrls::default(), &bad)
+        geo.replace_invalid(GeoFile::GeoSite, &GeoConfig::default(), &bad)
             .await
             .unwrap_err();
         let phases = events.take();
@@ -988,7 +911,7 @@ mod tests {
         let geo = GeoUpdater::new(
             store.clone(),
             sink.clone(),
-            Arc::new(RouteCounters::new(sink)),
+            Arc::new(RouteCounters::new(sink, Default::default())),
             tokio_util::task::TaskTracker::new(),
         );
         geo.set_home(Arc::new(HomeDir::new(dir.path())));
@@ -999,7 +922,7 @@ mod tests {
             older,
         };
 
-        geo.fetch_missing(GeoFile::GeoSite, &GeoUrls::default(), &fetcher)
+        geo.fetch_missing(GeoFile::GeoSite, &GeoConfig::default(), &fetcher)
             .await
             .unwrap();
         assert_eq!(std::fs::read(store.path(GeoFile::GeoSite)).unwrap(), newer);
@@ -1013,14 +936,14 @@ mod tests {
         let geo = GeoUpdater::new(
             store.clone(),
             sink.clone(),
-            Arc::new(RouteCounters::new(sink)),
+            Arc::new(RouteCounters::new(sink, Default::default())),
             tokio_util::task::TaskTracker::new(),
         );
         geo.set_home(Arc::new(HomeDir::new(dir.path())));
         std::fs::write(store.path(GeoFile::GeoSite), b"not-geosite").unwrap();
         let good = site("CN", "a.cn");
 
-        geo.fetch_missing(GeoFile::GeoSite, &GeoUrls::default(), &Body(good.clone()))
+        geo.fetch_missing(GeoFile::GeoSite, &GeoConfig::default(), &Body(good.clone()))
             .await
             .unwrap();
         assert_eq!(std::fs::read(store.path(GeoFile::GeoSite)).unwrap(), good);
@@ -1035,7 +958,7 @@ mod tests {
         let geo = GeoUpdater::new(
             store.clone(),
             events.clone(),
-            Arc::new(RouteCounters::new(events.clone())),
+            Arc::new(RouteCounters::new(events.clone(), Default::default())),
             tasks.clone(),
         );
         geo.set_home(Arc::new(HomeDir::new(dir.path())));
@@ -1045,7 +968,7 @@ mod tests {
         let caller = tokio::spawn({
             let geo = geo.clone();
             async move {
-                let urls = GeoUrls::default();
+                let urls = GeoConfig::default();
                 geo.fetch_missing(GeoFile::GeoSite, &urls, &Body(site("CN", "a.cn")))
                     .await
                     .unwrap();
@@ -1072,11 +995,11 @@ mod tests {
         let geo = GeoUpdater::new(
             store.clone(),
             sink.clone(),
-            Arc::new(RouteCounters::new(sink)),
+            Arc::new(RouteCounters::new(sink, Default::default())),
             tokio_util::task::TaskTracker::new(),
         );
         geo.set_home(Arc::new(HomeDir::new(dir.path())));
-        let urls = GeoUrls::default();
+        let urls = GeoConfig::default();
         let path = store.path(GeoFile::GeoSite);
 
         let unreadable = Body(b"not-geosite".to_vec());
@@ -1117,7 +1040,7 @@ mod tests {
         let geo = GeoUpdater::new(
             Arc::new(GeoStore::new(dir.path())),
             sink.clone(),
-            Arc::new(RouteCounters::new(sink)),
+            Arc::new(RouteCounters::new(sink, Default::default())),
             tokio_util::task::TaskTracker::new(),
         );
         concord_test_support::poison(&geo.home);
@@ -1181,7 +1104,7 @@ mod tests {
         let geo = GeoUpdater::new(
             Arc::new(GeoStore::new(dir.path())),
             sink.clone(),
-            Arc::new(RouteCounters::new(sink)),
+            Arc::new(RouteCounters::new(sink, Default::default())),
             tokio_util::task::TaskTracker::new(),
         );
         let home = Arc::new(HomeDir::new(dir.path()));

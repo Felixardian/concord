@@ -2,6 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use concord_common::dial::{POOL_DIALS, refuse_loop};
 use concord_common::{
     Address, BoxStream, ConnStep, DialCx, DialEnv, Initiator, IpVersion, OutboundInfo,
     OutboundKind, PacketSession, SockOpts, Tasks,
@@ -243,11 +244,8 @@ impl Link {
     pub(crate) async fn open(&self, cx: &DialCx<'_>) -> io::Result<BoxStream> {
         let scope = DialScope::from_cx(cx);
         if self.stack.owns_dial() {
-            if crate::link::pool_dialing(self.egress.name()) {
-                return Err(
-                    concord_common::CoreError::DialerLoop(self.egress.name().to_string()).into(),
-                );
-            }
+            // A pool may hold a lock across its dial, so a loop has to fail before it.
+            refuse_loop(&POOL_DIALS, self.egress.name())?;
             return self.stack.apply_owned(&self.transport_host, &scope).await;
         }
         let dial = || self.egress.dial(cx, &self.server);

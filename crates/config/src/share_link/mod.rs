@@ -8,8 +8,6 @@ mod xhttp;
 
 use crate::Map;
 
-pub use decode::decode_subscription_text as decode_subscription;
-
 pub use decode::decode_subscription_bytes;
 
 pub fn decode_link(line: &str) -> Vec<Map> {

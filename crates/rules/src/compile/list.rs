@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use concord_config::rule::{Cond, RuleDef};
 
-use super::{Cx, Loc, node_for_cond, node_for_def, regex, rule_target, url_regex};
+use super::{Cx, Loc, ip_view, node_for_cond, node_for_def, regex, rule_target, url_regex};
 use crate::eval::Node;
 use crate::kind::RuleKind;
 use crate::payload::rule_payload;
@@ -29,14 +29,13 @@ fn class_of(def: &RuleDef) -> Class {
         | Cond::DomainKeyword(_)
         | Cond::DomainWildcard(_)
         | Cond::DomainRegex(_) => Class::Domain(def.extended),
-        Cond::IpCidr(_) | Cond::IpCidr6(_) => Class::Ip {
-            src: def.src,
-            resolves: !def.no_resolve && !def.src,
-        },
-        Cond::SrcIpCidr(_) => Class::Ip {
-            src: true,
-            resolves: false,
-        },
+        Cond::IpCidr(_) | Cond::IpCidr6(_) | Cond::SrcIpCidr(_) => {
+            let src = def.src || matches!(def.cond, Cond::SrcIpCidr(_));
+            Class::Ip {
+                src,
+                resolves: !def.no_resolve && !src,
+            }
+        }
         Cond::UrlRegex(_) => Class::Url,
         _ => Class::Other,
     }
@@ -208,10 +207,7 @@ impl ListBuilder {
                 self.ops.push(Op::Domain(self.domain_runs.len() as u32 - 1));
             }
             Class::Ip { src, resolves } => {
-                if !src {
-                    cx.demands.ip = true;
-                    cx.demands.resolve_ip |= resolves;
-                }
+                ip_view(cx, src, resolves);
                 self.ip_runs
                     .push(IpRun::build(start, end, src, resolves, &run.nets));
                 self.ops.push(Op::Ip(self.ip_runs.len() as u32 - 1));

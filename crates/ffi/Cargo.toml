@@ -13,18 +13,21 @@ doctest = false
 
 [features]
 # Sessions on a Unix socket, for a host whose core runs in another process of its app.
-listen = ["dep:concord-inbound", "dep:concord-ipc", "dep:thiserror", "dep:tokio-util", "tokio/net"]
+listen = ["dep:concord-ipc", "dep:concord-platform", "dep:thiserror", "dep:tokio-util", "tokio/net"]
 
 [dependencies]
 concord-api = { workspace = true }
 concord-common = { workspace = true }
-concord-inbound = { workspace = true, optional = true }
-concord-ipc = { workspace = true, optional = true }
+concord-message = { workspace = true }
 concord-rpc = { workspace = true }
-thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "rt"] }
-tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+concord-ipc = { workspace = true, optional = true }
+concord-platform = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
 
 [dev-dependencies]
 concord-ffi = { path = ".", features = ["listen"] }

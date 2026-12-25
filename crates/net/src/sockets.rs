@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::addr::unmap_socket;
+use concord_common::addr::{unmap, unmap_socket};
 use concord_common::{
     BoxStream, CoreError, RawSocket, SockOpts, SocketFactory, io_error, ip4p_target,
 };
@@ -24,8 +24,6 @@ use crate::held::Held;
 /// Stand-ins for "any peer" when a socket is bound for many: what routes a global address.
 const ANY_GLOBAL_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
 const ANY_GLOBAL_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111));
-
-const LISTEN_BACKLOG: i32 = i32::MAX;
 
 /// A socket with no one peer is routed as for a global address of its family, unless the address
 /// it binds already says otherwise.
@@ -139,7 +137,7 @@ impl Sockets {
         opts: &SockOpts,
         wait: Duration,
     ) -> io::Result<()> {
-        let echo = EchoRequest::parse(message, dst.is_ipv6())
+        let mut echo = EchoRequest::parse(message, dst.is_ipv6())
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         self.check_pressure()?;
         let protocol = if dst.is_ipv6() {
@@ -160,7 +158,11 @@ impl Sockets {
         socket.connect(&SocketAddr::new(dst, 0).into())?;
         socket.set_nonblocking(true)?;
         let socket = UdpSocket::from_std(socket.into())?;
-        socket.send(message).await?;
+        let mut message = message.to_vec();
+        if keeps_identifier {
+            echo.invert_identifier(&mut message);
+        }
+        socket.send(&message).await?;
         let mut buf = [0u8; 2048];
         tokio::time::timeout(wait, async {
             loop {
@@ -282,6 +284,20 @@ impl EchoRequest {
         })
     }
 
+    /// The system hands a reply to every ICMP socket, the application's own included, which
+    /// knows its replies by the identifier; sing-tun inverts it for that too.
+    fn invert_identifier(&mut self, message: &mut [u8]) {
+        let [_, _, sum0, sum1, id0, id1, ..] = message else {
+            return;
+        };
+        self.identifier = !self.identifier;
+        [*id0, *id1] = self.identifier.to_be_bytes();
+        // RFC 1624: the old word's complement and the new word are the same number here.
+        let sum = u32::from(!u16::from_be_bytes([*sum0, *sum1])) + 2 * u32::from(self.identifier);
+        let [_, _, high, low] = (sum % 0xffff).to_be_bytes();
+        [*sum0, *sum1] = [!high, !low];
+    }
+
     /// An IPv4 reply may arrive with its IP header, as on macOS or from a raw socket.
     fn is_answered_by(&self, reply: &[u8], identifier_kept: bool) -> bool {
         let message = match reply.first() {
@@ -350,6 +366,7 @@ impl SocketFactory for Sockets {
     }
 
     fn bind_udp(&self, peer: IpAddr, opts: &SockOpts) -> io::Result<UdpSocket> {
+        let peer = unmap(peer);
         self.check_pressure()?;
         let socket = Socket::new(domain_of(peer), Type::DGRAM, Some(Protocol::UDP))?;
         self.route(&socket, opts, peer)?;
@@ -361,7 +378,7 @@ impl SocketFactory for Sockets {
             IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
         };
-        socket.bind(&any.into())?;
+        bind_within_family(&socket, any)?;
         socket.set_nonblocking(true)?;
         UdpSocket::from_std(socket.into())
     }
@@ -403,7 +420,7 @@ impl SocketFactory for Sockets {
             socket.set_reuse_address(true)?;
         }
         bind_within_family(&socket, local)?;
-        socket.listen(LISTEN_BACKLOG)?;
+        socket.listen(concord_platform::LISTEN_BACKLOG)?;
         socket.set_nonblocking(true)?;
         TcpListener::from_std(socket.into())
     }
@@ -635,11 +652,7 @@ mod tests {
     }
 
     #[cfg(any(unix, windows))]
-    fn echo_request(kind: u8, id: u16, seq: u16) -> Vec<u8> {
-        let mut message = vec![kind, 0, 0, 0];
-        message.extend_from_slice(&id.to_be_bytes());
-        message.extend_from_slice(&seq.to_be_bytes());
-        message.extend_from_slice(b"concord");
+    fn ones_complement_sum(message: &[u8]) -> u16 {
         let mut sum: u32 = message
             .chunks(2)
             .map(|pair| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])))
@@ -647,8 +660,17 @@ mod tests {
         while sum > 0xffff {
             sum = (sum & 0xffff) + (sum >> 16);
         }
-        let checksum = (!sum as u16).to_be_bytes();
+        sum as u16
+    }
+
+    #[cfg(any(unix, windows))]
+    fn echo_request(kind: u8, id: u16, seq: u16) -> Vec<u8> {
+        let mut message = vec![kind, 0, 0, 0];
+        message.extend_from_slice(&id.to_be_bytes());
+        message.extend_from_slice(&seq.to_be_bytes());
+        message.extend_from_slice(b"concord");
         if kind == 8 {
+            let checksum = (!ones_complement_sum(&message)).to_be_bytes();
             message[2..4].copy_from_slice(&checksum);
         }
         message
@@ -723,6 +745,66 @@ mod tests {
         assert!(EchoRequest::parse(&[8, 0, 0], false).is_none());
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn an_inverted_identifier_keeps_the_checksum_valid() {
+        let id = 0x1234u16;
+        for (v6, kind, reply_kind) in [(false, 8, 0), (true, 128, 129)] {
+            let mut without_seq = echo_request(kind, !id, 0);
+            without_seq[2..4].fill(0);
+            // The words other than the checksum then add up to 0xffff.
+            let edge = !ones_complement_sum(&without_seq);
+            for seq in [7, edge] {
+                let mut message = echo_request(kind, id, seq);
+                message[2..4].fill(0);
+                let checksum = (!ones_complement_sum(&message)).to_be_bytes();
+                message[2..4].copy_from_slice(&checksum);
+                let mut echo = EchoRequest::parse(&message, v6).unwrap();
+                echo.invert_identifier(&mut message);
+                assert_eq!(message[4..6], (!id).to_be_bytes());
+                assert_eq!(ones_complement_sum(&message), 0xffff, "{kind} {seq}");
+                let reply = |id: u16| {
+                    let mut reply = echo_request(kind, id, seq);
+                    reply[0] = reply_kind;
+                    reply
+                };
+                assert!(echo.is_answered_by(&reply(!id), true));
+                assert!(!echo.is_answered_by(&reply(id), true));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_application_does_not_know_the_reply_to_a_direct_ping_as_its_own() {
+        let (id, seq) = (0x1234u16, 0x3320u16);
+        let application = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)).unwrap();
+        application
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let application = std::net::UdpSocket::from(application);
+        sockets(&Arc::new(FakePlatform::default()))
+            .ping(
+                "127.0.0.1".parse().unwrap(),
+                &echo_request(8, id, seq),
+                &SockOpts::default(),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 2048];
+        let seen = loop {
+            let len = application.recv(&mut buf).unwrap();
+            let header = usize::from(buf[0] & 0x0f) * 4;
+            if let [0, 0, _, _, id0, id1, seq0, seq1, ..] = buf[header..len]
+                && u16::from_be_bytes([seq0, seq1]) == seq
+            {
+                break u16::from_be_bytes([id0, id1]);
+            }
+        };
+        assert_eq!(seen, !id);
+    }
+
     #[tokio::test]
     async fn udp_sockets_are_protected_and_family_matched() {
         let platform = Arc::new(FakePlatform::default());
@@ -731,8 +813,15 @@ mod tests {
             .bind_udp("203.0.113.1".parse().unwrap(), &SockOpts::default())
             .unwrap();
         assert!(v4.local_addr().unwrap().is_ipv4());
+        let mapped = factory
+            .bind_udp("::ffff:203.0.113.1".parse().unwrap(), &SockOpts::default())
+            .unwrap();
+        assert!(mapped.local_addr().unwrap().is_ipv4());
         if let Ok(v6) = factory.bind_udp("2001:db8::1".parse().unwrap(), &SockOpts::default()) {
             assert!(v6.local_addr().unwrap().is_ipv6());
+            // Dual-stack, its port could be one an IPv4 client already sends from, and its
+            // datagrams to that client's name would come back here.
+            assert!(socket2::SockRef::from(&v6).only_v6().unwrap());
         }
         assert!(!lock(&platform.protected).is_empty());
     }

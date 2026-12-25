@@ -1,35 +1,31 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use concord_common::sync::lock;
-use concord_common::{
-    CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps, PacketSession,
-    SockOpts, Tasks,
-};
+use concord_common::{DialCx, DialEnv, PacketSession, SockOpts, Tasks};
 use gotatun::device::{Device, DeviceBuilder, Peer};
 use gotatun::x25519::{PublicKey, StaticSecret};
-use ipnetwork::IpNetwork;
+use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
 use super::amnezia::Amnezia;
 use super::config::{PeerConfig, WgConfig};
-use super::dns::RemoteDns;
 use super::transport::{Breaker, Carrier, Reserved, WireFactory};
 use crate::node::{Egress, resolve_server};
-use crate::stack::{Stack, StackConfig, StackDriver, StackRecv, StackSend, TcpConn, UdpPort};
+use crate::stack::net::{StackTunnel, TunnelNet};
+use crate::stack::{Stack, StackConfig, StackDriver, StackRecv, StackSend};
 
 const IDLE_TICK: Duration = Duration::from_secs(90);
 
 type WgDevice = Device<(WireFactory, StackSend, StackRecv)>;
 
 pub(super) struct Tunnel {
-    pub(super) stack: Arc<Stack>,
+    net: TunnelNet,
     device: Option<WgDevice>,
     driver: StackDriver,
     tasks: Tasks,
@@ -37,7 +33,6 @@ pub(super) struct Tunnel {
     reserved: Arc<Reserved>,
     amnezia: Option<Arc<Amnezia>>,
     broken: Arc<Breaker>,
-    dns: Option<RemoteDns>,
     endpoints: Mutex<Endpoints>,
     epoch: AtomicU64,
     reach: Reach,
@@ -77,7 +72,7 @@ impl Reach {
 }
 
 struct Endpoints {
-    resolved: HashMap<usize, SocketAddr>,
+    resolved: Vec<SocketAddr>,
     checked: Instant,
 }
 
@@ -129,6 +124,16 @@ fn reserved_map(config: &WgConfig, resolved: &[SocketAddr]) -> HashMap<SocketAdd
         .collect()
 }
 
+impl StackTunnel for Tunnel {
+    fn net(&self) -> &TunnelNet {
+        &self.net
+    }
+
+    fn usable(&self) -> bool {
+        !self.broken.tripped() && !self.driver.is_finished()
+    }
+}
+
 impl Tunnel {
     /// The one session that carries every peer, or none when the device's sockets do. A
     /// tunnel has one carrier, so peers that need different ones cannot share it: with a
@@ -175,7 +180,7 @@ impl Tunnel {
             let publics: Vec<[u8; 32]> = config.peers.iter().map(|peer| peer.public_key).collect();
             let amnezia = Arc::new(Amnezia::new(settings.clone(), own.as_bytes(), &publics));
             for (index, endpoint) in resolved.iter().enumerate() {
-                amnezia.set_endpoint(index, *endpoint);
+                amnezia.add_endpoint(index, *endpoint);
             }
             amnezia
         });
@@ -189,7 +194,13 @@ impl Tunnel {
             tasks,
         );
         let broken = Arc::new(Breaker::new(stack.driver.clone()));
-        let factory = WireFactory::new(carrier, reserved.clone(), amnezia.clone(), broken.clone());
+        let factory = WireFactory::new(
+            carrier,
+            reserved.clone(),
+            amnezia.clone(),
+            broken.clone(),
+            config.mtu,
+        );
         let peers = config
             .peers
             .iter()
@@ -204,7 +215,12 @@ impl Tunnel {
             .await
             .map_err(|err| io::Error::other(format!("wireguard device: {err}")))?;
         let tunnel = Arc::new(Tunnel {
-            stack: stack.stack,
+            net: TunnelNet::new(
+                stack.stack,
+                &config.remote_dns,
+                egress.version(),
+                config.congestion,
+            ),
             device: Some(device),
             driver: stack.driver,
             tasks: tasks.clone(),
@@ -212,24 +228,14 @@ impl Tunnel {
             reserved,
             amnezia,
             broken,
-            dns: (!config.remote_dns.is_empty()).then(|| {
-                RemoteDns::new(
-                    config.remote_dns.clone(),
-                    config.addrs.iter().any(IpNetwork::is_ipv6),
-                )
-            }),
             endpoints: Mutex::new(Endpoints {
-                resolved: resolved.iter().copied().enumerate().collect(),
+                resolved,
                 checked: Instant::now(),
             }),
             epoch: AtomicU64::new(0),
             reach,
         });
         Ok(tunnel)
-    }
-
-    pub(super) fn usable(&self) -> bool {
-        !self.broken.tripped() && !self.driver.is_finished()
     }
 
     #[cfg(test)]
@@ -241,46 +247,6 @@ impl Tunnel {
         self.epoch.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    pub(super) fn tcp(
-        self: &Arc<Self>,
-        remote: SocketAddr,
-        config: &WgConfig,
-    ) -> io::Result<TcpConn> {
-        self.stack.connect_tcp(remote, config.congestion)
-    }
-
-    pub(super) fn udp(&self) -> io::Result<UdpPort> {
-        self.stack.bind_udp()
-    }
-
-    pub(super) async fn resolve(
-        &self,
-        config: &WgConfig,
-        resolver: &dyn HostResolver,
-        host: &str,
-        version: IpVersion,
-        initiator: Initiator,
-    ) -> io::Result<IpAddr> {
-        self.lookup(config, resolver, host, version, initiator)
-            .await?
-            .first(version)
-            .ok_or_else(|| CoreError::IpNotFound(host.to_string()).into())
-    }
-
-    pub(super) async fn lookup(
-        &self,
-        config: &WgConfig,
-        resolver: &dyn HostResolver,
-        host: &str,
-        version: IpVersion,
-        initiator: Initiator,
-    ) -> io::Result<LookupIps> {
-        match &self.dns {
-            Some(dns) => dns.lookup(&self.stack, host, config.congestion).await,
-            None => resolver.lookup(host, version, initiator).await,
-        }
-    }
-
     pub(super) async fn refresh_endpoints(
         &self,
         cx: &DialCx<'_>,
@@ -290,16 +256,19 @@ impl Tunnel {
         let Some(interval) = config.refresh else {
             return;
         };
-        {
-            let mut endpoints = lock(&self.endpoints);
-            if endpoints.checked.elapsed() < interval {
-                return;
-            }
-            endpoints.checked = Instant::now();
+        let Some(device) = &self.device else { return };
+        // Held to the end, as mihomo does: flows that come meanwhile use the addresses there are.
+        let Ok(mut endpoints) = self.endpoints.try_lock() else {
+            return;
+        };
+        if endpoints.checked.elapsed() < interval {
+            return;
         }
+        let mut done = true;
         for (index, peer) in config.peers.iter().enumerate() {
             let Ok(fresh) = resolve_server(cx, &peer.address(), egress.version()).await else {
                 tracing::warn!("wireguard could not refresh the address of {}", peer.server);
+                done = false;
                 continue;
             };
             if !self.reach.takes(fresh, egress.is_carried(cx, fresh)) {
@@ -309,32 +278,39 @@ impl Tunnel {
                 );
                 continue;
             }
-            let old = {
-                let mut endpoints = lock(&self.endpoints);
-                endpoints.resolved.insert(index, fresh)
-            };
-            if old == Some(fresh) {
+            if endpoints.resolved.get(index) == Some(&fresh) {
                 continue;
             }
             let key = PublicKey::from(peer.public_key);
-            let Some(device) = &self.device else { return };
-            let updated = device
+            if peer.reserved != [0; 3] {
+                let mut map = (**self.reserved.load()).clone();
+                map.insert(fresh, peer.reserved);
+                self.reserved.store(Arc::new(map));
+            }
+            if let Some(amnezia) = &self.amnezia {
+                amnezia.add_endpoint(index, fresh);
+            }
+            let moved = device
                 .write(async |device| {
                     device
                         .modify_peer(&key, |peer| peer.set_endpoint(Some(fresh)))
                         .await
                 })
                 .await;
-            if updated.is_ok()
-                && let Some(amnezia) = &self.amnezia
-            {
-                amnezia.set_endpoint(index, fresh);
+            if !matches!(moved, Ok(true)) {
+                tracing::warn!(
+                    "wireguard could not move {} to {fresh}: {moved:?}",
+                    peer.server
+                );
+                done = false;
+                continue;
             }
-            if updated.is_ok() && peer.reserved != [0; 3] {
-                let mut map = (**self.reserved.load()).clone();
-                map.insert(fresh, peer.reserved);
-                self.reserved.store(Arc::new(map));
+            if let Some(known) = endpoints.resolved.get_mut(index) {
+                *known = fresh;
             }
+        }
+        if done {
+            endpoints.checked = Instant::now();
         }
     }
 }
@@ -357,7 +333,7 @@ where
                 retire(&tunnel);
                 return;
             }
-            let idle = tunnel.stack.active() == 0 && epoch == seen;
+            let idle = tunnel.net.stack.active() == 0 && epoch == seen;
             if idle && quiet {
                 retire(&tunnel);
                 return;
@@ -373,6 +349,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use concord_common::Initiator;
+    use concord_common::sync::lock;
     use concord_config::proxy::CommonOpts;
 
     use super::*;

@@ -43,12 +43,6 @@ fn gost_plugin_defaults_and_tls_options_are_preserved() {
         ("cert", "key", "pin")
     );
     assert_eq!(opts.headers["Host"], "edge.example");
-    let mut caps = Capabilities::full();
-    caps.ss_plugins.retain(|name| *name != "gost-plugin");
-    assert!(matches!(
-        parse_proxy(value.as_object().unwrap(), &caps).unwrap(),
-        ProxyParse::Quarantined { .. }
-    ));
     value["plugin-opts"]["mode"] = json!("tcp");
     assert!(parse_proxy(value.as_object().unwrap(), &Capabilities::full()).is_err());
 }
@@ -72,8 +66,7 @@ fn gost_plugin_ignores_ech_without_tls_and_prefixes_decode_errors() {
 
 #[test]
 fn v2ray_plugin_ignores_ech_without_tls() {
-    let mut caps = Capabilities::full();
-    caps.ech = false;
+    let caps = Capabilities::full();
     let scalar = json!({"name":"v", "type":"ss", "server":"server", "port":443,
         "cipher":"aes-128-gcm", "password":"pw", "plugin":"v2ray-plugin",
         "plugin-opts":{"mode":"websocket", "tls":false, "ech-opts": 42}});

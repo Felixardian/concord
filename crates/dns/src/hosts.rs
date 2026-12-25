@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,41 +15,34 @@ use crate::trie::{DomainTrie, ascii_lowercase};
 
 const SYSTEM_HOSTS_TTL: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostValue {
-    pub is_domain: bool,
-    pub ips: Vec<IpAddr>,
-    pub domain: String,
+#[derive(Clone)]
+enum HostValue {
+    Ips(Vec<IpAddr>),
+    Alias(String),
     /// The `dns` script that answers in place of the entry.
-    pub script: Option<Arc<str>>,
+    Script(Arc<str>),
 }
 
-impl HostValue {
-    pub fn from_ips(ips: Vec<IpAddr>) -> Option<Self> {
-        (!ips.is_empty()).then(|| HostValue {
-            is_domain: false,
-            ips: ips.into_iter().map(unmap).collect(),
-            domain: String::new(),
-            script: None,
-        })
-    }
+fn addresses(ips: Vec<IpAddr>) -> Option<Vec<IpAddr>> {
+    (!ips.is_empty()).then(|| ips.into_iter().map(unmap).collect())
+}
 
-    pub fn from_domain(domain: &str) -> Option<Self> {
-        let domain = domain.trim_matches('.');
-        (domain.split('.').count() >= 2).then(|| HostValue {
-            is_domain: true,
-            ips: Vec::new(),
-            domain: domain.to_string(),
-            script: None,
-        })
-    }
+/// What a name comes to once its aliases are followed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Hosted<'a> {
+    Ips(Cow<'a, [IpAddr]>),
+    /// The last alias, which has no addresses here.
+    Alias(&'a str),
+}
 
+impl Hosted<'_> {
     pub fn rand_ip(&self) -> Option<IpAddr> {
-        if self.is_domain || self.ips.is_empty() {
-            return None;
+        match self {
+            Hosted::Ips(ips) if !ips.is_empty() => {
+                ips.get(rand::rng().random_range(0..ips.len())).copied()
+            }
+            _ => None,
         }
-        let pick = rand::rng().random_range(0..self.ips.len());
-        self.ips.get(pick).copied()
     }
 }
 
@@ -196,15 +189,15 @@ impl Hosts {
         };
         for entry in &config.entries {
             let value = match &entry.value {
-                ConfigValue::Ips(ips) => HostValue::from_ips(ips.clone()),
-                ConfigValue::Domain(domain) => HostValue::from_domain(domain),
-                ConfigValue::Lan => HostValue::from_ips(lan_addrs()),
-                ConfigValue::Script(name) => Some(HostValue {
-                    is_domain: false,
-                    ips: Vec::new(),
-                    domain: String::new(),
-                    script: Some(name.as_str().into()),
-                }),
+                ConfigValue::Ips(ips) => addresses(ips.clone()).map(HostValue::Ips),
+                ConfigValue::Domain(domain) => {
+                    let target = domain.trim_matches('.');
+                    target
+                        .contains('.')
+                        .then(|| HostValue::Alias(target.to_string()))
+                }
+                ConfigValue::Lan => addresses(lan_addrs()).map(HostValue::Ips),
+                ConfigValue::Script(name) => Some(HostValue::Script(name.as_str().into())),
             }
             .ok_or_else(|| DnsError::config(format!("hosts[{}]: invalid value", entry.domain)))?;
             hosts
@@ -215,14 +208,17 @@ impl Hosts {
         Ok(hosts)
     }
 
-    /// Mirrors `Hosts.Search`: the value found and whether it has the shape
-    /// the caller asked for. `is_domain` asks for an alias, otherwise for
-    /// addresses; an alias is followed until the shape matches.
-    pub fn search(&self, domain: &str, is_domain: bool) -> (Option<HostValue>, bool) {
-        self.lookup(domain).search(is_domain)
+    /// The addresses or alias mihomo's `Hosts.Search` finds for a name that needs addresses.
+    pub fn resolve(&self, domain: &str) -> Option<Hosted<'_>> {
+        self.lookup(domain).resolve()
     }
 
-    pub(crate) fn lookup<'a>(&'a self, domain: &'a str) -> HostLookup<'a> {
+    /// The alias entered for `domain` itself.
+    pub fn alias(&self, domain: &str) -> Option<&str> {
+        self.lookup(domain).alias()
+    }
+
+    pub(crate) fn lookup<'h, 'd>(&'h self, domain: &'d str) -> HostLookup<'h, 'd> {
         HostLookup {
             hosts: self,
             domain,
@@ -231,44 +227,55 @@ impl Hosts {
     }
 }
 
-pub(crate) struct HostLookup<'a> {
-    hosts: &'a Hosts,
-    domain: &'a str,
-    entry: Option<&'a HostValue>,
+pub(crate) struct HostLookup<'h, 'd> {
+    hosts: &'h Hosts,
+    domain: &'d str,
+    entry: Option<&'h HostValue>,
 }
 
-impl HostLookup<'_> {
-    pub(crate) fn script(&self) -> Option<&Arc<str>> {
-        self.entry?.script.as_ref()
+impl<'h> HostLookup<'h, '_> {
+    pub(crate) fn script(&self) -> Option<&'h Arc<str>> {
+        match self.entry? {
+            HostValue::Script(script) => Some(script),
+            _ => None,
+        }
     }
 
-    pub(crate) fn search(&self, is_domain: bool) -> (Option<HostValue>, bool) {
-        if let Some(mut value) = self.entry.filter(|entry| entry.script.is_none()) {
-            if !is_domain && value.is_domain {
-                let mut visited = std::collections::HashSet::new();
-                visited.insert(ascii_lowercase(self.domain));
-                while value.is_domain && visited.insert(ascii_lowercase(&value.domain)) {
-                    match self.hosts.trie.search(&value.domain) {
-                        Some(next) if next.script.is_none() => value = next,
-                        _ => break,
-                    }
-                }
-            }
-            return (Some(value.clone()), value.is_domain == is_domain);
+    pub(crate) fn alias(&self) -> Option<&'h str> {
+        match self.entry? {
+            HostValue::Alias(target) => Some(target),
+            _ => None,
         }
-        if !is_domain && let Some(system) = &self.hosts.system {
-            let ips = system.lookup(self.domain);
-            if let Some(value) = HostValue::from_ips(ips) {
-                return (Some(value), true);
+    }
+
+    pub(crate) fn resolve(&self) -> Option<Hosted<'h>> {
+        match self.entry {
+            Some(HostValue::Ips(ips)) => Some(Hosted::Ips(Cow::Borrowed(ips))),
+            Some(HostValue::Alias(target)) => Some(self.follow(target)),
+            Some(HostValue::Script(_)) | None => {
+                let system = self.hosts.system.as_ref()?;
+                let ips = addresses(system.lookup(self.domain))?;
+                Some(Hosted::Ips(Cow::Owned(ips)))
             }
         }
-        (None, false)
+    }
+
+    fn follow(&self, mut target: &'h str) -> Hosted<'h> {
+        let mut visited = HashSet::from([ascii_lowercase(self.domain)]);
+        while visited.insert(ascii_lowercase(target)) {
+            match self.hosts.trie.search(target) {
+                Some(HostValue::Ips(ips)) => return Hosted::Ips(Cow::Borrowed(ips)),
+                Some(HostValue::Alias(next)) => target = next,
+                Some(HostValue::Script(_)) | None => break,
+            }
+        }
+        Hosted::Alias(target)
     }
 
     pub(crate) fn ips(&self) -> Option<Vec<IpAddr>> {
-        match self.search(false) {
-            (Some(value), true) => Some(value.ips),
-            _ => None,
+        match self.resolve()? {
+            Hosted::Ips(ips) => Some(ips.into_owned()),
+            Hosted::Alias(_) => None,
         }
     }
 }
@@ -343,31 +350,26 @@ mod tests {
     #[test]
     fn address_search_follows_aliases() {
         let hosts = hosts();
-        let (value, ok) = hosts.search("c.example", false);
-        assert!(ok);
+        let ips = ["1.2.3.4".parse().unwrap()];
         assert_eq!(
-            value.unwrap().ips,
-            vec!["1.2.3.4".parse::<IpAddr>().unwrap()]
+            hosts.resolve("c.example"),
+            Some(Hosted::Ips(Cow::Borrowed(&ips)))
         );
         assert_eq!(hosts.lookup("A.EXAMPLE").ips().unwrap().len(), 1);
     }
 
     #[test]
-    fn alias_search_returns_the_first_alias_and_flags_a_mismatch() {
+    fn only_an_alias_entry_names_an_alias() {
         let hosts = hosts();
-        let (value, ok) = hosts.search("c.example", true);
-        assert!(ok);
-        assert_eq!(value.unwrap().domain, "b.example");
-        let (value, ok) = hosts.search("a.example", true);
-        assert!(!ok);
-        assert!(!value.unwrap().is_domain);
+        assert_eq!(hosts.alias("c.example"), Some("b.example"));
+        assert_eq!(hosts.alias("a.example"), None);
     }
 
     #[test]
     fn wildcards_and_misses() {
         let hosts = hosts();
         assert_eq!(hosts.lookup("x.y.wild.example").ips().unwrap().len(), 2);
-        assert_eq!(hosts.search("nothing.example", false), (None, false));
+        assert_eq!(hosts.resolve("nothing.example"), None);
         assert!(hosts.lookup("c.example.org").ips().is_none());
     }
 
@@ -447,10 +449,12 @@ mod tests {
 
     #[test]
     fn rand_ip_only_for_addresses() {
-        let alias = HostValue::from_domain("x.example").unwrap();
-        assert!(alias.rand_ip().is_none());
-        let ips = HostValue::from_ips(vec!["::ffff:1.2.3.4".parse().unwrap()]).unwrap();
-        assert_eq!(ips.rand_ip(), Some("1.2.3.4".parse().unwrap()));
+        assert!(Hosted::Alias("x.example").rand_ip().is_none());
+        let ips = addresses(vec!["::ffff:1.2.3.4".parse().unwrap()]).unwrap();
+        assert_eq!(
+            Hosted::Ips(Cow::Owned(ips)).rand_ip(),
+            Some("1.2.3.4".parse().unwrap())
+        );
     }
 
     #[test]
@@ -527,12 +531,10 @@ mod tests {
             ],
         };
         let hosts = Hosts::from_config(&config, false).unwrap();
-        let (value, shaped) = hosts.search("alias.example", false);
-        assert!(!shaped);
-        let value = value.expect("alias entry should be returned unshaped");
-        assert!(value.is_domain);
-        assert_eq!(value.domain, "scripted.example");
-        assert!(value.script.is_none());
+        assert_eq!(
+            hosts.resolve("alias.example"),
+            Some(Hosted::Alias("scripted.example"))
+        );
         assert_eq!(hosts.lookup("alias.example").ips(), None);
         assert_eq!(
             hosts.lookup("scripted.example").script().map(AsRef::as_ref),

@@ -1,23 +1,19 @@
 mod bytecode;
 mod fetch;
-pub(crate) mod profile;
 mod run;
 mod store;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use concord_common::sync::lock;
 use concord_platform::HomeDir;
-use concord_tls::TrustStore;
 
-use crate::body_pool::BodyPool;
-use crate::limits::{Limits, script_slot_bytes};
 use crate::script::{
-    CompileError, ScriptError, ScriptInvocation, ScriptProgram, ScriptResult, ScriptRuntime,
+    CompileError, Grant, ScriptError, ScriptInvocation, ScriptProgram, ScriptResult, ScriptRuntime,
 };
+pub(crate) use store::MAX_SIZE as MAX_STORE;
 use store::Store;
 
 /// Held by the one load compiling user scripts, which runs at most [COMPILE_THREADS] compile
@@ -38,23 +34,13 @@ fn quantumult_only(source: &str) -> bool {
 
 pub struct QuickJs {
     store: Arc<Store>,
-    trust: Arc<ArcSwap<TrustStore>>,
-    default_memory_limit: u64,
-    /// The pool of a run whose caller brings none.
-    inputs: Arc<BodyPool>,
 }
 
 impl QuickJs {
-    pub fn new(home: Arc<HomeDir>, trust: Arc<ArcSwap<TrustStore>>) -> Arc<QuickJs> {
-        let defaults = Limits::defaults();
+    /// `store` is the most `$persistentStore` holds, in bytes.
+    pub fn new(home: Arc<HomeDir>, store: usize) -> Arc<QuickJs> {
         Arc::new(QuickJs {
-            store: Store::new(home),
-            trust,
-            default_memory_limit: script_slot_bytes(
-                defaults.script_memory as usize,
-                defaults.script_concurrency,
-            ) as u64,
-            inputs: BodyPool::new(usize::try_from(defaults.body_buffer).unwrap_or(1)),
+            store: Store::new(home, store),
         })
     }
 
@@ -69,10 +55,6 @@ impl QuickJs {
         memory_limit: usize,
     ) -> Result<Arc<dyn ScriptProgram>, CompileError> {
         let text = std::str::from_utf8(source).map_err(|err| CompileError(err.to_string()))?;
-        let memory_limit = match memory_limit {
-            0 => self.default_memory_limit as usize,
-            own => own,
-        };
         let bytecode =
             bytecode::compile_script(text, memory_limit).map_err(|err| CompileError(err.into()))?;
         Ok(Arc::new(Program {
@@ -81,9 +63,6 @@ impl QuickJs {
                 quantumult: quantumult_only(text),
             }),
             store: self.store.clone(),
-            trust: self.trust.clone(),
-            default_memory_limit: self.default_memory_limit,
-            inputs: self.inputs.clone(),
         }))
     }
 }
@@ -143,34 +122,16 @@ impl ScriptRuntime for QuickJs {
 struct Program {
     compiled: Arc<run::Compiled>,
     store: Arc<Store>,
-    trust: Arc<ArcSwap<TrustStore>>,
-    default_memory_limit: u64,
-    inputs: Arc<BodyPool>,
 }
 
 #[async_trait]
 impl ScriptProgram for Program {
-    async fn run(&self, mut invocation: ScriptInvocation) -> Result<ScriptResult, ScriptError> {
-        let pool = invocation.input_pool.take();
-        let pool = pool.unwrap_or_else(|| self.inputs.clone());
-        let slot = invocation.permit.as_ref().map(|slot| slot.memory_limit());
-        let slot = slot.unwrap_or(self.default_memory_limit);
-        invocation.memory_limit = match invocation.memory_limit {
-            0 => slot,
-            own => own.min(slot),
-        };
-        let trust = invocation
-            .trust
-            .clone()
-            .unwrap_or_else(|| self.trust.load_full());
-        run::execute(
-            self.compiled.clone(),
-            self.store.clone(),
-            trust,
-            &pool,
-            invocation,
-        )
-        .await
+    async fn run(
+        &self,
+        invocation: ScriptInvocation,
+        grant: Grant,
+    ) -> Result<ScriptResult, ScriptError> {
+        run::execute(self.compiled.clone(), self.store.clone(), invocation, grant).await
     }
 }
 

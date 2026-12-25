@@ -239,6 +239,9 @@ dto! {
         /// Empty compiles the file already stored under that name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub url: Option<String>,
+        /// Refuses a stored file without rules, as a download always is: the host downloaded it.
+        #[serde(default)]
+        pub refuse_empty: bool,
     }
 
     pub struct RuleSetInfo {

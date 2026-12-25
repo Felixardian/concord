@@ -2,13 +2,16 @@
 //! user set for them.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 
+use concord_common::budget::ByteBudget;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::Unreadable;
+use super::rule::Refusal;
 use super::source::{split_commas, unquote};
+use super::{IgnoreReason, ModuleLimit, Unreadable};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -152,31 +155,6 @@ pub(super) fn read_loon(line: &str, number_line: u32) -> Result<ArgumentDef, Unr
     })
 }
 
-/// `line` with each `${name}` and `{name}` of a declared argument replaced by its value, as
-/// Loon fills a legacy line in before it reads it.
-pub(super) fn substitute_loon<'a>(
-    line: &'a str,
-    arguments: &[ArgumentDef],
-    values: &BTreeMap<String, String>,
-) -> Cow<'a, str> {
-    if arguments.is_empty() || !line.contains('{') {
-        return Cow::Borrowed(line);
-    }
-    let mut out = line.to_string();
-    for argument in arguments {
-        let value = argument.value(values);
-        for marker in [
-            format!("${{{}}}", argument.name),
-            format!("{{{}}}", argument.name),
-        ] {
-            if out.contains(&marker) {
-                out = out.replace(&marker, value);
-            }
-        }
-    }
-    Cow::Owned(out)
-}
-
 /// Surge's `#!arguments=name:default,...`: the default after the first colon, quotes
 /// taken off; `true` or `false` makes a switch.
 pub(super) fn read_surge(text: &str, line: u32, out: &mut Vec<ArgumentDef>) {
@@ -205,40 +183,104 @@ pub(super) fn read_surge(text: &str, line: u32, out: &mut Vec<ArgumentDef>) {
     }
 }
 
-/// `line` with each `{{{name}}}` of a declared argument replaced by its value, as Surge does
-/// before it reads the line; an undeclared one stays as written.
-pub(super) fn substitute_surge<'a>(
-    line: &'a str,
-    arguments: &[ArgumentDef],
-    values: &BTreeMap<String, String>,
-) -> Cow<'a, str> {
-    if arguments.is_empty() || !line.contains("{{{") {
-        return Cow::Borrowed(line);
+/// What reading a module may still add to it.
+pub(super) struct Expansion {
+    budget: Cell<ByteBudget>,
+}
+
+impl Expansion {
+    pub(super) fn charge(&self, bytes: usize) -> Result<(), Refusal> {
+        let mut budget = self.budget.get();
+        let charged = budget.charge_usize(bytes);
+        self.budget.set(budget);
+        charged.map_err(|_| {
+            let detail = format!("the module expands past {} bytes", budget.limit());
+            (IgnoreReason::Unreadable, Some(detail))
+        })
     }
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(start) = rest.find("{{{") {
-        let (head, tail) = rest.split_at(start);
-        out.push_str(head);
-        let inner = tail.get(3..).unwrap_or_default();
-        let declared = inner.find("}}}").and_then(|end| {
-            let name = inner.get(..end)?;
-            let argument = arguments.iter().find(|argument| argument.name == name)?;
-            Some((argument.value(values), inner.get(end + 3..)?))
-        });
-        match declared {
-            Some((value, after)) => {
-                out.push_str(value);
-                rest = after;
-            }
-            None => {
-                out.push_str("{{{");
-                rest = inner;
-            }
+}
+
+pub(super) struct Arguments<'a> {
+    by_name: HashMap<&'a str, &'a ArgumentDef>,
+    values: &'a BTreeMap<String, String>,
+    pub(super) expansion: Expansion,
+}
+
+impl<'a> Arguments<'a> {
+    pub(super) fn new(
+        declared: &'a [ArgumentDef],
+        values: &'a BTreeMap<String, String>,
+        limit: ModuleLimit,
+    ) -> Self {
+        let mut by_name = HashMap::with_capacity(declared.len());
+        for argument in declared {
+            by_name.entry(argument.name.as_str()).or_insert(argument);
+        }
+        Arguments {
+            by_name,
+            values,
+            expansion: Expansion {
+                budget: Cell::new(limit.budget()),
+            },
         }
     }
-    out.push_str(rest);
-    Cow::Owned(out)
+
+    pub(super) fn declared(&self, name: &str) -> Option<&'a ArgumentDef> {
+        self.by_name.get(name).copied()
+    }
+
+    pub(super) fn text(&self, argument: &'a ArgumentDef) -> Result<&'a str, Refusal> {
+        let text = argument.value(self.values);
+        self.expansion.charge(text.len())?;
+        Ok(text)
+    }
+
+    pub(super) fn typed(&self, argument: &'a ArgumentDef) -> Result<Option<Value>, Refusal> {
+        self.text(argument)?;
+        Ok(argument.typed(self.values))
+    }
+
+    /// `line` with each `{{{name}}}` of a declared argument replaced by its value, as Surge does
+    /// before it reads the line, and with `bare` each `${name}` and `{name}`, as Loon fills a
+    /// legacy line in. An undeclared one stays as written, and a value is not read again.
+    pub(super) fn fill<'l>(&self, line: &'l str, bare: bool) -> Result<Cow<'l, str>, Refusal> {
+        if self.by_name.is_empty() {
+            return Ok(Cow::Borrowed(line));
+        }
+        let mut out = String::new();
+        let mut rest = line;
+        let mut from = 0;
+        while let Some(close) = rest.get(from..).and_then(|tail| tail.find('}')) {
+            let close = from + close;
+            let reference = rest
+                .get(from..close)
+                .and_then(|text| text.rsplit_once('{'))
+                .and_then(|(before, name)| {
+                    let argument = self.declared(name)?;
+                    let after = rest.get(close + 1..)?;
+                    let (before, after) =
+                        match (before.strip_suffix("{{"), after.strip_prefix("}}")) {
+                            (Some(before), Some(after)) => (before, after),
+                            _ if bare => (before.strip_suffix('$').unwrap_or(before), after),
+                            _ => return None,
+                        };
+                    Some((from + before.len(), argument, after))
+                });
+            let Some((start, argument, after)) = reference else {
+                from = close + 1;
+                continue;
+            };
+            out.push_str(rest.get(..start).unwrap_or_default());
+            out.push_str(self.text(argument)?);
+            rest = after;
+            from = 0;
+        }
+        if rest.len() == line.len() {
+            return Ok(Cow::Borrowed(line));
+        }
+        out.push_str(rest);
+        Ok(Cow::Owned(out))
+    }
 }
 
 #[cfg(test)]
@@ -276,7 +318,9 @@ mod tests {
         assert!(read("n = switch,true,type=number").is_err());
         let arguments = [price, region];
         assert_eq!(
-            substitute_loon("a={price}&b=${region}&c={other}", &arguments, &values),
+            Arguments::new(&arguments, &values, ModuleLimit::default())
+                .fill("a={price}&b=${region}&c={other}", true)
+                .unwrap(),
             "a=2&b=CN&c={other}"
         );
     }
@@ -310,7 +354,9 @@ mod tests {
         );
         let values = BTreeMap::from([("host".to_string(), "b.test".to_string())]);
         assert_eq!(
-            substitute_surge("{{{host}}}/{{{on}}}/{{{none}}}/{{{", &arguments, &values),
+            Arguments::new(&arguments, &values, ModuleLimit::default())
+                .fill("{{{host}}}/{{{on}}}/{{{none}}}/{{{", false)
+                .unwrap(),
             "b.test/true/{{{none}}}/{{{"
         );
     }

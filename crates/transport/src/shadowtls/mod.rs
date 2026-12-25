@@ -40,61 +40,51 @@ pub struct ShadowTlsOptions {
 
 enum Handshake {
     V1(TlsConnector),
-    Decoy(DecoyHandshake),
+    V2(DecoyHandshake),
+    V3(DecoyHandshake),
 }
 
 pub struct ShadowTlsClient {
     password: String,
-    version: u8,
     handshake: Handshake,
 }
 
 impl ShadowTlsClient {
     pub fn new(options: ShadowTlsOptions, trust: Arc<TrustStore>) -> io::Result<Self> {
-        let version = if options.version == 0 {
-            2
-        } else {
-            options.version
-        };
-        if !(1..=3).contains(&version) {
-            return Err(invalid(format!(
-                "shadow-tls: unknown protocol version: {version}"
-            )));
-        }
         let mut tls = options.tls;
         if tls.alpn.is_empty() {
             tls.alpn = DEFAULT_ALPN.iter().map(|alpn| (*alpn).to_owned()).collect();
         }
-        let handshake = if version == 1 {
-            Handshake::V1(TlsConnector::tls12_only(tls, trust).map_err(io::Error::other)?)
-        } else {
-            // mihomo strips X25519MLKEM768 from v2's hello only; v2 does not work with it.
-            Handshake::Decoy(
-                DecoyHandshake::new(&tls, trust, version == 3).map_err(io::Error::other)?,
-            )
-        };
+        // mihomo strips X25519MLKEM768 from v2's hello only; v2 does not work with it.
+        let decoy = |hybrid| DecoyHandshake::new(&tls, trust.clone(), hybrid);
+        let handshake = match options.version {
+            1 => TlsConnector::tls12_only(tls, trust).map(Handshake::V1),
+            0 | 2 => decoy(false).map(Handshake::V2),
+            3 => decoy(true).map(Handshake::V3),
+            version => {
+                return Err(invalid(format!(
+                    "shadow-tls: unknown protocol version: {version}"
+                )));
+            }
+        }
+        .map_err(io::Error::other)?;
         Ok(ShadowTlsClient {
             password: options.password,
-            version,
             handshake,
         })
     }
 
-    pub fn version(&self) -> u8 {
-        self.version
-    }
-
     pub async fn connect(&self, io: BoxStream, target_host: &str) -> io::Result<BoxStream> {
         let lent = Lent::new(io);
-        match (&self.handshake, self.version) {
-            (Handshake::V1(connector), _) => {
+        match &self.handshake {
+            Handshake::V1(connector) => {
                 let conn = connector
                     .connect(Box::new(lent.clone()), target_host)
                     .await?;
                 drop(conn);
                 lent.take()
             }
-            (Handshake::Decoy(decoy), 2) => {
+            Handshake::V2(decoy) => {
                 let mac = Arc::new(Mutex::new(new_hmac(self.password.as_bytes())));
                 let tap = HashingRead::new(lent.clone(), mac.clone());
                 let (mut stream, _) = decoy
@@ -102,16 +92,10 @@ impl ShadowTlsClient {
                     .await?;
                 read_ready(&mut stream).await;
                 drop(stream);
-                let mut prefix = [0u8; 8];
-                let digest = lock(&mac).sum();
-                prefix.copy_from_slice(
-                    digest
-                        .get(..8)
-                        .ok_or_else(|| invalid("shadow-tls: short digest"))?,
-                );
+                let prefix = lock(&mac).prefix();
                 Ok(v2_conn(lent.take()?, Some(prefix)))
             }
-            (Handshake::Decoy(decoy), _) => {
+            Handshake::V3(decoy) => {
                 let state = Arc::new(Mutex::new(V3State::default()));
                 let tap = V3Tap::new(lent.clone(), &self.password, state.clone());
                 let password = self.password.clone();
@@ -183,10 +167,6 @@ fn seal_session_id(password: &[u8], hello: &[u8]) -> io::Result<[u8; SESSION_ID_
     mac.update(random);
     mac.update(zeros);
     mac.update(tail);
-    let digest = mac.sum();
-    let tag = digest
-        .get(..HMAC_SIZE)
-        .ok_or_else(|| invalid("shadow-tls: short digest"))?;
-    zeros.copy_from_slice(tag);
+    zeros.copy_from_slice(&mac.tag());
     Ok(id)
 }

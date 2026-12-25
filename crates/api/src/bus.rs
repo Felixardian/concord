@@ -11,6 +11,7 @@ use concord_engine::Engine as EngineCore;
 use concord_proto::StreamPolicy;
 use concord_proto::types::{ConnectionDelta, CoreEvent, DnsEntry, LogEntry, LogLevel, RouteStamp};
 use futures_util::stream::Stream;
+use tokio::sync::Notify;
 
 use concord_engine::{EventCapacities, RouteWatch};
 
@@ -187,6 +188,9 @@ pub struct ConnSub {
     pending: Mutex<ConnPending>,
     counters: bool,
     capacity: usize,
+    /// Notified as `pending` becomes half full, while there is still room for what comes
+    /// until it is read.
+    due: Arc<Notify>,
 }
 
 impl ConnSub {
@@ -195,16 +199,20 @@ impl ConnSub {
             pending: Mutex::default(),
             counters,
             capacity,
+            due: Arc::default(),
         })
     }
 
     fn change(&self, apply: impl FnOnce(&mut ConnPending)) {
-        let waker = {
+        let half = self.capacity.div_ceil(2);
+        let (waker, is_due) = {
             let mut pending = lock(&self.pending);
             if pending.overflowed {
                 return;
             }
+            let before = pending.len();
             apply(&mut pending);
+            let is_due = before < half && pending.len() >= half;
             if pending.len() > self.capacity {
                 pending.overflowed = true;
                 let _ = std::mem::take(&mut pending.opened);
@@ -212,8 +220,11 @@ impl ConnSub {
                 let _ = std::mem::take(&mut pending.closed);
                 let _ = std::mem::take(&mut pending.counters);
             }
-            pending.waker.take()
+            (pending.waker.take(), is_due)
         };
+        if is_due {
+            self.due.notify_one();
+        }
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -326,6 +337,12 @@ pub struct ConnStream {
     sub: Arc<ConnSub>,
     _counter_interest: Option<CounterInterest>,
     _membership: Membership<ConnSub>,
+}
+
+impl ConnStream {
+    pub fn due(&self) -> Arc<Notify> {
+        self.sub.due.clone()
+    }
 }
 
 impl Stream for ConnStream {

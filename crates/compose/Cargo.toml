@@ -1,0 +1,36 @@
+[package]
+name = "concord-compose"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Makes a profile from its source, a script and a patch, for a host"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+concord-common = { workspace = true }
+concord-config = { workspace = true }
+hex = { workspace = true }
+md-5 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+rquickjs = { workspace = true }
+
+[target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]
+rquickjs = { workspace = true, features = ["bindgen"] }
+
+# The iOS library's global allocator gives freed memory back to the system; libc's does not.
+[target.'cfg(target_os = "ios")'.dependencies]
+rquickjs = { workspace = true, features = ["bindgen", "rust-alloc"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

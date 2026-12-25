@@ -1,4 +1,4 @@
-//! Opening a home's module resources: the index, and the `managed/` files it names.
+//! A home's module resources on disk: the index, and the `managed/` files it names.
 
 use std::collections::HashSet;
 use std::io;
@@ -8,9 +8,8 @@ use concord_platform::{HomeDir, HomeEntry};
 
 use super::index::{INDEX_FILE, Index, index_path, managed_path, staging_dir};
 
-/// Reads the index, keeps the entries whose file is in place, and removes what no entry names.
-/// Files are removed only here, so an engine in force never loses one it reads.
-pub(super) fn open(home: &HomeDir) -> Index {
+/// The index as another process may have left it, less the entries whose file is not in place.
+pub(super) fn read(home: &HomeDir) -> Index {
     let mut index = load(home);
     for entry in index.urls.values_mut() {
         if let Some(file) = &entry.file
@@ -21,6 +20,13 @@ pub(super) fn open(home: &HomeDir) -> Index {
             entry.size = None;
         }
     }
+    index
+}
+
+/// [`read`], and removes what no entry names. Only the process that applies profiles to this home
+/// may call it, before its first: another would remove what that one is downloading.
+pub(super) fn take_over(home: &HomeDir) -> Index {
+    let index = read(home);
     sweep(home, &index);
     index
 }
@@ -62,7 +68,9 @@ fn in_place(home: &HomeDir, file: &str, size: Option<u64>) -> bool {
 
 fn sweep(home: &HomeDir, index: &Index) {
     let _ = home.remove_dir_confined(home.join(staging_dir()));
-    remove_files(home, MITM_DIR, |name| temp_of(name) == Some(INDEX_FILE));
+    remove_files(home, MITM_DIR, |name| {
+        HomeDir::staged_for(name) == Some(INDEX_FILE)
+    });
     // A volume that ignores case lists a file under the spelling it was first written with.
     let used: HashSet<String> = index
         .urls
@@ -71,7 +79,7 @@ fn sweep(home: &HomeDir, index: &Index) {
         .map(str::to_ascii_lowercase)
         .collect();
     remove_files(home, MANAGED_DIR, |name| {
-        temp_of(name).is_some_and(is_managed_file_name)
+        HomeDir::staged_for(name).is_some_and(is_managed_file_name)
             || (is_managed_file_name(name) && !used.contains(&name.to_ascii_lowercase()))
     });
 }
@@ -91,16 +99,4 @@ fn remove_files(home: &HomeDir, dir: &str, unwanted: impl Fn(&str) -> bool) {
             let _ = home.remove_file(&path);
         }
     }
-}
-
-/// The file a leftover of `HomeDir`'s atomic writes was going to be: `.<file>.<pid>.<hex>.tmp`.
-fn temp_of(name: &str) -> Option<&str> {
-    let (rest, unique) = name
-        .strip_prefix('.')?
-        .strip_suffix(".tmp")?
-        .rsplit_once('.')?;
-    let (file, pid) = rest.rsplit_once('.')?;
-    let digits =
-        |text: &str, radix: u32| !text.is_empty() && text.chars().all(|c| c.is_digit(radix));
-    (digits(pid, 10) && digits(unique, 16)).then_some(file)
 }

@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use concord_common::sync::lock;
@@ -237,4 +238,52 @@ async fn h3_fragmented_data_reaches_clean_eof_after_the_payload() {
         delivered.extend_from_slice(&data.copy_to_bytes(data.remaining()));
     }
     assert_eq!(delivered, [1, 2, 3]);
+}
+
+async fn body(frames: &[u8], quantum: usize) -> Vec<u8> {
+    let mut wire = vec![1, 3, 0, 0, 0xd9];
+    wire.extend_from_slice(frames);
+    let (mut stream, _, _driver) = response(wire, quantum).await;
+    let mut delivered = Vec::new();
+    while let Some(mut data) = stream.recv_data().await.unwrap() {
+        delivered.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+    }
+    delivered
+}
+
+#[tokio::test]
+async fn h3_an_empty_data_frame_does_not_end_the_body() {
+    for (place, frames, expected) in [
+        ("first", &[0, 0, 0, 2, 1, 2][..], &[1, 2][..]),
+        ("middle", &[0, 2, 1, 2, 0, 0, 0, 2, 3, 4], &[1, 2, 3, 4]),
+        ("last", &[0, 2, 1, 2, 0, 0], &[1, 2]),
+        ("only", &[0, 0], &[]),
+    ] {
+        for quantum in [1, 64] {
+            assert_eq!(body(frames, quantum).await, expected, "{place}, {quantum}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn h3_a_run_of_empty_data_frames_yields_the_task_and_loses_nothing() {
+    const RUN: usize = 10_000;
+    let mut wire = vec![1, 3, 0, 0, 0xd9];
+    wire.extend(std::iter::repeat_n([0, 0], RUN).flatten());
+    wire.extend([0, 1, 7]);
+    let whole = wire.len();
+    let (mut stream, _, _driver) = response(wire, whole).await;
+    let mut polls = 0;
+    let read = async {
+        let mut data = std::pin::pin!(stream.recv_data());
+        let data = std::future::poll_fn(|cx| {
+            polls += 1;
+            data.as_mut().poll(cx)
+        });
+        let mut data = data.await.unwrap().unwrap();
+        data.copy_to_bytes(data.remaining())
+    };
+    let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+    assert_eq!(read.unwrap(), [7].as_slice());
+    assert!(polls > RUN / 1000, "{RUN} empty frames in {polls} polls");
 }

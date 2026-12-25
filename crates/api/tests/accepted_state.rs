@@ -9,6 +9,7 @@ use concord_platform::NativePlatform;
 use concord_proto::types::*;
 use concord_proto::{ApiError, ErrorData};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const PROFILE: &str = "\
 proxy-groups:
@@ -93,6 +94,11 @@ fn conflict_state(err: &ApiError) -> Option<&str> {
     }
 }
 
+fn digest_of(text: &str) -> String {
+    let digest = Sha256::digest(text);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -117,6 +123,66 @@ async fn a_whole_profile_is_what_the_next_core_replays() {
     replay(&next).await.unwrap();
     assert_eq!(now(&next, "G").await.as_deref(), Some("DIRECT"));
     next.shutdown().await;
+}
+
+/// The files a core of 0.1.1 left after it made the profile from a recipe.
+#[tokio::test]
+async fn an_apply_0_1_1_saved_from_a_recipe_is_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/saved_by_0_1_1");
+    std::fs::create_dir(dir.path().join("accepted")).unwrap();
+    for file in files_under(&saved) {
+        let name = file.strip_prefix(&saved).unwrap();
+        std::fs::copy(&file, dir.path().join(name)).unwrap();
+    }
+    let control = core(dir.path()).await;
+    replay(&control).await.unwrap();
+    assert_eq!(general(&control).await["mode"], json!("global"));
+    assert_eq!(now(&control, "Proxy").await.as_deref(), Some("a"));
+    let rules = control.rule_list(Empty {}).await.unwrap().rules;
+    assert_eq!(
+        rules.first().map(|rule| rule.payload.as_str()),
+        Some("a.example")
+    );
+    control.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_file_with_a_recipe_is_refused_with_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = core(dir.path()).await;
+    let recipe = format!("{PROFILE}compose: {{source: {{path: a.yaml}}}}\n");
+    let refused = apply_whole(&control, dir.path(), &recipe)
+        .await
+        .unwrap_err();
+    assert!(refused.message.contains("`compose`"), "{refused:?}");
+    assert_eq!(general(&control).await["fellBack"], true);
+    control.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_whole_profile_changed_after_its_host_wrote_it_is_not_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = core(dir.path()).await;
+    let path = host_file(dir.path(), PROFILE);
+    let sha256 = digest_of(PROFILE);
+    let apply = || {
+        let source = json!({"source": {"whole": {"path": path, "sha256": sha256}}});
+        control.config_apply(params(source))
+    };
+    apply().await.unwrap();
+    let saved = std::fs::read(dir.path().join(HEADER)).unwrap();
+
+    std::fs::write(&path, PROFILE.replace("[DIRECT, REJECT]", "[REJECT]")).unwrap();
+    let refused = apply().await.unwrap_err();
+    assert_eq!(
+        conflict_state(&refused),
+        Some("profile_changed"),
+        "{refused:?}"
+    );
+    assert_eq!(now(&control, "G").await.as_deref(), Some("DIRECT"));
+    assert_eq!(std::fs::read(dir.path().join(HEADER)).unwrap(), saved);
+    control.shutdown().await;
 }
 
 #[tokio::test]
@@ -778,21 +844,29 @@ async fn a_header_that_could_not_replace_the_old_leaves_it_and_its_orphan_goes_l
 }
 
 #[tokio::test]
-async fn the_body_keeps_the_profile_s_logins_but_no_key_the_host_owns() {
+async fn a_profile_is_saved_as_it_was_given_and_never_opens_a_controller() {
     let dir = tempfile::tempdir().unwrap();
-    let control = core(dir.path()).await;
     let profile = format!(
-        "authentication: [\"kept-user:kept-pass\"]\nexternal-controller: 127.0.0.1:9\nsecret: profile-secret\n{PROFILE}"
+        "external-controller: 127.0.0.1:9\nsecret: profile-secret\n\
+         external-controller-cors: {{allow-origins: ['http://a.test']}}\n\
+         external-ui: ui\nexternal-ui-name: board\n# a comment\n{PROFILE}"
     );
-    apply_whole(&control, dir.path(), &profile).await.unwrap();
-    control.shutdown().await;
+    let first = core(dir.path()).await;
+    let path = host_file(dir.path(), &profile);
+    let whole = params(json!({"source": {"whole": {"path": path}}}));
+    let applied = first.config_apply(whole).await.unwrap();
+    assert_eq!(applied.digest, Some(digest_of(&profile)));
+    let none = first.external_controller().borrow().clone();
+    assert_eq!((none.address.as_str(), none.secret.as_str()), ("", ""));
+    first.shutdown().await;
     let bodies = files_under(&dir.path().join("accepted"));
-    let body = String::from_utf8_lossy(&std::fs::read(&bodies[0]).unwrap()).into_owned();
-    assert!(body.contains("kept-user:kept-pass"), "{body}");
-    assert!(
-        !body.contains("profile-secret") && !body.contains("127.0.0.1:9"),
-        "{body}"
-    );
+    assert_eq!(std::fs::read_to_string(&bodies[0]).unwrap(), profile);
+
+    let next = core(dir.path()).await;
+    replay(&next).await.unwrap();
+    assert_eq!(now(&next, "G").await.as_deref(), Some("DIRECT"));
+    assert_eq!(*next.external_controller().borrow(), none);
+    next.shutdown().await;
 }
 
 #[tokio::test]
@@ -801,13 +875,14 @@ async fn the_geo_urls_the_host_and_the_controller_patch_are_replayed_as_they_wer
     let first = core(dir.path()).await;
     apply_whole(&first, dir.path(), PROFILE).await.unwrap();
     let patch: ConfigPatchParams =
-        serde_json::from_value(json!({"geoxUrl": {"mmdb": "http://a.test/old.mmdb"}})).unwrap();
+        serde_json::from_value(json!({"geoxUrl": {"MMDB": "http://a.test/old.mmdb", "Mmdb": ""}}))
+            .unwrap();
     first.config_patch(patch).await.unwrap();
     let request = concord_engine::GeneralPatch {
-        geox_url: [("MMDB", "http://a.test/new.mmdb"), ("Mmdb", "")]
-            .into_iter()
-            .map(|(kind, link)| (kind.to_owned(), link.to_owned()))
-            .collect(),
+        geox_url: concord_engine::GeoPatch {
+            mmdb: Some("http://a.test/new.mmdb".into()),
+            ..Default::default()
+        },
         ..Default::default()
     }
     .into();

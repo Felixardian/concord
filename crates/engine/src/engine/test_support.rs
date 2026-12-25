@@ -1,10 +1,37 @@
 use std::sync::Arc;
 
+use concord_common::Origin;
+use concord_common::mesh::MeshClaims;
 use concord_common::sync::lock;
 
-use super::Engine;
+use super::{Engine, EngineConfig, PeerAdmission, SetupRequest, UpdateRequest};
+use crate::error::Failure;
 
 impl Engine {
+    /// Like [`Engine::new`], joined to a network whose claims the test writes.
+    pub fn with_mesh(config: EngineConfig, mesh: Arc<dyn MeshClaims>) -> Arc<Self> {
+        Self::build_with(config, Some(mesh), concord_mesh::Mesh::new)
+    }
+
+    pub fn task_count(&self) -> usize {
+        self.tasks.len()
+    }
+
+    pub async fn host_setup(self: &Arc<Self>, request: SetupRequest) -> Result<(), Failure> {
+        let ticket = self.life_ticket()?;
+        let admission = PeerAdmission::default();
+        self.setup(ticket, Origin::Host, request, None, None, admission)
+            .await
+            .map(drop)
+    }
+
+    pub async fn update(self: &Arc<Self>, request: UpdateRequest) -> Result<(), Failure> {
+        let ticket = self.life_ticket()?;
+        self.update_with(ticket, Origin::Host, request, None)
+            .await
+            .map(drop)
+    }
+
     /// Stops the next setup after its peer ports are checked, under the config guard, until the sender is used.
     pub fn pause_next_setup(
         &self,
@@ -19,8 +46,16 @@ impl Engine {
     }
 
     pub async fn peer_ports_in_force(&self) -> Option<concord_common::mesh::InboundPorts> {
-        let state = self.state.lock().await;
-        state.as_ref().map(|applied| applied.peer_ports.clone())
+        let state = self.config.turn.lock().await;
+        state
+            .applied
+            .as_ref()
+            .map(|applied| applied.peer_ports.clone())
+    }
+
+    /// Leaves a fault as a service that fails between two steps does: nothing publishes it.
+    pub fn leave_fault(&self, fault: crate::ServiceFault) {
+        self.status.services.set_dns(Some(fault));
     }
 
     pub fn connection_count(&self) -> usize {
@@ -28,11 +63,11 @@ impl Engine {
     }
 
     pub fn clock_offset_nanos(&self) -> i64 {
-        self.shared.clock.nanos()
+        self.env.clock.nanos()
     }
 
     pub fn watchdog_config(&self) -> Option<crate::oom::WatchdogConfig> {
-        self.watchdog.active_config()
+        self.memory.active_config()
     }
 
     /// Refused, with a warning, when the engine is not in a lifetime that admits it.

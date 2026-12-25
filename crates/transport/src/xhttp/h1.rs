@@ -414,19 +414,15 @@ impl H1Transport {
         }
     }
 
-    async fn connection(
-        &self,
-        allow_idle: bool,
-        scope: &crate::DialScope,
-    ) -> io::Result<(BoxStream, bool)> {
-        if allow_idle
-            && !scope.is_barred()
-            && let Some(conn) = lock(&self.idle).pop()
-        {
-            return Ok((conn, true));
+    fn idle(&self, scope: &crate::DialScope) -> Option<BoxStream> {
+        if scope.is_barred() {
+            return None;
         }
-        let conn = scope.scoped((self.dial)()).await?;
-        Ok((conn, false))
+        lock(&self.idle).pop()
+    }
+
+    async fn fresh(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
+        scope.scoped((self.dial)()).await
     }
 
     async fn exchange(
@@ -459,19 +455,17 @@ impl H1Transport {
         body: Vec<u8>,
         scope: &crate::DialScope,
     ) -> io::Result<u16> {
-        let mut attempts = 0;
-        let (status, mut response, keep_alive) = loop {
-            let (conn, reused) = self.connection(true, scope).await?;
-            match self.exchange(req, &body, conn).await {
-                Ok((status, response, keep_alive)) => {
-                    break (status, response, keep_alive);
-                }
-                Err(err) if reused && attempts == 0 => {
-                    attempts += 1;
-                    tracing::debug!("retrying on a fresh connection after {err}");
-                }
-                Err(err) => return Err(err),
-            }
+        let reused = match self.idle(scope) {
+            Some(conn) => self
+                .exchange(req, &body, conn)
+                .await
+                .inspect_err(|err| tracing::debug!("retrying on a fresh connection after {err}"))
+                .ok(),
+            None => None,
+        };
+        let (status, mut response, keep_alive) = match reused {
+            Some(answered) => answered,
+            None => self.exchange(req, &body, self.fresh(scope).await?).await?,
         };
         let mut sink = [0u8; 1024];
         while response.read(&mut sink).await? > 0 {}
@@ -489,7 +483,7 @@ impl H1Transport {
         req: &Built,
         scope: &crate::DialScope,
     ) -> io::Result<BoxFuture<'static, io::Result<(u16, BoxRead)>>> {
-        let (mut conn, _) = self.connection(true, scope).await?;
+        let mut conn = self.fresh(scope).await?;
         conn.write_all(&write_head(req, Framing::None)).await?;
         conn.flush().await?;
         Ok(Box::pin(async move {
@@ -507,7 +501,7 @@ impl H1Transport {
         req: &Built,
         scope: &crate::DialScope,
     ) -> io::Result<(BoxWrite, BoxFuture<'static, io::Result<(u16, BoxRead)>>)> {
-        let (mut conn, _) = self.connection(false, scope).await?;
+        let mut conn = self.fresh(scope).await?;
         conn.write_all(&write_head(req, Framing::Chunked)).await?;
         conn.flush().await?;
         let (mut read, write) = conn.into_split();
@@ -593,6 +587,72 @@ mod tests {
         }
     }
 
+    fn post() -> Built {
+        let mut headers = crate::http1::HeaderMap::default();
+        headers.set("User-Agent", "test");
+        let mut req = Built::test_new("POST", "h.example", "/p/1", headers);
+        req.finish();
+        req
+    }
+
+    async fn answer(server: &mut tokio::io::DuplexStream) -> (String, Vec<u8>) {
+        let mut reader = HeadReader::default();
+        let head = reader.read_head(server).await.unwrap();
+        let text = String::from_utf8(head).unwrap();
+        let len: usize = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut body = reader.into_rest();
+        while body.len() < len {
+            let mut buf = [0u8; 64];
+            let n = server.read(&mut buf).await.unwrap();
+            body.extend_from_slice(&buf[..n]);
+        }
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        (text, body)
+    }
+
+    #[tokio::test]
+    async fn an_upload_whose_idle_connections_have_all_died_goes_out_on_a_new_one() {
+        let dial: DialFn = Arc::new(|| {
+            Box::pin(async {
+                let (client, mut server) = duplex(1 << 16);
+                tokio::spawn(async move { answer(&mut server).await });
+                Ok(Box::new(client) as BoxStream)
+            })
+        });
+        let transport = H1Transport::new(dial);
+        for _ in 0..2 {
+            lock(&transport.idle).push(Box::new(duplex(64).0));
+        }
+        let (req, scope) = (post(), crate::DialScope::default());
+        let sent = transport.fixed(&req, b"one".to_vec(), &scope);
+        assert_eq!(sent.await.unwrap(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_download_dials_and_leaves_the_idle_connection() {
+        let (dialled, mut servers) = tokio::sync::mpsc::unbounded_channel();
+        let dial: DialFn = Arc::new(move || {
+            let (client, server) = duplex(1 << 16);
+            dialled.send(server).unwrap();
+            Box::pin(async { Ok(Box::new(client) as BoxStream) })
+        });
+        let transport = H1Transport::new(dial);
+        lock(&transport.idle).push(Box::new(duplex(64).0));
+        let (req, scope) = (post(), crate::DialScope::default());
+        drop(transport.download(&req, &scope).await.unwrap());
+        assert!(servers.try_recv().is_ok());
+        assert_eq!(lock(&transport.idle).len(), 1);
+    }
+
     #[tokio::test]
     async fn fixed_requests_reuse_the_connection() {
         let (client, server) = duplex(1 << 16);
@@ -613,40 +673,9 @@ mod tests {
         let transport = H1Transport::new(dial);
         let server_task = tokio::spawn(async move {
             let mut server = server;
-            let mut seen = Vec::new();
-            for _ in 0..2 {
-                let mut reader = HeadReader::default();
-                let head = reader.read_head(&mut server).await.unwrap();
-                let text = String::from_utf8(head).unwrap();
-                let len: usize = text
-                    .lines()
-                    .find_map(|l| l.strip_prefix("Content-Length: "))
-                    .unwrap()
-                    .trim()
-                    .parse()
-                    .unwrap();
-                let mut body = reader.into_rest();
-                while body.len() < len {
-                    let mut buf = [0u8; 64];
-                    let n = server.read(&mut buf).await.unwrap();
-                    body.extend_from_slice(&buf[..n]);
-                }
-                seen.push((text, body));
-                server
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                    .await
-                    .unwrap();
-            }
-            seen
+            [answer(&mut server).await, answer(&mut server).await]
         });
-        let factory_req = {
-            let mut headers = crate::http1::HeaderMap::default();
-            headers.set("User-Agent", "test");
-            let mut req =
-                super::super::request::Built::test_new("POST", "h.example", "/p/1", headers);
-            req.finish();
-            req
-        };
+        let factory_req = post();
         assert_eq!(
             transport
                 .fixed(&factory_req, b"one".to_vec(), &crate::DialScope::default())

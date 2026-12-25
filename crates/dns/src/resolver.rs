@@ -323,6 +323,10 @@ impl Group {
         state.cache.clear();
     }
 
+    pub(crate) fn forget_flights(&self) {
+        lock(&self.state).flights.clear();
+    }
+
     fn cached(&self, query: &Query, identity: Option<&NetworkIdentity>) -> Option<Entry> {
         if self.logic_policy {
             let key = self.cache_key(query, identity);

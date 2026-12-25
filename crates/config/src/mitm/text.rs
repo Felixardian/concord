@@ -1,7 +1,20 @@
+use std::borrow::Cow;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 
 use super::issue::LineError;
+
+/// The characters of a line, a module's name or an error that is repeated with others.
+const SHOWN_START: usize = 200;
+
+/// `text`, or its start with `…` after it when it is longer than a message shows.
+pub fn shown_start(text: &str) -> Cow<'_, str> {
+    match text.char_indices().nth(SHOWN_START) {
+        Some((end, _)) => Cow::Owned(format!("{}…", text.get(..end).unwrap_or_default())),
+        None => Cow::Borrowed(text),
+    }
+}
 
 /// Go's `%q` for a string.
 pub fn quote(text: &str) -> String {
@@ -24,7 +37,7 @@ pub fn quote(text: &str) -> String {
 
 /// Go's `%q` for a rune, except that whitespace, which shows as nothing between quotes, is
 /// named by its code point.
-pub fn quote_char(c: char) -> String {
+pub(crate) fn quote_char(c: char) -> String {
     match c {
         '\'' => "'\\''".to_string(),
         '\\' => "'\\\\'".to_string(),
@@ -58,7 +71,7 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>, LineError> {
 }
 
 #[derive(Clone, Debug)]
-pub struct Field {
+pub(crate) struct Field {
     pub text: String,
     pub to: usize,
 }
@@ -69,7 +82,7 @@ pub struct Field {
 /// after `=` runs to the quote before a space or the line's end, keeping the quotes of the
 /// JSON inside it (`data="{"k":1}"`), and a field that starts with a quote not closed before
 /// a space or the line's end is taken as written (`"k":\{.+\}`, a body regex over a JSON key).
-pub fn split_fields(line: &str) -> Result<Vec<Field>, LineError> {
+pub(crate) fn split_fields(line: &str) -> Result<Vec<Field>, LineError> {
     let bytes = line.as_bytes();
     let mut fields = Vec::new();
     let mut i = 0;
@@ -126,12 +139,12 @@ fn closes_before_space(bytes: &[u8], mut from: usize) -> bool {
     true
 }
 
-pub fn texts(fields: &[Field]) -> Vec<&str> {
+pub(crate) fn texts(fields: &[Field]) -> Vec<&str> {
     fields.iter().map(|field| field.text.as_str()).collect()
 }
 
 /// What follows `after` on the line, unquoted when it is one quoted run.
-pub fn remainder(line: &str, after: &Field) -> String {
+pub(crate) fn remainder(line: &str, after: &Field) -> String {
     let rest = line.get(after.to..).unwrap_or_default().trim();
     if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
         return rest

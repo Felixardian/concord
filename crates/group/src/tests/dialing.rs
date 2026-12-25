@@ -13,7 +13,7 @@ fn connects(rig: &Rig, name: &str) -> usize {
 async fn dial(rig: &Rig, name: &str) -> io::Result<BoxStream> {
     let env = rig.out.env();
     let cx = DialCx::new(&env, Initiator::Other, None);
-    let Resolved::Route { leaf, .. } = rig.resolve(name) else {
+    let Resolved::Route(Route { leaf, .. }) = rig.resolve(name) else {
         panic!("{name} does not resolve to a route");
     };
     leaf.connect(&cx, &Address::new("example.com", 80)).await
@@ -390,14 +390,14 @@ async fn a_reject_variant_is_built_in_and_keeps_its_name() {
 ",
     );
     for name in concord_config::builtin::REJECT_REPLIES {
-        let Resolved::Route { leaf, chain, .. } = rig.resolve(name) else {
+        let Resolved::Route(Route { leaf, chain, .. }) = rig.resolve(name) else {
             panic!("{name} does not resolve to a route");
         };
         assert_eq!(leaf.info().kind, OutboundKind::Reject);
         assert_eq!(&*leaf.info().name, name);
         assert_eq!(chain.first().map(|exit| &**exit), Some(name));
     }
-    let Resolved::Route { chain, .. } = rig.resolve("ads") else {
+    let Resolved::Route(Route { chain, .. }) = rig.resolve("ads") else {
         panic!("ads does not resolve to a route");
     };
     assert_eq!(&*chain[0], "REJECT-TINYGIF");

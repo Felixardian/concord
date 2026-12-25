@@ -28,6 +28,7 @@ use tokio::time::timeout;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+use self::assoc::AssocScope;
 pub(crate) use self::assoc::open_assoc;
 pub(crate) use self::batch::BatchRound;
 use self::batch::{flush_batch, forget_round_flow, is_staged, stage, take_round_flow};
@@ -127,23 +128,6 @@ impl Queued {
             Queued::Bytes(bytes) => PacketBuf::from_slice(&bytes),
             Queued::Polled(packet) => packet,
         }
-    }
-}
-
-pub(super) struct CloseEpoch {
-    pub(super) closes: u64,
-    pub(super) closing: CancellationToken,
-}
-
-impl CloseEpoch {
-    pub(super) fn capture(inner: &Inner) -> Self {
-        let closes = inner.table.closes();
-        let mut closing = inner.table.closing();
-        if inner.table.closes() != closes {
-            closing = CancellationToken::new();
-            closing.cancel();
-        }
-        CloseEpoch { closes, closing }
     }
 }
 
@@ -401,7 +385,7 @@ impl Restores {
 
 struct Session {
     /// The association the session was made for, whose close is why it ends.
-    scope: Option<CancellationToken>,
+    scope: Option<Weak<AssocScope>>,
     key: SessionKey,
     /// Holds the allocation `key.outbound` is the address of, so no later outbound gets it.
     _leaf: Weak<dyn Outbound>,
@@ -1690,6 +1674,47 @@ pub(crate) mod tests {
         let bytes: usize = payloads.iter().map(Vec::len).sum();
         let record = &session.registration.tracked().record;
         assert_eq!(record.download.load(Ordering::Relaxed), bytes as u64);
+    }
+
+    #[tokio::test]
+    async fn a_writer_s_room_does_not_limit_the_next_session_on_the_thread() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let from = SocketAddr::from(([1, 1, 1, 1], 53));
+        for (queued, recv_error) in [
+            (0, None),
+            (0, Some(io::ErrorKind::ConnectionReset)),
+            (3, None),
+        ] {
+            let (_tunnel, inner) = inner();
+            let wire = |count: u8, recv_error| {
+                Arc::new(Wire {
+                    recv_batches: true,
+                    recv_error,
+                    arriving: Mutex::new(numbered(count).into_iter().map(|p| (p, from)).collect()),
+                    ..Wire::default()
+                })
+            };
+            let limited = session(&inner, wire(queued, recv_error), Arc::default());
+            let reply = Arc::new(Adopting::default());
+            assert!(adopt(
+                &inner,
+                &limited,
+                &(reply.clone() as Arc<dyn UdpReply>)
+            ));
+            let source = lock(&reply.source).take().unwrap();
+            let _ = source.poll_replies(&mut cx, &mut Collect::new(1));
+
+            let arriving = wire(8, None);
+            let next = session(&inner, arriving.clone(), Arc::default());
+            let tracked = next.registration.tracked().clone();
+            let took = recv::take_batch(&mut cx, &inner, &next, &tracked, &mut None);
+            assert!(matches!(took, Poll::Ready(Some(_))));
+            assert_eq!(
+                lock(&arriving.arriving).len(),
+                0,
+                "after {queued} queued, error {recv_error:?}"
+            );
+        }
     }
 
     #[tokio::test]

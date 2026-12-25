@@ -60,11 +60,11 @@ pub(crate) fn close_in(mut profile: Profile) -> Profile {
     let platform = profile.platform;
     let general = &mut profile.general;
     for (key, port) in [
-        ("port", &mut general.port),
-        ("socks-port", &mut general.socks_port),
-        ("mixed-port", &mut general.mixed_port),
-        ("redir-port", &mut general.redir_port),
-        ("tproxy-port", &mut general.tproxy_port),
+        ("port", &mut general.listen.port),
+        ("socks-port", &mut general.listen.socks_port),
+        ("mixed-port", &mut general.listen.mixed_port),
+        ("redir-port", &mut general.listen.redir_port),
+        ("tproxy-port", &mut general.listen.tproxy_port),
     ] {
         if refused(platform, *port) {
             *port = 0;

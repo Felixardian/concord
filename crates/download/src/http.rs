@@ -1,3 +1,4 @@
+use std::io;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -17,7 +18,7 @@ pub enum HttpError {
     #[error("{0}")]
     Url(String),
     #[error("{0}")]
-    Tls(String),
+    Tls(#[source] io::Error),
     #[error("{0}")]
     Protocol(String),
     #[error("{0}")]
@@ -131,7 +132,7 @@ impl Streaming {
 
 /// HTTP/1.1 as mihomo's downloads and URL tests speak it: their `http.Transport` sets its own
 /// dialer and TLS config and so never turns HTTP/2 on (metacubex/http v0.1.8 `transport.go:471`),
-/// which leaves the hello without ALPN, and Go writes header names in canonical case.
+/// which leaves their hello without ALPN, and Go writes header names in canonical case.
 pub struct Connection {
     sender: http1::SendRequest<Full<Bytes>>,
     target: Target,
@@ -142,6 +143,7 @@ pub struct Connection {
 pub struct TlsSettings {
     pub trust: Arc<TrustStore>,
     pub skip_cert_verify: bool,
+    pub alpn: Vec<String>,
 }
 
 /// Runs the TLS handshake when the target is `https`, then the HTTP one. The
@@ -158,15 +160,16 @@ pub async fn connect(
     let connector = TlsConnector::new(
         TlsOptions {
             skip_cert_verify: tls.skip_cert_verify,
+            alpn: tls.alpn.clone(),
             ..TlsOptions::default()
         },
         tls.trust.clone(),
     )
-    .map_err(|err| HttpError::Tls(err.to_string()))?;
+    .map_err(|err| HttpError::Tls(io::Error::other(err)))?;
     let stream = connector
         .connect(io, &target.host)
         .await
-        .map_err(|err| HttpError::Tls(err.to_string()))?;
+        .map_err(HttpError::Tls)?;
     handshake(Box::new(stream), target, tasks).await
 }
 
@@ -366,6 +369,7 @@ mod tests {
         let tls = TlsSettings {
             trust: TrustStore::new(b"", Vec::new()),
             skip_cert_verify: false,
+            alpn: Vec::new(),
         };
         let _ = connect(
             Box::new(client),

@@ -18,12 +18,14 @@ fn chacha_stream_encoding_matches_go_vectors_across_writes() {
             "xchacha20"
         };
         let cipher = SsrCipher::pick(name, "ssr-test-password").unwrap();
-        let mut layer = cipher.layer().unwrap();
-        layer.iv = wire[..cipher.iv_len()].to_vec();
-        layer.enc = Some(KeyStream::new(layer.kind.unwrap(), &layer.key, &layer.iv).unwrap());
+        let iv = wire[..cipher.iv_len()].to_vec();
+        let mut encrypting = Encrypting {
+            keys: KeyStream::new(cipher.kind.unwrap(), &cipher.key, &iv).unwrap(),
+            iv,
+        };
         let mut encoded = Vec::new();
         for data in plain.chunks(37) {
-            layer.encode(&mut encoded, data).unwrap();
+            encrypting.encode(&mut encoded, data).unwrap();
         }
         assert_eq!(encoded, wire, "{name}");
         for len in 0..cipher.iv_len() {

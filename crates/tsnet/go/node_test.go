@@ -1490,11 +1490,10 @@ func TestStartupExitNodeAppliesBeforeFirstRunningDigest(t *testing.T) {
 func TestPrefsFailureStillClosesStartedServerOnStop(t *testing.T) {
 	testReset()
 	ctx, cancel := context.WithCancel(context.Background())
-	accept := true
 	n := &node{
 		cb:        testCallbacks(),
 		gate:      newGate(),
-		cfg:       nodeConfig{AcceptRoutes: &accept},
+		cfg:       nodeConfig{AcceptRoutes: true},
 		ctx:       ctx,
 		cancel:    cancel,
 		startDone: make(chan struct{}),

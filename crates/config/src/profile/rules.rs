@@ -4,14 +4,14 @@ use std::collections::HashSet;
 use indexmap::IndexMap;
 
 use super::Names;
-use crate::builtin::is_builtin;
+use crate::builtin::{GLOBAL, is_builtin};
 use crate::error::{ConfigError, Result};
 use crate::mitm::modules::Modules;
 use crate::proxy::Capabilities;
 use crate::report::{Cause, LoadReport};
 use crate::rule::{
-    Cond, RuleDef, RuleLines, SubRuleError, parse_rule, resolve_sub_target, sub_rule_section,
-    verify_sub_rules,
+    Cond, NetworkKind, RuleDef, RuleLines, SubRuleError, parse_rule, resolve_sub_target,
+    sub_rule_section, verify_sub_rules,
 };
 
 enum Scope<'a> {
@@ -86,6 +86,32 @@ fn is_dead_domain(cond: &Cond) -> bool {
     }
 }
 
+fn may_match(cond: &Cond, network: NetworkKind) -> bool {
+    match cond {
+        Cond::Network(kind) => *kind == network,
+        Cond::And(all) => all.iter().all(|cond| may_match(cond, network)),
+        Cond::SubRule(cond) => may_match(cond, network),
+        _ => true,
+    }
+}
+
+/// PASS, or UDP to a node without it, goes on in the main list, PASS-RULE in the sub-rule's.
+fn takes_all(rule: &RuleDef, network: NetworkKind, scope: &Scope<'_>, names: &Names) -> bool {
+    let catches = match rule.cond {
+        Cond::Match => true,
+        Cond::Network(kind) => kind == network,
+        _ => false,
+    };
+    let target = rule.target.as_str();
+    let is_group = target == GLOBAL || names.groups.contains(target);
+    catches
+        && !is_group
+        && match scope {
+            Scope::Top => target != "PASS" && (is_builtin(target) || network == NetworkKind::Tcp),
+            Scope::Sub(_) => target != "PASS-RULE",
+        }
+}
+
 fn report_dead_rules(report: &mut LoadReport, path: &str, after_match: usize, dead: &[String]) {
     if after_match > 0 {
         report.info(
@@ -124,6 +150,7 @@ fn each_checked_rule<'a>(
     };
     let mut types: Vec<&'static str> = Vec::new();
     let mut matched = false;
+    let mut open = vec![NetworkKind::Tcp, NetworkKind::Udp];
     let mut after_match = 0;
     let mut dead = Vec::new();
     for (index, line) in lines.into_iter().enumerate() {
@@ -179,12 +206,13 @@ fn each_checked_rule<'a>(
             }
             report.warn(Cause::RuleUnknownScript, format!("{path}[{index}]"), msg);
         }
-        if matched {
+        if matched && !open.iter().any(|network| may_match(&rule.cond, *network)) {
             after_match += 1;
         } else if is_dead_domain(&rule.cond) {
             dead.push(rule.text.clone());
         }
         matched |= rule.cond == Cond::Match;
+        open.retain(|network| !takes_all(&rule, *network, &scope, ctx.names));
         keep(rule);
     }
     report_dead_rules(report, &path, after_match, &dead);

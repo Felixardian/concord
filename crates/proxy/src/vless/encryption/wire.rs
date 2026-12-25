@@ -30,10 +30,20 @@ pub(super) const MAX_NONCE: [u8; 12] = [255; 12];
 pub(super) const EXPIRED_NOISE_MIN: usize = 1279;
 #[cfg(feature = "server")]
 pub(super) const EXPIRED_NOISE_MAX: usize = 2279;
-#[cfg(feature = "server")]
-pub(super) const MIN_RECORD_BODY: usize = 17;
-#[cfg(feature = "server")]
-pub(super) const MAX_RECORD_BODY: usize = 17000;
+const MIN_RECORD_BODY: usize = 17;
+const MAX_RECORD_BODY: usize = 17000;
+pub(super) const RECORD_HEADER_LEN: usize = 5;
+
+/// The length of the body `header` announces, unless it is no record header.
+pub(super) fn record_body_len(header: [u8; RECORD_HEADER_LEN]) -> Option<usize> {
+    let [23, 3, 3, hi, lo] = header else {
+        return None;
+    };
+    let len = usize::from(u16::from_be_bytes([hi, lo]));
+    (MIN_RECORD_BODY..=MAX_RECORD_BODY)
+        .contains(&len)
+        .then_some(len)
+}
 
 pub(super) struct PfsOffer;
 

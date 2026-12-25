@@ -16,15 +16,24 @@ test-support = ["dep:tempfile"]
 
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
-concord-dylib = { workspace = true }
 concord-platform = { workspace = true }
 libloading = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
 
 [build-dependencies]
 serde_json = { workspace = true }

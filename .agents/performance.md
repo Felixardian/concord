@@ -25,7 +25,8 @@ held to and what goes wrong when measuring.
   - memory only has to be reasonable: no higher than Go, no growth with connection count or run time, and the same
     order as `main`. A change in memory against `main` that meets this is recorded in the review entry and as a known
     gap and does not block, nor does it call for a rerun;
-  - the checks Test Scope in `commands.md` gives it pass, and the bench tier the change's reach calls for ran (below).
+  - the checks Test Scope in `commands.md` gives its final commit pass, and the bench tier the change's reach calls for
+    ran (below).
   Gaps against Go that `main` already had are known gaps; they do not block the change. A change that lands with any
   metric worse than `main` (under a rule below, or a reasonable memory change) records each such regression, with its
   numbers, when it lands (Known Gaps, below).
@@ -159,8 +160,8 @@ Measure in layers, cheapest first; only the last layer decides landing.
    (`--fresh-cores`), with low-noise signals beside CPU: TCP segment size and non-data segments per wire MB from the
    sockets (the report's `far_*` and `near_*` metrics), read and write sizes. A state the server enters or not (small segments under `tcp-multi`) shows in one window per round;
    CPU averages need many. Put two or three variants in one run as separate `--core` arms instead of one run each.
-3. **Landing gate** (the standard above). The Test Scope checks and the bench tier its reach calls for, once, on the
-   change that survived the first two layers.
+3. **Landing gate** (the standard above). The Test Scope checks of a final commit and the bench tier its reach calls
+   for, once, on the change that survived the first two layers.
 
 Keep CPU rounds for the landing gate. A change that removes work the counts can see (a copy, a
 system call, an allocation or a wake per MB) is screened by those counts, which settle in one or two rounds; its

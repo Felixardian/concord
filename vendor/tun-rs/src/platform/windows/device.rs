@@ -1,8 +1,10 @@
 use crate::builder::DeviceConfig;
 use crate::platform::windows::dns;
+use crate::platform::windows::ffi::string_from_guid;
+use crate::platform::windows::in_step;
 use crate::platform::windows::netsh;
 use crate::platform::windows::tap::TapDevice;
-use crate::platform::windows::tun::{check_adapter_if_orphaned_devices, TunDevice};
+use crate::platform::windows::tun::{check_adapter_if_orphaned_devices, wintun_log, TunDevice};
 use crate::platform::ETHER_ADDR_LEN;
 use crate::{Layer, ToIpv4Address, ToIpv4Netmask, ToIpv6Address, ToIpv6Netmask};
 use bytes::buf::UninitSlice;
@@ -13,7 +15,9 @@ use std::collections::HashSet;
 use std::io;
 use std::net::IpAddr;
 use std::sync::RwLock;
+use std::time::Instant;
 use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
 pub(crate) const GUID_NETWORK_ADAPTER: GUID = GUID {
@@ -22,6 +26,34 @@ pub(crate) const GUID_NETWORK_ADAPTER: GUID = GUID {
     data3: 0x11ce,
     data4: [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18],
 };
+
+const MAX_CREATES: u32 = 5;
+
+// Concord: which GUID the next create of a named adapter asks for. A GUID wintun cannot set up is
+// dropped once for one the system picks. One that another live adapter holds is not: the system
+// GUID would make a second adapter of the same name beside it.
+#[derive(Clone, Copy, PartialEq)]
+enum Asking {
+    Requested,
+    /// The requested GUID, which an earlier create found held.
+    Held,
+    System,
+}
+
+impl Asking {
+    fn after(self, e: &io::Error) -> Option<Self> {
+        const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
+        let held = matches!(
+            e.raw_os_error(),
+            Some(code) if code == HRESULT_ALREADY_EXISTS || code == ERROR_ALREADY_EXISTS as i32
+        );
+        match (self, held) {
+            (Self::Requested | Self::Held, true) => Some(Self::Held),
+            (Self::Requested, false) => Some(Self::System),
+            (Self::Held, false) | (Self::System, _) => None,
+        }
+    }
+}
 
 pub(crate) enum Driver {
     Tun(TunDevice),
@@ -44,11 +76,14 @@ impl DeviceImpl {
             .map(|v| v.description)
             .collect();
         let device = if layer == Layer::L3 {
-            let wintun_log = config.wintun_log.unwrap_or(false);
+            let wintun_log = config.wintun_log;
             let wintun_file = config.wintun_file.as_deref().unwrap_or("wintun.dll");
             let ring_capacity = config.ring_capacity.unwrap_or(0x20_0000);
             let delete_driver = config.delete_driver.unwrap_or(false);
+            let requests_guid = config.device_guid.is_some() || config.device_guid_of.is_some();
             let mut attempts = 0;
+            let mut asking = Asking::Requested;
+            let mut failed = None;
             let tun_device = loop {
                 let default_name = format!("tun{count}");
                 count += 1;
@@ -63,34 +98,74 @@ impl DeviceImpl {
                     let is_orphaned_adapter = check_adapter_if_orphaned_devices(name);
                     if !is_orphaned_adapter {
                         // Try to open an existing Wintun adapter.
-                        break TunDevice::open(
-                            wintun_file,
-                            name,
-                            ring_capacity,
-                            delete_driver,
-                            wintun_log,
+                        break in_step(
+                            &format!("open adapter {name}"),
+                            TunDevice::open(
+                                wintun_file,
+                                name,
+                                ring_capacity,
+                                delete_driver,
+                                wintun_log,
+                            ),
                         )?;
                     }
                 }
                 let description = config.description.as_deref().unwrap_or(name);
-                match TunDevice::create(
+                // Concord: `name` is this attempt's.
+                let guid = match asking {
+                    Asking::System => None,
+                    Asking::Requested | Asking::Held => config
+                        .device_guid
+                        .or_else(|| config.device_guid_of.map(|guid_of| guid_of(name))),
+                };
+                let started = Instant::now();
+                let created = TunDevice::create(
                     wintun_file,
                     name,
                     description,
-                    // Concord: `name` is this attempt's.
-                    config
-                        .device_guid
-                        .or_else(|| config.device_guid_of.map(|guid_of| guid_of(name))),
+                    guid,
                     ring_capacity,
                     delete_driver,
                     wintun_log,
-                ) {
-                    Ok(tun_device) => break tun_device,
-                    Err(e) => {
-                        if attempts > 3 {
-                            Err(e)?
+                );
+                let took = started.elapsed().as_millis();
+                let under = match guid {
+                    Some(guid) => string_from_guid(&GUID::from_u128(guid))?,
+                    None => "with a system GUID".to_owned(),
+                };
+                let e = match created {
+                    Ok(tun_device) => {
+                        let level = match asking {
+                            Asking::System => wintun_log::WARN,
+                            Asking::Requested | Asking::Held => wintun_log::INFO,
+                        };
+                        let message = format!("created adapter {name} {under} in {took} ms");
+                        wintun_log::report(wintun_log, level, &message);
+                        break tun_device;
+                    }
+                    Err(e) => e,
+                };
+                let failure = format!("create adapter {name} {under}: {e} after {took} ms");
+                wintun_log::report(wintun_log, wintun_log::WARN, &failure);
+                attempts += 1;
+                let next = if config.dev_name.is_some() && requests_guid {
+                    asking.after(&e)
+                } else {
+                    Some(asking)
+                };
+                match next.filter(|_| attempts < MAX_CREATES) {
+                    Some(next) => {
+                        if next == Asking::System {
+                            failed = Some(failure);
                         }
-                        attempts += 1;
+                        asking = next;
+                    }
+                    None => {
+                        let failure = match failed {
+                            Some(first) => format!("{first}; {under}: {e} after {took} ms"),
+                            None => failure,
+                        };
+                        return Err(io::Error::new(e.kind(), failure));
                     }
                 }
             };

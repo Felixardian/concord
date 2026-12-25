@@ -8,21 +8,19 @@ use concord_common::{
     TunnelMode as EngineMode,
 };
 use concord_engine::{
-    DelayRecord as EngineDelay, Failure, GeneralView, GroupView, NodeStateView, NodeView,
-    ProviderView, QueryError, QueryView, RecordView, Service,
+    DelayRecord as EngineDelay, Failure, GeneralView, NodeStateView, ProviderHolds, ProviderView,
+    QueryError, QueryView, RecordView, Service,
 };
 use concord_proto::ApiError;
 use concord_proto::types::{
     Capabilities, ChangeOrigin, ConnectionEnd, ConnectionEndReason, ConnectionFailure,
     ConnectionFailureKind, ConnectionInfo, ConnectionTiming, CoreEvent, DelayRecord, DnsEntry,
     DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
-    FindProcessMode, GeneralState, GroupInfo, LogLevel, Network, NodeInfo, ProviderInfo,
-    ProviderKind, ProxyState, ServiceFault, StateChangeKind, SubscriptionInfo, TunState,
-    TunnelMode, UrlHealth, UsageBatch, UsageEntry, Warning, WarningSubject,
+    FindProcessMode, GeneralState, LogLevel, Network, ProviderInfo, ProviderKind, ProxyState,
+    ServiceFault, StateChangeKind, TunState, TunnelMode, UrlHealth, UsageBatch, UsageEntry,
+    Warning, WarningSubject,
 };
 use serde_json::Value;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 macro_rules! project_struct {
     ($vis:vis fn $name:ident($from:ident) -> $to:ident { $($field:ident $(: $value:expr)?),+ $(,)? }) => {
@@ -64,9 +62,7 @@ pub use self::mesh::{mesh_ping, mesh_status};
 
 pub use self::module::{module_status, module_view};
 pub use self::probe::{outbound_ip, service_item};
-pub use self::profile::{
-    compose_rejected, compose_report, profile_inspect, profile_preview, rejected_at,
-};
+pub use self::profile::profile_inspect;
 
 pub fn unix_millis(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
@@ -343,57 +339,41 @@ fn connection_failure(failure: &ConnFailure) -> ConnectionFailure {
     }
 }
 
-pub fn node_info(view: &NodeView) -> NodeInfo {
-    NodeInfo {
-        name: view.name.to_string(),
-        kind: view.kind.to_string(),
-        provider: view.provider.as_ref().map(ToString::to_string),
-    }
-}
-
-pub fn group_info(view: &GroupView) -> GroupInfo {
-    GroupInfo {
-        name: view.name.to_string(),
-        kind: view.kind.to_string(),
-        now: view.now.clone(),
-        all: view
-            .all
-            .as_ref()
-            .map(|all| all.iter().map(ToString::to_string).collect()),
-        test_url: view.test_url.clone(),
-        expected_status: view.expected_status.clone(),
-        fixed: view.fixed.clone(),
-        hidden: view.hidden,
-        icon: view.icon.clone(),
-        empty_fallback: view.empty_fallback.to_string(),
-    }
-}
-
 pub fn provider_info(view: ProviderView) -> ProviderInfo {
-    ProviderInfo {
-        name: view.name,
-        kind: if view.kind == "Rule" {
-            ProviderKind::Rule
-        } else {
-            ProviderKind::Proxy
+    let count = view.count as u64;
+    let vehicle_type = view.vehicle.as_str().to_string();
+    let updated_at = view.updated_at.map(unix_millis).filter(|at| *at > 0);
+    match view.holds {
+        ProviderHolds::Rules { behavior, format } => ProviderInfo {
+            name: view.name,
+            kind: ProviderKind::Rule,
+            vehicle_type,
+            count,
+            path: view.path,
+            updated_at,
+            subscription_info: None,
+            test_url: None,
+            expected_status: None,
+            behavior: behavior.map(|behavior| behavior.name().to_string()),
+            format: format.map(|format| format.name().to_string()),
         },
-        vehicle_type: view.vehicle_type.to_string(),
-        count: view.count as u64,
-        path: view.path,
-        updated_at: OffsetDateTime::parse(&view.update_at, &Rfc3339)
-            .ok()
-            .map(|at| i64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0))
-            .filter(|millis| *millis > 0),
-        subscription_info: view.subscription_info.map(|info| SubscriptionInfo {
-            upload: info.upload,
-            download: info.download,
-            total: info.total,
-            expire: info.expire,
-        }),
-        test_url: (view.kind != "Rule").then_some(view.test_url),
-        expected_status: (view.kind != "Rule").then_some(view.expected_status),
-        behavior: (!view.behavior.is_empty()).then(|| view.behavior.to_string()),
-        format: (!view.format.is_empty()).then(|| view.format.to_string()),
+        ProviderHolds::Proxies {
+            subscription,
+            test_url,
+            expected_status,
+        } => ProviderInfo {
+            name: view.name,
+            kind: ProviderKind::Proxy,
+            vehicle_type,
+            count,
+            path: view.path,
+            updated_at,
+            subscription_info: subscription.map(Into::into),
+            test_url: Some(test_url),
+            expected_status: Some(expected_status),
+            behavior: None,
+            format: None,
+        },
     }
 }
 
@@ -571,11 +551,16 @@ pub fn capabilities(source: concord_engine::Capabilities) -> Capabilities {
         rule_types: strings(source.rule_types),
         ss_plugins: strings(source.ss_plugins),
         congestion_controllers: strings(source.congestion_controllers),
-        features: Features {
-            mitm: source.features.mitm,
-            ech: source.features.ech,
-            system_stack: source.features.system_stack,
-        },
+        features: features(source.features),
+    }
+}
+
+pub fn features(source: concord_engine::Features) -> Features {
+    Features {
+        mitm: source.mitm,
+        ech: source.ech,
+        system_stack: source.system_stack,
+        checks_profile_sha256: source.checks_profile_sha256,
     }
 }
 
@@ -590,7 +575,7 @@ pub enum Blame {
 pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
     let message = failure.to_string();
     match failure {
-        Failure::ConfigRejected { fell_back, at, .. } => rejected_at(message, fell_back, at),
+        Failure::ConfigRejected { fell_back, .. } => ApiError::rejected(message, fell_back),
         Failure::InvalidArguments(_) => ApiError::invalid_params(message),
         Failure::InvalidQuery(QueryError::Name) => ApiError::invalid_field("name", message),
         Failure::InvalidQuery(QueryError::Type) => ApiError::invalid_field("qtype", message),
@@ -604,11 +589,9 @@ pub fn api_error(failure: Failure, blame: Blame) -> ApiError {
         Failure::NoSavedApply { damaged: Some(_) } => {
             ApiError::conflict("accepted_damaged", message)
         }
+        Failure::ProfileChanged { .. } => ApiError::conflict("profile_changed", message),
         Failure::ProviderUpdate { .. } => ApiError::rejected(message, false),
         Failure::RuleSet(err) => ApiError::rejected_because(err.code(), message),
-        Failure::Compose(err) => compose_rejected(&err, false),
-        Failure::HostEffectsOff => ApiError::conflict("host_effects", message),
-        Failure::NoRecipe => ApiError::conflict("no_recipe", message),
         Failure::Request {
             timed_out: true, ..
         } => ApiError::new(concord_proto::ErrorData::Timeout { after: None }, message),
@@ -857,27 +840,23 @@ mod tests {
 
     #[test]
     fn provider_times_are_milliseconds_and_an_unset_time_is_absent() {
-        let view = |at: &str| ProviderView {
-            name: "p".into(),
-            kind: "Rule",
-            vehicle_type: "HTTP",
-            count: 3,
-            path: "x".into(),
-            update_at: at.into(),
-            subscription_info: None,
-            test_url: String::new(),
-            expected_status: String::new(),
-            behavior: "",
-            format: "",
+        let updated_at = |updated_at| {
+            let holds = ProviderHolds::Rules {
+                behavior: None,
+                format: None,
+            };
+            provider_info(ProviderView {
+                name: "p".into(),
+                vehicle: concord_engine::VehicleType::Http,
+                count: 3,
+                path: "x".into(),
+                updated_at,
+                holds,
+            })
+            .updated_at
         };
-        assert_eq!(provider_info(view("0001-01-01T00:00:00Z")).updated_at, None);
-        assert_eq!(
-            provider_info(view("2026-11-01T00:00:00Z")).updated_at,
-            Some(1_793_491_200_000)
-        );
-        assert_eq!(
-            provider_info(view("2026-11-01T00:00:00Z")).kind,
-            ProviderKind::Rule
-        );
+        assert_eq!(updated_at(None), None);
+        let at = UNIX_EPOCH + std::time::Duration::from_secs(1_793_491_200);
+        assert_eq!(updated_at(Some(at)), Some(1_793_491_200_000));
     }
 }

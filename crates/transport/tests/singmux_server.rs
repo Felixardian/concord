@@ -302,7 +302,8 @@ async fn an_idle_h2mux_session_ends() {
         .expect("the idle session stayed open")
         .unwrap()
         .unwrap();
-    assert!(started.elapsed() >= std::time::Duration::from_secs(30));
+    let idle = started.elapsed().as_secs();
+    assert!((30..32).contains(&idle), "ended after {idle} s");
 }
 
 const SMUX_CMD_SYN: u8 = 0;

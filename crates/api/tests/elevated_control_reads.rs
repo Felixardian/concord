@@ -5,15 +5,6 @@ use concord_engine::{Engine, EngineConfig};
 use concord_platform::NativePlatform;
 use concord_proto::types::*;
 
-/// What a host asks before it imports a file: whether the profile it holds reads.
-fn preview(profile: &ProfileRef) -> ProfilePreviewParams {
-    ProfilePreviewParams {
-        compose: serde_json::json!({"source": {"path": profile.path}}),
-        sections: Vec::new(),
-        document: true,
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn elevated_uninit_embedded_control_fails_closed_while_standalone_reads_outside() {
     let dir = tempfile::tempdir().unwrap();
@@ -60,10 +51,6 @@ async fn elevated_uninit_embedded_control_fails_closed_while_standalone_reads_ou
             .await
             .is_err(),
         "uninitialized elevated embedded Control must reject config.decrypt"
-    );
-    assert!(
-        embedded.profile_preview(preview(&pref)).await.is_err(),
-        "uninitialized elevated embedded Control must reject profile.preview"
     );
     embedded.shutdown().await;
 
@@ -276,6 +263,7 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
         .rule_set_compile(RuleSetCompileParams {
             name: "ok.yaml".into(),
             url: None,
+            refuse_empty: false,
         })
         .await
         .unwrap();
@@ -311,12 +299,6 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
                 key: String::new(),
                 output: Output::Inline { inline: true },
             })
-            .await
-            .is_ok()
-    );
-    assert!(
-        control
-            .profile_preview(preview(&pref(&ok_yaml)))
             .await
             .is_ok()
     );
@@ -376,7 +358,6 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
             "config.decrypt must reject {}",
             bad.display()
         );
-        assert!(control.profile_preview(preview(&pref(bad))).await.is_err());
         assert!(
             control
                 .profile_inspect(ProfileParams { profile: pref(bad) })

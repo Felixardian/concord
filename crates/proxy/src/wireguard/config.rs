@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,16 +6,15 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use concord_common::Address;
-use concord_config::proxy::{WgPeer, WireGuardOpts, wireguard_dns};
+use concord_config::proxy::{WgPeer, WireGuardOpts};
 use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
 
 use super::amnezia::Settings;
 use crate::ctx::BuildError;
-use crate::stack::Congestion;
+use crate::stack::remote_dns::{DnsServer, dns_servers};
+use crate::stack::{Congestion, options};
 
 const DEFAULT_MTU: usize = 1408;
-const MAX_MTU: usize = 65_495;
-const MIN_MTU: usize = 1280;
 
 pub(super) struct PeerConfig {
     pub(super) server: String,
@@ -30,18 +29,6 @@ impl PeerConfig {
     pub(super) fn address(&self) -> Address {
         Address::new(&self.server, self.port)
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DnsTransport {
-    Udp,
-    Tcp,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DnsServer {
-    pub(crate) addr: SocketAddr,
-    pub(crate) transport: DnsTransport,
 }
 
 pub(super) struct WgConfig {
@@ -128,16 +115,6 @@ fn peer(index: usize, raw: &WgPeer, addrs: &[IpNetwork]) -> Result<PeerConfig, B
     })
 }
 
-pub(crate) fn dns_server(text: &str) -> Option<DnsServer> {
-    let (addr, tcp) = wireguard_dns(text)?;
-    let transport = if tcp {
-        DnsTransport::Tcp
-    } else {
-        DnsTransport::Udp
-    };
-    Some(DnsServer { addr, transport })
-}
-
 pub(super) fn parse(
     opts: &WireGuardOpts,
     tcp_buffers: Option<crate::stack::TcpBufferCeilings>,
@@ -162,64 +139,21 @@ pub(super) fn parse(
     if addrs.is_empty() {
         return Err(BuildError::invalid("missing local address"));
     }
-    if opts.peers.is_empty() {
-        return Err(BuildError::invalid(
-            "wireguard: server or peers must be set",
-        ));
-    }
     let peers = opts
         .peers
         .iter()
         .enumerate()
         .map(|(index, raw)| peer(index, raw, &addrs))
         .collect::<Result<Vec<_>, _>>()?;
-    let mtu = match opts.mtu {
-        0 => DEFAULT_MTU,
-        value => usize::try_from(value).unwrap_or(DEFAULT_MTU),
-    };
-    let name = opts.ip_stack_congestion_controller.to_ascii_lowercase();
-    let (congestion, implemented) = Congestion::parse(&name);
-    if !implemented {
-        if name != "bbr3" {
-            return Err(BuildError::invalid(format!(
-                "invalid IP stack congestion controller {name:?}; expected cubic, reno, bbr, or bbr3"
-            )));
-        }
-        tracing::warn!("wireguard congestion-controller {name} is not available, using cubic");
-    }
-    let remote_dns = if opts.remote_dns_resolve && !opts.dns.is_empty() {
-        let servers: Vec<DnsServer> = opts
-            .dns
-            .iter()
-            .enumerate()
-            .filter_map(|(index, text)| {
-                let parsed = dns_server(text);
-                if parsed.is_none() {
-                    tracing::warn!("wireguard dns[{index}] is not supported, skipped");
-                }
-                parsed
-            })
-            .collect();
-        if servers.is_empty() {
-            return Err(BuildError::unsupported(
-                "none of the wireguard dns servers is a plain udp or tcp server",
-            ));
-        }
-        servers
-    } else {
-        Vec::new()
-    };
     Ok(WgConfig {
         tcp_buffers,
         private_key: key(&opts.private_key, "private key")?,
         addrs,
-        mtu: mtu.clamp(MIN_MTU, MAX_MTU),
-        keepalive: u16::try_from(opts.persistent_keepalive)
-            .ok()
-            .filter(|secs| *secs != 0),
+        mtu: options::mtu(opts.mtu, DEFAULT_MTU),
+        keepalive: Some(opts.persistent_keepalive).filter(|secs| *secs != 0),
         peers,
-        congestion,
-        remote_dns,
+        congestion: options::congestion(&opts.ip_stack_congestion_controller)?,
+        remote_dns: dns_servers(opts.remote_dns_resolve, &opts.dns)?,
         refresh: (opts.refresh_server_ip_interval != 0)
             .then(|| Duration::from_secs(u64::from(opts.refresh_server_ip_interval))),
         amnezia,
@@ -288,26 +222,6 @@ mod tests {
         let mut bad = opts();
         bad.ip.clear();
         assert!(parse(&bad, None).is_err());
-    }
-
-    #[test]
-    fn dns_servers_accept_plain_forms_only() {
-        assert_eq!(
-            dns_server("1.1.1.1"),
-            Some(DnsServer {
-                addr: "1.1.1.1:53".parse().unwrap(),
-                transport: DnsTransport::Udp
-            })
-        );
-        assert_eq!(
-            dns_server("tcp://8.8.8.8:5353").map(|s| (s.addr, s.transport)),
-            Some(("8.8.8.8:5353".parse().unwrap(), DnsTransport::Tcp))
-        );
-        assert_eq!(
-            dns_server("[2606:4700::1111]:53").map(|s| s.addr),
-            Some("[2606:4700::1111]:53".parse().unwrap())
-        );
-        assert!(dns_server("https://dns.example/dns-query").is_none());
     }
 
     #[test]

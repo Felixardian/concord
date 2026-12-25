@@ -6,6 +6,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
+use h3::error::{Code, StreamError};
 use tokio::io::AsyncWrite;
 use tokio_util::sync::ReusableBoxFuture;
 
@@ -13,6 +14,33 @@ use super::h3_io_error;
 use crate::ended::Ended;
 
 pub type SendStream = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+
+pub trait Transmit: Send + Unpin + 'static {
+    fn send(&mut self, body: Bytes) -> impl Future<Output = Result<(), StreamError>> + Send;
+    fn end(&mut self) -> impl Future<Output = Result<(), StreamError>> + Send;
+    fn reset(&mut self, code: Code);
+    fn poll_acked(&mut self, _: &mut Context<'_>) -> Poll<Result<(), StreamError>> {
+        Poll::Ready(Ok(())) // only a client ends a stream by reset
+    }
+}
+
+impl Transmit for SendStream {
+    async fn send(&mut self, body: Bytes) -> Result<(), StreamError> {
+        self.send_data(body).await
+    }
+
+    async fn end(&mut self) -> Result<(), StreamError> {
+        self.finish().await
+    }
+
+    fn reset(&mut self, code: Code) {
+        self.stop_stream(code);
+    }
+
+    fn poll_acked(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamError>> {
+        self.poll_acked(cx)
+    }
+}
 
 /// Whatever must outlive a stream half, such as the connection it runs on.
 pub type Keep = Arc<dyn Send + Sync>;
@@ -151,14 +179,14 @@ impl<S: Send + 'static> SendFlight<S> {
     }
 }
 
-/// The request side of a stream; one that is dropped unfinished is cancelled.
-pub struct H3Upload {
-    stream: SendStream,
+/// The sending side of a stream; one that is dropped unfinished is cancelled.
+pub struct H3Upload<S: Transmit = SendStream> {
+    pub(super) stream: S,
     finished: bool,
 }
 
-impl H3Upload {
-    pub fn new(stream: SendStream) -> Self {
+impl<S: Transmit> H3Upload<S> {
+    pub fn new(stream: S) -> Self {
         Self {
             stream,
             finished: false,
@@ -166,11 +194,11 @@ impl H3Upload {
     }
 
     pub async fn send(&mut self, body: Bytes) -> io::Result<()> {
-        self.stream.send_data(body).await.map_err(h3_io_error)
+        self.stream.send(body).await.map_err(h3_io_error)
     }
 
     pub async fn finish(&mut self) -> io::Result<()> {
-        self.stream.finish().await.map_err(h3_io_error)?;
+        self.stream.end().await.map_err(h3_io_error)?;
         self.finished = true;
         Ok(())
     }
@@ -181,17 +209,15 @@ impl H3Upload {
     async fn cancel_when_acked(&mut self, limit: Duration) {
         let acked = std::future::poll_fn(|cx| self.stream.poll_acked(cx));
         let _ = tokio::time::timeout(limit, acked).await;
-        self.stream
-            .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        self.stream.reset(Code::H3_REQUEST_CANCELLED);
         self.finished = true;
     }
 }
 
-impl Drop for H3Upload {
+impl<S: Transmit> Drop for H3Upload<S> {
     fn drop(&mut self) {
         if !self.finished {
-            self.stream
-                .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            self.stream.reset(Code::H3_REQUEST_CANCELLED);
         }
     }
 }
@@ -201,30 +227,36 @@ enum EndMode {
     Reset(Arc<Ended>),
 }
 
-/// The request side as a byte stream: writes become DATA frames and shutdown finishes the
+/// The sending side as a byte stream: writes become DATA frames and shutdown finishes the
 /// stream, or, with `end`, cancels it and takes the reader down with it.
-pub struct H3Writer {
-    flight: SendFlight<H3Upload>,
+pub struct H3Writer<S: Transmit = SendStream> {
+    flight: SendFlight<H3Upload<S>>,
     end: EndMode,
     _keep: Keep,
 }
 
-impl H3Writer {
-    pub fn new(send: SendStream, keep: Keep) -> Self {
+impl<S: Transmit> H3Writer<S> {
+    pub fn new(send: S, keep: Keep) -> Self {
+        Self::over(H3Upload::new(send), keep)
+    }
+
+    pub(crate) fn over(upload: H3Upload<S>, keep: Keep) -> Self {
         Self {
-            flight: SendFlight::new(H3Upload::new(send)),
+            flight: SendFlight::new(upload),
             end: EndMode::Finish,
             _keep: keep,
         }
     }
+}
 
+impl H3Writer {
     pub(super) fn ending(mut self, end: Arc<Ended>) -> Self {
         self.end = EndMode::Reset(end);
         self
     }
 }
 
-impl AsyncWrite for H3Writer {
+impl<S: Transmit> AsyncWrite for H3Writer<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

@@ -237,7 +237,7 @@ mod dials {
         let old: Vec<_> = (0..10)
             .map(|_| run.state.flow(node.clone(), Arc::from("old.org"), false))
             .collect();
-        run.state.reset_network(run.now);
+        run.state.reset_network();
         warm(&mut run, 45);
         run.dial("x.org", 600);
         run.dial("usual.org", 45);
@@ -359,7 +359,7 @@ mod replies {
         let members = pair();
         let mut run = Run::new(members.view());
         let old = run.state.flows.fetch_add(10, Ordering::Relaxed);
-        run.state.reset_network(run.now);
+        run.state.reset_network();
         warm(&mut run);
         for site in ["x.org", "y.org", "z.org"] {
             run.reply(site, 700);

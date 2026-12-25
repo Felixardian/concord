@@ -1,5 +1,5 @@
 mod halves;
-mod keys;
+pub(crate) mod keys;
 mod recv;
 mod send;
 
@@ -13,22 +13,16 @@ use std::task::{Context, Poll};
 use concord_common::{BoxRead, BoxStream, BoxWrite};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::record_io::{RECORD_HEADER_LEN, RecordIo};
+use crate::record_io::{MAX_CIPHERTEXT, RECORD_HEADER_LEN, RecordIo};
 
 pub use halves::{TlsRead, TlsWrite};
 pub(crate) use keys::{KeySchedule, Keys};
-#[cfg(test)]
-pub(crate) use keys::{test_decrypter, test_encrypter};
-#[cfg(test)]
-pub(crate) use recv::record_buffer_takes;
 
 use keys::Shared;
 use recv::{RecordBuffer, Recv};
 use send::Send;
 
 const MAX_PLAINTEXT: usize = 16 * 1024;
-/// RFC 5246 6.2.3 lets a TLS 1.2 record grow by 2048 bytes; TLS 1.3 by 256.
-const MAX_CIPHERTEXT: usize = MAX_PLAINTEXT + 2048;
 const MAX_WIRE_RECORD: usize = RECORD_HEADER_LEN + MAX_CIPHERTEXT;
 /// Linux `UIO_FASTIOV`: a `writev` of up to this many slices imports them on the stack.
 const MAX_WRITE_SLICES: usize = 8;
@@ -231,3 +225,6 @@ impl AsyncWrite for RecordStream {
         this.send.poll_shutdown(&mut this.io, cx)
     }
 }
+
+#[cfg(test)]
+mod tests;

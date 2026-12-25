@@ -28,6 +28,16 @@ fn admission_quota() -> Arc<Quota> {
     Arc::new(Quota::new(ceiling))
 }
 
+/// Where `dns.listen` answers, which only its server writes.
+#[derive(Clone, Default)]
+pub(crate) struct Endpoint(Arc<ArcSwapOption<SocketAddr>>);
+
+impl Endpoint {
+    pub fn get(&self) -> Option<SocketAddr> {
+        self.0.load().as_deref().copied()
+    }
+}
+
 /// `dns.listen`: the same answers the TUN hijack gives, for clients that ask directly.
 ///
 /// A question is answered by the resolver of the config in force when it arrived, and keeps
@@ -36,7 +46,7 @@ fn admission_quota() -> Arc<Quota> {
 /// over meanwhile.
 pub(crate) struct DnsServer {
     address: String,
-    endpoint: Arc<ArcSwapOption<SocketAddr>>,
+    endpoint: Endpoint,
     mark: u32,
     config: Arc<ArcSwap<Runtime>>,
     stop: CancellationToken,
@@ -45,7 +55,7 @@ pub(crate) struct DnsServer {
 
 impl Drop for DnsServer {
     fn drop(&mut self) {
-        self.endpoint.store(None);
+        self.endpoint.0.store(None);
         self.stop.cancel();
     }
 }
@@ -62,24 +72,40 @@ fn bound_socket(addr: SocketAddr, ty: Type, protocol: Protocol, mark: u32) -> io
     Ok(socket)
 }
 
+fn first_bound<T>(
+    addr: SocketAddr,
+    mut bind: impl FnMut(SocketAddr) -> io::Result<T>,
+) -> io::Result<T> {
+    if addr.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
+        concord_platform::bind_wildcard(addr.port(), bind)
+    } else {
+        bind(addr)
+    }
+}
+
 impl DnsServer {
     pub fn start(
         address: &str,
         mark: u32,
         config: Arc<Runtime>,
         tasks: &Tasks,
-        endpoint: Arc<ArcSwapOption<SocketAddr>>,
+        endpoint: Endpoint,
     ) -> io::Result<Self> {
         let addr = listen_address(address).ok_or(io::ErrorKind::InvalidInput)?;
         let _runtime = tasks.enter();
-        let udp =
-            UdpSocket::from_std(bound_socket(addr, Type::DGRAM, Protocol::UDP, mark)?.into())?;
-        let stream = bound_socket(addr, Type::STREAM, Protocol::TCP, mark)?;
-        stream.listen(concord_inbound::LISTEN_BACKLOG)?;
-        let tcp = TcpListener::from_std(stream.into())?;
+        let (addr, udp, tcp) = first_bound(addr, |addr| {
+            let udp = bound_socket(addr, Type::DGRAM, Protocol::UDP, mark)?;
+            let tcp = bound_socket(addr, Type::STREAM, Protocol::TCP, mark)?;
+            tcp.listen(concord_platform::LISTEN_BACKLOG)?;
+            Ok((
+                addr,
+                UdpSocket::from_std(udp.into())?,
+                TcpListener::from_std(tcp.into())?,
+            ))
+        })?;
 
         // A new runtime can already be looking names up while the old listener is serving.
-        endpoint.store((addr.port() != 0).then(|| Arc::new(addr)));
+        endpoint.0.store((addr.port() != 0).then(|| Arc::new(addr)));
         let config = Arc::new(ArcSwap::new(config));
         let stop = CancellationToken::new();
         let (tasks, serving) = tasks.child_scope(stop.clone());
@@ -127,11 +153,18 @@ async fn serve_udp_with_quota(
     quota: Arc<Quota>,
 ) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut delay = Duration::ZERO;
     loop {
-        let received = socket.recv_from(&mut buf).await;
-        let Ok((len, peer)) = received else {
-            continue;
+        let (len, peer) = match socket.recv_from(&mut buf).await {
+            Ok(received) => received,
+            Err(err) if concord_platform::is_lost_datagram(&err) => continue,
+            Err(_) => {
+                delay = concord_platform::next_backoff(delay);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
         };
+        delay = Duration::ZERO;
         let Some(permit) = quota.try_acquire_owned(1) else {
             continue;
         };
@@ -170,22 +203,26 @@ async fn serve_tcp_with_quota(
     tasks: Tasks,
     quota: Arc<Quota>,
 ) {
-    concord_inbound::accept_loop(listener, stop, |stream, _| {
-        if config.load().platform.fd_pressure() {
-            drop(stream);
-            return;
-        }
-        let Some(permit) = quota.try_acquire_owned(1) else {
-            drop(stream);
-            return;
-        };
-        let config = config.clone();
-        tasks.spawn(async move {
-            let _permit = permit;
-            let _ = serve_stream(stream, &config).await;
-        });
-    })
-    .await;
+    let accept = concord_platform::accept_loop(
+        "dns.listen",
+        || listener.accept(),
+        |(stream, _)| {
+            if config.load().platform.fd_pressure() {
+                drop(stream);
+                return;
+            }
+            let Some(permit) = quota.try_acquire_owned(1) else {
+                drop(stream);
+                return;
+            };
+            let config = config.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                let _ = serve_stream(stream, &config).await;
+            });
+        },
+    );
+    stop.run_until_cancelled(accept).await;
 }
 
 async fn read_tcp_frame_into<S>(
@@ -269,6 +306,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_the_wildcard_falls_back_to_ipv4() {
+        let without_ipv6 = |addr: SocketAddr| match addr {
+            SocketAddr::V4(_) => Ok(addr.to_string()),
+            SocketAddr::V6(_) => Err(io::Error::from(io::ErrorKind::Unsupported)),
+        };
+        let bound = |text| first_bound(listen_address(text).unwrap(), without_ipv6);
+        assert_eq!(bound(":1053").unwrap(), "0.0.0.0:1053");
+        assert_eq!(bound("[::]:1053").unwrap(), "0.0.0.0:1053");
+        assert_eq!(bound("127.0.0.1:1053").unwrap(), "127.0.0.1:1053");
+        assert!(bound("[::1]:1053").is_err());
+    }
+
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "loopback test clients")]
+    async fn a_bare_port_answers_both_families() {
+        let yaml = "dns:\n  enable: true\n  use-hosts: true\nhosts:\n  ok.test: 10.0.49.3\n";
+        let pressure = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (engine, config, _home) = test_runtime(yaml, pressure).await;
+        let tasks = Tasks::new(
+            tokio_util::task::TaskTracker::new(),
+            CancellationToken::new(),
+            tokio::runtime::Handle::current(),
+        );
+        let port = concord_test_support::port_to_bind_later();
+        let endpoint = Endpoint::default();
+        let server = DnsServer::start(
+            &format!(":{port}"),
+            0,
+            config.load_full(),
+            &tasks,
+            endpoint.clone(),
+        )
+        .unwrap();
+        let mut hosts = vec![IpAddr::from(Ipv4Addr::LOCALHOST)];
+        if endpoint.get().unwrap().is_ipv6() {
+            hosts.push(Ipv6Addr::LOCALHOST.into());
+        }
+        for host in hosts {
+            let client = UdpSocket::bind((host, 0)).await.unwrap();
+            let query = simple_query(7, "ok");
+            client.send_to(&query, (host, port)).await.unwrap();
+            let mut buf = [0u8; 512];
+            let answer = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf));
+            answer.await.expect("a UDP answer").unwrap();
+            assert_eq!(&buf[..2], &7u16.to_be_bytes());
+
+            let mut stream = TcpStream::connect((host, port)).await.unwrap();
+            stream.write_all(&framed(&query)).await.unwrap();
+            let mut reply = Vec::new();
+            read_tcp_frame_into(&mut stream, Duration::from_secs(2), &mut reply)
+                .await
+                .unwrap();
+            assert_eq!(&reply[..2], &7u16.to_be_bytes());
+        }
+        server.stop().await;
+        engine.shutdown().await;
+    }
+
     struct NoEvents;
 
     impl concord_common::EventSink for NoEvents {
@@ -330,14 +426,14 @@ mod tests {
             .await
             .unwrap();
         engine
-            .setup(crate::SetupRequest {
+            .host_setup(crate::SetupRequest {
                 source: crate::ProfileSource::Working,
                 selected: std::collections::BTreeMap::new(),
                 options: concord_common::CoreOptions::default(),
             })
             .await
             .unwrap();
-        let runtime = engine.shared.tunnel.runtime().unwrap();
+        let runtime = engine.env.tunnel.runtime().unwrap();
         (engine, Arc::new(ArcSwap::new(runtime)), home)
     }
 
@@ -684,7 +780,7 @@ mod tests {
             tokio::runtime::Handle::current(),
         );
         let port = concord_test_support::port_to_bind_later();
-        let endpoint = Arc::new(ArcSwapOption::empty());
+        let endpoint = Endpoint::default();
         let server = DnsServer::start(
             &format!("127.0.0.1:{port}"),
             0,
@@ -694,8 +790,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            endpoint.load().as_deref(),
-            Some(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            endpoint.get(),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
         );
         let clients: Vec<_> = (0..64)
             .map(|_| std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap())
@@ -708,7 +804,7 @@ mod tests {
         .await
         .unwrap();
         server.stop().await;
-        assert!(endpoint.load().is_none());
+        assert!(endpoint.get().is_none());
         assert_eq!(tracker.len(), 0);
         std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
         engine.shutdown().await;

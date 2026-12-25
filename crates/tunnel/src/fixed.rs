@@ -68,7 +68,7 @@ fn register(
     inner: &Inner,
     admitted: &Admitted,
     scope: &CancellationToken,
-    closes: u64,
+    closing: &CancellationToken,
 ) -> Option<Registration> {
     admitted.flow.timing.mark(ConnStep::DialEnd);
     let destination = server_host(&admitted.decision.leaf.info().addr);
@@ -77,7 +77,7 @@ fn register(
     Arc::get_mut(&mut record)
         .expect("a new record has one owner")
         .cancel = scope.child_token();
-    inner.table.register_since(record, closes)
+    inner.table.register_under(record, closing)
 }
 
 fn dial_failed(inner: &Inner, admitted: &Admitted, error: &io::Error) {
@@ -99,7 +99,6 @@ pub(crate) async fn tcp(
     scope: CancellationToken,
 ) {
     let closing = inner.table.closing();
-    let closes = inner.table.closes();
     let set_up = async {
         let admitted = admit(&inner, meta).await?;
         let env = admitted.runtime.outbounds.env();
@@ -112,7 +111,7 @@ pub(crate) async fn tcp(
             .await
             .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
         match remote {
-            Ok(remote) => Some((remote, register(&inner, &admitted, &scope, closes)?)),
+            Ok(remote) => Some((remote, register(&inner, &admitted, &scope, &closing)?)),
             Err(error) => {
                 dial_failed(&inner, &admitted, &error);
                 None
@@ -178,7 +177,6 @@ impl UdpAssoc for Assoc {
         let task = UdpTask {
             inner: self.inner.clone(),
             scope: self.scope.clone(),
-            closes: self.inner.table.closes(),
             closing: self.inner.table.closing(),
             meta: flow.meta(),
             reply: reply.clone(),
@@ -225,7 +223,6 @@ impl Drop for Listed {
 struct UdpTask {
     inner: Arc<Inner>,
     scope: CancellationToken,
-    closes: u64,
     closing: CancellationToken,
     meta: FlowMeta,
     reply: Arc<dyn UdpReply>,
@@ -239,7 +236,8 @@ impl UdpTask {
             let admitted = admit(&self.inner, self.meta.clone()).await?;
             match connect_udp(&admitted).await {
                 Ok(socket) => {
-                    let registration = register(&self.inner, &admitted, &self.scope, self.closes)?;
+                    let registration =
+                        register(&self.inner, &admitted, &self.scope, &self.closing)?;
                     Some((admitted, socket, registration))
                 }
                 Err(error) => {

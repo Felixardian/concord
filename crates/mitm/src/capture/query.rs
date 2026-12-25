@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 
-use concord_common::exchange_query::{ContentKind, ExchangeFilter, ExchangeQuery, StatusClass};
+use crate::capture::{ContentKind, ExchangeFilter, ExchangeQuery, StatusClass};
 use concord_common::intercept::ConnTag;
 use concord_common::sync::lock;
 use time::OffsetDateTime;
@@ -405,7 +405,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use concord_common::exchange_query::{ContentKind, ExchangeFilter, ExchangeQuery, StatusClass};
+    use crate::capture::{ContentKind, ExchangeFilter, ExchangeQuery, StatusClass};
     use concord_common::intercept::ConnTag;
     use concord_common::sync::lock;
 

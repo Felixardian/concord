@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/tailscale/ipn"
 	"github.com/sagernet/tailscale/ipn/ipnstate"
 	"github.com/sagernet/tailscale/net/dns"
+	"github.com/sagernet/tailscale/net/tsaddr"
 )
 
 // digest is what Concord keeps of the tailnet: who is in it, which names and addresses are its
@@ -30,7 +31,9 @@ type digest struct {
 	Self           *digestPeer  `json:"self,omitempty"`
 	Peers          []digestPeer `json:"peers"`
 	ExitNode       string       `json:"exit_node,omitempty"`
-	DNS            digestDNS    `json:"dns"`
+	// ExitWanted says an exit node is asked for, also while none is in use.
+	ExitWanted bool      `json:"exit_wanted,omitempty"`
+	DNS        digestDNS `json:"dns"`
 }
 
 type digestPeer struct {
@@ -43,6 +46,10 @@ type digestPeer struct {
 	ExitOption bool     `json:"exit_option,omitempty"`
 	LastSeen   string   `json:"last_seen,omitempty"`
 	KeyExpiry  string   `json:"key_expiry,omitempty"`
+	// HostedAddrs are the tailnet addresses the peer answers for besides its own, such as those
+	// of a Tailscale Service. As in peerViewOf of net/routemanager, they do not depend on the
+	// node accepting routes.
+	HostedAddrs []string `json:"hosted_addrs,omitempty"`
 	// Routes are the subnets the peer routes for this node, present only while the node
 	// accepts routes; an exit node's default routes are not among them.
 	Routes []string `json:"routes,omitempty"`
@@ -90,9 +97,20 @@ func peerDigest(peer *ipnstate.PeerStatus, acceptRoutes bool) digestPeer {
 	if peer.KeyExpiry != nil {
 		out.KeyExpiry = stamp(*peer.KeyExpiry)
 	}
+	if peer.Expired {
+		return out
+	}
+	if peer.AllowedIPs != nil {
+		for _, allowed := range peer.AllowedIPs.All() {
+			if tailnetAddress(allowed) && !slices.Contains(peer.TailscaleIPs, allowed.Addr()) {
+				out.HostedAddrs = append(out.HostedAddrs, allowed.Addr().String())
+			}
+		}
+		slices.Sort(out.HostedAddrs)
+	}
 	if acceptRoutes && peer.PrimaryRoutes != nil {
 		for _, route := range peer.PrimaryRoutes.All() {
-			if route.Bits() > 0 && !ownAddress(route, peer.TailscaleIPs) {
+			if route.Bits() > 0 && !tailnetAddress(route) {
 				out.Routes = append(out.Routes, route.Masked().String())
 			}
 		}
@@ -101,8 +119,8 @@ func peerDigest(peer *ipnstate.PeerStatus, acceptRoutes bool) digestPeer {
 	return out
 }
 
-func ownAddress(route netip.Prefix, addrs []netip.Addr) bool {
-	return route.IsSingleIP() && slices.Contains(addrs, route.Addr())
+func tailnetAddress(prefix netip.Prefix) bool {
+	return prefix.IsSingleIP() && tsaddr.IsTailscaleIP(prefix.Addr())
 }
 
 func buildDigest(status *ipnstate.Status, effDNS *dns.Config, prefs *ipn.Prefs) digest {
@@ -243,6 +261,7 @@ func (n *node) emitDigestIfChanged(last []byte, status *ipnstate.Status, prefs *
 	if err != nil {
 		return last, err
 	}
+	read.ExitWanted = n.wantedExitNode() != "" || prefersExitNode(prefs)
 	text, err := json.Marshal(read)
 	if err != nil {
 		return last, err
@@ -252,6 +271,11 @@ func (n *node) emitDigestIfChanged(last []byte, status *ipnstate.Status, prefs *
 	}
 	n.emit(C.CTS_EVENT_NETMAP, string(text))
 	return text, nil
+}
+
+func prefersExitNode(prefs *ipn.Prefs) bool {
+	return prefs != nil &&
+		(prefs.ExitNodeID != "" || prefs.ExitNodeIP.IsValid() || prefs.AutoExitNode.IsSet())
 }
 
 // checkedDigest refuses a running tailnet whose effective DNS configuration has not been

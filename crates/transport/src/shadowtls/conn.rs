@@ -16,7 +16,6 @@ use crate::outgoing::Outgoing;
 pub(super) const HMAC_SIZE: usize = 4;
 pub(super) const HMAC_HEADER: usize = HEADER + HMAC_SIZE;
 const ALERT_RECORD: usize = 31;
-const SHA1_LEN: usize = 20;
 
 /// A running HMAC-SHA1 whose digest can be read without ending it, as Go's `hash.Sum` is.
 #[derive(Clone)]
@@ -27,21 +26,17 @@ impl HmacSha1 {
         self.0.update(data);
     }
 
-    pub fn sum(&self) -> [u8; SHA1_LEN] {
-        let mut out = [0u8; SHA1_LEN];
-        let tag = self.0.clone().sign();
-        for (out, byte) in out.iter_mut().zip(tag.as_ref()) {
+    pub fn prefix<const N: usize>(&self) -> [u8; N] {
+        let mut out = [0u8; N];
+        let digest = self.0.clone().sign();
+        for (out, byte) in out.iter_mut().zip(digest.as_ref()) {
             *out = *byte;
         }
         out
     }
 
-    fn tag(&self) -> [u8; HMAC_SIZE] {
-        let mut out = [0u8; HMAC_SIZE];
-        for (out, byte) in out.iter_mut().zip(self.sum()) {
-            *out = byte;
-        }
-        out
+    pub fn tag(&self) -> [u8; HMAC_SIZE] {
+        self.prefix()
     }
 }
 
@@ -402,13 +397,13 @@ mod tests {
     fn hmac_sum_matches_rfc_2202_and_keeps_running() {
         let mut mac = new_hmac(b"Jefe");
         mac.update(b"what do ya ");
-        let partial = mac.sum();
+        let partial: [u8; 20] = mac.prefix();
         mac.update(b"want for nothing?");
         let mut whole = new_hmac(b"Jefe");
         whole.update(b"what do ya ");
-        assert_eq!(whole.sum(), partial);
+        assert_eq!(whole.prefix(), partial);
         assert_eq!(
-            mac.sum(),
+            mac.prefix(),
             [
                 0xef, 0xfc, 0xdf, 0x6a, 0xe5, 0xeb, 0x2f, 0xa2, 0xd2, 0x74, 0x16, 0xd5, 0xf1, 0x84,
                 0xdf, 0x9c, 0x25, 0x9a, 0x7c, 0x79

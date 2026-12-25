@@ -9,21 +9,19 @@ use concord_common::addr::unmap_socket;
 use concord_common::quota::{OwnedQuotaGuard, Quota};
 use concord_common::sync::lock;
 use concord_common::{Address, InboundKind, PacketBuf, Tasks, UdpFlow, UdpPayload, UdpReply};
-use concord_platform::FdPressure;
+use concord_platform::{FdPressure, is_lost_datagram, next_backoff};
 use tokio::net::UdpSocket;
-use tokio::task::coop::consume_budget;
 use tokio_util::sync::CancellationToken;
 
-use crate::accept::next_backoff;
 use crate::ctx::Slot;
 use crate::transparent::Transparent;
+use crate::udp::receive;
 
-const DRAIN_BATCH: usize = 64;
-const MAX_FOREIGN: usize = 16_384;
+const MAX_REPLY_SOCKETS: usize = 16_384;
 
 type Pair = (SocketAddr, SocketAddr);
 
-struct Foreign {
+struct ReplySocket {
     socket: UdpSocket,
     closed: CancellationToken,
     _permit: OwnedQuotaGuard,
@@ -32,12 +30,12 @@ struct Foreign {
 /// Takes a socket out under `state` and tells its reader once unlocked.
 fn retire(
     mut state: MutexGuard<'_, ReplyState>,
-    take: impl FnOnce(&mut ReplyState) -> Option<Arc<Foreign>>,
+    take: impl FnOnce(&mut ReplyState) -> Option<Arc<ReplySocket>>,
 ) {
     let retired = take(&mut state);
     drop(state);
-    if let Some(foreign) = retired {
-        foreign.closed.cancel();
+    if let Some(socket) = retired {
+        socket.closed.cancel();
     }
 }
 
@@ -64,11 +62,15 @@ impl Table {
             fd_pressure,
             cancel,
             tasks,
-            quota: Arc::new(Quota::new(MAX_FOREIGN as u64)),
+            quota: Arc::new(Quota::new(MAX_REPLY_SOCKETS as u64)),
         }
     }
 
-    fn bind_primary(self: &Arc<Self>, key: Pair, owner: Weak<Reply>) -> io::Result<Arc<Foreign>> {
+    fn bind_primary(
+        self: &Arc<Self>,
+        key: Pair,
+        owner: Weak<Reply>,
+    ) -> io::Result<Arc<ReplySocket>> {
         if self.fd_pressure.should_block() {
             return Err(CoreError::FdPressure.into());
         }
@@ -76,7 +78,7 @@ impl Table {
             io::Error::new(io::ErrorKind::WouldBlock, "tproxy reply socket table full")
         })?;
         let socket = UdpSocket::from_std(self.transparent.reply_socket(key.0, key.1)?)?;
-        let held = Arc::new(Foreign {
+        let held = Arc::new(ReplySocket {
             socket,
             closed: self.cancel.child_token(),
             _permit: permit,
@@ -112,19 +114,19 @@ impl Table {
 }
 
 enum ReplyState {
-    Open(Option<Arc<Foreign>>),
+    Open(Option<Arc<ReplySocket>>),
     Closed,
 }
 
 impl ReplyState {
-    fn take_primary(&mut self) -> Option<Arc<Foreign>> {
+    fn take_primary(&mut self) -> Option<Arc<ReplySocket>> {
         match self {
             Self::Closed => None,
             Self::Open(primary) => primary.take(),
         }
     }
 
-    fn close(&mut self) -> Option<Arc<Foreign>> {
+    fn close(&mut self) -> Option<Arc<ReplySocket>> {
         match self {
             Self::Closed => None,
             Self::Open(primary) => {
@@ -161,7 +163,7 @@ impl Reply {
     }
 
     /// Retires `held` if it is still the primary socket.
-    fn retire_socket(&self, held: &Arc<Foreign>) {
+    fn retire_socket(&self, held: &Arc<ReplySocket>) {
         let state = lock(&self.state);
         if let ReplyState::Open(Some(primary)) = &*state
             && Arc::ptr_eq(primary, held)
@@ -233,7 +235,7 @@ impl UdpReply for Reply {
     }
 }
 
-async fn read_back(table: Arc<Table>, key: Pair, owner: Weak<Reply>, held: Arc<Foreign>) {
+async fn read_back(table: Arc<Table>, key: Pair, owner: Weak<Reply>, held: Arc<ReplySocket>) {
     let local = held.socket.local_addr().ok();
     let mut delay = Duration::ZERO;
     loop {
@@ -249,6 +251,7 @@ async fn read_back(table: Arc<Table>, key: Pair, owner: Weak<Reply>, held: Arc<F
                 packet.advance(len);
                 table.deliver(local, key, packet, 0);
             }
+            Err(err) if is_lost_datagram(&err) => {}
             Err(_) => {
                 delay = next_backoff(delay);
                 tokio::select! {
@@ -274,45 +277,27 @@ pub(crate) async fn run(
     let local = socket.local_addr().ok();
     let table = Arc::new(Table::new(
         slot,
-        transparent,
+        transparent.clone(),
         fd_pressure,
         cancel.clone(),
         tasks,
     ));
-    let mut delay = Duration::ZERO;
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => return,
-            ready = socket.readable() => {
-                if ready.is_err() {
-                    delay = next_backoff(delay);
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-            }
+    let recv = |packet: &mut PacketBuf| match transparent.recv_udp(&socket, packet.spare_mut()) {
+        Ok(datagram) => {
+            packet.advance(datagram.len);
+            Ok(Some(datagram))
         }
-        for _ in 0..DRAIN_BATCH {
-            // Readiness and a `try_` receive take none of tokio's budget, so a socket that
-            // keeps reporting ready would hold the worker and any task woken into its slot.
-            consume_budget().await;
-            let mut packet = PacketBuf::take();
-            match table.transparent.recv_udp(&socket, packet.spare_mut()) {
-                Ok(datagram) => {
-                    packet.advance(datagram.len);
-                    let key = (unmap_socket(datagram.dst), unmap_socket(datagram.src));
-                    table.deliver(local, key, packet, datagram.dscp);
-                    delay = Duration::ZERO;
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == io::ErrorKind::InvalidData => {}
-                Err(_) => {
-                    delay = next_backoff(delay);
-                    tokio::time::sleep(delay).await;
-                    break;
-                }
-            }
-        }
-    }
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Err(err) => Err(err),
+    };
+    let receiving = receive(&socket, recv, |packet, datagram| {
+        let Some(datagram) = datagram else {
+            return;
+        };
+        let key = (unmap_socket(datagram.dst), unmap_socket(datagram.src));
+        table.deliver(local, key, packet, datagram.dscp);
+    });
+    cancel.run_until_cancelled(receiving).await;
 }
 
 #[cfg(test)]
@@ -417,7 +402,7 @@ mod tests {
     }
 
     fn test_table(
-        max_foreign: usize,
+        max_reply_sockets: usize,
     ) -> (Arc<Table>, Arc<CountingTransparent>, Arc<RecordingHandler>) {
         let tasks = Tasks::current(Default::default(), Default::default());
         let handler = Arc::new(RecordingHandler {
@@ -433,6 +418,7 @@ mod tests {
             snapshot: snapshot.clone(),
             name: Arc::from("tproxy"),
             special: None,
+            shown: None,
         });
         let slot = Arc::new(Slot::new(
             Arc::new(Live {
@@ -463,7 +449,7 @@ mod tests {
             CancellationToken::new(),
             tasks,
         );
-        table.quota = Arc::new(Quota::new(max_foreign as u64));
+        table.quota = Arc::new(Quota::new(max_reply_sockets as u64));
         (Arc::new(table), transparent, handler)
     }
 

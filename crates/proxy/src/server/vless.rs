@@ -310,6 +310,7 @@ impl Conn for Vless {
 mod tests {
     use super::*;
     use crate::server::quic_testing::{Flows, inbound_cx};
+    use crate::vless::encryption::Client as Encryption;
 
     #[test]
     fn the_flow_is_read_from_the_addons() {
@@ -530,9 +531,9 @@ mod tests {
         for (user, settled) in [(PLAIN, (true, 1)), (unknown, (false, 0))] {
             let server = server().with_decryption(Some(&dec)).unwrap();
             let request = header(user, "");
-            let enc = &enc;
+            let enc = Encryption::parse(&enc).unwrap().unwrap();
             let got = super::super::front::carried_testing::session_as(server, |io| async move {
-                let mut stream = crate::vless::test_encrypt_handshake(enc, io).await.unwrap();
+                let mut stream: BoxStream = Box::new(enc.handshake(io).await.unwrap());
                 stream.write_all(&request).await.unwrap();
                 stream.flush().await.unwrap();
                 stream
@@ -617,9 +618,8 @@ mod tests {
 
         // Drive a real client 1-RTT handshake prefix so the server enters write_server_hello.
         let (c_left, mut c_tap) = tokio::io::duplex(8192);
-        let client_driver = tokio::spawn(async move {
-            crate::vless::test_encrypt_handshake(&enc, Box::new(c_left)).await
-        });
+        let enc = Encryption::parse(&enc).unwrap().unwrap();
+        let client_driver = tokio::spawn(async move { enc.handshake(Box::new(c_left)).await });
         let mut client_hello = vec![0u8; 16 + 32 + 18 + 1232 + 35];
         c_tap.read_exact(&mut client_hello).await.unwrap();
         client_driver.abort();

@@ -1,7 +1,6 @@
 //! The commit a config change makes: which lifetime of the engine admits it, and what still
 //! happens once the caller has gone.
 
-use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use concord_test_support::port_to_bind_later;
@@ -9,12 +8,27 @@ use futures_util::FutureExt;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use super::commit::{Claim, Stage};
+use super::life::{Claim, Stage};
 use super::lifecycle_tests::wait_for_clone;
-use super::tests::{STORED_FAKE_IP, running, setup_request};
+use super::tests::{MOVED_TUN, STORED_FAKE_IP, running, setup_request};
 use super::*;
 
 const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Holds a commit before it is announced and its DNS and TUN are moved, until the sender goes.
+pub(super) fn held_once_in_force() -> (
+    OnCommitted,
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (reached, in_force) = tokio::sync::oneshot::channel();
+    let (held, released) = std::sync::mpsc::channel();
+    let hold: OnCommitted = Box::new(move |_| {
+        let _ = reached.send(());
+        let _ = tokio::task::block_in_place(|| released.recv());
+    });
+    (hold, in_force, held)
+}
 
 /// Returns once `done` holds.
 pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -45,13 +59,13 @@ pub(crate) async fn init_behind_commit(
     home: &std::path::Path,
     sdk: i32,
 ) -> tokio::task::JoinHandle<Result<(), Failure>> {
-    let holders = Arc::strong_count(&engine.state);
+    let holders = Arc::strong_count(&engine.config.turn);
     let init = tokio::spawn({
         let engine = engine.clone();
         let home = home.to_str().unwrap().to_string();
         async move { engine.init_async(&home, sdk).await }
     });
-    wait_for_clone(&engine.state, holders)
+    wait_for_clone(&engine.config.turn, holders)
         .await
         .expect("the init did not queue for the config");
     assert!(
@@ -61,28 +75,19 @@ pub(crate) async fn init_behind_commit(
     init
 }
 
-/// Returns once a teardown has begun; the caller holds the TUN slot, so it goes no further.
+/// Returns once a teardown has begun; the caller holds the TUN's close, so it goes no further.
 async fn tearing_down(engine: &Arc<Engine>) {
     until("the teardown did not begin", || {
-        engine.lifetime.stage() == Stage::Ending && engine.state.try_lock().is_err()
+        engine.life.stage() == Stage::Ending && engine.config.turn.try_lock().is_err()
     })
     .await;
-}
-
-fn lifecycle_count(engine: &Arc<Engine>) -> Arc<AtomicUsize> {
-    let count = Arc::new(AtomicUsize::new(0));
-    let seen = count.clone();
-    engine.observe_lifecycle(move || {
-        seen.fetch_add(1, Ordering::SeqCst);
-    });
-    count
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_asked_for_while_shutdown_tears_down_is_refused_at_once_and_after_reinit() {
     let (engine, _, home) = running("rules:\n  - MATCH,DIRECT\n").await;
     engine.stop_listeners().await;
-    let held = engine.tun.lock().await;
+    let held = engine.hold_tun_close().await;
     let shutdown = tokio::spawn({
         let engine = engine.clone();
         async move { engine.shutdown().await }
@@ -93,7 +98,7 @@ async fn a_start_asked_for_while_shutdown_tears_down_is_refused_at_once_and_afte
         let engine = engine.clone();
         async move {
             let ticket = engine.life_ticket()?;
-            engine.start_listeners_with(ticket).await
+            engine.start_listeners_with(ticket, None).await
         }
     });
     let started = timeout(PATIENCE, start)
@@ -105,7 +110,7 @@ async fn a_start_asked_for_while_shutdown_tears_down_is_refused_at_once_and_afte
         "{started:?}"
     );
 
-    drop(held);
+    held.release.notify_one();
     shutdown.await.unwrap();
     engine
         .init_async(home.path().to_str().unwrap(), 0)
@@ -128,7 +133,14 @@ async fn a_setup_ticketed_before_a_restart_is_refused_after_it() {
         .unwrap();
 
     let applied = engine
-        .setup_with(ticket, Origin::Host, setup_request(), None, None)
+        .setup(
+            ticket,
+            Origin::Host,
+            setup_request(),
+            None,
+            None,
+            crate::PeerAdmission::default(),
+        )
         .await;
     assert!(
         matches!(applied, Err(Failure::EngineBusy("shutting_down"))),
@@ -149,7 +161,14 @@ async fn a_ticket_from_another_engine_at_the_same_epoch_is_refused() {
     assert_eq!(foreign, other.life_ticket().unwrap());
 
     let applied = engine
-        .setup_with(foreign, Origin::Host, setup_request(), None, None)
+        .setup(
+            foreign,
+            Origin::Host,
+            setup_request(),
+            None,
+            None,
+            crate::PeerAdmission::default(),
+        )
         .await;
     assert!(
         format!("{applied:?}").contains("another engine"),
@@ -162,18 +181,18 @@ async fn a_ticket_from_another_engine_at_the_same_epoch_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shutdown_dropped_while_an_init_waits_still_ends_that_lifetime() {
     let (engine, port, home) = running("rules:\n  - MATCH,DIRECT\n").await;
-    let held = engine.intent.lock().await;
+    let held = engine.config.changes.lock().await;
     let setup = tokio::spawn({
         let engine = engine.clone();
-        async move { engine.setup(setup_request()).await }
+        async move { engine.host_setup(setup_request()).await }
     });
     until("the setup did not take the config", || {
-        engine.state.try_lock().is_err()
+        engine.config.turn.try_lock().is_err()
     })
     .await;
     // Polled here, not spawned: a pending first poll that has cloned the config has queued for it,
     // ahead of the teardown the shutdown below queues.
-    let holders = Arc::strong_count(&engine.state);
+    let holders = Arc::strong_count(&engine.config.turn);
     let mut init = Box::pin({
         let engine = engine.clone();
         let home = home.path().to_str().unwrap().to_string();
@@ -184,7 +203,7 @@ async fn a_shutdown_dropped_while_an_init_waits_still_ends_that_lifetime() {
     })
     .await;
     assert!(
-        first_init_poll.is_pending() && Arc::strong_count(&engine.state) > holders,
+        first_init_poll.is_pending() && Arc::strong_count(&engine.config.turn) > holders,
         "the init did not queue for the config the setup holds"
     );
 
@@ -201,7 +220,7 @@ async fn a_shutdown_dropped_while_an_init_waits_still_ends_that_lifetime() {
     timeout(PATIENCE, init).await.unwrap().unwrap();
     until(
         "the dropped shutdown did not end the lifetime once the init settled",
-        || engine.lifetime.stage() == Stage::Closed,
+        || engine.life.stage() == Stage::Closed,
     )
     .await;
     drop(std::net::TcpListener::bind(("127.0.0.1", port)).expect("the listener was closed"));
@@ -210,8 +229,8 @@ async fn a_shutdown_dropped_while_an_init_waits_still_ends_that_lifetime() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shutdown_whose_caller_goes_away_still_tears_down() {
     let (engine, port, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
-    let teardowns = lifecycle_count(&engine);
-    let held = engine.tun.lock().await;
+    let standing = engine.standing();
+    let held = engine.hold_tun_close().await;
     let caller = tokio::spawn({
         let engine = engine.clone();
         async move { engine.shutdown().await }
@@ -220,15 +239,15 @@ async fn a_shutdown_whose_caller_goes_away_still_tears_down() {
     caller.abort();
     let _ = caller.await;
     assert_eq!(
-        engine.lifetime.stage(),
+        engine.life.stage(),
         Stage::Ending,
         "the teardown went with its caller"
     );
 
-    drop(held);
+    held.release.notify_one();
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
-    assert_eq!(engine.lifetime.stage(), Stage::Closed);
-    assert_eq!(teardowns.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.life.stage(), Stage::Closed);
+    assert!(standing.has_changed().unwrap());
     assert!(!engine.is_initialized());
     drop(std::net::TcpListener::bind(("127.0.0.1", port)).expect("the listener was closed"));
 }
@@ -237,7 +256,7 @@ async fn a_shutdown_whose_caller_goes_away_still_tears_down() {
 async fn a_setup_whose_caller_goes_away_still_hands_its_callback_the_installed_level() {
     let (engine, _, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
     let text = b"mixed-port: 0\nlog-level: debug\nrules:\n  - MATCH,DIRECT\n";
-    let held = engine.intent.lock().await;
+    let held = engine.config.changes.lock().await;
     let (level_tx, level_rx) = oneshot::channel();
     let caller = tokio::spawn({
         let engine = engine.clone();
@@ -249,7 +268,7 @@ async fn a_setup_whose_caller_goes_away_still_hands_its_callback_the_installed_l
             });
             let ticket = engine.life_ticket()?;
             engine
-                .setup_with(
+                .setup(
                     ticket,
                     Origin::Host,
                     SetupRequest {
@@ -258,6 +277,7 @@ async fn a_setup_whose_caller_goes_away_still_hands_its_callback_the_installed_l
                     },
                     None,
                     Some(on_committed),
+                    crate::PeerAdmission::default(),
                 )
                 .await
         }
@@ -298,7 +318,7 @@ async fn a_second_init_waits_for_the_switch_the_first_has_begun() {
     })
     .await;
     assert!(
-        engine.state.try_lock().is_err(),
+        engine.config.turn.try_lock().is_err(),
         "the switch under way let the config go"
     );
     let mut second = Box::pin(engine.init_async(second_home.to_str().unwrap(), 62));
@@ -319,7 +339,7 @@ async fn a_second_init_waits_for_the_switch_the_first_has_begun() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_settles_before_the_old_saver_has_written() {
     let (engine, _, _home) = running(STORED_FAKE_IP).await;
-    let held = engine.shared.fake_ip_store.held.lock().await;
+    let held = engine.env.fake_ip_store.held.lock().await;
     let (settled_tx, settled_rx) = oneshot::channel();
     let mut setup = tokio::spawn({
         let engine = engine.clone();
@@ -329,12 +349,13 @@ async fn a_commit_settles_before_the_old_saver_has_written() {
             });
             let ticket = engine.life_ticket()?;
             engine
-                .setup_with(
+                .setup(
                     ticket,
                     Origin::Host,
                     setup_request(),
                     None,
                     Some(on_committed),
+                    crate::PeerAdmission::default(),
                 )
                 .await
         }
@@ -378,7 +399,10 @@ async fn an_update_whose_caller_goes_away_still_moves_the_listener() {
     // then is the caller going away.
     let caller = engine.update_with(ticket, Origin::Host, request, Some(on_committed));
     assert!(caller.now_or_never().is_none());
-    assert!(engine.state.try_lock().is_err(), "nothing took the config");
+    assert!(
+        engine.config.turn.try_lock().is_err(),
+        "nothing took the config"
+    );
     assert!(
         std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
         "the listener moved before the caller went away"
@@ -400,10 +424,13 @@ async fn an_init_waits_for_the_commit_holding_the_config_and_then_switches_home(
     let home_b = tempfile::tempdir().unwrap();
     let old_runtime = engine.runtime().unwrap();
     // Held after the install, where nothing but the config guard stands in an init's way.
-    let held = engine.tun.lock().await;
+    let held = engine.hold_tun_close().await;
+    let profile = home_a.path().join("config.yaml");
+    let config = std::fs::read_to_string(&profile).unwrap();
+    std::fs::write(&profile, format!("{MOVED_TUN}{config}")).unwrap();
     let setup = tokio::spawn({
         let engine = engine.clone();
-        async move { engine.setup(setup_request()).await }
+        async move { engine.host_setup(setup_request()).await }
     });
     until("the setup did not install its runtime", || {
         !Arc::ptr_eq(&engine.runtime().unwrap(), &old_runtime)
@@ -413,7 +440,7 @@ async fn an_init_waits_for_the_commit_holding_the_config_and_then_switches_home(
     let init = init_behind_commit(&engine, home_b.path(), 1).await;
     assert_eq!(engine.home().unwrap().root(), home_a.path());
 
-    drop(held);
+    held.release.notify_one();
     timeout(PATIENCE, setup).await.unwrap().unwrap().unwrap();
     timeout(PATIENCE, init).await.unwrap().unwrap().unwrap();
     assert_eq!(engine.home().unwrap().root(), home_b.path());
@@ -424,7 +451,7 @@ async fn an_init_waits_for_the_commit_holding_the_config_and_then_switches_home(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shutdown_that_joined_a_teardown_leaves_the_lifetime_after_it_open() {
     let (engine, _, home) = running("rules:\n  - MATCH,DIRECT\n").await;
-    let held = engine.tun.lock().await;
+    let held = engine.hold_tun_close().await;
     let first = tokio::spawn({
         let engine = engine.clone();
         async move { engine.shutdown().await }
@@ -433,7 +460,7 @@ async fn a_shutdown_that_joined_a_teardown_leaves_the_lifetime_after_it_open() {
 
     let mut joined = Box::pin(engine.shutdown());
     assert!(joined.as_mut().now_or_never().is_none());
-    drop(held);
+    held.release.notify_one();
     timeout(PATIENCE, first).await.unwrap().unwrap();
     engine
         .init_async(home.path().to_str().unwrap(), 0)
@@ -450,39 +477,39 @@ async fn a_shutdown_that_joined_a_teardown_leaves_the_lifetime_after_it_open() {
 
 /// Records the stage at the instant the config lock wakes its next holder.
 struct StageAtWake {
-    lifetime: Arc<Lifetime>,
+    life: Arc<Lifecycle>,
     seen: std::sync::Mutex<Option<Stage>>,
 }
 
 impl std::task::Wake for StageAtWake {
     fn wake(self: Arc<Self>) {
-        *lock(&self.seen) = Some(self.lifetime.stage());
+        *lock(&self.seen) = Some(self.life.stage());
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_teardown_is_owed_before_the_config_is_free_and_can_be_run_again() {
     let (engine, _, home) = running("rules:\n  - MATCH,DIRECT\n").await;
-    let held = engine.tun.lock().await;
-    let Some(Claim::Ours(teardown)) = engine.lifetime.claim() else {
+    let held = engine.hold_tun_close().await;
+    let Some(Claim::Ours(teardown)) = engine.life.claim() else {
         panic!("nothing else is ending this engine");
     };
     let mut run = Box::pin(engine.teardown(teardown));
     assert!(timeout(Duration::from_millis(200), &mut run).await.is_err());
 
     let woken = Arc::new(StageAtWake {
-        lifetime: engine.lifetime.clone(),
+        life: engine.life.clone(),
         seen: Default::default(),
     });
     let waker = std::task::Waker::from(woken.clone());
-    let mut next = Box::pin(engine.state.clone().lock_owned());
+    let mut next = Box::pin(engine.config.turn.clone().lock_owned());
     let polled =
         std::future::Future::poll(next.as_mut(), &mut std::task::Context::from_waker(&waker));
     assert!(polled.is_pending());
     drop(run);
     assert_eq!(*lock(&woken.seen), Some(Stage::Owed));
     drop(next);
-    drop(held);
+    held.release.notify_one();
 
     let path = home.path().to_str().unwrap();
     assert!(matches!(
@@ -494,25 +521,25 @@ async fn a_dropped_teardown_is_owed_before_the_config_is_free_and_can_be_run_aga
         Err(Failure::TeardownOwed)
     ));
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
-    assert_eq!(engine.lifetime.stage(), Stage::Closed);
+    assert_eq!(engine.life.stage(), Stage::Closed);
     assert!(!engine.is_initialized());
 }
 
 #[tokio::test]
 async fn a_shutdown_that_joined_an_owed_teardown_leaves_it_to_the_next() {
     let (engine, _, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
-    let Some(Claim::Ours(first)) = engine.lifetime.claim() else {
+    let Some(Claim::Ours(first)) = engine.life.claim() else {
         panic!("nothing else is ending this engine");
     };
     let mut joined = Box::pin(engine.shutdown());
     assert!(joined.as_mut().now_or_never().is_none());
     drop(first);
     timeout(PATIENCE, joined).await.unwrap();
-    assert_eq!(engine.lifetime.stage(), Stage::Owed);
+    assert_eq!(engine.life.stage(), Stage::Owed);
     assert!(engine.is_initialized());
 
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
-    assert_eq!(engine.lifetime.stage(), Stage::Closed);
+    assert_eq!(engine.life.stage(), Stage::Closed);
     assert!(!engine.is_initialized());
 }
 
@@ -522,22 +549,22 @@ const NO_DEVICE: &str = "concord/none";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_named_tun_that_does_not_come_up_is_turned_off_after_its_caller_goes_away() {
     let (engine, _, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
-    let held = engine.tun.lock().await;
+    let held = engine.hold_tun_close().await;
     let caller = tokio::spawn({
         let engine = engine.clone();
         async move { engine.start_named_tun(Some(NO_DEVICE.into())).await }
     });
     until("the update did not take the config", || {
-        engine.state.try_lock().is_err()
+        engine.config.turn.try_lock().is_err()
     })
     .await;
     caller.abort();
     let _ = caller.await;
 
-    drop(held);
-    let state = timeout(PATIENCE, engine.state.lock()).await.unwrap();
+    held.release.notify_one();
+    let state = timeout(PATIENCE, engine.config.turn.lock()).await.unwrap();
     assert!(
-        !state.as_ref().unwrap().tun.enable,
+        !state.applied.as_ref().unwrap().tun.enable,
         "TUN stayed on after the caller of its failed start went away"
     );
     drop(state);
@@ -552,8 +579,102 @@ async fn a_named_tun_that_does_not_come_up_answers_why_and_stays_off() {
         matches!(started, Err(crate::tun::TunStartError::Unavailable(_))),
         "{started:?}"
     );
-    assert!(!engine.state.lock().await.as_ref().unwrap().tun.enable);
+    assert!(
+        !engine
+            .config
+            .turn
+            .lock()
+            .await
+            .applied
+            .as_ref()
+            .unwrap()
+            .tun
+            .enable
+    );
     engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_patch_is_read_whole_or_not_at_all() {
+    let (engine, _, home) = running("rules:\n  - MATCH,DIRECT\n").await;
+    let before = engine.general().await.unwrap();
+    let patch = || GeneralPatch {
+        unified_delay: Some(true),
+        tun: Some(TunPatch {
+            enable: true,
+            device: Some(NO_DEVICE.into()),
+            auto_route: None,
+        }),
+        ..GeneralPatch::default()
+    };
+    let header = home.path().join(crate::accepted::HEADER);
+    std::fs::remove_file(&header).unwrap();
+    std::fs::create_dir(&header).unwrap();
+    assert!(engine.update(patch().into()).await.is_err());
+    assert_eq!(engine.general().await.unwrap(), before);
+    std::fs::remove_dir(&header).unwrap();
+
+    let held = engine.hold_tun_close().await;
+    let update = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.update(patch().into()).await }
+    });
+    timeout(PATIENCE, held.reached.notified()).await.unwrap();
+    assert!(engine.general().now_or_never().is_none());
+    held.release.notify_one();
+    let after = timeout(PATIENCE, engine.general()).await.unwrap().unwrap();
+    assert_eq!(after.seq, before.seq + 1);
+    assert!(after.unified_delay && !after.tun.enable);
+    update.await.unwrap().unwrap();
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delay_tests_keep_the_unified_delay_in_force_until_a_change_to_it_is_accepted() {
+    use concord_group::TestDefaults;
+
+    let (engine, _, home) = running("unified-delay: true\nrules:\n  - MATCH,DIRECT\n").await;
+    let unified = || engine.env.options.unified_delay();
+    let patch = |unified_delay| GeneralPatch {
+        unified_delay,
+        ipv6: Some(false),
+        ..GeneralPatch::default()
+    };
+    assert!(unified());
+
+    let header = home.path().join(crate::accepted::HEADER);
+    std::fs::remove_file(&header).unwrap();
+    std::fs::create_dir(&header).unwrap();
+    let refused = engine
+        .host_setup(SetupRequest {
+            source: ProfileSource::Text("rules:\n  - MATCH,DIRECT\n".into()),
+            ..setup_request()
+        })
+        .await;
+    assert!(refused.is_err(), "the apply had nowhere to save");
+    assert!(unified(), "an apply that failed set it");
+    assert!(engine.update(patch(Some(false)).into()).await.is_err());
+    assert!(unified(), "a patch that failed set it");
+    std::fs::remove_dir(&header).unwrap();
+
+    engine.update(patch(None).into()).await.unwrap();
+    assert!(unified(), "a patch that does not name it set it");
+    engine.update(patch(Some(false)).into()).await.unwrap();
+    assert!(!unified());
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_takes_back_the_fault_of_a_tun_that_did_not_come_up() {
+    let (engine, _, _home) = running("rules:\n  - MATCH,DIRECT\n").await;
+    let faulted = || {
+        let faults = engine.read_standing().faults;
+        faults.iter().any(|f| f.service == crate::Service::Tun)
+    };
+    let started = engine.start_named_tun(Some(NO_DEVICE.into())).await;
+    assert!(started.is_err() && faulted());
+    engine.shutdown().await;
+    assert!(!faulted());
 }
 
 /// On one thread the update, which never waits, runs to its end at the test's first yield.
@@ -566,14 +687,14 @@ async fn a_system_dns_update_during_an_install_reaches_the_runtime_it_installs()
         running("dns:\n  enable: true\n  nameserver:\n    - system\nrules:\n  - MATCH,DIRECT\n")
             .await;
     let text = b"log-level: debug\ndns:\n  enable: true\n  nameserver:\n    - system\nrules:\n  - MATCH,DIRECT\n";
-    let held = engine.intent.lock().await;
+    let held = engine.config.changes.lock().await;
     let setup = tokio::spawn({
         let engine = engine.clone();
         let request = SetupRequest {
             source: ProfileSource::Text(text.to_vec()),
             ..setup_request()
         };
-        async move { engine.setup(request).await }
+        async move { engine.host_setup(request).await }
     });
     // Saved once the runtime is built, with the install still to come.
     until("the commit did not save the profile", || {

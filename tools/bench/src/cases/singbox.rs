@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{Case, Spec, UUID};
 
@@ -60,4 +60,12 @@ pub(super) fn case(spec: Spec, host: &str, port: u16, certs: &Path) -> Option<Ca
         });
     }
     None
+}
+
+pub fn config(cases: &[Case]) -> Value {
+    json!({
+        "log": {"level": "error"},
+        "inbounds": cases.iter().filter_map(|c| c.singbox_listener.clone()).collect::<Vec<_>>(),
+        "outbounds": [{"type": "direct", "tag": "direct"}]
+    })
 }

@@ -44,9 +44,7 @@ pub struct BuildCtx {
     pub underlay: Underlay,
     /// On the QUIC connections a node dials.
     pub quic_windows: Option<QuicWindowLimit>,
-    /// On the HTTP/2 sessions a naive node dials.
-    pub naive_h2_windows: Option<H2WindowLimit>,
-    /// On the HTTP/2 connections of a node's transport or multiplexer.
+    /// On the HTTP/2 connections a node dials.
     pub h2_windows: Option<H2WindowLimit>,
     /// Of the userspace stacks that outbounds such as WireGuard dial through.
     pub tcp_buffers: Option<crate::stack::TcpBufferCeilings>,
@@ -62,7 +60,6 @@ impl BuildCtx {
             tasks,
             underlay: Underlay::default(),
             quic_windows: None,
-            naive_h2_windows: None,
             h2_windows: None,
             tcp_buffers: None,
         }
@@ -98,12 +95,7 @@ impl BuildCtx {
 fn read_profile_file(home: Option<&HomeDir>, path: &str) -> io::Result<Vec<u8>> {
     match home {
         Some(home) => {
-            let resolved = home.confine_profile_file(path).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("path is not subpath of home directory: {path}"),
-                )
-            })?;
+            let resolved = home.confine_profile_file(path)?;
             home.read_bounded(&resolved, DEFAULT_RESOURCE_LIMIT)
         }
         None => read_to_vec_bounded(std::fs::File::open(path)?, DEFAULT_RESOURCE_LIMIT),

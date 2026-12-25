@@ -831,7 +831,86 @@ async fn a_new_syn_leaves_the_old_connection_to_finish_writing_its_socket() {
     assert_eq!(attached.moved(), (up.len() as u64, 0));
     assert_eq!(link.client.len(), 1);
     assert!(
-        link.client.is_bound(client_addr, server_addr),
+        link.client.owns(client_addr, server_addr),
         "the new connection"
     );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_segment_received_twice_is_reported_beside_a_full_load_of_data() {
+    let mut stack = TcpStack::new(StackConfig::default());
+    let mut out = Wire::default();
+    let (mut stream, ack, peer) = accepted(&mut stack, &mut out);
+    stamped(&mut stack, &mut out, peer, ack, 100, b"abcd");
+    stack.poll(&mut out);
+    out.packets.clear();
+
+    stamped(&mut stack, &mut out, peer, ack, 100, b"abcd");
+    stream.write_all(&pattern(4 * MSS, 4)).await.unwrap();
+    stack.poll(&mut out);
+    let next = segment(&out.packets[0]);
+    assert!(!next.payload.is_empty());
+    assert_eq!(next.options.sack_blocks(), [(peer, peer + 4)]);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_full_segment_sent_again_leaves_room_for_the_sack_blocks_owed() {
+    let mut stack = TcpStack::new(StackConfig::default());
+    let mut out = Wire::default();
+    let (mut stream, ack, peer) = accepted(&mut stack, &mut out);
+    let full = MSS - 12;
+    stream.write_all(&pattern(full, 5)).await.unwrap();
+    stack.poll(&mut out);
+    out.packets.clear();
+
+    let mut again = Vec::new();
+    for _ in 0..500 {
+        tokio::time::advance(Duration::from_millis(10)).await;
+        stamped(&mut stack, &mut out, peer + 10, ack, 100, b"late");
+        stack.poll(&mut out);
+        for packet in out.packets.drain(..) {
+            let sent = segment(&packet);
+            if !sent.payload.is_empty() {
+                assert!(!sent.options.sack_blocks().is_empty());
+                again.push((sent.seq - ack, sent.payload.len()));
+            }
+        }
+    }
+    let reached = again.iter().map(|&(at, len)| at as usize + len).max();
+    assert_eq!(reached, Some(full), "{again:?}");
+    assert!(again.iter().any(|&(at, _)| at == 0), "{again:?}");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_tail_probe_of_new_data_leaves_room_for_the_sack_blocks_owed() {
+    let mut stack = TcpStack::new(StackConfig::default());
+    let mut out = Wire::default();
+    let (mut stream, first, peer) = accepted(&mut stack, &mut out);
+    stream.write_all(b"timed").await.unwrap();
+    stack.poll(&mut out);
+    out.packets.clear();
+    tokio::time::advance(Duration::from_millis(20)).await;
+    let ack = first + 5;
+    stamped(&mut stack, &mut out, peer + 10, ack, 100, b"late");
+    stream.write_all(&pattern(16 * MSS, 6)).await.unwrap();
+    stack.poll(&mut out);
+    let flight = out
+        .packets
+        .drain(..)
+        .map(|packet| segment(&packet).payload.len())
+        .sum::<usize>();
+    assert!(flight < 16 * MSS, "the window holds nothing back");
+
+    for _ in 0..500 {
+        tokio::time::advance(Duration::from_millis(10)).await;
+        stack.poll(&mut out);
+        if let Some(packet) = out.packets.first() {
+            let sent = segment(packet);
+            assert_eq!((sent.seq - ack) as usize, flight);
+            assert!(!sent.payload.is_empty());
+            assert_eq!(sent.options.sack_blocks(), [(peer + 10, peer + 14)]);
+            return;
+        }
+    }
+    panic!("no tail probe");
 }

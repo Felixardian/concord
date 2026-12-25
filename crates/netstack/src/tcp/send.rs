@@ -1,14 +1,15 @@
 use std::io::IoSlice;
 
+use crate::bbr::CaState;
 use crate::buffer::CHUNK;
 use crate::seq::Seq;
 use crate::stream::SharedState;
 use crate::wire::{
-    FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_SYN, IPV4_HEADER, IPV6_HEADER, L4Checksum, TCP_HEADER,
-    TcpHeader, TcpOptions, emit_tcp, emit_tcp_head, options_len,
+    FLAG_ACK, FLAG_FIN, FLAG_PSH, FLAG_SYN, IPV6_HEADER, L4Checksum, TCP_HEADER, TcpHeader,
+    TcpOptions, emit_tcp, emit_tcp_head, ip_header_len, options_len,
 };
 
-use super::{Egress, Phase, Sent, State, Tcb, mss_for};
+use super::{Egress, Sent, State, Tcb, mss_for};
 
 /// The most payload slices one [`Egress::send_in_place`] is handed.
 pub const PAYLOAD_SLICES: usize = (u16::MAX as usize).div_ceil(CHUNK) + 1;
@@ -49,19 +50,19 @@ impl Tcb {
             options.timestamp = Some((self.ts_value(now), self.ts_recent));
         }
         if self.sack_ok {
-            let limit = if self.ts_ok { 3 } else { 4 };
+            let due = self.sack_blocks_due();
             let mut blocks = std::mem::take(&mut self.sack_scratch);
-            self.ooo.sack_blocks(&mut blocks, limit);
+            self.ooo.sack_blocks(&mut blocks, due);
             if let Some(dsack) = self.dsack {
                 blocks.insert(0, dsack);
-                blocks.truncate(limit);
+                blocks.truncate(due);
             }
             for (slot, (l, r)) in options.sack.iter_mut().zip(blocks.iter()) {
                 *slot = (l.0, r.0);
             }
-            options.sack_len = blocks.len().min(limit) as u8;
+            options.sack_len = blocks.len() as u8;
             self.sack_scratch = blocks;
-            let fixed = self.ip_header() + TCP_HEADER + payload;
+            let fixed = ip_header_len(self.remote.ip()) + TCP_HEADER + payload;
             while options.sack_len > 0 && fixed + options_len(&options) > self.config.mtu {
                 options.sack_len -= 1;
             }
@@ -166,32 +167,36 @@ impl Tcb {
             self.refresh_window_update_at(state);
         }
         if sent {
-            self.after_send(flags, now);
+            self.after_send(flags, options.sack_len > 0, now);
         }
         sent
     }
 
-    fn after_send(&mut self, flags: u8, now: u64) {
+    fn after_send(&mut self, flags: u8, sacked: bool, now: u64) {
         if flags & FLAG_ACK != 0 {
             self.ack_sent = self.rcv_nxt;
         }
         self.ack_pending = false;
         self.ack_now = false;
         self.ack_at = None;
-        self.dsack = None;
+        // It goes first, so a segment with room for any block carried it.
+        if sacked {
+            self.dsack = None;
+        }
         self.last_send = now;
     }
 
-    fn ip_header(&self) -> usize {
-        if self.remote.is_ipv4() {
-            IPV4_HEADER
-        } else {
-            IPV6_HEADER
+    /// The SACK blocks the next segment owes, the DSACK included.
+    pub(super) fn sack_blocks_due(&self) -> usize {
+        if !self.sack_ok {
+            return 0;
         }
+        let limit = if self.ts_ok { 3 } else { 4 };
+        (self.ooo.ranges() + usize::from(self.dsack.is_some())).min(limit)
     }
 
     pub(super) fn payload_room(&self, sack_blocks: usize) -> u32 {
-        let ip = self.ip_header();
+        let ip = ip_header_len(self.remote.ip());
         let mut options = TcpOptions::default();
         if self.ts_ok {
             options.timestamp = Some((0, 0));
@@ -202,6 +207,38 @@ impl Tcb {
             .mtu
             .saturating_sub(ip + TCP_HEADER + options_len(&options)) as u32;
         room.min(self.mss).max(1)
+    }
+
+    /// Accounts for `len` new bytes sent from SND.NXT in segments of `room`.
+    pub(super) fn record_sent(&mut self, len: u32, fin: bool, room: u32, now: u64) {
+        self.advance_pacing(now, len, u64::from(len.div_ceil(room).max(1)));
+        let stamp = self.stamp(now);
+        let start = self.snd_nxt;
+        let end = start + len + u32::from(fin);
+        let mut from = start;
+        loop {
+            let to = from + room.min(len - from.since(start));
+            let last = to == start + len;
+            self.sent.push_back(Sent {
+                start: from,
+                end: if last { end } else { to },
+                fin: fin && last,
+                sent_at: now,
+                sacked: false,
+                lost: false,
+                retrans: false,
+                stamp,
+            });
+            if last {
+                break;
+            }
+            from = to;
+        }
+        self.snd_nxt = end;
+        if self.phase == CaState::Recovery {
+            self.prr_out += len + u32::from(fin);
+        }
+        self.max_inflight = self.max_inflight.max(self.inflight());
     }
 
     /// Sends what the windows allow: SYN or SYN-ACK, lost segments, new data, FIN, and an ACK
@@ -252,12 +289,7 @@ impl Tcb {
             }
             _ => {}
         }
-        let sack_room = if self.sack_ok && !self.ooo.is_empty() {
-            if self.ts_ok { 3 } else { 4 }
-        } else {
-            0
-        };
-        let room = self.payload_room(sack_room);
+        let room = self.payload_room(self.sack_blocks_due());
         if !self.retransmit_lost(now, state, egress, on_full) {
             return false;
         }
@@ -323,7 +355,12 @@ impl Tcb {
         let Some(seg) = self.sent.get(index).copied() else {
             return Resent::Window;
         };
-        let (payload, fin) = self.sendable(seg.start, seg.end, seg.fin, self.payload_room(0));
+        let (payload, fin) = self.sendable(
+            seg.start,
+            seg.end,
+            seg.fin,
+            self.payload_room(self.sack_blocks_due()),
+        );
         if payload == 0 && !fin {
             return Resent::Window;
         }
@@ -350,7 +387,7 @@ impl Tcb {
             stored.stamp = stamp;
         }
         self.retrans_bytes += len;
-        if self.phase == Phase::Recovery {
+        if self.phase == CaState::Recovery {
             self.prr_out += len;
         }
         Resent::Sent(end)
@@ -433,34 +470,8 @@ impl Tcb {
                 return false;
             }
             *on_full = Output::Spent;
-            self.advance_pacing(now, len, u64::from(len.div_ceil(room).max(1)));
-            let stamp = self.stamp(now);
             let start = self.snd_nxt;
-            let end = start + len + u32::from(fin);
-            let mut from = start;
-            loop {
-                let to = from + room.min(len - from.since(start));
-                let last = to == start + len;
-                self.sent.push_back(Sent {
-                    start: from,
-                    end: if last { end } else { to },
-                    fin: fin && last,
-                    sent_at: now,
-                    sacked: false,
-                    lost: false,
-                    retrans: false,
-                    stamp,
-                });
-                if last {
-                    break;
-                }
-                from = to;
-            }
-            self.snd_nxt = end;
-            if self.phase == Phase::Recovery {
-                self.prr_out += len + u32::from(fin);
-            }
-            self.max_inflight = self.max_inflight.max(self.inflight());
+            self.record_sent(len, fin, room, now);
             if self.rto_at.is_none() {
                 self.rto_at = Some(now + self.rto());
             }
@@ -486,7 +497,7 @@ mod tests {
     use super::*;
     use crate::buffer::ChunkPool;
     use crate::tcp::TcpConfig;
-    use crate::wire::TcpSegment;
+    use crate::wire::{IPV4_HEADER, TcpSegment};
 
     #[test]
     fn the_window_is_recorded_when_encoded_even_if_egress_rejects_it() {

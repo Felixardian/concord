@@ -10,9 +10,9 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use concord_common::sync::lock;
 use concord_common::{CoreError, FlowMeta, OutboundKind, is_refused};
-use concord_config::filter::Matcher;
+use concord_config::group::GroupKind;
+use concord_config::members::{Selection, selected};
 use concord_platform::is_local_exhaustion;
-use indexmap::IndexMap;
 use tokio::time::Instant;
 
 use crate::TestUrl;
@@ -38,7 +38,18 @@ pub enum Policy {
     Smart { tolerance: u16, priority: Priority },
     Fallback,
     LoadBalance(Strategy),
-    Relay,
+}
+
+impl Policy {
+    fn kind(&self) -> GroupKind {
+        match self {
+            Policy::Select { .. } => GroupKind::Select,
+            Policy::UrlTest { .. } => GroupKind::UrlTest,
+            Policy::Smart { .. } => GroupKind::Smart,
+            Policy::Fallback => GroupKind::Fallback,
+            Policy::LoadBalance(_) => GroupKind::LoadBalance,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -95,10 +106,7 @@ pub(crate) struct GroupParts {
     pub quarantined: Arc<HashSet<String>>,
     pub own: Vec<Item>,
     pub uses: Vec<Arc<ProxyProvider>>,
-    pub use_position: IndexMap<String, i32>,
-    pub filter: Vec<Matcher>,
-    pub exclude_filter: Vec<Matcher>,
-    pub exclude_type: Vec<String>,
+    pub selection: Selection,
     pub own_check: Option<Arc<Check>>,
     pub test_timeout: Duration,
     pub max_failed: u32,
@@ -186,15 +194,12 @@ impl Group {
         &self.parts.policy
     }
 
+    pub(crate) fn kind(&self) -> GroupKind {
+        self.parts.policy.kind()
+    }
+
     pub fn type_name(&self) -> &'static str {
-        match self.parts.policy {
-            Policy::Select { .. } => "Selector",
-            Policy::UrlTest { .. } => "URLTest",
-            Policy::Smart { .. } => "Smart",
-            Policy::Fallback => "Fallback",
-            Policy::LoadBalance(_) => "LoadBalance",
-            Policy::Relay => "Relay",
-        }
+        self.kind().display_name()
     }
 
     pub fn health(&self) -> &NodeHealth {
@@ -235,13 +240,7 @@ impl Group {
 
     /// Select, url-test, smart and fallback take a manual pick.
     pub fn is_selectable(&self) -> bool {
-        matches!(
-            self.parts.policy,
-            Policy::Select { .. }
-                | Policy::UrlTest { .. }
-                | Policy::Smart { .. }
-                | Policy::Fallback
-        )
+        !self.is_load_balance()
     }
 
     pub fn empty_fallback(&self) -> &Arc<Leaf> {
@@ -300,7 +299,7 @@ impl Group {
         }
         let next = Arc::new(self.compute());
         if let Some(pick) = pending.as_deref() {
-            if self.lists(&next, pick) {
+            if self.keeps(&next, pick) {
                 self.parts
                     .shared
                     .selections
@@ -320,6 +319,16 @@ impl Group {
                 && self.empty_fallback().name().as_ref() == proxy)
     }
 
+    fn is_dropped(&self, members: &Members, name: &str) -> bool {
+        members.ghosts().iter().any(|ghost| *ghost.name == *name)
+            || self.parts.quarantined.contains(name)
+    }
+
+    /// A dropped member cannot be picked anew, but a group already set to one refuses.
+    fn keeps(&self, members: &Members, proxy: &str) -> bool {
+        self.lists(members, proxy) || self.is_dropped(members, proxy)
+    }
+
     fn awaiting_provider(&self, members: &Members) -> bool {
         self.parts
             .uses
@@ -330,7 +339,7 @@ impl Group {
 
     pub(crate) fn restore_pick(&self, proxy: &str) -> bool {
         let members = self.members();
-        if self.lists(&members, proxy) {
+        if self.keeps(&members, proxy) {
             return true;
         }
         if self.awaiting_provider(&members) {
@@ -351,64 +360,13 @@ impl Group {
             .map(|snapshot| snapshot.version())
             .collect();
 
-        let mut sections: Vec<(Option<Arc<str>>, Vec<Item>)> = Vec::new();
-        let has_own = !parts.own.is_empty();
-        if has_own {
-            sections.push((None, parts.own.clone()));
-        }
-        for (provider, snapshot) in parts.uses.iter().zip(&snapshots) {
-            let items = if parts.filter.is_empty() {
-                snapshot.items().to_vec()
-            } else {
-                let mut seen = HashSet::new();
-                let mut kept = Vec::new();
-                for filter in &parts.filter {
-                    for item in snapshot.items() {
-                        if filter.is_match(item.name()) && seen.insert(item.name().clone()) {
-                            kept.push(item.clone());
-                        }
-                    }
-                }
-                kept
-            };
-            sections.push((Some(provider.name().clone()), items));
-        }
-        let providers_total = sections.len();
-        let mut items = self.join(sections, has_own);
-
-        if providers_total > 1 && parts.filter.len() > 1 {
-            let mut seen = HashSet::new();
-            let mut ordered = Vec::with_capacity(items.len());
-            for filter in &parts.filter {
-                for item in &items {
-                    if filter.is_match(item.name()) && seen.insert(item.name().clone()) {
-                        ordered.push(item.clone());
-                    }
-                }
-            }
-            for item in &items {
-                if seen.insert(item.name().clone()) {
-                    ordered.push(item.clone());
-                }
-            }
-            items = ordered;
-        }
-        if !parts.exclude_filter.is_empty() {
-            items.retain(|item| {
-                !parts
-                    .exclude_filter
-                    .iter()
-                    .any(|filter| filter.is_match(item.name()))
-            });
-        }
-        if !parts.exclude_type.is_empty() {
-            items.retain(|item| {
-                !parts
-                    .exclude_type
-                    .iter()
-                    .any(|excluded| item.type_name().eq_ignore_ascii_case(excluded))
-            });
-        }
+        let provided: Vec<(&str, &[Item])> = parts
+            .uses
+            .iter()
+            .zip(&snapshots)
+            .map(|(provider, snapshot)| (provider.name().as_ref(), snapshot.items()))
+            .collect();
+        let items = parts.selection.members(&parts.own, &provided);
 
         let mut nodes = Vec::with_capacity(items.len());
         let mut ghosts = Vec::new();
@@ -425,13 +383,8 @@ impl Group {
                 .collect(),
             _ => Box::new([]),
         };
-        let emptiness = if !nodes.is_empty() {
-            Emptiness::NotEmpty
-        } else if (!ghosts.is_empty() || parts.refused) && !parts.explicit_fallback {
-            Emptiness::Quarantined
-        } else {
-            Emptiness::Fallback
-        };
+        let any_dropped = !ghosts.is_empty() || parts.refused;
+        let emptiness = Emptiness::of(nodes.is_empty(), any_dropped, parts.explicit_fallback);
         let id = self.next_members_id.fetch_add(1, Ordering::Relaxed);
         let watch = if self.watches_health() {
             for node in &nodes {
@@ -457,43 +410,9 @@ impl Group {
         }
     }
 
-    fn join(&self, sections: Vec<(Option<Arc<str>>, Vec<Item>)>, has_own: bool) -> Vec<Item> {
-        let positions = &self.parts.use_position;
-        if positions.is_empty() || !has_own {
-            return sections.into_iter().flat_map(|(_, items)| items).collect();
-        }
-        let mut sections = sections.into_iter();
-        let named = sections.next().map(|(_, items)| items).unwrap_or_default();
-        let mut before: Vec<Vec<Item>> = vec![Vec::new(); named.len() + 1];
-        for (provider, items) in sections {
-            let position = provider
-                .as_deref()
-                .and_then(|name| positions.get(name))
-                .map_or(named.len(), |position| {
-                    usize::try_from(*position).unwrap_or(0).min(named.len())
-                });
-            if let Some(slot) = before.get_mut(position) {
-                slot.extend(items);
-            }
-        }
-        let mut out = Vec::new();
-        for (index, section) in before.into_iter().enumerate() {
-            out.extend(section);
-            if let Some(item) = named.get(index) {
-                out.push(item.clone());
-            }
-        }
-        out
-    }
-
-    /// The members the host lists: the members, or the empty fallback standing in
-    /// for none, or nothing when the group refuses.
     pub(crate) fn listed<'a>(&self, members: &'a Members) -> Cow<'a, [Node]> {
-        match members.emptiness() {
-            Emptiness::NotEmpty => members.nodes().into(),
-            Emptiness::Fallback => vec![Node::Leaf(self.parts.empty_fallback.clone())].into(),
-            Emptiness::Quarantined => Vec::new().into(),
-        }
+        let fallback = || Node::Leaf(self.parts.empty_fallback.clone());
+        members.emptiness().listed(members.nodes(), fallback)
     }
 
     pub fn listing(&self, members: &Members) -> Vec<Arc<str>> {
@@ -544,27 +463,19 @@ impl Group {
         };
         match &self.parts.policy {
             Policy::Select { default_selected } => {
-                let chosen = self
-                    .parts
-                    .shared
-                    .selections
-                    .get(&self.parts.name)
-                    .or_else(|| Some(default_selected.clone()).filter(|name| !name.is_empty()));
-                if let Some(chosen) = chosen {
-                    if let Some(node) = members.find(&chosen) {
-                        return Pick::Node(node.clone());
-                    }
-                    let ghost = members.ghosts().iter().find(|ghost| ghost.name == chosen);
-                    if ghost.is_some() || self.parts.quarantined.contains(&*chosen) {
-                        return Pick::Rejected {
-                            reason: Arc::from(format!(
-                                "the selected node {chosen} is not supported by this core"
-                            )),
-                            shown: ghost.map_or_else(|| chosen.clone(), |ghost| ghost.name.clone()),
-                        };
-                    }
+                let pick = self.parts.shared.selections.get(&self.parts.name);
+                let pick = pick.as_deref().unwrap_or_default();
+                let is_dropped = |name: &str| self.is_dropped(members, name);
+                let find = |name: &str| members.find(name);
+                match selected(pick, default_selected, first, find, is_dropped) {
+                    Ok(node) => Pick::Node(node.clone()),
+                    Err(dropped) => Pick::Rejected {
+                        reason: Arc::from(format!(
+                            "the selected node {dropped} is not supported by this core"
+                        )),
+                        shown: Arc::from(dropped),
+                    },
                 }
-                Pick::Node(first.clone())
             }
             Policy::UrlTest { tolerance } => Pick::Node(self.url_test_pick(members, *tolerance)),
             Policy::Smart { .. } => {
@@ -599,10 +510,6 @@ impl Group {
                 let index = strategy.pick(nodes, flow, host, &self.parts.url, touch == Touch::Yes);
                 Pick::Node(nodes.get(index).unwrap_or(first).clone())
             }
-            Policy::Relay => Pick::Rejected {
-                reason: Arc::from("relay groups are not supported by this core"),
-                shown: Arc::from(""),
-            },
         }
     }
 
@@ -721,18 +628,11 @@ impl Group {
         (pick.name().to_string(), id)
     }
 
-    /// What `proxy.list` shows as `fixed`: a manual pick of an url-test or fallback.
-    pub fn fixed(&self) -> String {
-        match self.parts.policy {
-            Policy::UrlTest { .. } | Policy::Smart { .. } | Policy::Fallback => self
-                .parts
-                .shared
-                .selections
-                .get(&self.parts.name)
-                .map(|name| name.to_string())
-                .unwrap_or_default(),
-            _ => String::new(),
-        }
+    /// The manual pick, empty for one the group does not list.
+    pub(crate) fn fixed(&self, members: &Members) -> String {
+        let pick = self.parts.shared.selections.get(&self.parts.name);
+        pick.filter(|pick| self.lists(members, pick))
+            .map_or_else(String::new, |pick| pick.to_string())
     }
 
     /// A load balancer answers for its members. Other groups defer unless disabled.

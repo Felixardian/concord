@@ -45,6 +45,8 @@ mod jls;
 mod realm;
 #[path = "interop/t1.rs"]
 mod t1;
+#[path = "interop/trusttunnel.rs"]
+mod trusttunnel;
 #[path = "interop/vless_encryption.rs"]
 mod vless_encryption;
 #[path = "interop/xray.rs"]
@@ -597,6 +599,7 @@ fn cases(certs: &Certs) -> Vec<Case> {
     all.extend(t1::cases(certs));
     all.extend(jls::cases(certs));
     all.extend(realm::cases(certs));
+    all.extend(trusttunnel::cases(certs));
     all.push(case(
         "socks-open",
         "socks5",

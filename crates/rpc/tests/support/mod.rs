@@ -1,6 +1,6 @@
 use std::io;
 
-use concord_rpc::{Incoming, MessageChannel, MessageReader, MessageWriter, SendError};
+use concord_message::{Incoming, MessageChannel, MessageReader, MessageWriter, SendError};
 use tokio::sync::mpsc;
 
 /// A channel in memory standing for the transport.

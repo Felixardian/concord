@@ -15,6 +15,7 @@ pub struct NativePlatform {
     #[cfg(any(linux_host, target_os = "macos"))]
     tun_dns: RwLock<Vec<IpAddr>>,
     tables: netinfo::Cache,
+    owners: owner::Owners,
 }
 
 impl NativePlatform {
@@ -42,12 +43,7 @@ impl Platform for NativePlatform {
     }
 
     async fn find_owner(&self, flow: &FlowKey) -> Option<ProcessInfo> {
-        let (network, src) = (flow.network, flow.src);
-        tokio::task::spawn_blocking(move || owner::find_owner_blocking(network, src))
-            .await
-            .inspect_err(|err| tracing::warn!("process lookup task failed: {err}"))
-            .ok()
-            .flatten()
+        self.owners.find(flow).await
     }
 
     fn default_interface(&self) -> Option<InterfaceInfo> {

@@ -4,7 +4,6 @@ const OTHER_PIN: &str = "d2fc4bcc4b1b24ee4ad6b4a35ac1e4d9d3d6a4b4a0a8b7a9c0fbd6b
 
 fn options(out: &Path, target: &str) -> Options {
     Options {
-        easytier: true,
         target: target.to_string(),
         out: out.to_path_buf(),
         plist: None,
@@ -13,18 +12,16 @@ fn options(out: &Path, target: &str) -> Options {
 }
 
 fn built(dir: &Path, pin: Option<String>) -> Built {
-    let plugin_pin = pin.as_ref().map(|_| hash("plugin"));
-    built_with(dir, pin, plugin_pin, &core_bytes())
+    built_with(dir, pin, &core_bytes())
 }
 
 fn core_bytes() -> String {
-    format!("core {} {}", hash("library"), hash("plugin"))
+    format!("core {}", hash("library"))
 }
 
-fn built_with(dir: &Path, pin: Option<String>, plugin_pin: Option<String>, core: &str) -> Built {
+fn built_with(dir: &Path, pin: Option<String>, core: &str) -> Built {
     fs::write(dir.join("concord"), core).unwrap();
     fs::write(dir.join("libconcord_tsnet.so"), "library").unwrap();
-    fs::write(dir.join("libconcord_easytier.so"), "plugin").unwrap();
     let mut inputs = inputs::Inputs::default();
     inputs.files.insert(dir.join("main.rs"));
     inputs.directories.insert(dir.to_path_buf());
@@ -32,10 +29,6 @@ fn built_with(dir: &Path, pin: Option<String>, plugin_pin: Option<String>, core:
         core: dir.join("concord"),
         library: dir.join("libconcord_tsnet.so"),
         pin,
-        easytier: Some(easytier::Plugin {
-            library: dir.join("libconcord_easytier.so"),
-            pin: plugin_pin,
-        }),
         version: "0.1.0".to_string(),
         inputs,
     }
@@ -70,14 +63,6 @@ fn the_manifest_describes_what_was_put_beside_it() {
     );
     assert_eq!(found["tsnet"]["sha256"], hash("library"));
     assert_eq!(found["tsnet"]["pinned"], true);
-    assert_eq!(
-        found["easytier"],
-        json!({ "file": "libconcord_easytier.so", "sha256": hash("plugin"), "pinned": true })
-    );
-    assert_eq!(
-        fs::read(out.join("libconcord_easytier.so")).unwrap(),
-        b"plugin"
-    );
     assert_eq!(
         found["inputs"]["directories"],
         json!([temp.path().to_str().unwrap()])
@@ -198,31 +183,17 @@ fn a_pin_that_does_not_fit_the_target_is_refused() {
 }
 
 #[test]
-fn a_core_that_does_not_hold_both_pins_is_refused() {
+fn a_core_that_does_not_hold_its_pin_is_refused() {
     let temp = tempfile::tempdir().unwrap();
     let out = temp.path().join("out");
     fs::create_dir_all(&out).unwrap();
     let options = options(&out, "x86_64-unknown-linux-gnu");
-    let (library, plugin) = (hash("library"), hash("plugin"));
-    let publish_with = |plugin_pin: Option<String>, core: &str| {
-        let made = built_with(temp.path(), Some(library.clone()), plugin_pin, core);
+    let publish_with = |core: &str| {
+        let made = built_with(temp.path(), Some(hash("library")), core);
         publish(&options, &made)
     };
-    publish_with(Some(plugin.clone()), &core_bytes()).unwrap();
-    for (plugin_pin, core) in [
-        (None, core_bytes()),
-        (
-            Some(OTHER_PIN.to_string()),
-            format!("{library} {OTHER_PIN}"),
-        ),
-        (Some(plugin.clone()), library.clone()),
-        (Some(plugin.clone()), plugin.clone()),
-    ] {
-        assert!(
-            publish_with(plugin_pin.clone(), &core).is_err(),
-            "{plugin_pin:?} {core}"
-        );
-    }
+    publish_with(&core_bytes()).unwrap();
+    assert!(publish_with("core").is_err());
 }
 
 #[test]
@@ -264,13 +235,13 @@ fn the_core_and_library_are_taken_from_cargo_messages() {
     }));
     let manifest = Path::new("/w/bins/android/Cargo.toml");
     assert!(artifacts(&[script(""), core.clone()].join("\n"), manifest).is_err());
-    let engine = message(json!({
+    let common = message(json!({
         "reason": "build-script-executed",
-        "package_id": "path+file:///w/crates/engine#concord-engine@0.2.0",
+        "package_id": "path+file:///w/crates/common#concord-common@0.2.0",
         "env": [["CONCORD_VERSION", "1.2.3"]],
     }));
     let found = artifacts(
-        &[engine.clone(), script(""), core.clone()].join("\n"),
+        &[common.clone(), script(""), core.clone()].join("\n"),
         manifest,
     )
     .unwrap();
@@ -281,7 +252,7 @@ fn the_core_and_library_are_taken_from_cargo_messages() {
     );
     assert_eq!((found.version.as_str(), found.pin), ("1.2.3", None));
     let pinned = artifacts(
-        &[engine.clone(), script("ab12"), core.clone()].join("\n"),
+        &[common.clone(), script("ab12"), core.clone()].join("\n"),
         manifest,
     )
     .unwrap();
@@ -292,7 +263,7 @@ fn the_core_and_library_are_taken_from_cargo_messages() {
         "out_dir": "/t/build/tsnet/out",
         "env": [["CONCORD_TSNET_LIBRARY", "libconcord_tsnet.so"]],
     });
-    assert!(artifacts(&[engine, silent.to_string(), core].join("\n"), manifest).is_err());
+    assert!(artifacts(&[common, silent.to_string(), core].join("\n"), manifest).is_err());
     assert!(artifacts("", manifest).is_err());
 }
 
@@ -408,54 +379,6 @@ fn metadata_resolves_the_target_alone() {
         filter.map(|pair| pair[1]),
         Some(OsStr::new("aarch64-linux-android"))
     );
-}
-
-#[test]
-fn a_run_that_did_not_ask_for_easytier_publishes_the_core_and_tailscale_alone() {
-    let temp = tempfile::tempdir().unwrap();
-    let out = temp.path().join("out");
-    fs::create_dir_all(&out).unwrap();
-    let options = Options {
-        easytier: false,
-        ..options(&out, "x86_64-unknown-linux-gnu")
-    };
-    let built = Built {
-        easytier: None,
-        ..built(temp.path(), Some(hash("library")))
-    };
-    publish(&options, &built).unwrap();
-    let found = manifest(&out);
-    assert_eq!(found["tsnet"]["pinned"], true);
-    assert_eq!(found.get("easytier"), None);
-    assert!(!out.join("libconcord_easytier.so").exists());
-}
-
-#[test]
-fn the_easytier_library_is_built_only_when_asked_for() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    fs::create_dir(root.join("src")).unwrap();
-    fs::write(root.join("src/lib.rs"), "").unwrap();
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"stub\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[workspace]\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("Cargo.lock"),
-        "version = 3\n\n[[package]]\nname = \"stub\"\nversion = \"0.0.0\"\n",
-    )
-    .unwrap();
-    let run = |flags: &[&str]| {
-        let out = root.join("out").display().to_string();
-        let mut args = vec!["--target", "x86_64-unknown-linux-gnu", "--out", &out];
-        args.extend(flags);
-        let options = parse(args.into_iter().map(String::from).collect()).unwrap();
-        build(root, &options).unwrap_err()
-    };
-    // There is no plugin workspace here, and no core either: only the core's build is reached.
-    assert_eq!(run(&[]), "the release build failed");
-    assert_ne!(run(&["--easytier"]), "the release build failed");
 }
 
 #[test]

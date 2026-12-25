@@ -12,12 +12,13 @@ use concord_common::packet::PacketSession;
 use concord_common::sync::lock;
 use concord_common::{Address, BoxStream, InboundKind, io_error};
 use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel};
+use tokio_util::sync::CancellationToken;
 
 use crate::flow::{FlowState, MeshUse};
+use crate::inner;
 use crate::route::Decision;
 use crate::runtime::{Inner, LiveOptions, Runtime};
 use crate::target::stream_target;
-use crate::tcp;
 
 /// The runtime a config's dialers dial in. While the config is being built it has none,
 /// and they dial in the one in force.
@@ -84,6 +85,7 @@ impl DnsUpstreams {
 struct Held {
     inner: Arc<Inner>,
     runtime: Arc<Runtime>,
+    closing: CancellationToken,
     live: LiveOptions,
 }
 
@@ -93,6 +95,7 @@ impl Seat {
         if !inner.handles(InboundKind::Inner) {
             return None;
         }
+        let closing = inner.table.closing();
         let runtime = match &*lock(&self.runtime) {
             Some(seated) => seated.upgrade(),
             None => inner.runtime_for(InboundKind::Inner),
@@ -101,6 +104,7 @@ impl Seat {
         Some(Held {
             inner,
             runtime,
+            closing,
             live,
         })
     }
@@ -126,14 +130,15 @@ impl Dialing {
         via: &'a str,
         target: &'a Address,
         lookup: Option<&'a dyn UpstreamLookup>,
-    ) -> io::Result<(&'a Held, tcp::Own<'a>)> {
+    ) -> io::Result<(&'a Held, inner::Own<'a>)> {
         let held = self
             .held
             .as_ref()
             .ok_or_else(|| io_error("the core is not running"))?;
-        let own = tcp::Own {
+        let own = inner::Own {
             target,
             proxy: (via != RESPECT_RULES).then_some(via),
+            closing: &held.closing,
             mesh_use: self.mesh_use,
             live: held.live,
             lookup,
@@ -165,7 +170,7 @@ impl UpstreamDialer for Dialing {
             target
         };
         let (held, own) = self.own(via, target, Some(lookup))?;
-        let dialed = tcp::dial_inner(&held.inner, &held.runtime, own).await;
+        let dialed = inner::dial_inner(&held.inner, &held.runtime, own).await;
         dialed.map(|(stream, _)| stream)
     }
 
@@ -189,7 +194,7 @@ impl UpstreamDialer for Dialing {
 
     async fn bind_udp(&self, via: &str, target: &Address) -> io::Result<Arc<dyn PacketSession>> {
         let (held, own) = self.own(via, target, None)?;
-        tcp::associate_inner(&held.inner, &held.runtime, own).await
+        inner::associate_inner(&held.inner, &held.runtime, own).await
     }
 }
 

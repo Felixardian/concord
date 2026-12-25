@@ -97,7 +97,7 @@ impl Browser {
 
         let chrome_start = days_from_civil(2026, 1, 13);
         let diff = today - chrome_start - 35 - (squared(&mut rng) * 105.0).floor() as i64;
-        let chrome_major = 144 + diff / 35;
+        let chrome_major = (144 + diff / 35).max(144);
         let chrome_ua = format!(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome_major}.0.0.0 Safari/537.36"
         );
@@ -275,6 +275,15 @@ mod tests {
         assert_eq!(hints.matches("Brand").count(), 1);
         assert!(hints.contains("Chromium"));
         assert!(hints.contains("Google Chrome"));
+    }
+
+    #[test]
+    fn a_clock_behind_the_first_version_keeps_that_version() {
+        for now in [0, days_from_civil(2020, 1, 1) * 86_400] {
+            let browser = Browser::at(now);
+            assert_eq!(browser.chrome_major, 144);
+            assert!(browser.chrome_ua.contains("Chrome/144.0.0.0"));
+        }
     }
 
     #[test]

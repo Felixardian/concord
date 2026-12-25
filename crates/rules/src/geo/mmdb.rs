@@ -182,28 +182,6 @@ impl AsnDb {
         })
     }
 
-    /// Compares the record's ASN, rendered the way mihomo renders it, with `asn`.
-    pub(crate) fn asn_is(&self, ip: IpAddr, asn: &str) -> bool {
-        let Ok(result) = self.reader.lookup(ip) else {
-            return false;
-        };
-        match self.kind {
-            AsnKind::GeoLite2 => {
-                let number = match result.decode::<GeoLite2Asn<'_>>() {
-                    Ok(Some(record)) => record.autonomous_system_number,
-                    _ => 0,
-                };
-                let mut buf = [0u8; 10];
-                decimal(number, &mut buf) == asn
-            }
-            AsnKind::IpInfo => match result.decode::<IpInfoAsn<'_>>() {
-                Ok(Some(record)) => record.asn.get(2..).is_some_and(|rest| rest == asn),
-                _ => false,
-            },
-            AsnKind::Unsupported => false,
-        }
-    }
-
     pub(crate) fn lookup(&self, ip: IpAddr) -> Option<AsnRecord> {
         let result = self.reader.lookup(ip).ok()?;
         match self.kind {
@@ -230,23 +208,6 @@ impl AsnDb {
     }
 }
 
-fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &str {
-    let mut at = buf.len();
-    loop {
-        at -= 1;
-        if let Some(slot) = buf.get_mut(at) {
-            *slot = b'0' + (n % 10) as u8;
-        }
-        n /= 10;
-        if n == 0 || at == 0 {
-            break;
-        }
-    }
-    buf.get(at..)
-        .and_then(|digits| std::str::from_utf8(digits).ok())
-        .unwrap_or("")
-}
-
 pub(super) fn invalid(file: super::GeoFile, message: String) -> GeoError {
     GeoError::InvalidMmdb {
         file,
@@ -261,17 +222,4 @@ pub(super) fn invalid_io(file: super::GeoFile, err: std::io::Error) -> GeoError 
             None => std::sync::Arc::new(err),
         };
     GeoError::InvalidMmdb { file, source }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decimal_renders_like_sprint() {
-        let mut buf = [0u8; 10];
-        assert_eq!(decimal(0, &mut buf), "0");
-        assert_eq!(decimal(13335, &mut buf), "13335");
-        assert_eq!(decimal(u32::MAX, &mut buf), "4294967295");
-    }
 }

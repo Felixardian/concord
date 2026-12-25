@@ -1,14 +1,10 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 
 use crate::transparent::Transparent;
-
-/// The kernel lowers it to its own limit (Linux and macOS `somaxconn`; Windows `SOMAXCONN`
-/// asks the provider for its maximum), the limit Go reads for every listener.
-pub const LISTEN_BACKLOG: i32 = i32::MAX;
 
 /// Where a listener is asked to bind, before the port is resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,39 +46,15 @@ pub(crate) fn resolve_host(allow_lan: bool, bind_address: &str) -> io::Result<Bi
     }
 }
 
-fn candidates(host: BindHost, port: u16) -> Vec<SocketAddr> {
-    match host {
-        BindHost::Ip(ip) => vec![SocketAddr::new(ip, port)],
-        BindHost::Wildcard => vec![
-            SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port),
-            SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
-        ],
-    }
-}
-
-/// A wildcard that cannot be bound as IPv6 falls back to IPv4; a taken port
-/// does not, because the IPv4 attempt would only hide the conflict.
 fn first_bound<T>(
     host: BindHost,
     port: u16,
     mut bind: impl FnMut(SocketAddr) -> io::Result<T>,
 ) -> io::Result<T> {
-    let mut last = None;
-    for addr in candidates(host, port) {
-        match bind(addr) {
-            Ok(bound) => return Ok(bound),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                return Err(err);
-            }
-            Err(err) => last = Some(err),
-        }
+    match host {
+        BindHost::Ip(ip) => bind(SocketAddr::new(ip, port)),
+        BindHost::Wildcard => concord_platform::bind_wildcard(port, bind),
     }
-    Err(last.unwrap_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable)))
 }
 
 fn apply_mark(socket: &Socket, mark: u32) -> io::Result<()> {
@@ -126,7 +98,7 @@ pub(crate) fn bind_tcp(
             transparent.make_transparent(&socket, addr.is_ipv6())?;
         }
         socket.bind(&SockAddr::from(addr))?;
-        socket.listen(LISTEN_BACKLOG)?;
+        socket.listen(concord_platform::LISTEN_BACKLOG)?;
         socket.set_nonblocking(true)?;
         TcpListener::from_std(socket.into())
     })
@@ -196,6 +168,8 @@ pub(crate) fn bind_udp_alone(key: &BindKey) -> io::Result<UdpSocket> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
     use super::*;
 
     #[test]

@@ -116,6 +116,11 @@ struct RunArgs {
     #[arg(long = "core")]
     cores: Vec<String>,
     #[arg(
+        help = "Compare servers in place of clients: `NAME=concord:PATH`, `NAME=mihomo:PATH` or `NAME=rev:GITREV`, repeatable, each an arm whose server runs that binary on the same `listeners:`, behind the one --core. The arms run one after another in rotating order, client and server started afresh for each round. Read the server_* figures; the core's are the client's."
+    )]
+    #[arg(long = "server", conflicts_with_all = ["tun", "attach"])]
+    servers: Vec<String>,
+    #[arg(
         help = "The mihomo binary that serves the protocol cases; xhttp HTTP/3 uses CONCORD_XRAY. Upstream builds start their `listeners:`; some forks of Clash.Meta do not."
     )]
     #[arg(long, env = "MIHOMO")]
@@ -500,6 +505,20 @@ fn apply_plan_options(plan: &mut Plan, args: &RunArgs) {
     plan.net_counters = args.net_counters;
 }
 
+/// The mihomo every core shares as its server; `served` when attached cores or `--server` arms need none.
+fn server_binary(
+    given: Option<PathBuf>,
+    served: bool,
+    plan: &Plan,
+    cores: &[CoreSpec],
+) -> Option<PathBuf> {
+    let needed = !served && plan.cases.iter().any(|c| cases::needs_mihomo(*c));
+    given.or_else(|| {
+        let core = cores.iter().find(|c| c.kind == Kind::Mihomo);
+        (!needed).then(|| core.map(|c| c.binary.clone()).unwrap_or_default())
+    })
+}
+
 fn run(args: RunArgs) -> Result<bool, String> {
     let mut plan = Plan::tier(args.tier);
     if !args.cases.is_empty() {
@@ -596,6 +615,8 @@ fn run(args: RunArgs) -> Result<bool, String> {
         .map(|s| CoreSpec::parse(s, &out.join("bin"), args.tun))
         .collect::<Result<_, _>>()?;
     core::check_tun_cores(&cores, args.tun, args.tun_mihomo)?;
+    let cores = runner::servers::arms(cores, &args.servers, &mut plan, &out);
+    let cores = cores.map_err(|e| e.to_string())?;
     let mut names: Vec<&str> = cores.iter().map(|c| c.name.as_str()).collect();
     names.sort_unstable();
     if names.windows(2).any(|w| w[0] == w[1]) {
@@ -607,16 +628,9 @@ fn run(args: RunArgs) -> Result<bool, String> {
     {
         return Err("hysteria-brutal and the naive cases need --sing-box with QUIC support".into());
     }
-    let needs_server = attached.is_empty() && plan.cases.iter().any(|c| cases::needs_mihomo(*c));
-    let mihomo = match mihomo {
-        Some(m) => m,
-        None if !needs_server => cores
-            .iter()
-            .find(|c| c.kind == Kind::Mihomo)
-            .map(|c| c.binary.clone())
-            .unwrap_or_default(),
-        None => return Err("protocol cases need --mihomo (or MIHOMO) for the server side".into()),
-    };
+    let served = !attached.is_empty() || !args.servers.is_empty();
+    let mihomo = server_binary(mihomo, served, &plan, &cores)
+        .ok_or("protocol cases need --mihomo (or MIHOMO) for the server side")?;
 
     let mut environment = env::collect();
     let present = isolate::present_cpus();

@@ -9,7 +9,7 @@ description = "Outbound proxy protocols for Concord"
 repository.workspace = true
 
 [features]
-server = ["dep:flate2", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:ml-kem", "dep:percent-encoding", "dep:regex", "dep:serde"]
+server = ["dep:flate2", "dep:ml-kem", "dep:percent-encoding", "dep:regex", "dep:serde"]
 testing = ["concord-common/testing", "concord-transport/testing"]
 # The entry points the targets in `fuzz/` drive.
 fuzzing = ["server", "concord-common/fuzzing"]
@@ -19,7 +19,6 @@ doctest = false
 
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
-concord-easytier-host = { workspace = true }
 concord-config = { workspace = true }
 concord-net = { workspace = true }
 concord-platform = { workspace = true }
@@ -41,9 +40,9 @@ h3-quinn = { workspace = true }
 rustls = { workspace = true }
 http = { workspace = true }
 h2 = { workspace = true }
-hyper = { workspace = true, optional = true }
-hyper-util = { workspace = true, optional = true }
-http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
 percent-encoding = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
@@ -77,17 +76,22 @@ ipnetwork = { workspace = true }
 argon2 = { workspace = true }
 russh = { workspace = true }
 hickory-proto = { workspace = true }
+easytier-core = { workspace = true }
+easytier-proto = { workspace = true }
+anyhow = { workspace = true }
+url = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-concord-common = { workspace = true, features = ["io", "fuzzing"] }
-concord-easytier-host = { workspace = true, features = ["testing"] }
+concord-netstack = { workspace = true, features = ["testing"] }
+concord-common = { workspace = true, features = ["io", "fuzzing", "testing"] }
 h2 = { workspace = true }
 concord-test-support = { workspace = true, features = ["tls"] }
 tokio = { workspace = true, features = ["full", "test-util"] }
 concord-dns = { workspace = true }
 tempfile = { workspace = true }
+toml_edit = { workspace = true }
 rustls = { workspace = true, features = ["concord-test-ech-retry"] }
 tokio-rustls = { workspace = true }
 

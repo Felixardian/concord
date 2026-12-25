@@ -43,15 +43,17 @@ pub(crate) enum Found {
     Ghost(Arc<Ghost>),
 }
 
+pub struct Route {
+    pub leaf: Arc<dyn Outbound>,
+    pub chain: Box<[Arc<str>]>,
+    pub provider_chain: Box<[Arc<str>]>,
+    pub exit_group: Option<Arc<str>>,
+    pub udp: bool,
+}
+
 pub enum Resolved {
-    Route {
-        leaf: Arc<dyn Outbound>,
-        chain: Box<[Arc<str>]>,
-        provider_chain: Box<[Arc<str>]>,
-        exit_group: Option<Arc<str>>,
-        udp: bool,
-    },
-    Rematch(Arc<dyn Outbound>),
+    Route(Route),
+    Rematch(Route),
     Pass,
     PassRule,
     Rejected(Arc<str>),
@@ -71,8 +73,37 @@ fn non_route(leaf: &Leaf) -> Option<Resolved> {
     match leaf.info().kind {
         OutboundKind::Pass => Some(Resolved::Pass),
         OutboundKind::PassRule => Some(Resolved::PassRule),
-        OutboundKind::Rematch => Some(Resolved::Rematch(leaf.outbound().clone())),
+        OutboundKind::Rematch => {
+            let chains = route_chains(leaf, Hops::new());
+            Some(Resolved::Rematch(Passed::default().route(leaf, chains)))
+        }
         _ => None,
+    }
+}
+
+/// What the groups on the way to a leaf decide for the route: the outermost to say so wins.
+#[derive(Default)]
+struct Passed {
+    exit_group: Option<Arc<str>>,
+    udp: Option<bool>,
+}
+
+impl Passed {
+    fn enter(&mut self, group: &Group) {
+        self.udp = self.udp.or_else(|| group.udp_decision());
+        if group.is_load_balance() {
+            self.exit_group.get_or_insert_with(|| group.name().clone());
+        }
+    }
+
+    fn route(self, leaf: &Leaf, (chain, provider_chain): (Chain, Chain)) -> Route {
+        Route {
+            leaf: leaf.outbound().clone(),
+            chain,
+            provider_chain,
+            exit_group: self.exit_group,
+            udp: self.udp.unwrap_or(leaf.info().udp),
+        }
     }
 }
 
@@ -351,18 +382,14 @@ impl Outbounds {
         chains: Chains,
     ) -> Resolved {
         let mut path = Hops::new();
-        let mut exit_group = None;
-        let mut udp = None;
+        let mut passed = Passed::default();
         let leaf = match self.walk_nodes(start, flow, host, touch, |node| match node {
             Node::Leaf(leaf) => Break(leaf),
             Node::Group(group) => {
                 if chains == Chains::Build {
                     path.push(group.name().clone());
                 }
-                udp = udp.or_else(|| group.udp_decision());
-                if group.is_load_balance() {
-                    exit_group.get_or_insert_with(|| group.name().clone());
-                }
+                passed.enter(&group);
                 Continue(group)
             }
         }) {
@@ -372,28 +399,22 @@ impl Outbounds {
         if let Some(result) = non_route(&leaf) {
             return result;
         }
-        let (chain, provider_chain) = match chains {
+        let chains = match chains {
             Chains::Build => route_chains(&leaf, path),
             Chains::Skip => Default::default(),
         };
-        Resolved::Route {
-            leaf: leaf.outbound().clone(),
-            chain,
-            provider_chain,
-            exit_group,
-            udp: udp.unwrap_or(leaf.info().udp),
-        }
+        Resolved::Route(passed.route(&leaf, chains))
     }
 
     /// `"name" Type addr`, the identity a probe reports as the exit. A load
     /// balancer stands for its members, so it is the exit itself.
     pub fn exit_identity(&self, resolved: &Resolved) -> Option<String> {
-        if let Resolved::Rematch(leaf) = resolved {
-            return Some(node_exit(leaf.info()));
+        if let Resolved::Rematch(route) = resolved {
+            return Some(node_exit(route.leaf.info()));
         }
-        let Resolved::Route {
+        let Resolved::Route(Route {
             leaf, exit_group, ..
-        } = resolved
+        }) = resolved
         else {
             return None;
         };
@@ -669,9 +690,9 @@ impl Outbounds {
     ) -> io::Result<Dialed> {
         let flow = dummy_flow(dst.clone(), network);
         match self.resolve(name, &flow, dst.domain(), Touch::Yes) {
-            Resolved::Route {
+            Resolved::Route(Route {
                 leaf, chain, udp, ..
-            } => {
+            }) => {
                 let leaf_name = leaf.info().name.clone();
                 if let Err(err) = cx.enter(&leaf_name) {
                     self.report_if_loop(&err);
@@ -679,10 +700,7 @@ impl Outbounds {
                 }
                 Ok((leaf, chain, udp))
             }
-            Resolved::Rematch(leaf) => {
-                let chain = vec![leaf.info().name.clone()].into();
-                Ok((leaf, chain, true))
-            }
+            Resolved::Rematch(route) => Ok((route.leaf, route.chain, true)),
             Resolved::Pass | Resolved::PassRule => {
                 Err(io::Error::other(GroupError::CannotDial(name.to_owned())))
             }

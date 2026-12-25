@@ -3,11 +3,13 @@
 
 pub mod addr;
 pub mod backoff;
+#[cfg(feature = "io")]
+pub mod basic;
 pub mod budget;
 pub mod cidr;
 pub mod clock;
+pub mod console;
 pub mod domain;
-pub mod exchange_query;
 pub mod meta;
 pub mod options;
 pub mod pressure;
@@ -22,6 +24,9 @@ mod window;
 pub mod xhttp;
 #[cfg(any(test, feature = "zstd"))]
 pub mod zstd;
+
+/// What `core.hello` answers as `server.version`.
+pub const VERSION: &str = env!("CONCORD_VERSION");
 
 #[cfg(feature = "io")]
 pub mod addr_codec;
@@ -40,6 +45,8 @@ pub mod flow;
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
 #[cfg(feature = "io")]
+pub mod http_date;
+#[cfg(feature = "io")]
 pub mod intercept;
 #[cfg(feature = "io")]
 pub mod layered;
@@ -48,6 +55,7 @@ pub mod linger;
 pub mod mesh;
 #[cfg(feature = "io")]
 pub mod outbound;
+mod outbound_kind;
 #[cfg(feature = "io")]
 mod owned_tcp;
 #[cfg(feature = "io")]
@@ -55,9 +63,13 @@ pub mod packet;
 #[cfg(feature = "io")]
 pub mod query_trail;
 #[cfg(feature = "io")]
+pub mod resets;
+#[cfg(feature = "io")]
 pub mod scripts;
 #[cfg(feature = "io")]
 pub mod serve;
+#[cfg(feature = "io")]
+pub mod session_slot;
 #[cfg(feature = "io")]
 pub mod stream;
 #[cfg(feature = "io")]
@@ -97,18 +109,19 @@ pub use error::{CoreError, Joined, io_error, is_refused, no_retry, shared};
 pub use event::{
     Change, CoreEvent, DelayResult, DnsRecord, EventSink, Fetch, GeneralView, Initiator, LogRecord,
     NullSink, Origin, Refresh, ResourceKind, ResourcePhase, ResourceUpdate, RouteStamp, RouteView,
-    SUPERSEDED, ScriptNotification, StateChange, TrafficDelta, TunView,
+    SUPERSEDED, ScriptNotification, StateChange, TrafficDelta, TunView, first_load,
 };
 #[cfg(feature = "io")]
 pub use flow::{
     Answer, FlowHandler, IcmpAnswer, Replies, ReplyOut, ReplySource, SocketWatch, SocketWatcher,
-    UdpAssoc, UdpReply,
+    UdpAssoc, UdpReply, open_udp_assoc,
 };
 #[cfg(feature = "io")]
 pub use outbound::{
-    DialCx, DialEnv, Found, HostResolver, LookupIps, NodeDialer, Outbound, OutboundInfo,
-    OutboundKind, SockOpts, SocketFactory, Underlay, arrange, candidates,
+    DialCx, DialEnv, Found, HostResolver, LookupIps, MeshName, NameAnswer, NodeDialer, Outbound,
+    OutboundInfo, SockOpts, SocketFactory, Underlay, arrange, candidates,
 };
+pub use outbound_kind::OutboundKind;
 #[cfg(feature = "io")]
 pub use owned_tcp::{Guarded, OwnedTcp, TcpRead};
 #[cfg(feature = "io")]

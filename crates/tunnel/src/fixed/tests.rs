@@ -368,8 +368,8 @@ async fn a_flow_whose_socket_stays_ready_gives_the_worker_back() {
         .await
         .unwrap();
     let scope = CancellationToken::new();
-    let closes = rig.inner().table.closes();
-    let registration = register(rig.inner(), &admitted, &scope, closes).unwrap();
+    let closing = rig.inner().table.closing();
+    let registration = register(rig.inner(), &admitted, &scope, &closing).unwrap();
     let socket = connect_udp(&admitted).await.unwrap();
     let local = socket.local_addr().unwrap();
     for _ in 0..WAITING {

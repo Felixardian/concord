@@ -1,18 +1,18 @@
 //! Single-condition evaluation: the compiled form of a rule's condition and the
 //! per-step context it runs in.
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use concord_common::addr::is_lan;
-use concord_common::domain::lowercase;
+use concord_common::domain::{has_suffix, lowercase};
 use concord_common::{FlowMeta, InboundKind, Network, NetworkIdentity, NetworkType, RouteState};
 use concord_config::domain::wildcard_match;
 use concord_config::filter::Matcher;
 use concord_config::net::{IpCidr, PortRange};
 use concord_config::rule::{SubnetCond, UidRange};
 
-use crate::geo::{GeoStore, SiteSlot};
+use crate::geo::{Country, GeoStore, SiteSlot};
 use crate::observed::Observed;
 use crate::ruleset::RuleSetHandle;
 use crate::runs::{UrlCache, UrlNode, UrlSet};
@@ -38,11 +38,6 @@ pub(crate) enum PortKind {
     In,
 }
 
-pub(crate) enum GeoIpSource {
-    Lan,
-    Mmdb,
-}
-
 pub(crate) enum ProcessMode {
     Equal(Box<str>),
     Regex(Box<Matcher>),
@@ -58,9 +53,8 @@ pub(crate) enum Node {
     Regex(Box<Matcher>),
     GeoSite(Arc<SiteSlot>),
     GeoIp {
-        country: Box<str>,
+        country: Country,
         negate: bool,
-        source: GeoIpSource,
         src: bool,
         resolves: bool,
     },
@@ -135,7 +129,26 @@ pub(crate) fn inbound_bit(kind: InboundKind) -> u32 {
     1 << kind as u32
 }
 
+/// A flow's names as domain rules compare them: in lower case, like the rules' own.
+pub(crate) struct Names<'a> {
+    host: Cow<'a, str>,
+    dialed: Cow<'a, str>,
+    http: Cow<'a, str>,
+}
+
+impl<'a> Names<'a> {
+    pub(crate) fn of(state: &'a RouteState) -> Self {
+        let lower = |name: Option<&'a str>| lowercase(name.unwrap_or(""));
+        Names {
+            host: lower(state.host.as_deref()),
+            dialed: lower(state.dialed.as_deref()),
+            http: lower(state.http.as_deref().map(|http| &*http.host)),
+        }
+    }
+}
+
 pub(crate) struct Ev<'a> {
+    names: &'a Names<'a>,
     pub flow: &'a FlowMeta,
     pub state: &'a RouteState,
     pub geo: &'a GeoStore,
@@ -159,13 +172,9 @@ pub(crate) struct Ev<'a> {
 impl<'a> Ev<'a> {
     /// The names besides `host` an `extended-matching` rule is matched against.
     pub(crate) fn other_hosts(&self) -> [Option<&'a str>; 2] {
-        let state = self.state;
         let host = self.host;
-        let other = |name: Option<&'a str>| name.filter(|name| !name.is_empty() && *name != host);
-        [
-            other(state.dialed.as_deref()),
-            other(state.http.as_deref().map(|http| &*http.host)),
-        ]
+        let other = |name: &'a str| Some(name).filter(|name| !name.is_empty() && *name != host);
+        [other(&self.names.dialed), other(&self.names.http)]
     }
 
     #[allow(
@@ -175,6 +184,7 @@ impl<'a> Ev<'a> {
     pub(crate) fn new(
         flow: &'a FlowMeta,
         state: &'a RouteState,
+        names: &'a Names<'a>,
         geo: &'a GeoStore,
         dscp: u8,
         replay: u32,
@@ -186,9 +196,10 @@ impl<'a> Ev<'a> {
         Ev {
             flow,
             state,
+            names,
             geo,
             dscp,
-            host: state.host.as_deref().unwrap_or(""),
+            host: &names.host,
             observed,
             network,
             url_set,
@@ -307,7 +318,7 @@ impl<'a> Ev<'a> {
         Ok(match node {
             Node::Match => true,
             Node::Domain(domain) => self.host == &**domain,
-            Node::Suffix(suffix) => has_domain_suffix(self.host, suffix),
+            Node::Suffix(suffix) => has_suffix(self.host, suffix),
             Node::Keyword(keyword) => self.host.contains(&**keyword),
             Node::Wildcard(pattern) => wildcard_match(pattern, self.host.as_bytes(), false),
             Node::Regex(matcher) => matcher.is_match(self.host),
@@ -315,7 +326,6 @@ impl<'a> Ev<'a> {
             Node::GeoIp {
                 country,
                 negate,
-                source,
                 src,
                 resolves,
             } => {
@@ -324,14 +334,7 @@ impl<'a> Ev<'a> {
                 };
                 let geo = self.geo;
                 let seen = self.observed.geoip_mut(*src != self.swapped);
-                let matched = match source {
-                    GeoIpSource::Lan => is_lan(ip),
-                    GeoIpSource::Mmdb => seen
-                        .get_or_insert_with(|| geo.country_codes(ip))
-                        .iter()
-                        .any(|code| code == &**country),
-                };
-                matched != *negate
+                country.matches(ip, geo, seen) != *negate
             }
             Node::Asn { .. } if !self.geo.has_asn() => {
                 self.unknown = true;
@@ -519,15 +522,6 @@ impl Ev<'_> {
     }
 }
 
-pub(crate) fn has_domain_suffix(host: &str, suffix: &str) -> bool {
-    if host == suffix {
-        return true;
-    }
-    host.len() > suffix.len()
-        && host.ends_with(suffix)
-        && host.as_bytes().get(host.len() - suffix.len() - 1) == Some(&b'.')
-}
-
 /// The last `bits` bits of the address equal those of the rule's address.
 pub(crate) fn ip_suffix_match(rule: IpAddr, bits: u8, ip: IpAddr) -> bool {
     match (rule, ip) {
@@ -554,15 +548,6 @@ pub(crate) fn ip_suffix_match(rule: IpAddr, bits: u8, ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn suffix_follows_label_boundaries() {
-        assert!(has_domain_suffix("example.com", "example.com"));
-        assert!(has_domain_suffix("a.example.com", "example.com"));
-        assert!(!has_domain_suffix("badexample.com", "example.com"));
-        assert!(!has_domain_suffix("example.com.cn", "example.com"));
-        assert!(!has_domain_suffix("", "example.com"));
-    }
 
     #[test]
     fn ip_suffix_compares_trailing_bits() {

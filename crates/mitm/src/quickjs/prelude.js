@@ -391,9 +391,7 @@
       pending.callback(result.error);
       return;
     }
-    const header = {};
-    for (const [name, values] of result.headers) header[name] = values;
-    const response = { status: result.status, statusCode: result.status, headers: headerObject(header) };
+    const response = { status: result.status, statusCode: result.status, headers: headerObject(result.headers) };
     pending.callback(null, response, body);
   };
 

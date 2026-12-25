@@ -7,6 +7,8 @@ mod relay;
 mod stream;
 
 pub(crate) use self::relay::{UdpRelay, Watch};
+#[cfg(feature = "server")]
+pub(crate) use self::stream::INITIAL_READ_BUFFER;
 pub(crate) use self::stream::{StreamOutbox, StreamSession};
 
 pub(crate) enum Decoded {

@@ -1,13 +1,7 @@
 use super::Os;
-#[cfg(test)]
-use crate::options::to_bits;
 use crate::options::{IdRange, Prefix, TunOptions, from_bits};
 
 const USER_END: u32 = u32::MAX - 1;
-
-fn interval(prefix: &Prefix) -> (u128, u128) {
-    prefix.range()
-}
 
 fn merge(mut spans: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
     spans.sort_unstable();
@@ -87,12 +81,12 @@ pub fn subtract(include: &[Prefix], exclude: &[Prefix]) -> Vec<Prefix> {
         let keep: Vec<_> = include
             .iter()
             .filter(|prefix| prefix.is_ipv4() == v4)
-            .map(interval)
+            .map(Prefix::range)
             .collect();
         let remove: Vec<_> = exclude
             .iter()
             .filter(|prefix| prefix.is_ipv4() == v4)
-            .map(interval)
+            .map(Prefix::range)
             .collect();
         let spans = subtract_spans(merge(keep), &merge(remove));
         for (start, end) in spans {
@@ -100,17 +94,6 @@ pub fn subtract(include: &[Prefix], exclude: &[Prefix]) -> Vec<Prefix> {
         }
     }
     out
-}
-
-#[cfg(test)]
-fn contains_all(prefixes: &[Prefix], host: std::net::IpAddr) -> bool {
-    let bits = to_bits(host);
-    prefixes.iter().any(|prefix| {
-        prefix.is_ipv4() == host.is_ipv4() && {
-            let (start, end) = prefix.range();
-            bits >= start && bits <= end
-        }
-    })
 }
 
 fn eight_ranges(v4: bool) -> Vec<Prefix> {
@@ -129,7 +112,7 @@ fn eight_ranges(v4: bool) -> Vec<Prefix> {
 /// address gets none. Without `auto_route`, Linux still adds `::/0` after exclusions when the
 /// interface carries IPv6 and no explicit IPv6 prefix was configured (`tun_linux.go:729-736`).
 pub(crate) fn auto_route_ranges(options: &TunOptions, os: Os) -> Vec<Prefix> {
-    let darwin = os == Os::MacOs;
+    let mac = os == Os::Mac;
     let mut out = Vec::new();
     for v4 in [true, false] {
         let addresses = if v4 {
@@ -155,17 +138,17 @@ pub(crate) fn auto_route_ranges(options: &TunOptions, os: Os) -> Vec<Prefix> {
         let has_explicit = !explicit.is_empty();
         let mut ranges = if has_explicit {
             let mut ranges = explicit;
-            if darwin {
+            if mac {
                 ranges.extend(own());
             }
             ranges
         } else if options.auto_route {
-            if darwin {
+            if mac {
                 eight_ranges(v4)
             } else {
                 vec![Prefix::new(from_bits(v4, 0), 0).unwrap_or(Prefix::host(from_bits(v4, 0)))]
             }
-        } else if darwin {
+        } else if mac {
             own().collect()
         } else {
             Vec::new()
@@ -217,6 +200,17 @@ pub fn excluded_uids(include: &[IdRange], exclude: &[IdRange]) -> Vec<IdRange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options::to_bits;
+
+    fn contains_all(prefixes: &[Prefix], host: std::net::IpAddr) -> bool {
+        let bits = to_bits(host);
+        prefixes.iter().any(|prefix| {
+            prefix.is_ipv4() == host.is_ipv4() && {
+                let (start, end) = prefix.range();
+                bits >= start && bits <= end
+            }
+        })
+    }
 
     fn p(text: &str) -> Prefix {
         Prefix::parse(text).unwrap()
@@ -327,7 +321,7 @@ mod tests {
     fn macos_splits_the_default_route_in_eight_and_excludes_leave_holes() {
         let mut options = tun(true);
         options.inet6_address.clear();
-        let ranges = auto_route_ranges(&options, Os::MacOs);
+        let ranges = auto_route_ranges(&options, Os::Mac);
         assert_eq!(
             texts(&ranges),
             [
@@ -342,7 +336,7 @@ mod tests {
             ]
         );
         options.route_exclude_address = vec![p("10.0.0.0/8")];
-        let ranges = auto_route_ranges(&options, Os::MacOs);
+        let ranges = auto_route_ranges(&options, Os::Mac);
         assert!(!contains_all(&ranges, "10.9.9.9".parse().unwrap()));
         assert!(contains_all(&ranges, "9.255.255.255".parse().unwrap()));
         assert!(contains_all(&ranges, "11.0.0.0".parse().unwrap()));
@@ -358,7 +352,7 @@ mod tests {
             ["8.8.0.0/16"]
         );
         assert_eq!(
-            texts(&auto_route_ranges(&options, Os::MacOs)),
+            texts(&auto_route_ranges(&options, Os::Mac)),
             ["8.8.0.0/16", "198.18.0.0/30"]
         );
     }

@@ -7,9 +7,9 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows_sys::Win32::Networking::WinSock::{AF_UNSPEC, SOCKET_ADDRESS};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKET_ADDRESS};
 
-use super::select::{Candidate, Subnet, pick};
+use super::select::{Candidate, Subnet, pick_v4_first};
 use super::sockaddr::sockaddr_from_bytes;
 use crate::InterfaceInfo;
 
@@ -143,7 +143,11 @@ fn read_adapters(with_loopback: bool) -> Vec<Adapter> {
                     if_type: adapter.IfType,
                     info: InterfaceInfo {
                         name: wide_to_string(adapter.FriendlyName).into(),
-                        index: adapter.Anonymous1.Anonymous.IfIndex,
+                        // 0 on an adapter without IPv4, whose IPv6 index stands.
+                        index: match adapter.Anonymous1.Anonymous.IfIndex {
+                            0 => adapter.Ipv6IfIndex,
+                            index => index,
+                        },
                         addrs,
                     },
                     prefixes,
@@ -184,7 +188,7 @@ fn interface_metric(family: u16, index: u32) -> u32 {
 pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
     let adapters = adapters();
     let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
-    let mut candidates = Vec::new();
+    let (mut v4, mut v6) = (Vec::new(), Vec::new());
     // SAFETY: `table` receives `NumEntries` valid rows that stay readable until `FreeMibTable`.
     unsafe {
         if GetIpForwardTable2(AF_UNSPEC, &mut table) != NO_ERROR || table.is_null() {
@@ -201,6 +205,7 @@ pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
                 .find(|a| a.up && a.info.index == row.InterfaceIndex);
             if let Some(adapter) = found {
                 let family = row.DestinationPrefix.Prefix.si_family;
+                let candidates = if family == AF_INET { &mut v4 } else { &mut v6 };
                 candidates.push(Candidate {
                     name: adapter.info.name.to_string(),
                     metric: row
@@ -212,7 +217,7 @@ pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
         }
         FreeMibTable(table.cast());
     }
-    let chosen = pick(&candidates, excluded)?;
+    let chosen = pick_v4_first(&v4, &v6, excluded)?;
     adapters
         .into_iter()
         .map(|a| a.info)

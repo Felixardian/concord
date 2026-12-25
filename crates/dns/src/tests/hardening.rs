@@ -771,6 +771,47 @@ async fn system_dns_switch_and_clear_cache_block_stale_inflight_writeback() {
 }
 
 #[tokio::test]
+async fn a_connection_reset_leaves_the_queries_of_the_old_network_behind() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let answer = answer_with(Ipv4Addr::new(10, 0, 58, 1));
+    let first = Arc::new(AtomicBool::new(true));
+    let lost = Arc::clone(&first);
+    let handler: Handler = Arc::new(move |req| {
+        if lost.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        answer(req)
+    });
+    let server = serve_udp(handler, Duration::ZERO).await;
+    let (resolver, _) = build(&config(&[server.addr.to_string()]));
+    let stuck = lookup_v4(&resolver, "moved.test");
+    tokio::pin!(stuck);
+    while first.load(Ordering::SeqCst) {
+        assert!(futures_util::poll!(&mut stuck).is_pending());
+        tokio::task::yield_now().await;
+    }
+
+    resolver.reset_connections();
+    let fresh = tokio::time::timeout(
+        Duration::from_millis(500),
+        lookup_v4(&resolver, "moved.test"),
+    )
+    .await
+    .expect("a query after the reset must not join one from before it")
+    .unwrap();
+    assert_eq!(fresh, vec![ip("10.0.58.1")]);
+    assert_eq!(server.hits(), 2);
+
+    resolver.reset_connections();
+    assert_eq!(
+        lookup_v4(&resolver, "moved.test").await.unwrap(),
+        vec![ip("10.0.58.1")]
+    );
+    assert_eq!(server.hits(), 2, "the reset keeps the cache");
+}
+
+#[tokio::test]
 async fn an_old_failure_does_not_remove_or_retry_over_a_live_new_flight() {
     use hickory_proto::op::ResponseCode;
     use tokio::net::UdpSocket;

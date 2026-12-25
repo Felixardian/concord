@@ -1,15 +1,14 @@
 //! The sectioned text Surge and Loon write, a section's lines read the way that section is.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::arguments::{read_loon, read_surge, substitute_loon, substitute_surge};
+use super::arguments::{Arguments, read_loon, read_surge};
 use super::loon::{self, Out};
 use super::network::{NetworkEdits, Refused};
 use super::qx;
 use super::requirement::evaluate;
 use super::resource::{ResourceKind, is_url, locate};
-use super::rule::{RuleReader, ip_rewrite};
+use super::rule::{Refusal, RuleReader, inline_set, ip_rewrite};
 use super::source::{
     LineRequirement, ListMark, is_comment, key_value, list_mark, section_name, split_requirement,
     unquote,
@@ -23,7 +22,7 @@ use crate::mitm::script::{
     EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED, split_script_line,
 };
 use crate::mitm::{
-    BodyActionDef, MapLocalBody, MapLocalDef, Read, host_items, parse_body_rewrite,
+    BodyActionDef, MapLocalBody, MapLocalDef, Read, ScriptKind, host_items, parse_body_rewrite,
     parse_header_rewrite, parse_map_local, parse_script, parse_url_rewrite, source_items,
 };
 
@@ -46,40 +45,48 @@ const APP_ONLY_SECTIONS: [&str; 10] = [
     "keystore",
     "wireguard",
 ];
-const RUNNABLE_SCRIPTS: [&str; 7] = [
-    "http-request",
-    "http-response",
-    "cron",
-    "event",
-    "generic",
-    "rule",
-    "dns",
-];
 
 /// What the `#!` lines and section headers say, read before any line, so a line may use an
 /// argument or a rule set declared after it.
-struct Declarations {
+struct Declarations<'l> {
     meta: ModuleMeta,
     format: ModuleFormat,
-    inline_sets: Vec<String>,
+    inline_sets: HashSet<&'l str>,
 }
 
-fn declarations(lines: &[&str], def: &mut ModuleDef) -> Declarations {
+/// The name in a `[Ruleset <name>]` header.
+fn ruleset_name<'l>(section: &'l str, lower: &str) -> Option<&'l str> {
+    lower.strip_prefix("ruleset ")?;
+    section.get(8..).map(str::trim)
+}
+
+fn declarations<'l>(
+    lines: &[&'l str],
+    input: &ModuleInput<'_>,
+    def: &mut ModuleDef,
+) -> Declarations<'l> {
     let mut meta = ModuleMeta::default();
-    let mut inline_sets = Vec::new();
+    let mut inline_sets = HashSet::new();
     let mut format = ModuleFormat::Surge;
     let mut tag = None;
     let mut in_arguments = false;
     let mut sectioned = false;
     for (index, &line) in lines.iter().enumerate() {
         let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
-        if in_arguments && !line.is_empty() && !is_comment(line) && section_name(line).is_none() {
-            match read_loon(line, number) {
+        if in_arguments
+            && section_name(line).is_none()
+            && let Some(declared) = required(line, input)
+        {
+            let read = declared.and_then(|line| {
+                read_loon(line, number)
+                    .map_err(|Unreadable(detail)| (IgnoreReason::Unreadable, Some(detail)))
+            });
+            match read {
                 Ok(argument) => def.arguments.push(argument),
-                Err(Unreadable(detail)) => def.ignored.push(IgnoredLine {
+                Err((reason, detail)) => def.ignored.push(IgnoredLine {
                     line: number,
-                    reason: IgnoreReason::Unreadable,
-                    detail: Some(detail),
+                    reason,
+                    detail,
                 }),
             }
             continue;
@@ -87,9 +94,7 @@ fn declarations(lines: &[&str], def: &mut ModuleDef) -> Declarations {
         if let Some(name) = section_name(line) {
             let lower = name.to_ascii_lowercase();
             in_arguments = lower == "argument";
-            if let Some(set) = lower.strip_prefix("ruleset ").and(name.get(8..)) {
-                inline_sets.push(set.trim().to_string());
-            }
+            inline_sets.extend(ruleset_name(name, &lower));
             if LOON_SECTIONS.contains(&lower.as_str()) {
                 format = ModuleFormat::Loon;
             }
@@ -144,36 +149,60 @@ fn declarations(lines: &[&str], def: &mut ModuleDef) -> Declarations {
     }
 }
 
+struct Section<'l> {
+    line: u32,
+    lower: String,
+    /// The set a `[Ruleset]` section writes.
+    set: Option<String>,
+    /// What a section Concord does not read is called, until it is noted.
+    unread: Option<&'l str>,
+}
+
+impl<'l> Section<'l> {
+    fn new(name: &'l str, line: u32) -> Self {
+        let lower = name.to_ascii_lowercase();
+        Section {
+            line,
+            set: ruleset_name(name, &lower).map(inline_set),
+            unread: Some(name),
+            lower,
+        }
+    }
+}
+
 pub(super) fn read_lines(lines: &[&str], input: &ModuleInput<'_>) -> ModuleDef {
     let mut def = ModuleDef::default();
     let Declarations {
         meta,
         format,
         inline_sets,
-    } = declarations(lines, &mut def);
-    let mut reader = Reader::new(input, inline_sets, def);
-    reader.def.format = format;
-    let mut section: Option<(&str, String)> = None;
+    } = declarations(lines, input, &mut def);
+    def.format = format;
+    let declared = std::mem::take(&mut def.arguments);
+    let arguments = Arguments::new(&declared, input.arguments, input.limit);
+    let mut reader = Reader::new(input, lines, arguments, inline_sets, def);
+    let mut section: Option<Section<'_>> = None;
     for (index, &trimmed) in lines.iter().enumerate() {
-        if trimmed.is_empty() || (is_comment(trimmed) && !trimmed.starts_with("#!REQUIREMENT")) {
-            continue;
-        }
-        if let Some(name) = section_name(trimmed) {
-            section = Some((name, name.to_ascii_lowercase()));
-            continue;
-        }
         let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
-        let (line, requirement) = split_requirement(trimmed);
-        if line.is_empty() || is_comment(line) {
+        if let Some(name) = section_name(trimmed) {
+            section = Some(Section::new(name, number));
             continue;
         }
-        if let Some(requirement) = requirement
-            && let Some(reason) = unmet(requirement, input)
+        if section
+            .as_ref()
+            .is_some_and(|section| section.lower == "argument")
         {
-            reader.ignore(number, reason, None);
             continue;
         }
-        let Some((section, lower)) = section.as_ref().map(|(s, l)| (*s, l.as_str())) else {
+        let line = match required(trimmed, input) {
+            Some(Ok(line)) => line,
+            Some(Err((reason, detail))) => {
+                reader.ignore(number, reason, detail);
+                continue;
+            }
+            None => continue,
+        };
+        let Some(section) = &mut section else {
             match qx::kind(line) {
                 Some(kind) => reader.read_qx(kind, line, number),
                 None if reader.def.format == ModuleFormat::QuantumultX => {
@@ -183,9 +212,7 @@ pub(super) fn read_lines(lines: &[&str], input: &ModuleInput<'_>) -> ModuleDef {
             }
             continue;
         };
-        if lower == "argument" {
-            continue;
-        }
+        let lower = section.lower.as_str();
         let new_syntax = loon::is_new(line);
         let new_script = new_syntax && line.contains("script(");
         if lower == "script" || new_script {
@@ -196,71 +223,116 @@ pub(super) fn read_lines(lines: &[&str], input: &ModuleInput<'_>) -> ModuleDef {
             continue;
         }
         let raw = line;
-        let line = substitute_surge(line, &reader.def.arguments, input.arguments);
-        let line = match reader.def.format {
-            ModuleFormat::Loon => Cow::Owned(
-                substitute_loon(&line, &reader.def.arguments, input.arguments).into_owned(),
-            ),
-            _ => line,
+        let line = match reader.arguments.fill(line, format == ModuleFormat::Loon) {
+            Ok(line) => line,
+            Err((reason, detail)) => {
+                reader.ignore(number, reason, detail);
+                continue;
+            }
         };
         let line = line.trim();
         if line.is_empty() || is_comment(line) {
             continue;
         }
-        reader.read_line(lower, section, line, raw, number);
+        reader.read_line(section, line, raw, number);
     }
     reader.def.meta = meta;
-    reader.finish()
+    let mut def = reader.finish();
+    def.arguments = declared;
+    def
 }
 
-fn unmet(requirement: LineRequirement<'_>, input: &ModuleInput<'_>) -> Option<IgnoreReason> {
+/// `line` without its requirement, or why that keeps it out; `None` for one that says nothing.
+fn required<'l>(line: &'l str, input: &ModuleInput<'_>) -> Option<Result<&'l str, Refusal>> {
+    if is_comment(line) && !line.starts_with("#!REQUIREMENT") {
+        return None;
+    }
+    let (line, requirement) = split_requirement(line);
+    let says_nothing = line.is_empty() || is_comment(line);
+    if says_nothing && requirement != Some(LineRequirement::Unreadable) {
+        return None;
+    }
+    let refused = requirement.and_then(|requirement| unmet(requirement, input));
+    Some(refused.map_or(Ok(line), Err))
+}
+
+fn unmet(requirement: LineRequirement<'_>, input: &ModuleInput<'_>) -> Option<Refusal> {
     let holds = match requirement {
         LineRequirement::Expression(expression) => evaluate(expression, input.environment),
-        LineRequirement::System(system) => Some(input.environment.system == system),
+        LineRequirement::System(system) => Some(Ok(input.environment.system == system)),
+        LineRequirement::Unreadable => None,
     };
     match holds {
-        Some(true) => None,
-        Some(false) => Some(IgnoreReason::Requirement),
-        None => Some(IgnoreReason::RequirementUnreadable),
+        Some(Ok(true)) => None,
+        Some(Ok(false)) => Some((IgnoreReason::Requirement, None)),
+        Some(Err(name)) => Some((
+            IgnoreReason::RequirementUnreadable,
+            Some(format!("{name} is not known")),
+        )),
+        None => Some((IgnoreReason::RequirementUnreadable, None)),
     }
 }
 
 /// What every format's lines go into, and what places their files and rules.
 pub(super) struct Reader<'a> {
     pub(super) input: &'a ModuleInput<'a>,
+    lines: &'a [&'a str],
+    pub(super) arguments: Arguments<'a>,
     pub(super) rules: RuleReader<'a>,
     pub(super) network: NetworkEdits,
     pub(super) skip_verify: Option<u32>,
-    pub(super) resource_index: HashMap<String, usize>,
+    resource_index: HashMap<String, usize>,
+    /// The files of [ModuleDef::inline_files].
+    pub(super) inline_names: HashSet<String>,
     pub(super) def: ModuleDef,
 }
 
 impl<'a> Reader<'a> {
     pub(super) fn new(
         input: &'a ModuleInput<'a>,
-        inline_sets: Vec<String>,
+        lines: &'a [&'a str],
+        arguments: Arguments<'a>,
+        inline_sets: HashSet<&'a str>,
         def: ModuleDef,
     ) -> Self {
         Reader {
             input,
+            lines,
+            arguments,
             rules: RuleReader::new(inline_sets, input.attachments),
             network: NetworkEdits::default(),
             skip_verify: None,
             resource_index: HashMap::new(),
+            inline_names: HashSet::new(),
             def,
         }
     }
 
+    /// Notes `line` with why it was left out. Each note is shown with the whole line, so all
+    /// but the first of a line are charged its length; the first refused says so instead.
     pub(super) fn ignore(&mut self, line: u32, reason: IgnoreReason, detail: Option<String>) {
-        self.def.ignored.push(IgnoredLine {
+        let mut note = IgnoredLine {
             line,
             reason,
             detail,
-        });
+        };
+        let last = self.def.ignored.last();
+        if last.is_some_and(|last| last.line == line) {
+            let at = (line as usize).saturating_sub(1);
+            let len = self.lines.get(at).map_or(0, |text| text.len());
+            if let Err((reason, detail)) = self.arguments.expansion.charge(len) {
+                (note.reason, note.detail) = (reason, detail);
+                if last == Some(&note) {
+                    return;
+                }
+            }
+        }
+        self.def.ignored.push(note);
     }
 
-    fn read_line(&mut self, lower: &str, section: &str, line: &str, raw: &str, number: u32) {
+    fn read_line(&mut self, section: &mut Section<'_>, line: &str, raw: &str, number: u32) {
         let lists = &mut self.def.lists;
+        let lower = section.lower.as_str();
         match lower {
             "general" => self.read_general(line, number),
             "host" => match self.network.read_host(line, number) {
@@ -293,7 +365,7 @@ impl<'a> Reader<'a> {
             }
             "mitm" => self.read_mitm(line, number),
             "script" => self.read_script(line, raw, number),
-            "rewrite" => match loon::read_legacy(line) {
+            "rewrite" => match loon::read_legacy(line, &self.arguments.expansion) {
                 Ok(outs) => outs.into_iter().for_each(|out| self.place(number, out)),
                 Err((reason, detail)) => self.ignore(number, reason, detail),
             },
@@ -308,12 +380,6 @@ impl<'a> Reader<'a> {
                 Ok(None) => self.ignore(number, IgnoreReason::Disabled, None),
                 Err((reason, detail)) => self.ignore(number, reason, detail),
             },
-            _ if lower.starts_with("ruleset ") => {
-                let set = section.get(8..).unwrap_or_default().trim();
-                if let Err((reason, detail)) = self.rules.read_inline(set, line, number) {
-                    self.ignore(number, reason, detail);
-                }
-            }
             _ if PROXY_SECTIONS.contains(&lower) => {
                 self.ignore(number, IgnoreReason::Proxies, None)
             }
@@ -323,15 +389,19 @@ impl<'a> Reader<'a> {
             {
                 self.ignore(number, IgnoreReason::AppOnly, None)
             }
-            _ => self.ignore(number, IgnoreReason::Section, Some(section.to_string())),
+            _ => {
+                if let Some(set) = &section.set {
+                    if let Err((reason, detail)) = self.rules.read_inline(set, line, number) {
+                        self.ignore(number, reason, detail);
+                    }
+                } else if let Some(name) = section.unread.take() {
+                    self.ignore(section.line, IgnoreReason::Section, Some(name.to_string()));
+                }
+            }
         }
     }
 
-    pub(super) fn read_rule(
-        &mut self,
-        read: Result<super::ModuleRule, super::rule::Refusal>,
-        line: u32,
-    ) {
+    pub(super) fn read_rule(&mut self, read: Result<super::ModuleRule, Refusal>, line: u32) {
         match read {
             Ok(def) => self.def.rules.push(ModuleLine { line, def }),
             Err((reason, detail)) => self.ignore(line, reason, detail),
@@ -449,7 +519,7 @@ impl<'a> Reader<'a> {
 
     /// A new-syntax Loon line, read with the arguments as typed values.
     fn read_new(&mut self, line: &str, number: u32, is_script: bool) {
-        match loon::read_new(line, &self.def.arguments, self.input.arguments, is_script) {
+        match loon::read_new(line, &self.arguments, is_script) {
             Ok(Some(outs)) => outs.into_iter().for_each(|out| self.place(number, out)),
             Ok(None) => self.ignore(number, IgnoreReason::Disabled, None),
             Err((reason, detail)) => self.ignore(number, reason, detail),
@@ -538,7 +608,7 @@ impl<'a> Reader<'a> {
             return;
         }
         let declared = match split_script_line(line) {
-            Ok((_, kind, _)) => RUNNABLE_SCRIPTS.contains(&kind.as_str()) || kind.contains('{'),
+            Ok((_, kind, _)) => ScriptKind::from_name(&kind).is_some() || kind.contains('{'),
             Err(_) => line.contains('{'),
         };
         if declared {
@@ -571,8 +641,9 @@ impl<'a> Reader<'a> {
         }
         let mut read = parse_script(line);
         if let Ok(script) = &mut read {
-            if legacy {
-                self.read_legacy_script(script, raw);
+            if legacy && let Err((reason, detail)) = self.read_legacy_script(script, raw) {
+                self.ignore(number, reason, detail);
+                return;
             }
             match self.locate(&script.path.clone(), ResourceKind::Script, number) {
                 Some(file) => script.path = file,
@@ -584,21 +655,25 @@ impl<'a> Reader<'a> {
 
     /// Loon's legacy script: its URL regex ignores case (Script/script_v2), and its plugin
     /// arguments may be handed on as an object.
-    fn read_legacy_script(&self, script: &mut crate::mitm::ScriptDef, raw: &str) {
+    fn read_legacy_script(
+        &self,
+        script: &mut crate::mitm::ScriptDef,
+        raw: &str,
+    ) -> Result<(), Refusal> {
         if let Some(pattern) = &mut script.pattern {
             pattern.insert_str(0, "(?i)");
         }
-        if let Some(argument) = loon::legacy_script(raw, &self.def.arguments, self.input.arguments)
-        {
+        if let Some(argument) = loon::legacy_script(raw, &self.arguments)? {
             script.argument = Some(argument);
         }
+        Ok(())
     }
 
     pub(super) fn finish(mut self) -> ModuleDef {
         self.finish_skip_verify();
         let loon = self.def.format == ModuleFormat::Loon;
         self.def.network = std::mem::take(&mut self.network).finish(loon);
-        self.def.rule_sets = std::mem::take(&mut self.rules.sets);
+        self.def.rule_sets = std::mem::take(&mut self.rules.sets).into_values().collect();
         self.def.off = module_off(&self.def.meta, self.input);
         self.def.ignored.sort_by_key(|ignored| ignored.line);
         self.def
@@ -641,9 +716,9 @@ fn at<T>(line: u32, def: T) -> ModuleLine<T> {
 fn module_off(meta: &ModuleMeta, input: &ModuleInput<'_>) -> Option<ModuleOff> {
     let requirement = meta.requirement.as_deref()?;
     match evaluate(requirement, input.environment) {
-        Some(true) => None,
-        Some(false) => Some(ModuleOff::Requirement),
-        None => Some(ModuleOff::RequirementUnreadable),
+        Some(Ok(true)) => None,
+        Some(Ok(false)) => Some(ModuleOff::Requirement),
+        Some(Err(_)) | None => Some(ModuleOff::RequirementUnreadable),
     }
 }
 
@@ -659,13 +734,15 @@ mod tests {
         let environment = Environment {
             system: system.to_string(),
             language: String::new(),
+            system_version: String::new(),
         };
         let input = ModuleInput {
             arguments: &none,
             attachments: &none,
             environment: &environment,
+            limit: crate::mitm::module::ModuleLimit::default(),
         };
-        read_module(text, &input).off
+        read_module(text, &input).unwrap().off
     }
 
     #[test]

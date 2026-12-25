@@ -1,7 +1,7 @@
 use std::sync::Weak;
 
 use concord_common::backoff::{Attempt, keep_fresh, retry_until_loaded};
-use concord_common::{Fetch, ResourcePhase};
+use concord_common::first_load;
 use tokio_util::sync::CancellationToken;
 
 use super::{ProxyProvider, Vehicle};
@@ -23,40 +23,14 @@ pub(crate) async fn run(
             Vehicle::File { path } => Some(concord_platform::FileWatch::new(path.clone())),
             _ => None,
         };
-        let loaded = {
-            let report = |phase| strong.report(phase);
-            let load = strong.initial();
-            tokio::pin!(load);
-            let (fetch, loaded) = tokio::select! {
-                _ = stop.cancelled() => return,
-                loaded = &mut load => (None, loaded),
-                () = answered.cancelled() => {
-                    let fetch = Fetch::start(report);
-                    tokio::select! {
-                        _ = stop.cancelled() => return,
-                        loaded = &mut load => (Some(fetch), loaded),
-                    }
-                }
-            };
-            let fetch = match fetch {
-                Some(fetch) => fetch,
-                None => {
-                    tokio::select! {
-                        _ = stop.cancelled() => return,
-                        () = answered.cancelled() => {}
-                    }
-                    Fetch::start(report)
-                }
-            };
-            match &loaded {
-                Ok(_) => fetch.finish(ResourcePhase::Updated),
-                Err(err) => {
-                    tracing::warn!("initial proxy provider {} error: {err}", strong.name);
-                    fetch.finish(ResourcePhase::Failed(err.to_string()));
-                }
-            }
-            loaded
+        let report = |phase| strong.report(phase);
+        let loaded = tokio::select! {
+            () = stop.cancelled() => return,
+            loaded = first_load(strong.initial(), &answered, report) => loaded,
         };
+        if let Err(err) = &loaded {
+            tracing::warn!("initial proxy provider {} error: {err}", strong.name);
+        }
         if let Some(watch) = watch {
             drop(strong);
             watch_file(provider, watch, stop).await;

@@ -138,7 +138,7 @@ async fn a_module_rule_goes_ahead_of_the_profiles_through_the_mapped_policy() {
     let files = file_server(200).await;
     let (a_port, a) = upstream_socks().await;
     let (b_port, b) = upstream_socks().await;
-    let rig = Rig::new();
+    let rig = rig();
     rig.apply(&config(origin, files.port, a_port, b_port))
         .await
         .unwrap();
@@ -162,7 +162,7 @@ async fn a_file_never_fetched_is_fetched_on_apply_and_takes_effect() {
     let origin = plain_echo_server().await.port();
     let files = file_server(200).await;
     let (a_port, _) = upstream_socks().await;
-    let rig = Rig::new();
+    let rig = rig();
     let config = config(origin, files.port, a_port, a_port);
     rig.apply(&config).await.unwrap();
     rig.engine.start_listeners().await;
@@ -195,7 +195,7 @@ async fn a_file_that_failed_to_fetch_takes_effect_once_fetched_again() {
     let origin = plain_echo_server().await.port();
     let files = file_server(404).await;
     let (a_port, _) = upstream_socks().await;
-    let rig = Rig::new();
+    let rig = rig();
     rig.apply(&config(origin, files.port, a_port, a_port))
         .await
         .unwrap();
@@ -231,7 +231,7 @@ async fn a_stash_script_carried_in_the_text_runs_from_memory_without_disk_write(
         .lines()
         .map(|line| format!("        {line}\n"))
         .collect();
-    let rig = Rig::new();
+    let rig = rig();
     rig.apply(&format!(
         "mitm:\n  enable: true\n  modules:\n    - name: inline\n      text: |\n{indented}\
          rules:\n  - MATCH,DIRECT\n"
@@ -265,7 +265,7 @@ async fn a_module_turned_off_keeps_its_file_until_the_host_no_longer_lists_it() 
     let origin = plain_echo_server().await.port();
     let files = file_server(200).await;
     let (a_port, _) = upstream_socks().await;
-    let rig = Rig::new();
+    let rig = rig();
     let on = config(origin, files.port, a_port, a_port);
     let off = on.replacen(
         "- name: local\n",
@@ -301,18 +301,19 @@ async fn a_module_turned_off_keeps_its_file_until_the_host_no_longer_lists_it() 
         rig.apply(&without(kept)).await.unwrap();
         assert!(indexed(), "{kept}");
     }
-    rig.apply(&without("  enable: true\n  modules: []\n"))
-        .await
-        .unwrap();
+    let unlisted = without("  enable: true\n  modules: []\n");
+    rig.apply(&unlisted).await.unwrap();
     assert!(!indexed());
     assert!(
         stored.is_file(),
-        "nothing is removed while the home is open"
+        "nothing is removed once a profile is in force"
     );
 
     rig.engine.shutdown().await;
     let home = rig.home.path().to_str().unwrap();
     rig.engine.init_async(home, 0).await.unwrap();
+    assert!(stored.is_file(), "only an apply removes a file");
+    rig.apply(&unlisted).await.unwrap();
     assert!(!stored.is_file());
 }
 
@@ -337,7 +338,7 @@ async fn stash_and_surge_rule_sets_match_by_their_own_behavior_and_format() {
     let (a_port, a) = upstream_socks().await;
     let (b_port, _) = upstream_socks().await;
     let (server, _) = http_server(HashMap::from([("/ads.txt", ".own.test\n".to_string())])).await;
-    let rig = Rig::new();
+    let rig = rig();
     let config = format!(
         "proxies:\n  - {{name: A, type: socks5, server: 127.0.0.1, port: {a_port}}}\n  \
          - {{name: B, type: socks5, server: 127.0.0.1, port: {b_port}}}\n\
@@ -414,11 +415,17 @@ async fn a_fetched_script_of_any_format_reads_as_its_stored_file() {
     let files = file_server_of(200, SCRIPTED).await;
     let (a_port, _) = upstream_socks().await;
     let texts = script_modules(origin, files.port);
-    let rig = Rig::new();
+    let rig = rig();
     let unfetched = rig
         .engine
         .mitm()
-        .read_module(&texts[0], &BTreeMap::new(), &BTreeMap::new(), String::new())
+        .read_module(
+            &texts[0],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            String::new(),
+            String::new(),
+        )
         .unwrap();
     let issues = &unfetched.issues["script"];
     assert_eq!(issues.len(), 7, "{issues:?}");
@@ -450,7 +457,13 @@ async fn a_fetched_script_of_any_format_reads_as_its_stored_file() {
         let view = rig
             .engine
             .mitm()
-            .read_module(text, &BTreeMap::new(), &BTreeMap::new(), String::new())
+            .read_module(
+                text,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                String::new(),
+                String::new(),
+            )
             .unwrap();
         assert!(view.issues.is_empty(), "{:?}", view.issues);
         assert_eq!(view.views["script"].len(), scripts, "{text}");
@@ -483,7 +496,7 @@ async fn shared_module_resource_refreshes_independently_per_module_and_retries_n
         files.port
     );
     let texts = [text.clone(), text];
-    let rig = Rig::new();
+    let rig = rig();
     rig.apply(&modules_config(&texts, a_port)).await.unwrap();
     rig.engine.start_listeners().await;
 

@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -14,24 +13,34 @@ use super::SessionId;
 use super::upload_queue::{PushError, UploadQueue};
 use super::{ORPHAN_TIMEOUT, PRE_AUTH_SESSION_OVERHEAD};
 
+/// It changes only under the store's lock.
+enum Stage {
+    Orphan { _timer: AbortOnDropHandle<()> },
+    Connected,
+    Authenticated,
+    Removed,
+}
+
 pub(crate) struct HttpSession {
     key: SessionId,
     seq_id: u64,
     pub queue: UploadQueue,
-    authenticated: AtomicBool,
+    stage: Mutex<Stage>,
 }
 
 impl HttpSession {
     pub(crate) fn is_authenticated(&self) -> bool {
-        self.authenticated.load(Ordering::Acquire)
+        matches!(*lock(&self.stage), Stage::Authenticated)
+    }
+
+    fn is_orphan(&self) -> bool {
+        matches!(*lock(&self.stage), Stage::Orphan { .. })
     }
 }
 
 struct PreAuthEntry {
     session: Arc<HttpSession>,
     bytes: usize,
-    /// Held until the session's download connects; dropping it disarms the expiry.
-    orphan_timer: Option<AbortOnDropHandle<()>>,
 }
 
 impl PreAuthEntry {
@@ -67,6 +76,10 @@ impl Sessions {
     fn detach(&mut self, session: &HttpSession) {
         self.map.remove(&session.key);
         self.release(session.seq_id);
+        let mut stage = lock(&session.stage);
+        if !matches!(*stage, Stage::Authenticated) {
+            *stage = Stage::Removed;
+        }
     }
 
     fn evict(&mut self, id: u64) -> Option<Arc<HttpSession>> {
@@ -125,7 +138,7 @@ impl Sessions {
         evicted: &mut Vec<Arc<HttpSession>>,
         key: SessionId,
         bytes: usize,
-        orphan_timer: impl FnOnce(u64) -> Option<AbortOnDropHandle<()>>,
+        stage: impl FnOnce(u64) -> Stage,
     ) -> Option<Arc<HttpSession>> {
         let bytes = PRE_AUTH_SESSION_OVERHEAD
             .saturating_add(key.len())
@@ -137,13 +150,12 @@ impl Sessions {
             key,
             seq_id,
             queue: UploadQueue::new(self.max_packets),
-            authenticated: AtomicBool::new(false),
+            stage: Mutex::new(stage(seq_id)),
         });
         self.map.insert(session.key.clone(), session.clone());
         let mut entry = PreAuthEntry {
             session: session.clone(),
             bytes: 0,
-            orphan_timer: orphan_timer(seq_id),
         };
         entry.set_charge(&mut self.pre_auth_bytes, bytes);
         self.pre_auth.insert(seq_id, entry);
@@ -202,26 +214,25 @@ impl SessionStore {
         result
     }
 
-    /// The expiry of a session an upload created: [`ORPHAN_TIMEOUT`] from now.
-    fn orphan_timer(
-        self: &Arc<Self>,
-        tasks: &Tasks,
-    ) -> impl FnOnce(u64) -> Option<AbortOnDropHandle<()>> {
+    fn orphan(self: &Arc<Self>, tasks: &Tasks) -> impl FnOnce(u64) -> Stage {
         let store = Arc::downgrade(self);
         let deadline = Instant::now() + ORPHAN_TIMEOUT;
         move |id| {
-            Some(AbortOnDropHandle::new(tasks.spawn(async move {
+            let expiry = tasks.spawn(async move {
                 sleep_until(deadline).await;
                 if let Some(store) = store.upgrade() {
                     store.expire(id);
                 }
-            })))
+            });
+            Stage::Orphan {
+                _timer: AbortOnDropHandle::new(expiry),
+            }
         }
     }
 
     fn expire(&self, id: u64) {
         self.change(|s, evicted| {
-            let orphan = |entry: &PreAuthEntry| entry.orphan_timer.is_some();
+            let orphan = |entry: &PreAuthEntry| entry.session.is_orphan();
             if s.pre_auth.get(&id).is_some_and(orphan) {
                 evicted.extend(s.evict(id));
             }
@@ -238,7 +249,7 @@ impl SessionStore {
             let session = match s.map.get(&session_id) {
                 Some(current) => current.clone(),
                 None => s
-                    .insert(evicted, session_id, 0, self.orphan_timer(tasks))
+                    .insert(evicted, session_id, 0, self.orphan(tasks))
                     .ok_or(StreamUpError::BudgetExceeded)?,
             };
             let waker = session
@@ -256,15 +267,13 @@ impl SessionStore {
     pub(crate) fn connect(&self, key: SessionId) -> Result<Arc<HttpSession>, ConnectError> {
         self.change(|s, evicted| {
             if let Some(session) = s.map.get(&key).cloned() {
-                let awaited = s
-                    .pre_auth
-                    .get_mut(&session.seq_id)
-                    .and_then(|entry| entry.orphan_timer.take());
-                return awaited
-                    .map(|_| session)
-                    .ok_or(ConnectError::AlreadyConnected);
+                if !session.is_orphan() {
+                    return Err(ConnectError::AlreadyConnected);
+                }
+                *lock(&session.stage) = Stage::Connected;
+                return Ok(session);
             }
-            s.insert(evicted, key, 0, |_| None)
+            s.insert(evicted, key, 0, |_| Stage::Connected)
                 .ok_or(ConnectError::BudgetTooSmall)
         })
     }
@@ -273,7 +282,7 @@ impl SessionStore {
         let mut s = lock(&self.sessions);
         if s.contains(session) {
             s.release(session.seq_id);
-            session.authenticated.store(true, Ordering::Release);
+            *lock(&session.stage) = Stage::Authenticated;
         }
     }
 
@@ -299,7 +308,7 @@ impl SessionStore {
                 s.charge_entry(evicted, session.seq_id, bytes)?;
                 return Some((session, Some(bytes)));
             }
-            let session = s.insert(evicted, key, bytes, self.orphan_timer(tasks))?;
+            let session = s.insert(evicted, key, bytes, self.orphan(tasks))?;
             Some((session, Some(bytes)))
         })?;
         if payload.is_empty() {
@@ -313,18 +322,6 @@ impl SessionStore {
             reserved,
             payload,
         })
-    }
-
-    /// Whether the session still has to authenticate, or `None` once it was removed before it
-    /// did. An authenticated upload finishes against its original queue either way.
-    fn awaits_auth(&self, session: &Arc<HttpSession>) -> Option<bool> {
-        if session.is_authenticated() {
-            return Some(false);
-        }
-        let sessions = lock(&self.sessions);
-        sessions
-            .contains(session)
-            .then(|| !session.is_authenticated())
     }
 
     pub(crate) fn delete_if_same(&self, session: &Arc<HttpSession>) {
@@ -346,9 +343,7 @@ impl SessionStore {
         replaced: usize,
     ) {
         let s = &mut *lock(&self.sessions);
-        if s.contains(session)
-            && let Some(entry) = s.pre_auth.get_mut(&session.seq_id)
-        {
+        if let Some(entry) = s.pre_auth.get_mut(&session.seq_id) {
             let refund = reserved - stored + replaced;
             entry.set_charge(&mut s.pre_auth_bytes, entry.bytes - refund);
         }
@@ -360,7 +355,7 @@ impl SessionStore {
         let orphans = s
             .pre_auth
             .values()
-            .filter(|entry| entry.orphan_timer.is_some());
+            .filter(|entry| entry.session.is_orphan());
         (s.pre_auth.len(), s.pre_auth_bytes, orphans.count())
     }
 
@@ -394,14 +389,19 @@ impl PacketUpload<'_> {
     pub(super) async fn push(mut self, seq: u64) -> Result<(), PacketPushError> {
         let payload = Bytes::from(std::mem::take(&mut self.payload));
         let len = payload.len();
-        let awaits_auth = self.store.awaits_auth(&self.session);
+        // An authenticated upload finishes against its queue even once the session is gone.
+        let awaits_auth = match *lock(&self.session.stage) {
+            Stage::Removed => return Err(PacketPushError::Evicted),
+            Stage::Authenticated => false,
+            Stage::Orphan { .. } | Stage::Connected => true,
+        };
         let push = self.session.queue.push_packet(seq, payload);
-        let replaced = match awaits_auth {
-            None => return Err(PacketPushError::Evicted),
-            Some(false) => push.await,
-            Some(true) => timeout(HANDSHAKE_TIMEOUT, push)
+        let replaced = if awaits_auth {
+            timeout(HANDSHAKE_TIMEOUT, push)
                 .await
-                .map_err(|_| PacketPushError::TimedOut)?,
+                .map_err(|_| PacketPushError::TimedOut)?
+        } else {
+            push.await
         }
         .map_err(PacketPushError::Queue)?;
         if let Some(reserved) = self.reserved.take() {
@@ -435,9 +435,15 @@ mod tests {
             ..Sessions::default()
         };
         let mut evicted = Vec::new();
-        let older = sessions.insert(&mut evicted, b"a".as_slice().into(), 0, |_| None);
-        let target = sessions.insert(&mut evicted, b"b".as_slice().into(), 0, |_| None);
-        let newer = sessions.insert(&mut evicted, b"c".as_slice().into(), unit, |_| None);
+        let older = sessions.insert(&mut evicted, b"a".as_slice().into(), 0, |_| {
+            Stage::Connected
+        });
+        let target = sessions.insert(&mut evicted, b"b".as_slice().into(), 0, |_| {
+            Stage::Connected
+        });
+        let newer = sessions.insert(&mut evicted, b"c".as_slice().into(), unit, |_| {
+            Stage::Connected
+        });
         let (older, target, newer) = (older.unwrap(), target.unwrap(), newer.unwrap());
         assert_eq!((evicted.len(), sessions.pre_auth_bytes), (0, 4 * unit));
 

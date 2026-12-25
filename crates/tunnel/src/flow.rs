@@ -8,7 +8,7 @@ use concord_common::{
     Address, CORE_NAME, ConnMeta, ConnTiming, DialCx, DialEnv, DnsMode, FlowKey, FlowMeta, Host,
     HttpFacts, InboundKind, Initiator, ProcessInfo, RouteState,
 };
-use concord_dns::Resolver;
+use concord_dns::{Hosted, Resolver};
 use concord_rules::Observed;
 use tokio::time::Instant;
 
@@ -329,29 +329,27 @@ pub(crate) fn pre_handle(flow: &mut FlowState, dns: &Resolver) -> Result<(), Str
     if let (true, None, Some(ip)) = (dns.mapping_enabled(), &flow.host, flow.dst_ip) {
         if let Some((host, query)) = dns.find_answer_by_ip(ip) {
             flow.note_queries(query);
-            flow.dns_mode = Some(DnsMode::RedirHost);
-            let is_fake = dns.is_fake_ip(ip);
-            let (node, found) = if is_fake {
-                (None, false)
-            } else {
-                dns.hosts().search(&host, false)
-            };
-            flow.host = Some(host);
-            if is_fake {
+            if dns.is_fake_ip(ip) {
                 flow.dst_ip = None;
                 flow.dns_mode = Some(DnsMode::FakeIp);
-            } else if found {
-                flow.dst_ip = node.and_then(|node| node.rand_ip());
-            } else if let Some(node) = node.filter(|node| node.is_domain) {
-                flow.host = Some(Host::from(node.domain));
+                flow.host = Some(host);
+                return Ok(());
+            }
+            flow.dns_mode = Some(DnsMode::RedirHost);
+            let hosted = dns.hosts().resolve(&host);
+            flow.host = Some(host);
+            match hosted {
+                Some(Hosted::Alias(target)) => flow.host = Some(Host::from(target)),
+                Some(ips) => flow.dst_ip = ips.rand_ip(),
+                None => {}
             }
         } else if dns.is_fake_ip(ip) {
             return Err(format!("fake DNS record {ip} missing"));
         }
     } else if let Some(host) = &flow.host
-        && let (Some(node), true) = dns.hosts().search(host, true)
+        && let Some(target) = dns.hosts().alias(host)
     {
-        flow.host = Some(Host::from(node.domain));
+        flow.host = Some(Host::from(target));
     }
     Ok(())
 }

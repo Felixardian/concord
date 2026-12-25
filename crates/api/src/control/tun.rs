@@ -1,6 +1,6 @@
 #[cfg(unix)]
 use concord_engine::InheritedTun;
-use concord_engine::{TunOwner, TunStartError};
+use concord_engine::TunStartError;
 use concord_proto::ApiError;
 use concord_proto::types::*;
 
@@ -30,7 +30,6 @@ impl Control {
                 }
                 self.require_configured()?;
                 self.engine.start_named_tun(name).await.map_err(tun_error)?;
-                self.refresh();
             }
             TunSource::Inherited { handle } => {
                 #[cfg(unix)]
@@ -67,7 +66,7 @@ impl Control {
 
     pub(super) async fn tun_stop(&self, _params: Empty) -> Result<Empty, ApiError> {
         self.require_initialized()?;
-        if self.engine.host().tun == TunOwner::Host {
+        if self.engine.host().platform.host_owns_tun() {
             #[cfg(unix)]
             {
                 self.fds.clear();
@@ -77,7 +76,6 @@ impl Control {
             self.require_configured()?;
             self.engine.disable_tun().await.map_err(core_error)?;
         }
-        self.refresh();
         Ok(Empty {})
     }
 }

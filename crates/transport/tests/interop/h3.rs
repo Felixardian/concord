@@ -147,12 +147,12 @@ async fn xhttp_h3_preserves_headers_padding_modes_and_independent_halves() {
             let server = Arc::new(XhttpServer::default());
             let (dial, peer) = quic_dial(server.clone(), Arc::new(AtomicUsize::new(0)));
             let download = separate_download.then(|| XhttpDownload {
-                host: "cdn.example.com".into(),
-                path: "/xh".into(),
-                headers: vec![],
-                reuse: None,
-                keep_alive_period: -1,
-                http1: false,
+                side: XhttpSide {
+                    host: "cdn.example.com".into(),
+                    path: "/xh".into(),
+                    keep_alive_period: -1,
+                    ..XhttpSide::default()
+                },
                 dial: XhttpDial::Tcp(xhttp_dial(server)),
             });
             let client = XhttpClient::with_windows(
@@ -194,7 +194,7 @@ async fn xhttp_h3_xmux_reuses_connections_and_reset_dials_again() {
     let accepts = Arc::new(AtomicUsize::new(0));
     let (dial, peer) = quic_dial(Arc::new(XhttpServer::default()), accepts.clone());
     let mut options = xhttp_opts("stream-one");
-    options.reuse = Some(XhttpReuse {
+    options.side.reuse = Some(XhttpReuse {
         max_connections: "1".into(),
         ..XhttpReuse::default()
     });

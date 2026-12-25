@@ -4,40 +4,31 @@ mod h3;
 mod padding;
 mod request;
 
-use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use async_trait::async_trait;
+use concord_common::session_slot::SessionSlot;
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
+    Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, PacketSession,
 };
 use concord_config::proxy::{NaiveOpts, ProxyDef};
 
 use self::conn::{Conn, Dialer, Retired, is_unprocessed};
 use self::h2::Windows;
 use self::padding::PaddingType;
+#[cfg(feature = "server")]
+pub(crate) use self::request::server::{Agreed, negotiate};
 use self::request::{Negotiated, Template, reply};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::simple_link;
 use crate::node::Egress;
-use crate::session_slot::SessionSlot;
-use crate::session_slot::{Resets, Ticket};
 use crate::uot;
-use crate::util::lock;
+use crate::util::{bounded, lock};
 
 /// Chrome's ALPN list; the server must pick h2, there is no HTTP/1.1 fallback.
 const ALPN: [&str; 2] = ["h2", "http/1.1"];
-
-/// Connections a slot moved off while they still carry streams, for a reset to close. `resets`
-/// lets a slot that moved off one while a reset ran close it rather than keep it past the reset.
-#[derive(Default)]
-struct Retirement {
-    resets: Resets,
-    conns: Vec<Retired>,
-}
 
 struct Naive {
     info: OutboundInfo,
@@ -47,21 +38,9 @@ struct Naive {
     /// Made as the turns reach them, up to `concurrency`.
     slots: Mutex<Vec<Arc<SessionSlot<Conn>>>>,
     concurrency: usize,
-    retired: Mutex<Retirement>,
+    retired: Mutex<Vec<Retired>>,
     next: AtomicUsize,
     uot: Option<u8>,
-}
-
-async fn bounded<T>(
-    wait: Option<Duration>,
-    future: impl Future<Output = io::Result<T>>,
-) -> io::Result<T> {
-    match wait {
-        Some(wait) => tokio::time::timeout(wait, future)
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
-        None => future.await,
-    }
 }
 
 impl Naive {
@@ -83,37 +62,27 @@ impl Naive {
                 }
             }
         };
-        let (held, since) = {
-            let retired = lock(&self.retired);
-            (slot.get(|_| true).0, retired.resets.ticket())
-        };
+        self.retire_unusable(&slot);
         let limit = cx.remaining();
-        let conn = slot
-            .offer(
-                cx,
-                Conn::usable,
-                async |cx| bounded(limit, self.dialer.connect(cx)).await,
-                |conn| conn.close(),
-            )
-            .await?;
-        if let Some(held) = held.filter(|held| !Arc::ptr_eq(held, &conn)) {
-            self.retire(&held, since);
-        }
-        Ok(conn)
+        slot.offer(
+            cx,
+            Conn::usable,
+            async |cx| bounded(limit, self.dialer.connect(cx)).await,
+            |conn| conn.close(),
+        )
+        .await
     }
 
-    /// Keeps `held`, which a slot moved off, for the next reset to close; closes it now when a
-    /// reset ran since `since`, which read `held`.
-    fn retire(&self, held: &Conn, since: Ticket) {
-        let held = held.retired();
+    /// Holds the lock a reset empties the slots under, so a reset finds the connection in one place.
+    fn retire_unusable(&self, slot: &SessionSlot<Conn>) {
         let mut retired = lock(&self.retired);
-        if !retired.resets.none_since(since) {
-            held.close();
+        let Some(held) = slot.get(|conn| !conn.usable()) else {
             return;
-        }
-        retired.conns.retain(|old| !old.gone());
-        if !retired.conns.iter().any(|old| old.same(&held)) {
-            retired.conns.push(held);
+        };
+        let held = held.retired();
+        retired.retain(|old| !old.gone());
+        if !retired.iter().any(|old| old.same(&held)) {
+            retired.push(held);
         }
     }
 
@@ -199,13 +168,12 @@ impl Outbound for Naive {
 
     fn reset_sessions(&self) {
         let mut retired = lock(&self.retired);
-        retired.resets.bump();
         for slot in lock(&self.slots).iter() {
             if let Some(session) = slot.reset() {
                 session.close();
             }
         }
-        for conn in retired.conns.drain(..) {
+        for conn in retired.drain(..) {
             conn.close();
         }
         drop(retired);
@@ -238,9 +206,6 @@ pub(crate) fn build(
 fn naive(def: &ProxyDef, opts: &NaiveOpts, ctx: &BuildCtx) -> Result<Naive, BuildError> {
     let uot = uot_version(opts)?;
     let udp = def.common.udp && uot.is_some();
-    if def.common.udp && !udp {
-        tracing::warn!("naive {}: UDP needs udp-over-tcp; disabling it", def.name);
-    }
     let dialer = if opts.quic {
         Dialer::H3(Box::new(h3::link(
             opts,
@@ -253,7 +218,7 @@ fn naive(def: &ProxyDef, opts: &NaiveOpts, ctx: &BuildCtx) -> Result<Naive, Buil
         tls.alpn = ALPN.iter().map(|p| (*p).to_string()).collect();
         Dialer::H2 {
             link: Box::new(simple_link(def, &opts.server, opts.port, &tls, ctx)?),
-            windows: Windows::new(opts.stream_receive_window).within(ctx.naive_h2_windows),
+            windows: Windows::new(opts.stream_receive_window).within(ctx.h2_windows),
             tasks: ctx.tasks.clone(),
         }
     };
@@ -264,7 +229,7 @@ fn naive(def: &ProxyDef, opts: &NaiveOpts, ctx: &BuildCtx) -> Result<Naive, Buil
         Dialer::H3(link) => &link.egress,
     };
     Ok(Naive {
-        info: egress.info(OutboundKind::Naive, &opts.server, opts.port, udp),
+        info: egress.info(def.kind.outbound_kind(), &opts.server, opts.port, udp),
         dialer,
         template,
         negotiated: Arc::new(Negotiated::default()),

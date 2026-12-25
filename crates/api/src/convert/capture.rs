@@ -1,11 +1,10 @@
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
-use concord_common::exchange_query::{ContentKind, StatusClass};
 use concord_engine::mitm_types::{
     Action as MitmAction, AnsweredBy, App as MitmApp, Body as EngineBody, CertificateInfo,
-    ConnectionExchanges, Exchange as EngineExchange, ExchangeSummary, Facets as EngineFacets,
-    QueryAnswer, RateBucket, RouteNote,
+    ConnectionExchanges, ContentKind, Exchange as EngineExchange, ExchangeSummary,
+    Facets as EngineFacets, QueryAnswer, RateBucket, RouteNote, StatusClass,
 };
 use concord_proto::types::{
     MitmAction as WireAction, MitmAnswer, MitmApp as WireApp, MitmBody, MitmCertificateInfo,

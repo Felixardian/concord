@@ -193,7 +193,8 @@ pub(crate) fn local_addresses(
             set.add_prefix(address, bits);
         }
     }
-    IpCidrSet::from_ranges(set.v4_ranges().to_vec(), set.v6_ranges().to_vec())
+    set.merge();
+    set
 }
 
 pub(crate) struct Inputs<'a> {
@@ -233,16 +234,31 @@ impl Inputs<'_> {
 
     /// The port 53 destinations `dns-hijack` names; `None` stands for every address. An entry on
     /// another port needs no rule: the TUN and the listener match it by its own destination.
-    fn hijacked(&self) -> Vec<Option<IpAddr>> {
+    fn hijacked(&self, family: Family) -> Vec<Option<IpAddr>> {
         if self.hijack.iter().any(|to| to.ip().is_unspecified()) {
             return vec![None];
         }
-        let named = self.hijack.iter().filter(|to| to.port() == DNS_PORT);
+        let named = self
+            .hijack
+            .iter()
+            .filter(|to| to.port() == DNS_PORT && to.is_ipv4() == (family == Family::V4));
         named.map(|to| Some(to.ip())).collect()
     }
 
     fn narrowed(&self) -> bool {
         !self.options.route_address.is_empty() || !self.options.route_exclude_address.is_empty()
+    }
+
+    /// What `route-address` and `route-exclude-address` leave to the TUN.
+    fn routed(&self) -> Option<IpCidrSet> {
+        self.narrowed().then(|| {
+            let mut routed = IpCidrSet::default();
+            for prefix in auto_route_ranges(self.options, Os::Linux) {
+                routed.add_prefix(prefix.addr(), prefix.len());
+            }
+            routed.merge();
+            routed
+        })
     }
 
     fn sets(&self) -> Vec<Set> {
@@ -273,18 +289,11 @@ impl Inputs<'_> {
                 kind: SetKind::Addresses(family, ranges),
             });
         };
-        let mut routed = IpCidrSet::default();
-        if self.narrowed() {
-            for prefix in auto_route_ranges(self.options, Os::Linux) {
-                routed.add_prefix(prefix.addr(), prefix.len());
-            }
-            routed =
-                IpCidrSet::from_ranges(routed.v4_ranges().to_vec(), routed.v6_ranges().to_vec());
-        }
+        let routed = self.routed();
         for family in FAMILIES {
             addresses(local_set(family), family, ranges_of(self.local, family));
-            if self.narrowed() {
-                addresses(routed_set(family), family, ranges_of(&routed, family));
+            if let Some(routed) = &routed {
+                addresses(routed_set(family), family, ranges_of(routed, family));
             }
             if let Some(include) = &self.sets.include {
                 addresses(include_set(family), family, ranges_of(include, family));
@@ -373,7 +382,6 @@ impl Inputs<'_> {
     }
 
     fn dns(&self, rules: &mut Vec<Vec<Term>>, from: Hook, action: impl Fn(IpAddr) -> Term) {
-        let hijacked = self.hijacked();
         for family in FAMILIES {
             let Some(resolver) = self.resolver(family) else {
                 continue;
@@ -386,9 +394,7 @@ impl Inputs<'_> {
                     set: local_set(family),
                 }
             };
-            let of_family =
-                |to: &&Option<IpAddr>| to.is_none_or(|ip| ip.is_ipv4() == (family == Family::V4));
-            for to in hijacked.iter().filter(of_family) {
+            for to in self.hijacked(family) {
                 let mut rule = vec![Term::Nfproto(family), origin.clone()];
                 rule.extend(to.map(Term::DaddrIs));
                 rule.extend([

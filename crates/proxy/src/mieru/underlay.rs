@@ -62,7 +62,7 @@ pub(crate) trait Link: Send + Sync {
 fn queue_detached(out: &mpsc::Sender<Out>, tasks: &Tasks, close: Out) {
     if let Err(TrySendError::Full(close)) = out.try_send(close) {
         let out = out.clone();
-        tasks.spawn_detached(async move {
+        tasks.spawn(async move {
             let _ = out.send(close).await;
         });
     }

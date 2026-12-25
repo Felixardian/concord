@@ -18,6 +18,7 @@ fn read(text: &str, values: &[(&str, &str)]) -> ModuleDef {
     let environment = Environment {
         system: String::new(),
         language: String::new(),
+        system_version: String::new(),
     };
     read_module(
         text,
@@ -25,8 +26,10 @@ fn read(text: &str, values: &[(&str, &str)]) -> ModuleDef {
             arguments: &values,
             attachments: &attachments,
             environment: &environment,
+            limit: crate::mitm::module::ModuleLimit::default(),
         },
     )
+    .unwrap()
 }
 
 fn ignored(def: &ModuleDef) -> Vec<(u32, IgnoreReason)> {
@@ -278,6 +281,21 @@ http-response ^https://a\.test/x script-path=https://a.test/s.js, argument=[{reg
     let script = def.lists.script[0].def.as_ref().unwrap();
     assert_eq!(script.pattern.as_deref(), Some("(?i)^https://a\\.test/x"));
     assert_eq!(script.argument, Some(json!({"region": "CN"})));
+}
+
+#[test]
+fn a_legacy_line_of_two_fields_redirects_only_to_a_url() {
+    let def = read(
+        "[Rewrite]\n^http://a https://b-c.test/y\n^http://a rejct-200\n",
+        &[],
+    );
+    let targets: Vec<&str> = def
+        .lists
+        .url_rewrite
+        .iter()
+        .filter_map(|line| Some(line.def.as_ref().ok()?.replacement.as_str()))
+        .collect();
+    assert_eq!(targets, ["https://b-c.test/y"]);
 }
 
 #[test]

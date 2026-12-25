@@ -1,5 +1,9 @@
 //! The policies a profile names without defining them.
 
+use concord_common::OutboundKind;
+
+pub const GLOBAL: &str = "GLOBAL";
+
 /// Surge's and Loon's REJECT variants, built in as `REJECT` is. They reject a connection as it
 /// does; the MITM engine answers a request one rejects with the body the name asks for.
 pub const REJECT_REPLIES: [&str; 7] = [
@@ -12,22 +16,68 @@ pub const REJECT_REPLIES: [&str; 7] = [
     "REJECT-VIDEO",
 ];
 
-const BASE: [&str; 7] = [
-    "DIRECT",
-    "REJECT",
-    "REJECT-DROP",
-    "PASS",
-    "PASS-RULE",
-    "COMPATIBLE",
-    "GLOBAL",
-];
-
-pub fn is_builtin(name: &str) -> bool {
-    BASE.contains(&name) || REJECT_REPLIES.contains(&name)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Builtin {
+    Direct,
+    Reject,
+    RejectDrop,
+    /// One of [`REJECT_REPLIES`], named so.
+    RejectReply(&'static str),
+    Compatible,
+    Pass,
+    PassRule,
 }
 
-pub fn names() -> impl Iterator<Item = &'static str> {
-    BASE.into_iter().chain(REJECT_REPLIES)
+impl Builtin {
+    /// Those a list of nodes shows; a group can also name a `RejectReply`.
+    pub const LISTED: [Builtin; 6] = [
+        Builtin::Direct,
+        Builtin::Reject,
+        Builtin::RejectDrop,
+        Builtin::Compatible,
+        Builtin::Pass,
+        Builtin::PassRule,
+    ];
+
+    pub fn replies() -> impl Iterator<Item = Builtin> {
+        REJECT_REPLIES.into_iter().map(Builtin::RejectReply)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Builtin::Direct => "DIRECT",
+            Builtin::Reject => "REJECT",
+            Builtin::RejectDrop => "REJECT-DROP",
+            Builtin::RejectReply(name) => name,
+            Builtin::Compatible => "COMPATIBLE",
+            Builtin::Pass => "PASS",
+            Builtin::PassRule => "PASS-RULE",
+        }
+    }
+
+    pub fn kind(self) -> OutboundKind {
+        match self {
+            Builtin::Direct => OutboundKind::Direct,
+            Builtin::Reject | Builtin::RejectReply(_) => OutboundKind::Reject,
+            Builtin::RejectDrop => OutboundKind::RejectDrop,
+            Builtin::Compatible => OutboundKind::Compatible,
+            Builtin::Pass => OutboundKind::Pass,
+            Builtin::PassRule => OutboundKind::PassRule,
+        }
+    }
+}
+
+pub fn nodes() -> impl Iterator<Item = &'static str> {
+    let nodes = Builtin::LISTED.into_iter().chain(Builtin::replies());
+    nodes.map(Builtin::name)
+}
+
+pub fn is_builtin(name: &str) -> bool {
+    name == GLOBAL || is_node(name)
+}
+
+pub fn is_node(name: &str) -> bool {
+    nodes().any(|node| node == name)
 }
 
 /// A REJECT policy by what it does, whichever of its names a profile or module used.

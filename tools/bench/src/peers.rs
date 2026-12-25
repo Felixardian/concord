@@ -22,21 +22,28 @@ pub struct Tools {
     #[arg(
         long,
         env = "CONCORD_EASYTIER",
-        help = "An official easytier-core, serving the easytier case."
+        help = "An official easytier-core, serving the easytier and easytier-udp cases."
     )]
     pub easytier: Option<PathBuf>,
 }
 
-const EASYTIER: &str = "easytier";
+/// The scheme an EasyTier case dials its peer with.
+pub fn easytier_transport(case: &str) -> Option<&'static str> {
+    match case {
+        "easytier" => Some("tcp"),
+        "easytier-udp" => Some("udp"),
+        _ => None,
+    }
+}
 
 pub fn case(spec: Spec, host: &str, port: u16) -> Option<Case> {
-    if spec.name != EASYTIER {
+    let Some(transport) = easytier_transport(spec.name) else {
         return crate::tailscale::case(spec, host, port);
-    }
+    };
     Some(Case {
         proxy: Some(json!({
             "name": spec.name, "type": "easytier", "network-name": "bench",
-            "network-secret": "bench-secret", "peers": [format!("tcp://{host}:{port}")], "udp": true,
+            "network-secret": "bench-secret", "peers": [format!("{transport}://{host}:{port}")], "udp": true,
         })),
         ..Case::bare(spec)
     })
@@ -51,7 +58,10 @@ pub async fn start(
 ) -> std::io::Result<Vec<(String, Child)>> {
     let mut children =
         crate::tailscale::start(cases, ip, tools.tailscale.as_deref(), dir, placement).await?;
-    for case in cases.iter().filter(|case| case.name() == EASYTIER) {
+    for case in cases.iter() {
+        let Some(transport) = easytier_transport(case.name()) else {
+            continue;
+        };
         let fail = |why: String| std::io::Error::other(why);
         if ip.is_loopback() {
             return Err(fail(
@@ -66,10 +76,10 @@ pub async fn start(
             .as_ref()
             .and_then(|proxy| proxy["peers"][0].as_str())
             .ok_or_else(|| fail("easytier case without a peer address".into()))?;
-        let log = std::fs::File::create(dir.join(format!("logs/{EASYTIER}-server.log")))?;
+        let log = std::fs::File::create(dir.join(format!("logs/{}-server.log", case.name())))?;
         let mut command = isolate::command(binary, placement);
         command
-            .args(server_args(listener, ip))
+            .args(server_args(transport, listener, ip))
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
@@ -82,12 +92,12 @@ pub async fn start(
 
 /// The origin's address is the server's proxy network, so every client reaches the origin through
 /// the overlay and the server's kernel TUN.
-fn server_args(listener: &str, origin: IpAddr) -> Vec<String> {
+fn server_args(transport: &str, listener: &str, origin: IpAddr) -> Vec<String> {
     let origin = format!("{origin}/32");
     // easytier-core binds a listener with a specific address to the device holding it, and the far
     // namespace holds the origin's address on `lo`, where packets from the veth are not accepted.
     let port = listener.rsplit_once(':').map_or(listener, |(_, port)| port);
-    let listen = format!("tcp://0.0.0.0:{port}");
+    let listen = format!("{transport}://0.0.0.0:{port}");
     [
         "--network-name",
         "bench",
@@ -112,18 +122,24 @@ mod tests {
 
     #[test]
     fn the_server_listens_on_every_device_at_the_port_the_case_dials() {
-        let spec = *crate::cases::ALL
-            .iter()
-            .find(|spec| spec.name == EASYTIER)
-            .unwrap();
-        let built = case(spec, "10.77.0.2", 23456).unwrap();
-        let dialed = built.proxy.unwrap()["peers"][0]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let args = server_args(&dialed, "10.77.0.2".parse().unwrap());
-        let after = |flag: &str| &args[args.iter().position(|arg| arg == flag).unwrap() + 1];
-        assert_eq!(after("--listeners"), "tcp://0.0.0.0:23456");
-        assert_eq!(after("--proxy-networks"), "10.77.0.2/32");
+        for (name, transport) in [("easytier", "tcp"), ("easytier-udp", "udp")] {
+            let spec = *crate::cases::ALL
+                .iter()
+                .find(|spec| spec.name == name)
+                .unwrap();
+            let built = case(spec, "10.77.0.2", 23456).unwrap();
+            let dialed = built.proxy.unwrap()["peers"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(dialed, format!("{transport}://10.77.0.2:23456"));
+            let args = server_args(transport, &dialed, "10.77.0.2".parse().unwrap());
+            let after = |flag: &str| &args[args.iter().position(|arg| arg == flag).unwrap() + 1];
+            assert_eq!(
+                *after("--listeners"),
+                format!("{transport}://0.0.0.0:23456")
+            );
+            assert_eq!(after("--proxy-networks"), "10.77.0.2/32");
+        }
     }
 }

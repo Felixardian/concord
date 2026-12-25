@@ -258,7 +258,7 @@ async fn start_concord(
     });
     engine.init_async(home.to_str().unwrap(), 0).await.unwrap();
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),

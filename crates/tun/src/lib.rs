@@ -6,7 +6,7 @@ mod options;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod reactor;
 mod redirect;
-pub mod route;
+mod route;
 mod runner;
 mod stack;
 #[cfg(linux_host)]
@@ -30,8 +30,7 @@ pub use runner::{
     TunRunner,
 };
 pub use stack::{
-    Congestion, DnsConfig, FlowSink, HandlerSink, IpStack, NetStack, StackOptions, StackStats,
-    StatsSnapshot, Verdict,
+    Congestion, DnsConfig, FlowSink, HandlerSink, StackOptions, StackStats, StatsSnapshot, Verdict,
 };
 
 /// Releases cached TCP chunk buffers held by all live TUN stacks back to the allocator.

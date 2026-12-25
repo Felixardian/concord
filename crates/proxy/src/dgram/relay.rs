@@ -274,7 +274,7 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
                 }
             }
         }
-        // The receive consumed the limit. The caller must admit the next datagram anew.
+        // The caller must admit the next datagram anew.
         cx.waker().wake_by_ref();
         Poll::Pending
     }
@@ -658,15 +658,12 @@ mod tests {
         let cx = &mut Context::from_waker(&waker);
         let mut batch = concord_common::RecvBatch::default();
         assert_eq!(relay.next_recv_len().unwrap(), 3);
-        batch.limit(1);
-        assert!(relay.poll_recv_batch(cx, &mut batch).is_pending());
+        let polled = batch.limited(1, |batch| relay.poll_recv_batch(cx, batch));
+        assert!(polled.is_pending());
         assert!(wake.0.load(Ordering::Relaxed));
         assert_eq!(relay.next_recv_len().unwrap(), 2000);
-        batch.limit(1);
-        assert!(matches!(
-            relay.poll_recv_batch(cx, &mut batch),
-            Poll::Ready(Ok(()))
-        ));
+        let polled = batch.limited(1, |batch| relay.poll_recv_batch(cx, batch));
+        assert!(matches!(polled, Poll::Ready(Ok(()))));
         assert_eq!(batch.iter().next().unwrap().0.len(), 1999);
         assert_eq!(relay.next_recv_len().unwrap(), 5);
     }

@@ -2,6 +2,7 @@
 
 mod anytls;
 mod certs;
+mod connect;
 mod flows;
 mod front;
 #[cfg(any(test, feature = "fuzzing"))]
@@ -12,6 +13,7 @@ mod jls;
 mod mieru;
 mod mux;
 mod muxcool;
+mod naive;
 mod packets;
 mod quic;
 #[cfg(test)]
@@ -26,6 +28,7 @@ mod shadowtls;
 mod snell;
 mod ss;
 mod trojan;
+mod trusttunnel;
 mod tuic;
 mod vless;
 mod vmess;
@@ -255,6 +258,10 @@ pub fn build(
             let kept = env.kept();
             let service = shadowquic::ShadowQuic::new(server, kept.jls.clone())?;
             return Ok(Some(quic_protocol(InboundKind::ShadowQuic, service)));
+        }
+        ListenerKind::Naive(server) => return Ok(Some(naive::build(server, env)?)),
+        ListenerKind::TrustTunnel(server) => {
+            return Ok(Some(trusttunnel::build(server, env)?));
         }
         _ => return Ok(None),
     };

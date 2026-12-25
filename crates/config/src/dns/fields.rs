@@ -83,6 +83,12 @@ impl DnsFields {
             fake_ip_ttl: judge.read(&mut f, "fake-ip-ttl", int, |f, key| {
                 f.loose(key, default_number(&defaults, key))
             })?,
+            fake_ip_disable_mapping: judge.read(
+                &mut f,
+                "fake-ip-disable-mapping",
+                plain,
+                Fields::boolean,
+            )?,
             fake_ip_filter: judge.read(&mut f, "fake-ip-filter", plain, Fields::strings)?,
             fake_ip_filter_mode: judge.read(
                 &mut f,

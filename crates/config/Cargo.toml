@@ -13,6 +13,7 @@ doctest = false
 
 [dependencies]
 concord-common = { workspace = true }
+concord-proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 granit-parser = { workspace = true }
@@ -28,6 +29,7 @@ hex = { workspace = true }
 http = { workspace = true }
 ipnetwork = { workspace = true }
 uuid = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 age = { workspace = true, features = ["legacy"] }

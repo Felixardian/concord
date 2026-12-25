@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use arc_swap::ArcSwapOption;
 use concord_common::Tasks;
 use concord_common::cidr::IpCidrSet;
 use concord_config::tun::TunConfig;
@@ -145,7 +144,7 @@ impl RouteSets {
 
     pub(crate) fn watch(
         self,
-        providers: &Arc<ArcSwapOption<RuleProviders>>,
+        providers: impl Fn() -> Option<Arc<RuleProviders>> + Send + 'static,
         route: &RouteCounters,
         tasks: &Tasks,
     ) -> Option<watch::Receiver<AddressSets>> {
@@ -153,9 +152,8 @@ impl RouteSets {
             return None;
         }
         let mut changes = route.rule_sets();
-        let providers = Arc::clone(providers);
         let first = self
-            .read(&ranges_in(providers.load().as_deref()))
+            .read(&ranges_in(providers().as_deref()))
             .unwrap_or_else(|| AddressSets {
                 include: (!self.include.is_empty()).then(everything),
                 exclude: (!self.exclude.is_empty()).then(IpCidrSet::default),
@@ -171,7 +169,7 @@ impl RouteSets {
                         }
                     }
                 }
-                let Some(next) = self.read(&ranges_in(providers.load().as_deref())) else {
+                let Some(next) = self.read(&ranges_in(providers().as_deref())) else {
                     continue;
                 };
                 sender.send_if_modified(|held| {

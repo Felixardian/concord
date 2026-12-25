@@ -957,7 +957,7 @@ fn book_alignment_and_streaming_selection_match_reference_across_edge_cases() {
         );
     }
 
-    assert!(s4_live.reset_network(at(t1, 50)).probe_all);
+    assert!(s4_live.reset_network().probe_all);
     s4_ref.book.reset(0);
     assert_eq!(
         s4_live.pick(at(t1, 52), Some("fresh.org"), &c3_prod.view(), None, true),

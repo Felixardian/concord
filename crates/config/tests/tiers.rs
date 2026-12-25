@@ -3,7 +3,7 @@
 //! tier without a sample here fails the test.
 
 use concord_config::keys::{SECTIONS, Tier};
-use concord_config::{LoadOptions, Platform, Profile, load_str};
+use concord_config::{Capabilities, LoadOptions, Platform, Profile, load_str};
 
 /// A value for each T0 and T1 key that differs from its default, written as YAML under its
 /// section. Some keys need a neighbour to be read at all, and carry it in the same text.
@@ -124,6 +124,10 @@ const SAMPLES: &[(&str, &str)] = &[
         "dns: {fake-ip-filter-mode: whitelist}",
     ),
     ("dns.fake-ip-ttl", "dns: {fake-ip-ttl: 5}"),
+    (
+        "dns.fake-ip-disable-mapping",
+        "dns: {fake-ip-disable-mapping: true}",
+    ),
     ("dns.ipv6", "dns: {ipv6: true}"),
     ("dns.fallback", "dns: {fallback: [\"8.8.4.4\"]}"),
     (
@@ -434,7 +438,7 @@ fn every_applied_key_changes_what_loads() {
             let path = path(section, key);
             let mut options = LoadOptions::default();
             if path.ends_with("-mac-address") {
-                options.platform = Platform::Linux;
+                options.capabilities.platform = Platform::Linux;
             }
             let (empty, _) = loaded_with(baseline(&path), &options).unwrap();
             let (applied, warnings) =
@@ -484,7 +488,10 @@ fn an_inert_key_takes_any_value_without_an_effect_or_a_warning() {
     let mut failures = Vec::new();
     for platform in Platform::ALL {
         let options = LoadOptions {
-            platform,
+            capabilities: Capabilities {
+                platform,
+                ..Capabilities::default()
+            },
             ..LoadOptions::default()
         };
         let (empty, _) = loaded_with("", &options).unwrap();

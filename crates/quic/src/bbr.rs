@@ -38,15 +38,6 @@ impl BbrProfile {
         factory_with(self, initial_window, BbrReference::SingQuic)
     }
 
-    /// Any name mihomo does not know is `standard`.
-    pub fn parse(name: &str) -> Self {
-        match name {
-            "conservative" => BbrProfile::Conservative,
-            "aggressive" => BbrProfile::Aggressive,
-            _ => BbrProfile::Standard,
-        }
-    }
-
     fn tuning(self) -> BbrTuning {
         match self {
             BbrProfile::Standard => BbrTuning::default(),
@@ -92,21 +83,22 @@ mod tests {
                             startup_rounds: 2, drain_to_target: true, startup_ack_aggregation: true";
         let aggressive = "high_gain: 3.0, high_cwnd_gain: 2.25, probe_cwnd_gain: 2.5, \
                           startup_rounds: 4, drain_to_target: false, startup_ack_aggregation: true";
-        for (name, tuning) in [
-            ("", standard),
-            ("standard", standard),
-            ("turbo", standard),
-            ("conservative", conservative),
-            ("aggressive", aggressive),
+        for (profile, tuning) in [
+            (BbrProfile::Standard, standard),
+            (BbrProfile::Conservative, conservative),
+            (BbrProfile::Aggressive, aggressive),
         ] {
-            let controller = factory(BbrProfile::parse(name), 12_000)
+            let controller = factory(profile, 12_000)
                 .build(Instant::now(), 1252)
                 .into_any()
                 .downcast::<quinn_proto::congestion::Bbr>()
                 .unwrap();
             let state = format!("{controller:?}");
-            assert!(state.contains(tuning), "{name}: {state}");
-            assert!(state.contains("initial_window: 12000"), "{name}: {state}");
+            assert!(state.contains(tuning), "{profile:?}: {state}");
+            assert!(
+                state.contains("initial_window: 12000"),
+                "{profile:?}: {state}"
+            );
         }
     }
 }

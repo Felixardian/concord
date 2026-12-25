@@ -12,6 +12,7 @@ mod desktop;
 mod ip_helper;
 mod linux;
 mod ranges;
+#[cfg(any(windows, test))]
 mod strict;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code, reason = "SystemConfiguration is a C API")]
@@ -26,19 +27,17 @@ use std::net::IpAddr;
 use std::ops::Range;
 
 use async_trait::async_trait;
-#[cfg(any(test, feature = "testing"))]
-use concord_common::sync::lock;
 
 use crate::options::{Prefix, TunOptions};
 use crate::runner::SelfExclusion;
 
 pub use binding::InterfaceBinding;
-pub use desktop::{ManagerBackend, plan_desktop};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub use desktop::ManagerBackend;
+pub use desktop::plan_desktop;
 pub use linux::plan_linux;
 #[cfg(any(linux_host, test))]
-pub(crate) use ranges::auto_route_ranges;
-pub use ranges::{excluded_uids, subtract};
-pub use strict::{Cond, FilterSpec, Layer, StrictRoute, Verdict};
+pub(crate) use ranges::{auto_route_ranges, excluded_uids};
 
 #[cfg(linux_host)]
 pub use linux::NetlinkBackend;
@@ -232,6 +231,14 @@ impl Plan {
     }
 }
 
+/// Port-53 traffic outside the tunnel is blocked too, so no other adapter leaks a query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StrictRoute {
+    pub if_index: u32,
+    pub inet4: bool,
+    pub inet6: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct IfaceInfo {
     pub name: String,
@@ -241,7 +248,7 @@ pub struct IfaceInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
     Linux,
-    MacOs,
+    Mac,
     Windows,
     Other,
 }
@@ -251,7 +258,7 @@ impl Os {
         if cfg!(linux_host) {
             Os::Linux
         } else if cfg!(target_os = "macos") {
-            Os::MacOs
+            Os::Mac
         } else if cfg!(target_os = "windows") {
             Os::Windows
         } else {
@@ -265,7 +272,7 @@ impl Os {
 pub fn plan(os: Os, options: &TunOptions, iface: &IfaceInfo) -> io::Result<Plan> {
     match os {
         Os::Linux => plan_linux(options, iface),
-        Os::MacOs | Os::Windows => Ok(plan_desktop(os, options, iface)),
+        Os::Mac | Os::Windows => Ok(plan_desktop(os, options, iface)),
         Os::Other => Ok(Plan::default()),
     }
 }
@@ -277,6 +284,7 @@ pub struct Swept {
     pub failures: Vec<io::Error>,
 }
 
+#[cfg(any(linux_host, test, feature = "testing"))]
 #[async_trait]
 pub trait RuleTable: Send {
     type Rule: Send;
@@ -287,6 +295,7 @@ pub trait RuleTable: Send {
     async fn delete(&mut self, rule: Self::Rule) -> io::Result<bool>;
 }
 
+#[cfg(any(linux_host, test, feature = "testing"))]
 pub async fn sweep<T: RuleTable>(table: &mut T, range: RuleRange) -> io::Result<Swept> {
     let mut swept = Swept::default();
     for (priority, rule) in table.list().await? {
@@ -493,160 +502,12 @@ async fn delete<B: RouteBackend>(backend: &mut B, step: &Step, failures: &mut Ve
 
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub mod fake {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    use super::*;
-
-    /// One policy rule on the fake host, and whether deleting it is refused.
-    #[derive(Clone, Copy, Debug)]
-    pub struct FakeRule {
-        pub priority: u32,
-        pub refuse: bool,
-    }
-
-    /// Holds the `at`-th operation of kind `op` after its effect is logged and before it
-    /// returns: `reached` fires, and it waits for `release`.
-    pub struct Gate {
-        pub op: Op,
-        pub at: usize,
-        pub reached: tokio::sync::Notify,
-        pub release: tokio::sync::Notify,
-    }
-
-    impl Gate {
-        pub fn new(op: Op, at: usize) -> Arc<Self> {
-            Arc::new(Gate {
-                op,
-                at,
-                reached: tokio::sync::Notify::new(),
-                release: tokio::sync::Notify::new(),
-            })
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum SweepPoint {
-        List,
-        DeleteRule,
-    }
-
-    /// Holds the first sweep that reaches `point`, before its effect there: `reached` fires,
-    /// and it waits for `release`.
-    pub struct SweepHold {
-        point: SweepPoint,
-        taken: AtomicBool,
-        pub reached: tokio::sync::Notify,
-        pub release: tokio::sync::Notify,
-    }
-
-    impl SweepHold {
-        pub fn new(point: SweepPoint) -> Arc<Self> {
-            Arc::new(SweepHold {
-                point,
-                taken: AtomicBool::new(false),
-                reached: tokio::sync::Notify::new(),
-                release: tokio::sync::Notify::new(),
-            })
-        }
-
-        async fn pass(&self, point: SweepPoint) {
-            if self.point == point && !self.taken.swap(true, Ordering::SeqCst) {
-                self.reached.notify_one();
-                self.release.notified().await;
-            }
-        }
-    }
-
-    #[derive(Clone, Default)]
-    pub struct Recorder {
-        pub log: Arc<Mutex<Vec<(Op, String)>>>,
-        pub fail_add_at: Option<usize>,
-        pub fail_delete_of: Option<usize>,
-        pub rules: Arc<Mutex<Vec<FakeRule>>>,
-        pub unlisted: bool,
-        pub gate: Option<Arc<Gate>>,
-        pub sweep_hold: Option<Arc<SweepHold>>,
-    }
-
-    #[async_trait]
-    impl RouteBackend for Recorder {
-        async fn apply(&mut self, op: Op, step: &Step) -> io::Result<()> {
-            let (index, fail) = {
-                let mut log = lock(&self.log);
-                let index = log.iter().filter(|(done, _)| *done == op).count();
-                log.push((op, step.describe()));
-                let fail = match op {
-                    Op::Add => self.fail_add_at == Some(index),
-                    Op::Delete => self.fail_delete_of == Some(index),
-                };
-                (index, fail)
-            };
-            if let Some(gate) = &self.gate
-                && gate.op == op
-                && gate.at == index
-            {
-                gate.reached.notify_one();
-                gate.release.notified().await;
-            }
-            if fail {
-                return Err(io::Error::other("boom"));
-            }
-            Ok(())
-        }
-
-        async fn sweep_rules(&mut self, priorities: RuleRange) -> io::Result<Swept> {
-            lock(&self.log).push((Op::Delete, sweep_name(priorities)));
-            if self.unlisted {
-                return Err(io::Error::from_raw_os_error(105));
-            }
-            let mut table = FakeTable {
-                rules: Arc::clone(&self.rules),
-                hold: self.sweep_hold.clone(),
-            };
-            sweep(&mut table, priorities).await
-        }
-    }
-
-    struct FakeTable {
-        rules: Arc<Mutex<Vec<FakeRule>>>,
-        hold: Option<Arc<SweepHold>>,
-    }
-
-    #[async_trait]
-    impl RuleTable for FakeTable {
-        type Rule = u32;
-
-        async fn list(&mut self) -> io::Result<Vec<(u32, u32)>> {
-            if let Some(hold) = &self.hold {
-                hold.pass(SweepPoint::List).await;
-            }
-            Ok(lock(&self.rules)
-                .iter()
-                .map(|rule| (rule.priority, rule.priority))
-                .collect())
-        }
-
-        async fn delete(&mut self, priority: u32) -> io::Result<bool> {
-            if let Some(hold) = &self.hold {
-                hold.pass(SweepPoint::DeleteRule).await;
-            }
-            let mut rules = lock(&self.rules);
-            let Some(at) = rules.iter().position(|rule| rule.priority == priority) else {
-                return Ok(false);
-            };
-            if rules.get(at).is_some_and(|rule| rule.refuse) {
-                return Err(io::Error::from_raw_os_error(1));
-            }
-            rules.remove(at);
-            Ok(true)
-        }
-    }
-}
+pub mod fake;
 
 #[cfg(test)]
 mod tests {
+    use concord_common::sync::lock;
+
     use super::fake::{FakeRule, Recorder};
     use super::*;
 
@@ -776,7 +637,7 @@ mod tests {
             index: 9,
         };
         let undo = |os| plan(os, &options, &iface).unwrap().route_undo;
-        assert_eq!(undo(Os::MacOs), RouteUndo::Installed);
+        assert_eq!(undo(Os::Mac), RouteUndo::Installed);
         assert_eq!(undo(Os::Windows), RouteUndo::WithDevice);
         assert_eq!(undo(Os::Linux), RouteUndo::Installed);
     }

@@ -4,8 +4,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use super::encryption::{EncryptedRead, EncryptedWrite};
 
 pub(crate) trait VisionRead: AsyncRead + Send + Unpin + 'static {
-    type Raw: AsyncRead + Send + Unpin + ?Sized;
-    fn raw_read(&mut self) -> &mut Self::Raw;
+    fn raw_read(&mut self) -> &mut (dyn AsyncRead + Send + Unpin);
     fn has_pending_plaintext(&mut self) -> bool;
     fn drain_plaintext(&mut self, out: &mut Vec<u8>);
     fn at_record_boundary(&self) -> bool;
@@ -16,8 +15,7 @@ pub(crate) trait VisionWrite: AsyncWrite + Send + Unpin + 'static {
 }
 
 impl VisionRead for TlsRead {
-    type Raw = dyn AsyncRead + Send + Unpin;
-    fn raw_read(&mut self) -> &mut Self::Raw {
+    fn raw_read(&mut self) -> &mut (dyn AsyncRead + Send + Unpin) {
         self.raw_mut()
     }
     fn has_pending_plaintext(&mut self) -> bool {
@@ -38,8 +36,7 @@ impl VisionWrite for TlsWrite {
 }
 
 impl VisionRead for EncryptedRead {
-    type Raw = dyn AsyncRead + Send + Unpin;
-    fn raw_read(&mut self) -> &mut Self::Raw {
+    fn raw_read(&mut self) -> &mut (dyn AsyncRead + Send + Unpin) {
         self.raw_mut()
     }
     fn has_pending_plaintext(&mut self) -> bool {

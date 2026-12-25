@@ -143,6 +143,25 @@ fn mid_sized_frames_go_out_in_small_writes_and_later_writes_pass_through() {
 }
 
 #[test]
+fn a_server_neither_splits_a_frame_nor_pads_a_short_one_more() {
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut least = MAX_PADDING;
+    for _ in 0..200 {
+        let mut pad = Pad {
+            side: Side::Server,
+            ..Pad::default()
+        };
+        let mut sink = Recorder::default();
+        assert!(pad.poll_write(&mut sink, &mut cx, &[1; 500]).is_ready());
+        assert_eq!(sink.writes.len(), 1);
+        assert!(pad.poll_write(&mut sink, &mut cx, &[2; 10]).is_ready());
+        assert_eq!(sink.writes.len(), 2);
+        least = least.min(sink.writes[1] - HEADER - 10);
+    }
+    assert!(least < MAX_PADDING - 10, "{least}");
+}
+
+#[test]
 fn padding_types_parse_the_reply_values() {
     assert_eq!(PaddingType::parse("0"), Some(PaddingType::None));
     assert_eq!(PaddingType::parse("1"), Some(PaddingType::Variant1));

@@ -15,8 +15,10 @@ use super::{ORPHAN_TIMEOUT, PRE_AUTH_SESSION_OVERHEAD, XhttpServer};
 use crate::server::{
     AuthHandle, GOAWAY_GRACE, HttpCarriers, IDLE, MAX_REQUEST_HEAD, OnStream, accept,
 };
-use crate::{DialFn, XhttpClient, XhttpOptions};
-use concord_common::xhttp::{Range, XhttpMode, XhttpServerOptions};
+use crate::{DialFn, XhttpClient, XhttpOptions, XhttpSide};
+use concord_common::xhttp::{
+    DataPlacement, IdPlacement, PaddingPlacement, Range, XhttpMode, XhttpServerOptions,
+};
 
 fn opts(mode: &str) -> XhttpServerOptions {
     XhttpServerOptions {
@@ -193,6 +195,22 @@ async fn upload_queue_reorders_and_errors_when_over_max_packets() {
 }
 
 #[tokio::test]
+async fn a_repeat_of_a_packet_already_read_is_dropped_and_its_bytes_handed_back() {
+    let q = UploadQueue::new(1);
+    let mut reader = q.reader();
+    let mut buf = [0u8; 8];
+    q.push_packet(0, Bytes::from_static(b"aa")).await.unwrap();
+    assert_eq!(reader.read(&mut buf).await.unwrap(), 2);
+    for _ in 0..3 {
+        let repeat = q.push_packet(0, Bytes::from_static(b"aa")).await;
+        assert_eq!(repeat, Ok(2));
+    }
+    q.push_packet(1, Bytes::from_static(b"b")).await.unwrap();
+    assert_eq!(reader.read(&mut buf).await.unwrap(), 1);
+    assert_eq!(&buf[..1], b"b");
+}
+
+#[tokio::test]
 async fn upload_queue_drains_in_order_on_close_and_clears_on_discard() {
     let q = UploadQueue::new(4);
     q.push_packet(2, Bytes::from_static(b"cc")).await.unwrap();
@@ -245,7 +263,7 @@ async fn h1_cors_options_host_padding_and_go_error_headers() {
     let mut o = opts("auto");
     o.host = "cdn.example.com".into();
     o.x_padding_obfs_mode = true;
-    o.x_padding_placement = "cookie".into();
+    o.x_padding_placement = PaddingPlacement::Cookie;
     o.x_padding_key = "pad".into();
     o.x_padding_method = "tokenish".into();
     o.x_padding_bytes = Range::new(20, 40);
@@ -329,49 +347,60 @@ async fn h1_cors_options_host_padding_and_go_error_headers() {
 
 #[tokio::test]
 async fn client_and_server_round_trip_all_modes_over_h2_and_h1() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Obfs {
+        Off,
+        /// With the places, key and header all left unset.
+        Default,
+        Header,
+    }
     for (http1, mode, data_place, obfs) in [
-        (false, "stream-one", "body", false),
-        (false, "stream-up", "body", false),
-        (false, "packet-up", "body", false),
-        (false, "packet-up", "header", true),
-        (false, "packet-up", "cookie", true),
-        (true, "stream-one", "body", false),
-        (true, "stream-up", "body", false),
-        (true, "packet-up", "body", false),
+        (false, "stream-one", DataPlacement::Body, Obfs::Off),
+        (false, "stream-up", DataPlacement::Body, Obfs::Off),
+        (false, "packet-up", DataPlacement::Body, Obfs::Off),
+        (false, "packet-up", DataPlacement::Header, Obfs::Header),
+        (false, "packet-up", DataPlacement::Cookie, Obfs::Header),
+        (false, "packet-up", DataPlacement::Body, Obfs::Default),
+        (true, "stream-one", DataPlacement::Body, Obfs::Off),
+        (true, "stream-up", DataPlacement::Body, Obfs::Off),
+        (true, "packet-up", DataPlacement::Body, Obfs::Off),
     ] {
         let mut s_opts = XhttpServerOptions {
             path: "/a b".into(),
             host: "x.example".into(),
             mode: XhttpMode::parse(mode).unwrap(),
             x_padding_bytes: Range::new(20, 40),
-            uplink_data_placement: data_place.into(),
+            uplink_data_placement: data_place,
             uplink_data_key: "X-D".into(),
             sc_stream_up_server_secs: Range::fixed(1),
             ..XhttpServerOptions::default()
         };
         let mut c_opts = XhttpOptions {
-            path: "/a b".into(),
-            host: "x.example".into(),
+            side: XhttpSide {
+                path: "/a b".into(),
+                host: "x.example".into(),
+                http1,
+                ..XhttpSide::default()
+            },
             mode: mode.into(),
             x_padding_bytes: "20-40".into(),
-            uplink_data_placement: data_place.into(),
+            uplink_data_placement: data_place,
             uplink_data_key: "X-D".into(),
-            http1,
             ..XhttpOptions::default()
         };
-        if obfs {
-            s_opts.x_padding_obfs_mode = true;
-            s_opts.x_padding_placement = "header".into();
+        s_opts.x_padding_obfs_mode = obfs != Obfs::Off;
+        c_opts.x_padding_obfs_mode = obfs != Obfs::Off;
+        if obfs == Obfs::Header {
+            s_opts.x_padding_placement = PaddingPlacement::Header;
             s_opts.x_padding_header = "X-Pad".into();
             s_opts.x_padding_method = "tokenish".into();
-            s_opts.session_placement = "header".into();
-            s_opts.seq_placement = "query".into();
-            c_opts.x_padding_obfs_mode = true;
-            c_opts.x_padding_placement = "header".into();
+            s_opts.session_placement = IdPlacement::Header;
+            s_opts.seq_placement = IdPlacement::Query;
+            c_opts.x_padding_placement = PaddingPlacement::Header;
             c_opts.x_padding_header = "X-Pad".into();
             c_opts.x_padding_method = "tokenish".into();
-            c_opts.session_placement = "header".into();
-            c_opts.seq_placement = "query".into();
+            c_opts.session_placement = IdPlacement::Header;
+            c_opts.seq_placement = IdPlacement::Query;
         }
         let server = XhttpServer::new(s_opts);
         let c = carriers(server);
@@ -440,7 +469,7 @@ async fn xhttp_coexists_with_ws_on_h1_and_grpc_on_h2() {
     let (mut ws_client, ws_srv) = duplex(1 << 16);
     let c = tokio::spawn(async move {
         ws_client
-            .write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+            .write_all(b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
             .await
             .unwrap();
         read_h1_response(&mut ws_client).await.0
@@ -879,7 +908,7 @@ async fn failed_uploads_refund_their_bytes_and_leave_the_orphan_to_expire() {
 #[tokio::test]
 async fn a_header_payload_past_the_post_limit_returns_413_without_a_session() {
     let mut o = opts("packet-up");
-    o.uplink_data_placement = "header".into();
+    o.uplink_data_placement = DataPlacement::Header;
     o.uplink_data_key = "X-Data".into();
     o.sc_max_each_post_bytes = post_limit(8);
     let server = XhttpServer::new(o);
@@ -1344,7 +1373,7 @@ async fn h1_parser_rejects_smuggling_missing_host_bad_te_and_supports_absolute_f
 #[test]
 fn one_mib_header_and_cookie_chunk_extraction_is_linear_time() {
     let mut o = opts("packet-up");
-    o.uplink_data_placement = "auto".into();
+    o.uplink_data_placement = DataPlacement::Auto;
     o.uplink_data_key = "X-Data".into();
     o.sc_max_each_post_bytes = post_limit(1000000);
     let server = XhttpServer::new(o);
@@ -1581,7 +1610,7 @@ async fn h2_in_flight_packet_up_streams_respect_pre_auth_byte_budget() {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     let mut o = opts("auto");
-    o.uplink_data_placement = "auto".into();
+    o.uplink_data_placement = DataPlacement::Auto;
     o.uplink_data_key = "X-Data".into();
     o.sc_max_each_post_bytes = post_limit(100000);
     let limit = 22_000;
@@ -2745,7 +2774,7 @@ fn header_bytes_are_echoed_and_compared_as_sent() {
     use super::parse::{base_response_headers, extract_meta, parse_h1_head};
 
     let mut config = opts("auto");
-    config.session_placement = "header".into();
+    config.session_placement = IdPlacement::Header;
     config.session_key = "X-Session".into();
     let session = |byte: u8| {
         let mut raw = b"GET /xh/ HTTP/1.1\r\nHost: x\r\nOrigin: o".to_vec();
@@ -2781,7 +2810,7 @@ fn post_limit(bytes: usize) -> concord_common::xhttp::NonZeroRange {
 #[tokio::test]
 async fn h2_header_bytes_name_the_session_and_are_echoed() {
     let mut config = opts("auto");
-    config.session_placement = "header".into();
+    config.session_placement = IdPlacement::Header;
     config.session_key = "x-session".into();
     let server = XhttpServer::new(config);
     let tasks = Tasks::current(Default::default(), Default::default());

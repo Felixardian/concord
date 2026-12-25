@@ -570,12 +570,21 @@ struct FlowDone<E, D> {
     peer_zero: bool,
 }
 
+/// A connection on loan to a flow, and where it goes back to.
+type Lent<E, D> = (SnellConn<E, D>, oneshot::Sender<FlowDone<E, D>>);
+
 struct SnellFlowStream<E, D> {
-    conn: Option<SnellConn<E, D>>,
+    /// `None` only while it is dropped.
+    lent: Option<Lent<E, D>>,
     mode: RequestMode,
     write: FlowWrite,
     peer_zero: bool,
-    return_tx: Option<oneshot::Sender<FlowDone<E, D>>>,
+}
+
+fn conn<E, D>(lent: &mut Option<Lent<E, D>>) -> io::Result<&mut SnellConn<E, D>> {
+    lent.as_mut()
+        .map(|(conn, _)| conn)
+        .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
 }
 
 impl<E, D> SnellFlowStream<E, D> {
@@ -585,21 +594,18 @@ impl<E, D> SnellFlowStream<E, D> {
         return_tx: oneshot::Sender<FlowDone<E, D>>,
     ) -> Self {
         SnellFlowStream {
-            conn: Some(conn),
+            lent: Some((conn, return_tx)),
             mode,
             write: FlowWrite::Idle {
                 reply: ReplyState::None,
                 scratch: Vec::new(),
             },
             peer_zero: false,
-            return_tx: Some(return_tx),
         }
     }
 
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Some(conn) = self.conn.as_mut() else {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        };
+        let conn = conn(&mut self.lent)?;
         let FlowWrite::Pending { buf, sent, after } = &mut self.write else {
             return Poll::Ready(Ok(()));
         };
@@ -627,7 +633,7 @@ impl<E, D> SnellFlowStream<E, D> {
 
 impl<E, D> Drop for SnellFlowStream<E, D> {
     fn drop(&mut self) {
-        if let (Some(conn), Some(tx)) = (self.conn.take(), self.return_tx.take()) {
+        if let Some((conn, tx)) = self.lent.take() {
             let reply = match self.write {
                 FlowWrite::Idle { reply, .. } => reply,
                 FlowWrite::Pending { .. } => ReplyState::Failed,
@@ -651,9 +657,7 @@ impl<E: Encode, D: Decode> AsyncRead for SnellFlowStream<E, D> {
         if this.peer_zero {
             return Poll::Ready(Ok(()));
         }
-        let Some(conn) = this.conn.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
+        let conn = conn(&mut this.lent)?;
         match ready!(conn.poll_fill(cx)) {
             Ok(Filled::Data) => {
                 let take = conn.plain.len().min(buf.remaining());
@@ -684,9 +688,7 @@ impl<E: Encode, D: Decode> AsyncWrite for SnellFlowStream<E, D> {
         ready!(this.drain(cx))?;
         let take = data.len().min(4 * MAX_CHUNK);
         let slice = data.get(..take).unwrap_or_default();
-        let Some(conn) = this.conn.as_mut() else {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        };
+        let conn = conn(&mut this.lent)?;
         match this.write.idle_reply() {
             Some(ReplyState::None) => {
                 this.write.seal(ReplyState::Streaming, |out| {
@@ -712,9 +714,7 @@ impl<E: Encode, D: Decode> AsyncWrite for SnellFlowStream<E, D> {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.drain(cx))?;
-        let Some(conn) = this.conn.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
+        let conn = conn(&mut this.lent)?;
         Pin::new(&mut conn.io).poll_flush(cx)
     }
 
@@ -725,16 +725,12 @@ impl<E: Encode, D: Decode> AsyncWrite for SnellFlowStream<E, D> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
         if let Finalize::Send(tail) = reply.finalize(this.mode) {
-            let Some(conn) = this.conn.as_mut() else {
-                return Poll::Ready(Ok(()));
-            };
+            let conn = conn(&mut this.lent)?;
             this.write
                 .seal(ReplyState::Sent, |out| tail.seal(&mut conn.sealer, out))?;
         }
         ready!(this.drain(cx))?;
-        let Some(conn) = this.conn.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
+        let conn = conn(&mut this.lent)?;
         if this.mode == RequestMode::Reuse {
             Pin::new(&mut conn.io).poll_flush(cx)
         } else {

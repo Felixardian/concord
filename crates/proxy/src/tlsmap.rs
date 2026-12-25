@@ -98,11 +98,7 @@ pub(crate) fn tls_options(
             ..TlsOptions::default()
         });
     }
-    let (ech_config_list, ech_lookup) = match tls
-        .ech
-        .as_ref()
-        .filter(|ech| ech.enable && tls.jls.is_none())
-    {
+    let (ech_config_list, ech_lookup) = match tls.ech.as_ref().filter(|ech| ech.enable) {
         None => (None, None),
         Some(ech) if ech.config.is_empty() => {
             if !allow_ech_lookup {
@@ -198,6 +194,7 @@ pub(crate) fn connector(
 mod tests {
     use std::sync::Mutex;
 
+    use concord_config::mitm::modules::MITM_DIR;
     use concord_config::proxy::RealityOpts;
 
     use super::*;
@@ -238,7 +235,8 @@ mod tests {
         let outside = dir.path().parent().unwrap().join("id.pem");
         let err = tls_options(&tls(&outside.to_string_lossy()), spec(), &ctx, false).unwrap_err();
         assert!(
-            err.to_string().contains("not subpath of home directory"),
+            err.to_string()
+                .contains("path is outside the home directory"),
             "{err}"
         );
         // A path whose name contains "-----BEGIN" must still go through HomeDir confinement.
@@ -246,10 +244,13 @@ mod tests {
         let err =
             tls_options(&tls(&begin_outside.to_string_lossy()), spec(), &ctx, false).unwrap_err();
         assert!(
-            err.to_string().contains("not subpath of home directory"),
+            err.to_string()
+                .contains("path is outside the home directory"),
             "{err}"
         );
-        assert!(tls_options(&tls("mitm/ca.key"), spec(), &ctx, false).is_err());
+        let ca_key = format!("{MITM_DIR}/ca.key");
+        let err = tls_options(&tls(&ca_key), spec(), &ctx, false).unwrap_err();
+        assert!(err.to_string().contains("protected host state"), "{err}");
     }
 
     #[cfg(unix)]

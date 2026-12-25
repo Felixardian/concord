@@ -4,8 +4,8 @@
 
 - `xtask/src/layers.rs` is the source of truth for which workspace crate may depend on which, exactly (an unused
   entry fails too), and for each crate's release `opt-level`. A new crate gets an entry; a new edge is a design
-  decision, not a fix for a compile error. `concord-config` and `concord-rules` must not reach tokio, and nothing
-  depends on a binary.
+  decision, not a fix for a compile error. `concord-config`, `concord-compose` and `concord-rules` must not reach
+  tokio, and nothing depends on a binary.
 - Cycles are broken by traits in `concord-common` (or the lower crate) that the engine injects: `FlowHandler` hands
   inbound flows to the tunnel, `SocketFactory`, `HostResolver` and `NodeDialer` reach sockets, DNS and named nodes
   from `proxy`, `dns::UpstreamDialer` lets DNS dial through the tunnel, `download::Fetcher` lets providers download through
@@ -26,22 +26,18 @@
   `ALLOWED` and test files and every member to `[lints] workspace = true`, and clippy's `undocumented_unsafe_blocks`
   holds each block to a `// SAFETY:` comment. A file outside those crates that must call FFI is listed here with its
   reason and in the test's `EXEMPT`. One is today: `crates/mitm/src/quickjs/bytecode.rs` compiles a script to QuickJS
-  bytecode once and runs it in each run's fresh context, and copies a script's `Uint8Array` and lends a string's
-  bytes, which rquickjs 0.14 offers only as raw or `unsafe` calls; it reads only bytecode the same process compiled.
+  bytecode once and runs it in each run's fresh context, and copies a script's `Uint8Array`, which rquickjs 0.15
+  offers only as raw or `unsafe` calls; it reads only bytecode the same process compiled.
   `concord-tls` reads records through safe methods in `vendor/boring`.
 - `#[allow]` always carries a `reason` (clippy's `allow_attributes_without_reason`).
 - An error a caller branches on, or that reaches the host as a code, is a typed enum (`thiserror`) that keeps its
   cause as the source. An error that only joins a list of diagnostics shown to a person (a config line that does not
   parse, a script's message) may stay a `String`.
-- Non-test files under `crates/`, `bins/` and `tools/` stay within 800 lines and functions within 120. xtask's
-  `ratchets` test holds the sizes past those and `Result<_, String>` counts to `xtask/ratchets.txt`. Nothing new joins
-  the list.
-- A non-test file carries no code that only a test build compiles: no field, method, statement or `cfg!` under
-  `cfg(test)` or a test feature (`test-support`, `testing`, `fuzzing`). A test reads what the code already shows, and a
-  helper that needs private state lives in a test module beside it. `ratchets` holds each crate's count of such code to
-  `xtask/ratchets.txt`, and it only goes down. A listed file or function grows only when a change needs it, and its
-  `raised from <old>: <reason>` says why and when it comes back down; a reason that names its condition
-  (`back down when X`) is a promise, and the change that lands X brings the number back down in the same commit.
+- xtask's `ratchets` test holds non-test files under `crates/`, `bins/` and `tools/` to 800 lines and functions to 120,
+  and counts `Result<_, String>` and code only a test build compiles (`cfg(test)` fields, methods or statements in a
+  non-test file; a helper that needs private state lives in a test module beside it). Counts in `xtask/ratchets.txt`
+  only go down and nothing new joins it. A listed entry grows only when a change needs it, with
+  `raised from <old>: <reason>`; a reason that names its condition (`back down when X`) binds the change that lands X.
 - `panic = "unwind"`: a malformed packet may end one connection's task, never the process. Infrastructure tasks whose
   failure would leave a VPN that only looks alive are the exception.
 
@@ -143,7 +139,8 @@ UI shows.
 
 ## Vendored Crates
 
-`vendor/` holds crates.io releases with listed changes, wired through `[patch.crates-io]`. Every source change carries
+`vendor/` holds crates.io releases, and one git revision (`easytier-proto`), with listed changes, wired through
+`[patch]`. Every source change carries
 a `Concord:` comment, and a change to a vendored crate updates `vendor/PATCHES.md` in the same commit. An upgrade
 replays the list on the new release.
 
@@ -158,14 +155,10 @@ replays the list on the new release.
   stale notes in files you touch. Lint directives, license headers and vendored upstream comments are exempt.
 - Docs in this repository hold rules and facts, not narratives: no session history, conversation dates or agent names.
   A measured number carries its platform, case and the commit or run it came from.
-- Nothing tracked and no commit message names the project's own coordination: its working directories and notes, run
-  or branch names, work-line codes. A test vector says which upstream, version and call produced it. The `public_tree`
-  test and `check-commits` hold both to the same list.
-- No tracked file carries a published third-party module, not even with its author header removed, no tracked file or
-  commit message names such a module's author or channel or links a module or script file beyond the official references
-  in `xtask/mitm-links.txt`, and MITM and module sources, tests and fixtures name only reserved hosts (`a.test`,
-  `example.com`) unless `xtask/mitm-hosts.txt` gives the reason; xtask's `mitm_fixtures` test and `check-commits` check
-  the names, links and hosts.
+- Nothing tracked and no commit message names the project's own coordination (working directories and notes, run or
+  branch names, work-line codes); a test vector says which upstream, version and call produced it. No tracked file
+  carries a published third-party module or names its author or channel, and MITM samples are written for the test on
+  reserved hosts. The `public_tree` and `mitm_fixtures` tests and `check-commits` hold these and name the allowlists.
 
 ## Commits
 

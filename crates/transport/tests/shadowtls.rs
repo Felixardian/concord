@@ -402,10 +402,13 @@ async fn v2_prefixes_the_first_write_and_frames_the_rest() {
 
 #[tokio::test]
 async fn version_zero_means_version_two() {
-    let decoy = decoy(true, &[]);
-    let client = ShadowTlsClient::new(client_options("pw", 0, &[]), decoy.trust.clone()).unwrap();
-    assert_eq!(client.version(), 2);
+    let decoy = Arc::new(decoy(true, &[]));
     assert!(ShadowTlsClient::new(client_options("pw", 4, &[]), decoy.trust.clone()).is_err());
+    let client = ShadowTlsClient::new(client_options("pw", 0, &[]), decoy.trust.clone()).unwrap();
+    let (near, far) = duplex(1 << 20);
+    let server = tokio::spawn(async move { serve_v2(far, &decoy, "pw").await });
+    roundtrip(&stack(client), near).await;
+    server.abort();
 }
 
 #[tokio::test]

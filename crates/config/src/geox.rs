@@ -2,7 +2,7 @@ use crate::Map;
 use crate::error::Result;
 use crate::lenient::Fields;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GeoConfig {
     pub mmdb_url: String,
     pub asn_url: String,
@@ -17,6 +17,15 @@ impl GeoConfig {
             asn_url: f.string("asn")?,
             geosite_url: f.string("geosite")?,
         })
+    }
+
+    /// Each URL under its `geox-url` key.
+    pub fn entries(&self) -> [(&'static str, &str); 3] {
+        [
+            ("mmdb", &self.mmdb_url),
+            ("asn", &self.asn_url),
+            ("geosite", &self.geosite_url),
+        ]
     }
 }
 

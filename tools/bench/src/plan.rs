@@ -114,10 +114,12 @@ impl Plan {
                             case.name,
                             "ss-gost"
                                 | "gost-relay"
+                                | "vless-reality-vision"
                                 | "openvpn"
                                 | "openvpn-tcp"
                                 | "tailscale"
                                 | "easytier"
+                                | "easytier-udp"
                         ) && !cases::is_mitm(**case)
                     })
                     .copied()

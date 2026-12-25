@@ -71,6 +71,7 @@ impl InboundCx {
             kind,
             name: self.name.clone(),
             addr: Some(local),
+            arrived: None,
             user,
             host: false,
             user_agent: None,

@@ -354,7 +354,13 @@ fn non_http_scripts_are_excluded_from_http_indexes_and_hooks_take_first() {
         std::sync::Arc::new(
             CheckedScript::new(&def)
                 .unwrap()
-                .compile(&host, &mut Vec::new(), 0, &prepared, &mut Vec::new())
+                .compile(
+                    &host,
+                    &mut Vec::new(),
+                    0,
+                    &prepared,
+                    &mut Default::default(),
+                )
                 .unwrap(),
         )
     };

@@ -14,7 +14,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::super::{
-    Brutal, MuxDialFn, MuxProtocol, MuxSession, SingMuxClient, SingMuxOptions, serve_session,
+    Brutal, MuxDialFn, MuxProtocol, MuxSession, Pooled, SingMuxClient, SingMuxOptions,
+    serve_session,
 };
 
 const DIAL: Duration = Duration::from_millis(300);
@@ -466,16 +467,9 @@ async fn reset_evicts_synchronously_cancels_the_dial_in_flight_and_keeps_the_pos
 
 struct Admitting(bool);
 
-impl MuxSession for Admitting {
+impl Pooled for Admitting {
     fn reserve(&self) -> crate::h2io::StreamGuard {
         crate::h2io::reserve_stream(&Arc::default())
-    }
-
-    fn open_reserved(
-        &self,
-        _: crate::h2io::StreamGuard,
-    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
-        Box::pin(async { Err(io::Error::other("stub session")) })
     }
 
     fn streams(&self) -> usize {
@@ -487,6 +481,15 @@ impl MuxSession for Admitting {
     }
 
     fn close(&self) {}
+}
+
+impl MuxSession for Admitting {
+    fn open_reserved(
+        &self,
+        _: crate::h2io::StreamGuard,
+    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
+        Box::pin(async { Err(io::Error::other("stub session")) })
+    }
 
     fn can_take_new_request(&self) -> bool {
         self.0
@@ -521,16 +524,9 @@ async fn brutal_passes_over_a_session_that_takes_no_more_streams() {
 
 struct AdmitsLater(std::sync::atomic::AtomicBool);
 
-impl MuxSession for AdmitsLater {
+impl Pooled for AdmitsLater {
     fn reserve(&self) -> crate::h2io::StreamGuard {
         crate::h2io::reserve_stream(&Arc::default())
-    }
-
-    fn open_reserved(
-        &self,
-        _: crate::h2io::StreamGuard,
-    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
-        Box::pin(async { Err(io::Error::other("stub session")) })
     }
 
     fn streams(&self) -> usize {
@@ -542,6 +538,15 @@ impl MuxSession for AdmitsLater {
     }
 
     fn close(&self) {}
+}
+
+impl MuxSession for AdmitsLater {
+    fn open_reserved(
+        &self,
+        _: crate::h2io::StreamGuard,
+    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
+        Box::pin(async { Err(io::Error::other("stub session")) })
+    }
 
     fn can_take_new_request(&self) -> bool {
         self.0.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -550,16 +555,9 @@ impl MuxSession for AdmitsLater {
 
 struct Unanswered;
 
-impl MuxSession for Unanswered {
+impl Pooled for Unanswered {
     fn reserve(&self) -> crate::h2io::StreamGuard {
         crate::h2io::reserve_stream(&Arc::default())
-    }
-
-    fn open_reserved(
-        &self,
-        _: crate::h2io::StreamGuard,
-    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
-        Box::pin(async { Err(io::Error::other("stub session")) })
     }
 
     fn streams(&self) -> usize {
@@ -571,6 +569,15 @@ impl MuxSession for Unanswered {
     }
 
     fn close(&self) {}
+}
+
+impl MuxSession for Unanswered {
+    fn open_reserved(
+        &self,
+        _: crate::h2io::StreamGuard,
+    ) -> futures_util::future::BoxFuture<'_, io::Result<BoxStream>> {
+        Box::pin(async { Err(io::Error::other("stub session")) })
+    }
 
     fn reset_unanswered(&self) -> bool {
         true

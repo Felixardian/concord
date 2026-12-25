@@ -587,7 +587,9 @@ impl Migrating {
                     src: incoming.remote_address(),
                     local: server_addr,
                 };
-                let controllers = SwitchFactory::new(Arc::new(concord_quic::cubic()));
+                let controllers = SwitchFactory::new(Arc::new(concord_quic::cubic(
+                    concord_quic::INITIAL_PACKET_SIZE,
+                )));
                 let config = Arc::new(service.connection_config(Some(controllers.clone())));
                 let conn = incoming.accept_with(config).unwrap().await.unwrap();
                 let (routed, for_h3) = mpsc::channel(1);

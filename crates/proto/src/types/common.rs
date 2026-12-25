@@ -54,13 +54,16 @@ dto! {
     /// Options every stream method accepts beside its own parameters.
     #[derive(Default)]
     pub struct WatchOptions {
-        /// Batches the server may send before the next `$/credit`. Default 4.
+        /// Batches the server may send before the next `$/credit`. Default 4. One with `n` 0 adds
+        /// none: it ends the `maxBatchMs` of the batch at hand, or of the next one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub credit: Option<u32>,
-        /// How long a batch may collect events. Default 16.
+        /// How long a batch collects events after its first one. Default 16. A `connection.watch`
+        /// sends sooner once its queue is half full.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub max_batch_ms: Option<u32>,
-        /// Size at which a batch is sent at once. Default 51200.
+        /// Size at which a batch is full, checked when `maxBatchMs` is over. Events already
+        /// waiting behind a full batch follow in the next one without that wait. Default 51200.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub max_batch_bytes: Option<u32>,
     }

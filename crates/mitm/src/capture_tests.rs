@@ -2,8 +2,8 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::capture::{ContentKind, ExchangeQuery, StatusClass};
 use bytes::Bytes;
-use concord_common::exchange_query::{ContentKind, ExchangeQuery, StatusClass};
 use concord_common::sync::lock;
 use http_body_util::{BodyExt, StreamBody};
 use serde_json::json;

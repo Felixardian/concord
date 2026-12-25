@@ -8,7 +8,7 @@ use concord_common::{
     Address, BoxRead, BoxWrite, Datagram, DialCx, PacketBuf, PacketSession, RecvBatch, SockOpts,
     recv_packet, send_packet,
 };
-use concord_platform::{UDP_BATCH, UdpBatch};
+use concord_platform::{UDP_BATCH, UdpBatch, is_unconnected_icmp_report};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
@@ -218,8 +218,7 @@ impl Reader {
                             return Ok(());
                         }
                         Ok(_) => {}
-                        // Windows reports an ICMP port unreachable for an earlier datagram as a read error.
-                        Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+                        Err(err) if is_unconnected_icmp_report(&err) => {}
                         Err(err) => return Err(err),
                     }
                 }

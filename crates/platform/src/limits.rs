@@ -6,9 +6,9 @@ const PRESSURE_DENOMINATOR: u64 = 4;
 const DARWIN_OPEN_MAX: u64 = 10_240;
 
 #[cfg(unix)]
-pub use unix::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
+pub use unix::{FdPressure, fd_pressure_ceiling, raise_fd_limit};
 #[cfg(windows)]
-pub use windows::{FdPressure, fd_limit, fd_pressure_ceiling, open_fd_count, raise_fd_limit};
+pub use windows::{FdPressure, fd_pressure_ceiling, raise_fd_limit};
 
 #[cfg(unix)]
 mod unix {
@@ -31,7 +31,7 @@ mod unix {
         clippy::useless_conversion,
         reason = "rlim_t is 32-bit on armv7 Android"
     )]
-    pub fn fd_limit() -> Option<u64> {
+    pub(crate) fn fd_limit() -> Option<u64> {
         let soft = u64::from(read_rlimit()?.rlim_cur).min(platform_cap());
         (soft > 0).then_some(soft)
     }
@@ -95,7 +95,7 @@ mod unix {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub fn open_fd_count() -> Option<usize> {
+    pub(crate) fn open_fd_count() -> Option<usize> {
         let entries = std::fs::read_dir("/proc/self/fd").ok()?.count();
         Some(entries.saturating_sub(1))
     }
@@ -112,12 +112,12 @@ mod unix {
     }
 
     #[cfg(target_os = "ios")]
-    pub fn open_fd_count() -> Option<usize> {
+    pub(crate) fn open_fd_count() -> Option<usize> {
         fd_limit().map(count_open_below)
     }
 
     #[cfg(target_os = "macos")]
-    pub fn open_fd_count() -> Option<usize> {
+    pub(crate) fn open_fd_count() -> Option<usize> {
         let pid = std::process::id() as libc::c_int;
         let item = std::mem::size_of::<libc::proc_fdinfo>();
         let max_cap = libc::c_int::MAX as usize / item;
@@ -160,7 +160,7 @@ mod unix {
         target_os = "macos",
         target_os = "ios"
     )))]
-    pub fn open_fd_count() -> Option<usize> {
+    pub(crate) fn open_fd_count() -> Option<usize> {
         None
     }
 
@@ -345,33 +345,12 @@ mod unix {
 
 #[cfg(windows)]
 mod windows {
-    #[allow(
-        clippy::useless_conversion,
-        reason = "rlim_t is 32-bit on armv7 Android"
-    )]
-    pub fn fd_limit() -> Option<u64> {
-        None
-    }
-
     pub fn fd_pressure_ceiling() -> Option<u64> {
         None
     }
 
-    #[allow(
-        clippy::useless_conversion,
-        reason = "rlim_t is 32-bit on armv7 Android"
-    )]
     pub fn raise_fd_limit() -> Option<u64> {
         None
-    }
-
-    pub fn open_fd_count() -> Option<usize> {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
-
-        let mut count = 0u32;
-        // SAFETY: the pseudo handle needs no cleanup and `count` is a valid out-pointer.
-        let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
-        (ok != 0).then_some(count as usize)
     }
 
     /// Windows has no descriptor ceiling to protect, so it never refuses a dial.

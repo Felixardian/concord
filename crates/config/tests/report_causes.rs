@@ -4,18 +4,28 @@
 use std::net::SocketAddr;
 
 use concord_config::listener::{ClientAuth, ListenerKind, TcpSecurity};
-use concord_config::{Cause, Level, LoadOptions, Platform, Profile, Warning, load_str};
+use concord_config::{
+    Capabilities, Cause, Level, LoadOptions, Platform, Profile, Warning, load_str,
+};
 
 use Platform::{Android, Ios, Linux, Macos, Ohos, Windows};
 
 const EVERYWHERE: &[Platform] = &[Linux, Android, Macos, Windows, Ios, Ohos];
 const DESKTOP: &[Platform] = &[Linux, Macos, Windows];
 const LINUX: &[Platform] = &[Linux];
+const EXTENSIONS: &[Platform] = &[Ios, Ohos];
 const NOWHERE: &[Platform] = &[];
+
+fn on(platform: Platform) -> Capabilities {
+    Capabilities {
+        platform,
+        ..Capabilities::default()
+    }
+}
 
 fn loaded(text: &str, platform: Platform) -> Profile {
     let options = LoadOptions {
-        platform,
+        capabilities: on(platform),
         ..LoadOptions::default()
     };
     load_str(text, &options).unwrap()
@@ -108,6 +118,7 @@ fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
         ),
         Cause::ListenerSkipped => ("ss-config: \"not a url\"\n", "ss-config", EVERYWHERE),
         Cause::ListenerWithoutTls => (ANYTLS_CLIENT_AUTH, "listeners[0]", EVERYWHERE),
+        Cause::ListenerClientAuth => (UNKNOWN_CLIENT_AUTH, "listeners[0]", EVERYWHERE),
         Cause::PortOutOfRange => ("mixed-port: 70000\n", "mixed-port", EVERYWHERE),
         Cause::MitmSection => ("mitm: {enable: true, hostname: 5}\n", "mitm", EVERYWHERE),
         Cause::MitmLine => (
@@ -127,6 +138,17 @@ fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
             LINUX,
         ),
         Cause::TunDnsMode => ("tun:\n  dns-mode: disabled\n", "tun.dns-mode", DESKTOP),
+        Cause::HostSetting => ("routing-mark: 7\n", "routing-mark", EXTENSIONS),
+        Cause::HostNodeOption => (
+            "proxies:\n  - {name: n, type: direct, routing-mark: 7}\n",
+            "proxies[0]",
+            EXTENSIONS,
+        ),
+        Cause::HostListenerOption => (
+            "listeners:\n  - {name: in, type: mixed, port: 7000, routing-mark: 7}\n",
+            "listeners[0]",
+            EXTENSIONS,
+        ),
     }
 }
 
@@ -134,7 +156,20 @@ fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
 fn every_cause_warns_only_where_mihomo_does_what_was_asked() {
     for &cause in Cause::ALL {
         let (text, path, platforms) = trigger(cause);
-        assert_warns_on(text, cause.code(), path, platforms);
+        if platforms != EXTENSIONS {
+            assert_warns_on(text, cause.code(), path, platforms);
+            continue;
+        }
+        for platform in Platform::ALL {
+            let reported: Vec<_> = loaded(text, platform)
+                .warnings()
+                .iter()
+                .map(|warning| (warning.level(), warning.code(), warning.path().to_owned()))
+                .collect();
+            let warning = (Level::Warning, cause.code(), path.to_owned());
+            let expected = platforms.contains(&platform).then_some(warning);
+            assert_eq!(reported, Vec::from_iter(expected), "{cause:?} {platform:?}");
+        }
     }
 }
 
@@ -181,6 +216,17 @@ listeners:
     allow-insecure: true
     certificate: cert.pem
     client-auth-type: none
+";
+
+const UNKNOWN_CLIENT_AUTH: &str = "\
+listeners:
+  - name: in
+    type: anytls
+    port: 7000
+    users: {alice: example}
+    certificate: cert.pem
+    private-key: key.pem
+    client-auth-type: requires-any
 ";
 
 #[test]
@@ -565,11 +611,11 @@ fn opened(profile: &Profile) -> Opened {
     let tunnels = profile.inbounds.tunnels.iter();
     (
         vec![
-            general.port,
-            general.socks_port,
-            general.mixed_port,
-            general.redir_port,
-            general.tproxy_port,
+            general.listen.port,
+            general.listen.socks_port,
+            general.listen.mixed_port,
+            general.listen.redir_port,
+            general.listen.tproxy_port,
         ],
         profile.dns.listen.clone(),
         listeners.collect(),
@@ -715,7 +761,7 @@ fn platforms_are_grouped_by_kernel_and_by_who_owns_the_tun() {
 fn mac_lists_apply_only_to_linux_auto_redirect() {
     let active = "enable: true, auto-route: true, auto-redirect: true";
     let linux = LoadOptions {
-        platform: Linux,
+        capabilities: on(Linux),
         ..LoadOptions::default()
     };
     for key in ["include-mac-address", "exclude-mac-address"] {

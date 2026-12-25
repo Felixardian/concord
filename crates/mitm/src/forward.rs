@@ -23,12 +23,13 @@ use crate::headers::{
 use crate::heads::Heads;
 use crate::limits::{BODY_WAIT, PRESSURE_NO_BODIES, REQUEST_REWRITE_LIMIT};
 use crate::pattern::Pattern;
-use crate::rewrite::{RewriteInput, finalize_outbound_headers, rewrite_body};
+use crate::rewrite::{Rewrite, RewriteEnv, RewriteInput, finalize_outbound_headers, rewrite_body};
 #[cfg(test)]
 use crate::rewrite::{RewriteOutcome, apply_rules, run_work_off_runtime};
 use crate::rules::{BodyRewrite, HeaderRewrite, LocalBody, RequestScan, ResponsePlan};
 use crate::script::DEFAULT_SCRIPT_TIMEOUT;
 use crate::session::{PoolKey, Routed, Sender, Session};
+use crate::shortage::{self, Shortage};
 use crate::target::TargetUrl;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 
@@ -102,7 +103,6 @@ impl Session {
         scan: &RequestScan,
     ) -> ResponsePlan {
         let rules = &self.core.config.rules;
-        let max_body = self.core.config.limits.max_body_size;
         let (mock, body_rules, script) =
             if scan.request_mocks.is_empty() && scan.bodies.is_empty() && scan.scripts.is_empty() {
                 (None, Vec::new(), None)
@@ -157,38 +157,16 @@ impl Session {
                 });
                 limited.boxed_unsync()
             });
-        }
-        let length = out.body.length();
-        if rewrites
-            && self.core.shared.pressure.level() < PRESSURE_NO_BODIES
-            && let Some(coding) = Coding::of(&out.headers)
-            && let Some(lease) = self
-                .reserve_body_lease(&out.url.host, coding, length, max_body)
+            let length = out.body.length();
+            let limit = REQUEST_REWRITE_LIMIT as i64;
+            let record = (&target.cap, PHASE_REQUEST);
+            let (headers, host) = (&mut out.headers, &out.url.host);
+            match self
+                .rewrite_whole(headers, &mut out.body, body_rules, limit, record, host)
                 .await
-        {
-            *out.body.lease_mut() = lease;
-            let notes = body_notes(&target.cap, &body_rules);
-            let input = RewriteInput {
-                limit: REQUEST_REWRITE_LIMIT as i64,
-                rules: body_rules,
-                coding,
-                jq: self.core.shared.jq.clone(),
-            };
-            match rewrite_body(
-                &mut out.headers,
-                &mut out.body,
-                input,
-                &self.core.tasks,
-                DEFAULT_SCRIPT_TIMEOUT,
-            )
-            .await
             {
-                Ok(rewritten) => {
-                    if rewritten {
-                        note_body(&target.cap, PHASE_REQUEST, notes);
-                        tracing::info!("[MITM] rewrite a request body to {}", out.url.host);
-                    }
-                }
+                Ok(true) => tracing::info!("[MITM] rewrite a request body to {host}"),
+                Ok(false) => {}
                 Err(err) => {
                     out.body.set_stream(failing(err), length);
                     return rules.prepare_response(&out.url.raw);
@@ -206,56 +184,106 @@ impl Session {
         plan
     }
 
-    /// A [`BodyLease`] that covers a body of `length` about to be read whole.
-    pub(crate) async fn reserve_body_lease(
+    /// Tells the user, and the exchange's record, that `work` did not run.
+    pub(crate) fn left_undone(
         &self,
+        cap: &Cap,
+        phase: &str,
+        why: Shortage,
+        work: &str,
         host: &str,
-        coding: Coding,
-        length: Option<u64>,
+    ) {
+        let room = &self.core.shared.room;
+        room.tell(why, work, host);
+        if !room.minor(why) {
+            cap.note("skipped", phase, &format!("{work}: {why}"), None);
+        }
+    }
+
+    /// Runs `rules` over the whole of `body`; `true` when they changed it.
+    async fn rewrite_whole(
+        &self,
+        headers: &mut HeaderMap,
+        body: &mut ExchangeBody,
+        rules: Vec<Arc<BodyRewrite>>,
         limit: i64,
-    ) -> Option<BodyLease> {
+        (cap, phase): (&Cap, &str),
+        host: &str,
+    ) -> io::Result<bool> {
+        let work = shortage::rewrites(&rules);
+        let undone = |why| {
+            self.left_undone(cap, phase, why, &work, host);
+            Ok(false)
+        };
+        if self.core.shared.pressure.level() >= PRESSURE_NO_BODIES {
+            return undone(Shortage::Pressure);
+        }
+        let length = body.length();
+        let most = u64::try_from(limit).unwrap_or(0);
+        let Some(coding) = Coding::for_body(headers, length, most) else {
+            return undone(Shortage::Size);
+        };
+        let max_body = self.core.config.limits.max_body_size;
         let mut lease = BodyLease::empty(self.core.shared.bodies.clone());
-        let granted = self.top_up_body_lease(&mut lease, host, coding, length, limit);
-        granted.await.then_some(lease)
+        if let Err(why) = self
+            .top_up_body_lease(&mut lease, coding, length, max_body)
+            .await
+        {
+            return undone(why);
+        }
+        *body.lease_mut() = lease;
+        let notes = body_notes(cap, &rules);
+        let input = RewriteInput {
+            limit,
+            rules,
+            coding,
+        };
+        let env = RewriteEnv {
+            jq: &self.core.shared.jq,
+            room: &self.core.shared.room,
+            tasks: &self.core.tasks,
+        };
+        match rewrite_body(headers, body, input, env, DEFAULT_SCRIPT_TIMEOUT).await? {
+            Rewrite::Changed => {
+                note_body(cap, phase, notes);
+                Ok(true)
+            }
+            Rewrite::Kept => Ok(false),
+            Rewrite::Undone(why) => undone(why),
+        }
     }
 
     /// Tops up `lease` by what reading the body still needs, waiting a turn only for an
-    /// empty one; `false` leaves it as it was.
+    /// empty one; an error leaves it as it was.
     pub(crate) async fn top_up_body_lease(
         &self,
         lease: &mut BodyLease,
-        host: &str,
         coding: Coding,
         length: Option<u64>,
         limit: i64,
-    ) -> bool {
+    ) -> Result<(), Shortage> {
         let cap = u64::try_from(limit).unwrap_or(0);
         let want = match length {
             Some(length) if coding == Coding::Identity => length,
             _ => cap,
         };
         let target = usize::try_from(want).unwrap_or(usize::MAX);
-        let granted = if lease.accounted() > 0 {
+        if lease.accounted() > 0 {
             // Queueing while holding some can leave the head of the queue waiting for us.
-            lease.ensure(target)
+            lease.cover(target)
         } else if target == 0 {
-            true
+            Ok(())
         } else {
             let acquire = self.core.shared.bodies.acquire(target);
             match tokio::time::timeout(BODY_WAIT, acquire).await {
                 Ok(Some(permit)) => {
                     lease.add_permit(permit);
-                    true
+                    Ok(())
                 }
-                Ok(None) | Err(_) => false,
+                Ok(None) => Err(Shortage::Size),
+                Err(_) => Err(Shortage::Bodies),
             }
-        };
-        if !granted {
-            tracing::info!(
-                "[MITM] a body of {host} passes on as it came: the bodies being worked on fill the buffer"
-            );
         }
-        granted
     }
 
     pub(crate) async fn rewrite_response(
@@ -299,36 +327,16 @@ impl Session {
         if head.status == StatusCode::SWITCHING_PROTOCOLS {
             return Ok(());
         }
-        let length = body.length();
         if !body_rules.is_empty()
             && has_response_body(&sent.method, head.status)
             && !is_grpc(&head.headers)
-            && self.core.shared.pressure.level() < PRESSURE_NO_BODIES
-            && let Some(coding) =
-                Coding::for_body(&head.headers, length, u64::try_from(max_body).unwrap_or(0))
-            && let Some(lease) = self
-                .reserve_body_lease(host, coding, length, max_body)
-                .await
         {
-            *body.lease_mut() = lease;
-            let notes = body_notes(&target.cap, &body_rules);
-            let input = RewriteInput {
-                limit: max_body,
-                rules: body_rules,
-                coding,
-                jq: self.core.shared.jq.clone(),
-            };
-            let tasks = &self.core.tasks;
-            if rewrite_body(
-                &mut head.headers,
-                body,
-                input,
-                tasks,
-                DEFAULT_SCRIPT_TIMEOUT,
-            )
-            .await?
+            let record = (&target.cap, PHASE_RESPONSE);
+            let headers = &mut head.headers;
+            if self
+                .rewrite_whole(headers, body, body_rules, max_body, record, host)
+                .await?
             {
-                note_body(&target.cap, PHASE_RESPONSE, notes);
                 tracing::info!("[MITM] rewrite a response body from {host}");
             }
         }

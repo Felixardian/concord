@@ -1,4 +1,5 @@
 use crate::Map;
+use crate::domain::{after_prefix, listed_names};
 use crate::error::{ConfigError, Result};
 use crate::lenient::{Fields, MihomoType, to_bool, value_to_strings};
 use crate::net::{IpCidr, PortRange, parse_port_ranges};
@@ -60,19 +61,10 @@ impl SniffIps {
 fn ip_entries(values: Vec<String>, what: &str) -> Result<SniffIps> {
     let mut out = SniffIps::default();
     for text in values {
-        let lower = text.to_ascii_lowercase();
-        let names = || {
-            text.split(':')
-                .nth(1)
-                .unwrap_or_default()
-                .split(',')
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        };
-        if lower.starts_with("geoip:") {
-            out.geoip.extend(names());
-        } else if lower.starts_with("rule-set:") {
-            out.rule_sets.extend(names());
+        if let Some(rest) = after_prefix(&text, "geoip:") {
+            out.geoip.extend(listed_names(rest).map(str::to_string));
+        } else if let Some(rest) = after_prefix(&text, "rule-set:") {
+            out.rule_sets.extend(listed_names(rest).map(str::to_string));
         } else {
             let cidr = crate::net::parse_cidr(&text)
                 .or_else(|_| {
@@ -165,8 +157,13 @@ impl SnifferFields {
             let mut ports = Vec::new();
             let mut override_destination = out.override_destination;
             if let serde_json::Value::Object(entry) = value {
-                if let Some(list) = entry.get("ports") {
-                    for text in value_to_strings(list) {
+                if let Some(list) = entry.get("ports").filter(|list| !list.is_null()) {
+                    let texts = value_to_strings(list).ok_or_else(|| {
+                        within(ConfigError::new(format!(
+                            "sniffer.sniff.{name}.ports: must be a port or a list of ports"
+                        )))
+                    })?;
+                    for text in texts {
                         ports.extend(parse_port_ranges(&text).map_err(|err| {
                             within(err.prefixed(&format!("sniffer.sniff.{name}.ports: ")))
                         })?);

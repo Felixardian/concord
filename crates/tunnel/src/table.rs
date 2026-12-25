@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -185,10 +186,7 @@ impl Drop for Registration {
 
 /// Every connection of the process and its traffic. It outlives configs.
 pub struct ConnTable {
-    open: DashMap<String, Arc<ConnRecord>>,
-    /// Active connections indexed by `seq`; `open` is the source of truth—every entry in `open`
-    /// lives here, so inserts write `by_seq` first and removes clear `open` first.
-    by_seq: DashMap<u64, Arc<ConnRecord>>,
+    open: DashMap<u64, Arc<ConnRecord>>,
     all: Totals,
     proxied: Totals,
     all_rate: Mutex<RateCursor>,
@@ -197,18 +195,23 @@ pub struct ConnTable {
     reporting: AtomicBool,
     delivery: Delivery,
     closed_ids: Mutex<ClosedIds>,
-    closes: AtomicU64,
     closing: ArcSwap<CancellationToken>,
     usage: UsageLedger,
     events: Arc<dyn EventSink>,
     tasks: Tasks,
 }
 
+pub(crate) fn closed_while_dialing() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "every connection was closed while this one was dialing",
+    )
+}
+
 impl ConnTable {
     pub fn new(events: Arc<dyn EventSink>, tasks: Tasks) -> Arc<Self> {
         Arc::new(ConnTable {
             open: DashMap::new(),
-            by_seq: DashMap::new(),
             all: Totals::default(),
             proxied: Totals::default(),
             all_rate: Mutex::new(RateCursor::default()),
@@ -217,7 +220,6 @@ impl ConnTable {
             reporting: AtomicBool::new(false),
             delivery: Delivery::default(),
             closed_ids: Mutex::new(ClosedIds::default()),
-            closes: AtomicU64::new(0),
             closing: ArcSwap::from_pointee(CancellationToken::new()),
             usage: UsageLedger::default(),
             events,
@@ -225,37 +227,32 @@ impl ConnTable {
         })
     }
 
-    /// Cancelled by the next `close_all`. A flow routes and dials under it, so a close that lands
-    /// before the flow registers ends the setup too; it reads this before [`closes`](Self::closes).
     pub fn closing(&self) -> CancellationToken {
         CancellationToken::clone(&self.closing.load())
     }
 
-    /// How many times `close_all` has run; a flow reads it before it starts to set up.
-    pub fn closes(&self) -> u64 {
-        self.closes.load(Ordering::SeqCst)
-    }
-
-    /// Registers a connection whose flow read [`closes`](Self::closes) before setting up, or,
-    /// when `close_all` ran since, closes it with the rest and returns `None`.
-    pub fn register_since(
+    pub fn register_under(
         self: &Arc<Self>,
         record: Arc<ConnRecord>,
-        closes: u64,
+        closing: &CancellationToken,
     ) -> Option<Registration> {
-        if self.closes() != closes {
+        if closing.is_cancelled() {
             return None;
         }
-        let reg = self.prepare(record, 0);
-        #[cfg(test)]
-        if let Some(hook) = tests::ON_REGISTER_SINCE_PREPARE.with(std::cell::Cell::take) {
-            hook(self);
+        let registration = self.prepare(record, 0);
+        self.list_under(registration.tracked(), closing)
+            .then_some(registration)
+    }
+
+    /// `closing` is looked at once the connection is listed: a `close_all` that did not find it
+    /// there had cancelled `closing` first.
+    pub fn list_under(&self, tracked: &Arc<Tracked>, closing: &CancellationToken) -> bool {
+        self.list(tracked);
+        let open = !closing.is_cancelled();
+        if !open {
+            tracked.record.close();
         }
-        if self.closes() != closes {
-            return None;
-        }
-        self.list(reg.tracked());
-        Some(reg)
+        open
     }
 
     /// `initial_upload` is what went out with the handshake, which the record starts
@@ -288,13 +285,6 @@ impl ConnTable {
         }
     }
 
-    fn insert_open(&self, tracked: &Arc<Tracked>) {
-        self.by_seq
-            .insert(tracked.record.seq, tracked.record.clone());
-        self.open
-            .insert(tracked.record.id.clone(), tracked.record.clone());
-    }
-
     /// Hands the queued events to the sink, unless a thread is already doing so; call it with
     /// no lock held.
     fn hand_over(&self) {
@@ -322,7 +312,7 @@ impl ConnTable {
             self.delivery.push(Note::Closed(tracked.record.clone()));
         }
         drop(retired);
-        self.remove_open(&tracked.record);
+        self.open.remove(&tracked.record.seq);
         if first {
             self.remember_closed(&tracked.record);
         }
@@ -336,7 +326,7 @@ impl ConnTable {
             return;
         }
         if !*retired {
-            self.insert_open(tracked);
+            self.open.insert(tracked.record.seq, tracked.record.clone());
         }
         self.delivery.push(Note::Request(tracked.record.clone()));
         if *retired {
@@ -348,18 +338,8 @@ impl ConnTable {
         self.hand_over();
     }
 
-    fn remove_open(&self, record: &ConnRecord) {
-        self.open.remove(&record.id);
-        self.by_seq.remove(&record.seq);
-    }
-
     fn open_by_seq(&self, seq: u64) -> Option<Arc<ConnRecord>> {
-        let candidate = self.by_seq.get(&seq).map(|entry| entry.value().clone())?;
-        let open = self
-            .open
-            .get(&candidate.id)
-            .map(|entry| entry.value().clone())?;
-        Arc::ptr_eq(&candidate, &open).then_some(open)
+        self.open.get(&seq).map(|entry| entry.value().clone())
     }
 
     /// Lists a connection whose dial failed as opened and closed at once, to watchers only:
@@ -376,7 +356,7 @@ impl ConnTable {
     }
 
     pub fn is_open(&self, id: &str) -> bool {
-        self.open.contains_key(id)
+        self.open.iter().any(|entry| entry.id == id)
     }
 
     fn remember_closed(&self, record: &ConnRecord) {
@@ -467,12 +447,6 @@ impl ConnTable {
             .collect()
     }
 
-    pub fn close(&self, id: &str) {
-        if let Some(record) = self.open.get(id).map(|entry| entry.value().clone()) {
-            record.close();
-        }
-    }
-
     pub fn close_seqs(&self, seqs: &[u64]) {
         match seqs {
             [] => {}
@@ -499,7 +473,6 @@ impl ConnTable {
     }
 
     pub fn close_all(&self) {
-        self.closes.fetch_add(1, Ordering::SeqCst);
         self.closing
             .swap(Arc::new(CancellationToken::new()))
             .cancel();
@@ -592,7 +565,6 @@ impl Drop for ReportExit<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::AtomicUsize;
 
@@ -604,11 +576,6 @@ mod tests {
         pub(crate) fn queued(&self) -> usize {
             lock(&self.delivery.queue).notes.len()
         }
-    }
-
-    thread_local! {
-        pub(super) static ON_REGISTER_SINCE_PREPARE: std::cell::Cell<Option<fn(&ConnTable)>> =
-            const { std::cell::Cell::new(None) };
     }
 
     #[derive(Default)]
@@ -728,7 +695,7 @@ mod tests {
         let tracked = registration.tracked().clone();
         let (near, mut far) = tokio::io::duplex(64);
         let stream: concord_common::BoxStream =
-            Box::new(crate::tcp::MeteredStream::new(Box::new(near), registration));
+            Box::new(crate::metered::Metered::new(Box::new(near), registration));
         let (mut read, mut write) = stream.into_split();
         let reader = tokio::spawn(async move {
             let mut got = Vec::new();
@@ -808,7 +775,7 @@ mod tests {
         let (first, second) = (by_id.tracked().record.seq, rest.tracked().record.seq);
         by_id.tracked().uploaded(3);
         rest.tracked().downloaded(4);
-        table.close(&by_id.tracked().record.id);
+        table.close_seqs(&[first]);
         table.close_all();
         assert!(!table.report_once(), "nothing open is left to count");
         by_id.tracked().uploaded(1);
@@ -905,7 +872,7 @@ mod tests {
         let closed = table.register(record(false), 0);
         let told = table.register(record(false), 0);
         let seqs = [&let_go, &closed, &told].map(|reg| reg.tracked().record.seq);
-        table.close(&closed.tracked().record.id);
+        table.close_seqs(&[seqs[1]]);
         told.tracked()
             .record
             .set_end(ConnEnd::new(EndReason::Remote));
@@ -963,17 +930,22 @@ mod tests {
         assert_eq!(table.id_of(seq), None);
     }
 
-    fn metered(table: &Arc<ConnTable>) -> (crate::tcp::MeteredStream, tokio::io::DuplexStream) {
+    fn metered(
+        table: &Arc<ConnTable>,
+    ) -> (
+        crate::metered::Metered<concord_common::BoxStream>,
+        tokio::io::DuplexStream,
+    ) {
         let (near, far) = tokio::io::duplex(64);
         let registration = table.register(record(false), 0);
         (
-            crate::tcp::MeteredStream::new(Box::new(near), registration),
+            crate::metered::Metered::new(Box::new(near), registration),
             far,
         )
     }
 
     fn read_buffer(
-        stream: &mut crate::tcp::MeteredStream,
+        stream: &mut crate::metered::Metered<concord_common::BoxStream>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<concord_common::stream_buffer::StreamBuffer>> {
         use concord_common::Stream;
@@ -983,7 +955,9 @@ mod tests {
         stream.poll_read_buffer(cx, ReadBufferOptions::for_copy(none, none).unwrap())
     }
 
-    async fn next_buffer(stream: &mut crate::tcp::MeteredStream) -> io::Result<usize> {
+    async fn next_buffer(
+        stream: &mut crate::metered::Metered<concord_common::BoxStream>,
+    ) -> io::Result<usize> {
         let buffer = std::future::poll_fn(|cx| read_buffer(stream, cx)).await?;
         Ok(buffer.len())
     }
@@ -1217,7 +1191,6 @@ mod tests {
         let fourth = table.register(record(false), 0);
         let seqs = [&first, &second, &third, &fourth].map(|reg| reg.tracked().record.seq);
         assert_eq!(table.open.len(), 4);
-        assert_eq!(table.by_seq.len(), 4);
 
         table.close_seqs(&[]);
         table.close_seqs(&[u64::MAX]);
@@ -1247,7 +1220,6 @@ mod tests {
 
         drop((first, second, third));
         assert_eq!(table.open.len(), 1);
-        assert_eq!(table.by_seq.len(), 1);
         assert!(table.id_of(seqs[3]).is_some());
         assert!(lock(&sink.traffic).is_empty());
         let ends: HashMap<u64, Option<EndReason>> = lock(&sink.ends).iter().copied().collect();
@@ -1257,11 +1229,10 @@ mod tests {
 
         drop(fourth);
         assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
     }
 
     #[tokio::test]
-    async fn dual_index_stays_consistent_across_prepare_list_drop_races_and_failed() {
+    async fn the_open_list_stays_right_across_prepare_list_drop_races_and_failed() {
         let sink = Arc::new(Sink::default());
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
         table.set_closed_capacity(4);
@@ -1269,20 +1240,17 @@ mod tests {
         let prepared = table.prepare(record(false), 0);
         let prepared_seq = prepared.tracked().record.seq;
         assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
         assert_eq!(table.id_of(prepared_seq), None);
         table.close_seqs(&[prepared_seq]);
         assert!(!prepared.tracked().record.is_closed());
         table.list(prepared.tracked());
         assert_eq!(table.open.len(), 1);
-        assert_eq!(table.by_seq.len(), 1);
         assert_eq!(
             table.id_of(prepared_seq).as_deref(),
             Some(prepared.tracked().record.id.as_str())
         );
         drop(prepared);
         assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
 
         let raced = table.prepare(record(false), 0);
         let raced_tracked = raced.tracked().clone();
@@ -1291,45 +1259,19 @@ mod tests {
         drop(raced);
         table.list(&raced_tracked);
         assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
         assert_eq!(table.id_of(raced_seq).as_deref(), Some(raced_id.as_str()));
 
         let failed = record(false);
         let failed_seq = failed.seq;
         table.failed(|| failed.clone());
         assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
         assert_eq!(table.id_of(failed_seq), None);
 
-        let stale = record(false);
-        let stale_seq = stale.seq;
-        table.by_seq.insert(stale_seq, stale);
-        assert!(table.open_by_seq(stale_seq).is_none());
-        assert_eq!(table.id_of(stale_seq), None);
-        table.by_seq.remove(&stale_seq);
-
-        // `close_all` before `register_since` rejects on the first check.
-        let closes = table.closes();
+        let closing = table.closing();
         table.close_all();
-        assert!(table.register_since(record(false), closes).is_none());
+        assert!(table.register_under(record(false), &closing).is_none());
         assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
 
-        // `close_all` between `register_since`'s first and second checks rejects after `prepare`.
-        let closes = table.closes();
-        let mid_record = record(false);
-        let mid_seq = mid_record.seq;
-        ON_REGISTER_SINCE_PREPARE.with(|cell| cell.set(Some(ConnTable::close_all)));
-        assert!(table.register_since(mid_record.clone(), closes).is_none());
-        assert!(mid_record.is_closed());
-        assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
-        assert!(
-            !lock(&sink.closed).iter().any(|(seq, _, _)| *seq == mid_seq),
-            "unlisted registration dropped on close_all is not announced"
-        );
-
-        // `drop` landing after `list` inserts into `by_seq` and `open`, before `is_closed()`.
         let in_list = table.prepare(record(false), 0);
         let in_list_tracked = in_list.tracked().clone();
         let in_list_seq = in_list_tracked.record.seq;
@@ -1340,7 +1282,6 @@ mod tests {
         }));
         table.list(&in_list_tracked);
         assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
         assert!(in_list_tracked.record.is_closed());
         assert_eq!(
             table.id_of(in_list_seq).as_deref(),
@@ -1373,7 +1314,6 @@ mod tests {
             handle.await.unwrap();
         }
         assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
     }
 
     #[tokio::test]
@@ -1495,11 +1435,10 @@ mod tests {
         let table = ConnTable::new(sink.clone(), crate::test_tasks());
         sink.panic_on_request.store(true, Ordering::Relaxed);
         let registered = catch_unwind(AssertUnwindSafe(|| {
-            table.register_since(record(false), table.closes())
+            table.register_under(record(false), &table.closing())
         }));
         assert!(registered.is_err());
         assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
         assert_eq!(lock(&sink.closed).len(), 1);
     }
 
@@ -1606,7 +1545,6 @@ mod tests {
         assert_eq!(sink.requests.load(Ordering::Relaxed), 2);
         assert_eq!(lock(&sink.closed).len(), 1);
         drop(first);
-        assert!(table.by_seq.is_empty());
     }
 
     #[tokio::test]
@@ -1664,6 +1602,15 @@ mod tests {
         let listed = std::panic::catch_unwind(AssertUnwindSafe(|| table.list(&tracked)));
         assert!(listed.is_err());
         assert!(table.open.is_empty());
-        assert!(table.by_seq.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_connection_listed_behind_a_close_all_is_closed() {
+        let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+        let closing = table.closing();
+        let prepared = table.prepare(record(false), 0);
+        table.close_all();
+        assert!(!table.list_under(prepared.tracked(), &closing));
+        assert!(prepared.tracked().record.is_closed());
     }
 }

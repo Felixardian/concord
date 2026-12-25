@@ -147,7 +147,7 @@ impl Revalidation {
         Revalidation {
             path: path.to_path_buf(),
             limit,
-            record: etag_support.then(|| Path::new(ETAG_DIR).join(hex(&digest))),
+            record: etag_support.then(|| Path::new(ETAG_DIR).join(hex::encode(digest))),
             sent: None,
         }
     }
@@ -167,7 +167,7 @@ impl Revalidation {
         let read = tokio::task::spawn_blocking(move || {
             let (sha256, etag) = recorded(&home, &record)?;
             let held = file_digest(&home, &path, limit)?;
-            (hex(&held) == sha256).then_some((etag, held))
+            (hex::encode(held) == sha256).then_some((etag, held))
         });
         this.sent = read.await.ok().flatten();
         this
@@ -281,7 +281,7 @@ impl Revalidation {
         let kept =
             tokio::task::spawn_blocking(move || match etag.filter(|etag| !etag.is_empty()) {
                 Some(etag) => {
-                    let text = json!({ "sha256": hex(&sha256), "etag": etag }).to_string();
+                    let text = json!({ "sha256": hex::encode(sha256), "etag": etag }).to_string();
                     home.write_private(&record, text.as_bytes())
                 }
                 None => match home.remove_file(&record) {
@@ -301,10 +301,6 @@ fn recorded(home: &HomeDir, record: &Path) -> Option<(String, String)> {
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     let field = |name| Some(value.get(name)?.as_str()?.to_string());
     Some((field("sha256")?, field("etag")?)).filter(|(_, etag)| !etag.is_empty())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A source's path under the home directory, refused in the core's own ETag records.

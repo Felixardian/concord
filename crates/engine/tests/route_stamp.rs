@@ -60,7 +60,7 @@ impl Rig {
     async fn apply(&self, config: &str) {
         std::fs::write(self.home.path().join("config.yaml"), config).unwrap();
         self.engine
-            .setup(SetupRequest {
+            .host_setup(SetupRequest {
                 source: concord_engine::ProfileSource::Working,
                 selected: BTreeMap::new(),
                 options: CoreOptions::default(),

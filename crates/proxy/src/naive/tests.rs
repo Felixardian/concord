@@ -268,14 +268,7 @@ async fn a_goaway_sends_new_tunnels_to_a_new_connection_and_keeps_the_old_one() 
     old.write_all(b"a").await.unwrap();
     old.read_exact(&mut byte).await.unwrap();
     assert_eq!(&byte, b"a");
-    let slot = lock(&node.slots).first().cloned().unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while slot.get(Conn::usable).0.is_some() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    until_left(&node).await;
     let data = payload(300);
     assert_eq!(echo(&node, &data).await.unwrap(), data);
     assert_eq!(server.seen.connections.load(Ordering::Relaxed), 2);
@@ -288,24 +281,30 @@ async fn a_goaway_sends_new_tunnels_to_a_new_connection_and_keeps_the_old_one() 
     assert!(read.await.unwrap().is_err());
 }
 
-#[tokio::test]
-async fn a_connection_moved_off_while_a_reset_ran_is_closed() {
-    let server = server(Answer::Padded).await;
-    let node = built(server.addr.port(), json!({})).unwrap();
-    let env = test_env();
-    let cx = DialCx::new(&env, Initiator::Direct, None);
-    let moved_off = node.dialer.connect(&cx).await.unwrap();
-    let since = lock(&node.retired).resets.ticket();
-    node.reset_sessions();
-    node.retire(&moved_off, since);
+async fn until_left(node: &Naive) {
+    let slot = lock(&node.slots).first().cloned().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while moved_off.usable() {
+        while slot.get(Conn::usable).is_some() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap();
-    assert!(lock(&node.retired).conns.is_empty());
+}
+
+#[tokio::test]
+async fn a_reset_closes_a_connection_whose_replacement_could_not_be_dialed() {
+    let mut server = server(Answer::GoAwayAfterFirst).await;
+    let node = built(server.addr.port(), json!({})).unwrap();
+    let mut old = tunnel(&node).await;
+    until_left(&node).await;
+    server.task.abort();
+    let _ = (&mut server.task).await;
+    assert!(echo(&node, b"x").await.is_err());
+    node.reset_sessions();
+    let mut byte = [0; 1];
+    let read = tokio::time::timeout(std::time::Duration::from_secs(5), old.read_exact(&mut byte));
+    assert!(read.await.unwrap().is_err());
 }
 
 #[test]
@@ -419,10 +418,7 @@ fn recorded_tunnels() -> Vec<Recorded> {
                 flags: u8::from_str_radix(value(line, "flags=0x").as_str(), 16).unwrap(),
                 exclusive: value(line, "excl=") == "true",
                 weight: value(line, "weight=").parse().unwrap(),
-                block: (0..block.len())
-                    .step_by(2)
-                    .map(|at| u8::from_str_radix(&block[at..at + 2], 16).unwrap())
-                    .collect(),
+                block: hex::decode(block).unwrap(),
                 fields: Vec::new(),
                 end: Vec::new(),
             });

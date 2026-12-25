@@ -2,7 +2,7 @@ use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
 
 use super::*;
 use crate::FramedChannel;
-use concord_rpc::{Incoming, MessageChannel, MessageReader, MessageWriter};
+use concord_message::{Incoming, MessageChannel, MessageReader, MessageWriter};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const OTHER: &str = "fedcba9876543210fedcba9876543210";

@@ -268,8 +268,7 @@ func TestALoginThatWaitsForApprovalIsOver(t *testing.T) {
 }
 
 func TestTheBackendIsRestartedOnlyWhenAskedForAFreshLinkOrAfterALogout(t *testing.T) {
-	yes := true
-	n := &node{cfg: nodeConfig{AuthKey: "tskey-auth-k", AcceptRoutes: &yes, ExitNode: "auto:any"}}
+	n := &node{cfg: nodeConfig{AuthKey: "tskey-auth-k", AcceptRoutes: true, ExitNode: "auto:any"}}
 	n.server = &tsnet.Server{Hostname: "laptop", ControlURL: "https://hs.test"}
 	for _, c := range []struct {
 		name      string

@@ -1,4 +1,6 @@
-use concord_common::xhttp::{InvalidRange, NonZeroRange, Range, XhttpMode};
+use concord_common::xhttp::{
+    DataPlacement, IdPlacement, InvalidRange, NonZeroRange, PaddingPlacement, Range, XhttpMode,
+};
 
 use super::super::XhttpServer;
 use super::{R, skip};
@@ -50,13 +52,21 @@ pub(super) fn xhttp(f: &mut Fields<'_>) -> R<Option<XhttpServer>> {
         x_padding_obfs_mode,
         x_padding_key,
         x_padding_header,
-        x_padding_placement,
+        x_padding_placement: placement(
+            &x_padding_placement,
+            PaddingPlacement::parse,
+            "x-padding-placement",
+        )?,
         x_padding_method,
-        session_placement,
+        session_placement: placement(&session_placement, IdPlacement::parse, "session-placement")?,
         session_key,
-        seq_placement,
+        seq_placement: placement(&seq_placement, IdPlacement::parse, "seq-placement")?,
         seq_key,
-        uplink_data_placement,
+        uplink_data_placement: placement(
+            &uplink_data_placement,
+            DataPlacement::parse,
+            "uplink-data-placement",
+        )?,
         uplink_data_key,
         no_sse_header,
         sc_max_each_post_bytes: nonzero_range(
@@ -75,6 +85,10 @@ pub(super) fn xhttp(f: &mut Fields<'_>) -> R<Option<XhttpServer>> {
             "sc-max-buffered-posts",
         )?,
     }))
+}
+
+fn placement<T>(raw: &str, parse: fn(&str) -> Option<T>, name: &str) -> R<T> {
+    parse(raw).map_or_else(|| skip(format!("invalid {name}: {raw}")), Ok)
 }
 
 fn range(raw: &str, fallback: Range, name: &str) -> R<Range> {

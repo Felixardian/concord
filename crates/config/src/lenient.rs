@@ -75,7 +75,12 @@ pub fn to_i128(value: &Value) -> Option<i128> {
             .map(i128::from)
             .or_else(|| n.as_u64().map(i128::from))
             .or_else(|| n.as_f64().map(|f| f as i128)),
-        Value::String(s) => parse_int_base0(s.trim()),
+        // The YAML reader keeps `30.0` and `1e3` as text, quoted or not; go-yaml reads the plain
+        // ones as floats, which mihomo takes for an integer.
+        Value::String(s) => parse_int_base0(s.trim()).or_else(|| {
+            let whole = go_float(s.trim()).filter(|f| f.fract() == 0.0)?;
+            Some(whole as i128)
+        }),
         _ => None,
     }
 }
@@ -652,9 +657,17 @@ impl<'a> Fields<'a> {
     }
 }
 
-pub fn value_to_strings(value: &Value) -> Vec<String> {
+/// `None` for a value that is neither text nor a list of it. An empty item is empty text, as
+/// in [`Fields::strings`].
+pub fn value_to_strings(value: &Value) -> Option<Vec<String>> {
     match value {
-        Value::Array(items) => items.iter().filter_map(scalar_text).collect(),
-        other => scalar_text(other).into_iter().collect(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Null => Some(String::new()),
+                other => scalar_text(other),
+            })
+            .collect(),
+        other => scalar_text(other).map(|text| vec![text]),
     }
 }

@@ -1,4 +1,4 @@
-use concord_common::exchange_query::{ContentKind, StatusClass};
+use crate::capture::{ContentKind, StatusClass};
 use time::OffsetDateTime;
 
 use super::App;

@@ -9,9 +9,13 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{MuxSession, SmuxSession};
 
-/// One smux v1 stream, with keepalive disabled and a session lasting until both halves close.
-pub(crate) async fn smux_stream(io: BoxStream, tasks: &Tasks) -> io::Result<BoxStream> {
-    let session = Arc::new(SmuxSession::single(io, tasks));
+/// One smux v1 stream, with a session lasting until both halves close.
+pub(crate) async fn smux_stream(
+    io: BoxStream,
+    keep_alive: bool,
+    tasks: &Tasks,
+) -> io::Result<BoxStream> {
+    let session = Arc::new(SmuxSession::single(io, keep_alive, tasks));
     let stream = session.open().await?;
     Ok(Box::new(Layered::new(
         stream,
@@ -69,11 +73,28 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
+    #[tokio::test(start_paused = true)]
+    async fn the_smux_layer_keeps_its_session_alive() {
+        let (near, mut far) = duplex(128);
+        let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+        let stack = crate::TransportStack::new(vec![crate::Layer::Smux], tasks);
+        let _stream = stack
+            .apply(Box::new(near), "", &Default::default())
+            .await
+            .unwrap();
+        let mut wire = [0; 16];
+        let read = far.read_exact(&mut wire);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(60), read).await;
+        read.expect("a ping follows the open").unwrap();
+        assert_eq!(wire, [1, 0, 0, 0, 3, 0, 0, 0, 1, 3, 0, 0, 0, 0, 0, 0]);
+    }
+
     #[tokio::test]
     async fn single_smux_stream_matches_gost_frames_and_keeps_session_after_split() {
         let (near, mut far) = duplex(128);
         let stream = smux_stream(
             Box::new(near),
+            false,
             &concord_common::Tasks::current(Default::default(), Default::default()),
         )
         .await
@@ -103,6 +124,7 @@ mod tests {
         let (near, mut far) = duplex(128);
         let stream = smux_stream(
             Box::new(near),
+            false,
             &concord_common::Tasks::current(Default::default(), Default::default()),
         )
         .await
@@ -146,6 +168,7 @@ mod tests {
         let (near, mut far) = duplex(128);
         let stream = smux_stream(
             Box::new(near),
+            false,
             &concord_common::Tasks::current(Default::default(), Default::default()),
         )
         .await
@@ -215,6 +238,7 @@ mod tests {
                 inner: near,
                 dropped: dropped.clone(),
             }),
+            false,
             &concord_common::Tasks::current(Default::default(), Default::default()),
         )
         .await

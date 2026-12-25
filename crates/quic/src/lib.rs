@@ -35,7 +35,7 @@ use self::socket::{Obfs, WrappedSocket};
 pub use self::tasks::{TrackedRuntime, close_on_stop};
 pub use self::transport::{
     CONN_WINDOW, DEFAULT_CWND, DEFAULT_SEND_WINDOW, MAX_IDLE, SERVER_STREAMS, STREAM_WINDOW,
-    Transport, bbr_window, limit_windows, or_default,
+    Transport, bbr_window, bbr_window_of, limit_windows, or_default,
 };
 
 /// quic-go's starting point, which mihomo's QUIC clients share: a 100 ms initial RTT
@@ -45,7 +45,7 @@ pub fn transport_config() -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
     config
         .initial_rtt(INITIAL_RTT)
-        .congestion_controller_factory(Arc::new(cubic()));
+        .congestion_controller_factory(Arc::new(cubic(INITIAL_PACKET_SIZE)));
     config
 }
 
@@ -53,7 +53,8 @@ pub(crate) const INITIAL_RTT: Duration = Duration::from_millis(100);
 
 /// quic-go's `InitialPacketSize`, the datagram size its congestion controllers count in.
 pub const INITIAL_PACKET_SIZE: u64 = 1280;
-const INITIAL_WINDOW: u64 = 32 * INITIAL_PACKET_SIZE;
+/// The packets quic-go's Cubic and Reno start with.
+const INITIAL_WINDOW_PACKETS: u64 = 32;
 /// quic-go's `maxDatagramRcvQueueLen`: datagrams a connection holds for the reader.
 const DATAGRAM_QUEUE: usize = 128;
 
@@ -78,15 +79,17 @@ pub fn configure_datagrams(config: &mut quinn::TransportConfig, frame: u64) {
         .max_datagram_frame_size(limit);
 }
 
-pub fn cubic() -> CubicConfig {
+/// quic-go's Cubic for a connection whose first packets are of `packet` bytes.
+pub fn cubic(packet: u64) -> CubicConfig {
     let mut config = CubicConfig::default();
-    config.initial_window(INITIAL_WINDOW);
+    config.initial_window(INITIAL_WINDOW_PACKETS * packet);
     config
 }
 
-pub fn new_reno() -> NewRenoConfig {
+/// As [`cubic`], for quic-go's Reno.
+pub fn new_reno(packet: u64) -> NewRenoConfig {
     let mut config = NewRenoConfig::default();
-    config.initial_window(INITIAL_WINDOW);
+    config.initial_window(INITIAL_WINDOW_PACKETS * packet);
     config
 }
 

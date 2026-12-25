@@ -11,17 +11,17 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::module::{
-    Environment, ListEdit, ModuleDef, ModuleInput, NetworkDef, Policy, RuleSetDef, RuleSetSource,
-    is_url, read_module,
+    Environment, ListEdit, ModuleDef, ModuleInput, ModuleLimit, NetworkDef, Policy, RuleSetDef,
+    RuleSetSource, is_url, read_module,
 };
-use super::{BodyActionDef, MapLocalBody, MitmDef, MitmLine, Read, ScriptKind};
+use super::text::shown_start;
+use super::{BodyActionDef, MapLocalBody, MitmDef, MitmLine, MitmSection, Read, ScriptKind};
 use crate::hosts::HostsConfig;
 use crate::raw::RawConfig;
 use crate::rule::{EXTENDED_MATCHING, REQUIRES_RESOLVE, RuleLines};
 use crate::{LoadReport, Map};
 
-/// The MITM engine's directory under the home directory, and its resources directory: the
-/// engine's `AUTHORITY_DIR` and the `resources` it keeps there.
+/// The MITM engine's directory under the home directory, and its resources directory.
 pub const MITM_DIR: &str = "mitm";
 pub const RESOURCES_DIR: &str = "mitm/resources";
 pub const MANAGED_SUBDIR: &str = "managed";
@@ -129,21 +129,11 @@ fn scalars<'de, D: Deserializer<'de>>(
         .collect())
 }
 
-/// The section's keys for modules, read ahead of the rest of the profile.
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "kebab-case", default)]
-struct Settings {
-    modules: Vec<ModuleSpec>,
-    module_policy: BTreeMap<String, String>,
-    module_language: String,
-}
-
 /// The modules the raw `mitm` section names by `path` alone, by name: what the engine reads
 /// before the profile is loaded.
 pub fn module_paths(section: &Map) -> Vec<(String, String)> {
-    let settings: Settings =
-        serde_json::from_value(Value::Object(section.clone())).unwrap_or_default();
-    settings
+    MitmSection::read(section)
+        .unwrap_or_default()
         .modules
         .into_iter()
         .filter(|spec| spec.text.is_none())
@@ -177,10 +167,12 @@ pub struct AppliedModule {
 }
 
 impl AppliedModule {
-    /// How logs name it: its own name, with the host's after it when they differ.
+    /// How logs name it: the start of its own name, with the host's after it when they differ.
     pub fn origin(&self) -> Arc<str> {
         match &self.def.meta.name {
-            Some(name) if *name != self.spec.name => format!("{name} ({})", self.spec.name).into(),
+            Some(name) if *name != self.spec.name => {
+                format!("{} ({})", shown_start(name), self.spec.name).into()
+            }
             _ => self.spec.name.as_str().into(),
         }
     }
@@ -200,12 +192,11 @@ pub(crate) struct Modules {
 /// Reads the modules the raw `mitm` section names and writes their DNS and hosts entries and
 /// rule sets into `raw`; `texts` holds by name what the engine read from each `path`, or why
 /// it could not.
-pub(crate) fn read(raw: &mut RawConfig, texts: &ModuleTexts) -> Modules {
-    let settings: Settings =
-        serde_json::from_value(Value::Object(raw.mitm.clone())).unwrap_or_default();
-    let environment = Environment::current(settings.module_language);
+pub(crate) fn read(raw: &mut RawConfig, texts: &ModuleTexts, limit: ModuleLimit) -> Modules {
+    let section = MitmSection::read(&raw.mitm).unwrap_or_default();
+    let environment = Environment::current(section.module_language, section.module_system_version);
     let mut names = HashSet::new();
-    let list = settings
+    let list = section
         .modules
         .into_iter()
         .map(|spec| {
@@ -217,24 +208,25 @@ pub(crate) fn read(raw: &mut RawConfig, texts: &ModuleTexts) -> Modules {
                     .unwrap_or_else(|| Err(Unreadable("not read".to_string()))),
                 (None, None) => Err(Unreadable("neither path nor text is given".to_string())),
             };
-            let problem = if names.insert(spec.name.clone()) {
-                source.as_ref().err().map(|why| ModuleProblem::Unreadable {
-                    detail: why.0.clone(),
-                })
-            } else {
-                Some(ModuleProblem::Duplicate)
+            let input = ModuleInput {
+                arguments: &spec.arguments,
+                attachments: &spec.attachments,
+                environment: &environment,
+                limit,
             };
-            let text = source.unwrap_or_default();
-            let def = match problem {
-                None => read_module(
-                    &text,
-                    &ModuleInput {
-                        arguments: &spec.arguments,
-                        attachments: &spec.attachments,
-                        environment: &environment,
-                    },
-                ),
-                Some(_) => ModuleDef::default(),
+            let read = if names.insert(spec.name.clone()) {
+                source
+                    .and_then(|text| match read_module(&text, &input) {
+                        Ok(def) => Ok((text, def)),
+                        Err(err) => Err(Unreadable(err.to_string())),
+                    })
+                    .map_err(|Unreadable(detail)| ModuleProblem::Unreadable { detail })
+            } else {
+                Err(ModuleProblem::Duplicate)
+            };
+            let ((text, def), problem) = match read {
+                Ok(read) => (read, None),
+                Err(problem) => (Default::default(), Some(problem)),
             };
             AppliedModule {
                 spec,
@@ -247,7 +239,7 @@ pub(crate) fn read(raw: &mut RawConfig, texts: &ModuleTexts) -> Modules {
         .collect();
     let modules = Modules {
         list,
-        policy: settings.module_policy,
+        policy: section.module_policy,
     };
     modules.edit_raw(raw);
     modules
@@ -270,15 +262,19 @@ impl Modules {
             }
         }
         if !network.nameserver_policy.is_empty() {
-            let mut policy = match raw.dns_mut().remove("nameserver-policy") {
-                Some(Value::Object(policy)) => policy,
-                _ => Map::new(),
-            };
-            for entry in &network.nameserver_policy {
-                policy.insert(entry.domain.clone(), json!(entry.values));
+            let policy = raw
+                .dns_mut()
+                .entry("nameserver-policy")
+                .or_insert(Value::Null);
+            if policy.is_null() {
+                *policy = Value::Object(Map::new());
             }
-            raw.dns_mut()
-                .insert("nameserver-policy".to_string(), Value::Object(policy));
+            // Any other value is the profile's mistake, which loading its DNS names.
+            if let Value::Object(policy) = policy {
+                for entry in &network.nameserver_policy {
+                    policy.insert(entry.domain.clone(), json!(entry.values));
+                }
+            }
         }
         for entry in &network.hosts {
             raw.hosts.insert(entry.domain.clone(), json!(entry.values));
@@ -372,7 +368,11 @@ pub(crate) fn hosts_with_scripts(
 }
 
 /// The names of the scripts of `kind` the profile's own section and the modules in force declare.
-pub fn script_names(own: &MitmDef, modules: &[AppliedModule], kind: ScriptKind) -> HashSet<String> {
+pub(crate) fn script_names(
+    own: &MitmDef,
+    modules: &[AppliedModule],
+    kind: ScriptKind,
+) -> HashSet<String> {
     let modules = modules
         .iter()
         .filter(|module| module.in_force())
@@ -387,33 +387,25 @@ pub fn script_names(own: &MitmDef, modules: &[AppliedModule], kind: ScriptKind) 
         .collect()
 }
 
-/// Puts `next` after what `merged` edits so far.
-fn edit_after(merged: &mut Option<ListEdit>, next: &Option<ListEdit>) {
-    if let Some(next) = next {
-        *merged = Some(match merged.take() {
-            Some(earlier) => earlier.then(next.clone()),
-            None => next.clone(),
-        });
-    }
-}
-
 fn merged_network<'a>(modules: impl Iterator<Item = &'a AppliedModule>) -> NetworkDef {
-    let mut merged = NetworkDef::default();
-    for module in modules {
-        let next = &module.def.network;
-        edit_after(&mut merged.nameserver, &next.nameserver);
-        edit_after(&mut merged.default_nameserver, &next.default_nameserver);
-        edit_after(&mut merged.fake_ip_filter, &next.fake_ip_filter);
+    let networks: Vec<&NetworkDef> = modules.map(|module| &module.def.network).collect();
+    let edit = |list: fn(&NetworkDef) -> &Option<ListEdit>| {
+        ListEdit::merged(networks.iter().filter_map(|network| list(network).clone()))
+    };
+    let mut merged = NetworkDef {
+        nameserver: edit(|network| &network.nameserver),
+        default_nameserver: edit(|network| &network.default_nameserver),
+        fake_ip_filter: edit(|network| &network.fake_ip_filter),
+        route_exclude_address: edit(|network| &network.route_exclude_address),
+        bypass_domain: edit(|network| &network.bypass_domain),
+        ..NetworkDef::default()
+    };
+    for next in networks {
         merged
             .nameserver_policy
             .extend_from_slice(&next.nameserver_policy);
         merged.hosts.extend_from_slice(&next.hosts);
         merged.route_address.extend_from_slice(&next.route_address);
-        edit_after(
-            &mut merged.route_exclude_address,
-            &next.route_exclude_address,
-        );
-        edit_after(&mut merged.bypass_domain, &next.bypass_domain);
     }
     merged
 }
@@ -430,9 +422,12 @@ pub fn host_network(modules: &[AppliedModule]) -> NetworkDef {
     }
 }
 
+/// The profile's list may be one string alone. A map is its mistake, which loading its DNS names.
 fn edit_list(map: &mut Map, key: &str, edit: &ListEdit) {
-    let own: Vec<Value> = match map.get(key) {
+    let own = match map.get(key) {
+        Some(Value::Object(_)) => return,
         Some(Value::Array(items)) if !edit.replace => items.clone(),
+        Some(one) if !edit.replace && !one.is_null() => vec![one.clone()],
         _ => Vec::new(),
     };
     let items = edit
@@ -524,28 +519,47 @@ pub fn compose(
         let mut lines = module.def.section(&module.text);
         name_stored_files(&mut lines, &stored);
         lines.mark_origin(&module.origin());
+        // Named in full, so that a new list does not compile until it is joined here.
+        let MitmDef {
+            enable: _,
+            skip_server_cert_verify: _,
+            auto_quic_block: _,
+            decrypt_tls: _,
+            ca_fingerprint: _,
+            limits: _,
+            modules_listed: _,
+            h2,
+            hostname,
+            hostname_disabled,
+            skip_server_cert_verify_hostname,
+            client_source_address,
+            url_rewrite,
+            header_rewrite,
+            body_rewrite,
+            map_local,
+            request_body_mock,
+            script,
+        } = lines;
         let inserts = module.def.lists.hostname.iter().map(|line| line.def.insert);
-        for (line, insert) in lines.hostname.into_iter().zip(inserts) {
+        for (line, insert) in hostname.into_iter().zip(inserts) {
             if insert {
                 section.hostname.push(line);
             } else {
                 appended.push(line);
             }
         }
-        section.hostname_disabled.extend(lines.hostname_disabled);
-        section.h2 |= lines.h2;
+        section.hostname_disabled.extend(hostname_disabled);
+        section.h2 |= h2;
         section
             .skip_server_cert_verify_hostname
-            .extend(lines.skip_server_cert_verify_hostname);
-        section
-            .client_source_address
-            .extend(lines.client_source_address);
-        section.url_rewrite.extend(lines.url_rewrite);
-        section.header_rewrite.extend(lines.header_rewrite);
-        section.body_rewrite.extend(lines.body_rewrite);
-        section.map_local.extend(lines.map_local);
-        section.request_body_mock.extend(lines.request_body_mock);
-        section.script.extend(lines.script);
+            .extend(skip_server_cert_verify_hostname);
+        section.client_source_address.extend(client_source_address);
+        section.url_rewrite.extend(url_rewrite);
+        section.header_rewrite.extend(header_rewrite);
+        section.body_rewrite.extend(body_rewrite);
+        section.map_local.extend(map_local);
+        section.request_body_mock.extend(request_body_mock);
+        section.script.extend(script);
     }
     section.hostname.extend(appended);
     section

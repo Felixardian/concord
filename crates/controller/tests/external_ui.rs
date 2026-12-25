@@ -56,6 +56,7 @@ impl Rig {
             .control
             .config_apply(ConfigApplyParams {
                 source: ApplySource::Whole {
+                    sha256: None,
                     path: rig.home().join("config.yaml").to_str().unwrap().into(),
                     setup: Default::default(),
                 },

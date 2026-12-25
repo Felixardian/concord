@@ -46,10 +46,7 @@ pub fn profile_base(bytes: &[u8], age_secret_key: Option<&str>) -> Result<Profil
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
-    use crate::raw::{parse_raw_str, raw_to_yaml};
 
     const BASE: &str = r#"x-defaults: &socks {type: socks5, server: 127.0.0.1, port: 1080}
 mixed-port: 7000
@@ -98,43 +95,5 @@ rules:
     fn match_rules_are_found_by_their_first_field() {
         assert!(is_match_rule(" match ,DIRECT"));
         assert!(!is_match_rule("DOMAIN,match,DIRECT"));
-    }
-
-    #[test]
-    fn raw_to_yaml_strips_templates_and_round_trips_del_and_long_keys() {
-        let long_key = "x".repeat(1030);
-        let profile = format!(
-            "x-tpl: &tpl\n  nameserver: [1.1.1.1]\ndns.x-dns-tpl: keep-top\ndns:\n  x-dns-tpl: &d [8.8.8.8]\n  <<: *tpl\n  fallback: *d\nexperimental:\n  x-exp-tpl: &exp true\n  dialer-ip4p-convert: *exp\nfoo: \"bar\\x7fbaz\"\n? {long_key}\n: ok\n"
-        );
-        let again = parse_raw_str(&raw_to_yaml(&parse_raw_str(&profile).unwrap())).unwrap();
-        assert_eq!(again.dns()["nameserver"], json!(["1.1.1.1"]));
-        assert_eq!(again.dns()["fallback"], json!(["8.8.8.8"]));
-        assert!(
-            !again.dns().contains_key("x-dns-tpl"),
-            "nested dns template must be stripped"
-        );
-        assert_eq!(again.extra["dns.x-dns-tpl"], json!("keep-top"));
-        assert_eq!(again.experimental["dialer-ip4p-convert"], json!(true));
-        assert!(
-            !again.experimental.contains_key("x-exp-tpl"),
-            "experimental template must be stripped"
-        );
-        assert_eq!(again.extra["foo"], json!("bar\x7fbaz"));
-        assert_eq!(again.extra[&long_key], json!("ok"));
-        let reported = again.report.read(crate::Platform::TARGET);
-        let unknown: Vec<&str> = reported
-            .iter()
-            .filter(|w| w.code() == "unknown_key")
-            .map(|w| w.path())
-            .collect();
-        assert!(
-            !unknown.contains(&"x-tpl"),
-            "top-level template must not survive a round trip: {unknown:?}"
-        );
-        assert!(
-            unknown.contains(&"dns.x-dns-tpl")
-                && unknown.contains(&"foo")
-                && unknown.contains(&long_key.as_str())
-        );
     }
 }

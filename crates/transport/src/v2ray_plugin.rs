@@ -6,14 +6,12 @@ use concord_common::layered::{Layered, ReadLayer, WriteLayer};
 use concord_common::{BoxStream, Tasks};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::mux_cool::{
+    META_MIN_LEN, OPTION_DATA, STATUS_END, STATUS_KEEP, STATUS_KEEP_ALIVE, STATUS_NEW, frame_header,
+};
 use crate::outgoing::Outgoing;
 use crate::ws::{self, WsOptions};
 
-const STATUS_NEW: u8 = 0x01;
-const STATUS_KEEP: u8 = 0x02;
-const STATUS_END: u8 = 0x03;
-const STATUS_KEEP_ALIVE: u8 = 0x04;
-const OPTION_DATA: u8 = 0x01;
 const MAX_META: usize = 512;
 const MAX_DATA: usize = u16::MAX as usize;
 
@@ -112,7 +110,7 @@ impl ReadLayer for Read {
                     let value = usize::from(u16::from_be_bytes(*raw));
                     let is_meta = matches!(*self, Read::MetaLen { .. });
                     *self = if is_meta {
-                        if !(4..=MAX_META).contains(&value) {
+                        if !(META_MIN_LEN..=MAX_META).contains(&value) {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "invalid metalen",
@@ -195,7 +193,7 @@ impl WriteLayer for MuxWrite {
                 if let Some(frame) = new_frame.take() {
                     *out = frame;
                 }
-                out.extend_from_slice(&[0, 4, 0, 0, STATUS_KEEP, OPTION_DATA]);
+                out.extend_from_slice(&frame_header(0, STATUS_KEEP, OPTION_DATA));
                 out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
                 out.extend_from_slice(chunk);
             })
@@ -221,7 +219,7 @@ impl WriteLayer for MuxWrite {
             if let Some(frame) = self.new_frame.take() {
                 self.out.queue_raw(&frame);
             }
-            self.out.queue_raw(&[0, 4, 0, 0, STATUS_END, 0]);
+            self.out.queue_raw(&frame_header(0, STATUS_END, 0));
         }
         ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_shutdown(cx)

@@ -6,34 +6,18 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use concord_common::sync::lock;
-use concord_common::{HostResolver, Initiator, IpVersion};
+use concord_common::{CoreEvent, EventSink, HostResolver, Initiator, IpVersion, RouteView};
 use concord_test_support::port_to_bind_later;
-use concord_tun::route::Op;
-use concord_tun::route::fake::{Gate, Recorder};
+use concord_tun::testing::{Gate, Op};
 use concord_tun::testing::{adoptable, start_fake, start_fake_excluding};
 use concord_tun::{Finished, Prefix, StartError, StartStep, Starting, TunOptions};
 use futures_util::FutureExt;
 use tempfile::TempDir;
 
 use super::mesh_tests::udp_dns_stub;
-use super::tests::{bare_engine, quiet_config, running_as, setup_request};
-use super::tun::TunSlot;
+use super::tests::{bare_engine, gated, quiet_config, running_as, setup_request};
 use crate::apply::Applied;
 use crate::tun::{InheritedTun, KeepOffDevice, TunStartError};
-
-fn gated(op: Op, at: usize) -> (Starting, Arc<Gate>) {
-    let gate = Gate::new(op, at);
-    let recorder = Recorder {
-        gate: Some(Arc::clone(&gate)),
-        ..Recorder::default()
-    };
-    let options = TunOptions {
-        auto_route: true,
-        inet4_address: vec![Prefix::parse("198.18.0.1/30").unwrap()],
-        ..TunOptions::default()
-    };
-    (start_fake(&options, recorder).unwrap(), gate)
-}
 
 /// With the clock paused, this elapses only once every task waits on something other than
 /// time.
@@ -45,7 +29,9 @@ async fn stuck<F: Future + Unpin>(future: &mut F) -> bool {
 
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_admit_is_waited_by_the_next_close() {
-    let mut slot = TunSlot::default();
+    let engine = bare_engine();
+    let mut state = engine.config.turn.lock().await;
+    let slot = &mut state.tun;
     let (starting, gate) = gated(Op::Add, 1);
     let finished = starting.finished();
     tokio::select! {
@@ -62,7 +48,9 @@ async fn a_cancelled_admit_is_waited_by_the_next_close() {
 
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_close_is_waited_by_the_next_close() {
-    let mut slot = TunSlot::default();
+    let engine = bare_engine();
+    let mut state = engine.config.turn.lock().await;
+    let slot = &mut state.tun;
     let (starting, gate) = gated(Op::Delete, 1);
     let finished = starting.finished();
     slot.admit(starting).await.unwrap();
@@ -76,6 +64,26 @@ async fn a_cancelled_close_is_waited_by_the_next_close() {
     gate.release.notify_one();
     next.await;
     assert!(finished.wait().now_or_never().is_some());
+}
+
+#[tokio::test]
+async fn a_device_whose_close_was_dropped_is_closed_by_the_next_reconcile() {
+    let (engine, _, _home) = running_as(bare_engine(), "rules:\n  - MATCH,DIRECT\n").await;
+    let starting = start_fake(&TunOptions::default(), Default::default()).unwrap();
+    let finished = starting.finished();
+    {
+        let mut state = engine.config.turn.lock().await;
+        let state = &mut *state;
+        state.tun.admit(starting).await.unwrap();
+        assert!(state.tun.close().now_or_never().is_none());
+        let applied = state.applied.as_ref().unwrap();
+        engine.reconcile_tun(&mut state.tun, applied).await;
+    }
+    assert!(
+        finished.wait().now_or_never().is_some(),
+        "the reconcile took the device for one it had asked for"
+    );
+    engine.shutdown().await;
 }
 
 /// `/dev/null` is no TUN device, so an admitted start fails on the device; a refused one
@@ -95,24 +103,22 @@ async fn admitted(engine: &Arc<super::Engine>) -> bool {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_inherited_start_waits_for_state_before_it_touches_the_slot() {
+async fn an_inherited_start_waits_for_state() {
     let engine = bare_engine();
-    let state = engine.state.lock().await;
+    let state = engine.config.turn.lock().await;
     let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
     let mut start = pin!(engine.start_inherited_tun(fd, inherited()));
     assert!(stuck(&mut start).await);
-    assert!(engine.tun.try_lock().is_ok());
     drop(state);
     assert!(start.await.is_err());
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_vpn_stop_waits_for_state_before_it_touches_the_slot() {
+async fn a_vpn_stop_waits_for_state() {
     let engine = bare_engine();
-    let state = engine.state.lock().await;
+    let state = engine.config.turn.lock().await;
     let mut stop = pin!(engine.stop_vpn_tun());
     assert!(stuck(&mut stop).await);
-    assert!(engine.tun.try_lock().is_ok());
     drop(state);
     stop.await;
 }
@@ -139,7 +145,7 @@ async fn an_inherited_start_is_admitted_only_between_init_and_shutdown() {
 async fn an_inherited_start_with_a_usable_device_holds_it_until_the_vpn_stops() {
     loopback_up();
     let (engine, _home) = android_initialized("rules:\n  - MATCH,DIRECT\n").await;
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     let (theirs, still_held) = adoptable().unwrap();
     engine
         .start_inherited_tun(theirs, inherited())
@@ -153,6 +159,35 @@ async fn an_inherited_start_with_a_usable_device_holds_it_until_the_vpn_stops() 
     engine.shutdown().await;
 }
 
+#[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs root in a network namespace of its own; creates a TUN interface"
+)]
+async fn a_vpn_started_anew_does_not_listen_for_the_system_proxy_of_the_last() {
+    loopback_up();
+    let (engine, _home) = android_initialized("rules:\n  - MATCH,DIRECT\n").await;
+    engine.host_setup(setup_request()).await.unwrap();
+    let port = port_to_bind_later();
+    let ticket = engine.life_ticket().unwrap();
+    let entry = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    engine
+        .start_listeners_with(ticket, Some(entry))
+        .await
+        .unwrap();
+    assert!(accepts(port).await);
+    engine.stop_vpn_tun().await;
+
+    let (device, _held) = adoptable().unwrap();
+    engine
+        .start_inherited_tun(device, inherited())
+        .await
+        .unwrap();
+    assert!(engine.is_running());
+    assert!(!accepts(port).await);
+    engine.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn shutdown_and_a_vpn_stop_wait_for_a_start_held_in_the_slot() {
     for shutdown in [false, true] {
@@ -160,11 +195,11 @@ async fn shutdown_and_a_vpn_stop_wait_for_a_start_held_in_the_slot() {
         let (starting, gate) = gated(Op::Add, 1);
         let finished = starting.finished();
         {
-            let mut slot = engine.tun.lock().await;
+            let mut state = engine.config.turn.lock().await;
             tokio::select! {
                 biased;
                 () = gate.reached.notified() => {}
-                _ = slot.admit(starting) => panic!("the start finished past the gate"),
+                _ = state.tun.admit(starting) => panic!("the start finished past the gate"),
             }
         }
         let mut call = pin!(async {
@@ -199,16 +234,43 @@ async fn set_up_with_held_close() -> (Arc<super::Engine>, u16, TempDir, Finished
     let port = port_to_bind_later();
     let (engine, home) =
         android_initialized(&format!("mixed-port: {port}\nrules:\n  - MATCH,DIRECT\n")).await;
-    engine.setup(setup_request()).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
     let (starting, gate) = gated(Op::Delete, 1);
     let finished = starting.finished();
-    engine.tun.lock().await.admit(starting).await.unwrap();
+    engine
+        .config
+        .turn
+        .lock()
+        .await
+        .tun
+        .admit(starting)
+        .await
+        .unwrap();
     (engine, port, home, finished, gate)
 }
 
+struct PanicsOnRoute;
+
+impl EventSink for PanicsOnRoute {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    fn publish(&self, _: CoreEvent) {}
+
+    fn enqueue_route(&self, _: RouteView) -> Option<Box<dyn FnOnce() + Send>> {
+        panic!("the route sink panicked")
+    }
+}
+
 async fn android_initialized(profile: &str) -> (Arc<super::Engine>, TempDir) {
+    android_with(quiet_config().sink, profile).await
+}
+
+async fn android_with(sink: Arc<dyn EventSink>, profile: &str) -> (Arc<super::Engine>, TempDir) {
     let engine = super::Engine::new(super::EngineConfig {
         host: crate::HostProfile::android(),
+        sink,
         ..quiet_config()
     });
     let home = tempfile::tempdir().unwrap();
@@ -220,8 +282,8 @@ async fn android_initialized(profile: &str) -> (Arc<super::Engine>, TempDir) {
     (engine, home)
 }
 
-async fn settled(engine: &super::Engine) -> tokio::sync::MutexGuard<'_, Option<Applied>> {
-    tokio::time::timeout(Duration::from_secs(30), engine.state.lock())
+async fn settled(engine: &super::Engine) -> tokio::sync::MutexGuard<'_, super::Exclusive> {
+    tokio::time::timeout(Duration::from_secs(30), engine.config.turn.lock())
         .await
         .expect("the handed-over work never released the config")
 }
@@ -257,8 +319,7 @@ async fn an_inherited_start_publishes_after_its_caller_leaves_even_on_replacemen
             engine.start_listeners().await;
         }
         assert_eq!(accepts(port).await, running);
-        let (events, mut published) = tokio::sync::mpsc::unbounded_channel();
-        engine.observe_lifecycle(move || events.send(()).unwrap());
+        let published = engine.standing();
         let (theirs, still_held) = adoptable().unwrap();
         tokio::select! {
             biased;
@@ -273,12 +334,11 @@ async fn an_inherited_start_publishes_after_its_caller_leaves_even_on_replacemen
         assert!(accepts(port).await, "the listeners did not start");
         assert!(old.wait().now_or_never().is_some());
         assert!(engine.is_running());
-        assert_eq!(
-            published.try_recv(),
-            Ok(()),
+        assert!(
+            published.has_changed().unwrap(),
             "running before start: {running}"
         );
-        assert!(published.is_empty());
+        assert!(engine.read_standing().running);
         drop(state);
         engine.shutdown().await;
         assert!(!still_held(), "the device outlived the engine");
@@ -289,7 +349,7 @@ async fn an_inherited_start_publishes_after_its_caller_leaves_even_on_replacemen
 async fn a_vpn_stop_whose_caller_leaves_still_stops_the_engine() {
     let (engine, port, _home, old, gate) = set_up_with_held_close().await;
     let ticket = engine.life_ticket().unwrap();
-    engine.start_listeners_with(ticket).await.unwrap();
+    engine.start_listeners_with(ticket, None).await.unwrap();
     assert!(accepts(port).await);
     tokio::select! {
         biased;
@@ -315,30 +375,28 @@ async fn a_vpn_stop_whose_caller_leaves_still_stops_the_engine() {
 )]
 async fn a_panic_in_a_handed_over_inherited_start_reaches_its_caller() {
     loopback_up();
-    let (engine, _home) = android_initialized("").await;
-    engine.observe_lifecycle(|| panic!("the observer panicked"));
+    let (engine, _home) = android_with(Arc::new(PanicsOnRoute), "").await;
+    engine.watch_route(true);
     let (theirs, _held) = adoptable().unwrap();
     let caller = tokio::spawn({
         let engine = Arc::clone(&engine);
         async move { engine.start_inherited_tun(theirs, inherited()).await }
     });
     assert!(caller.await.is_err_and(|err| err.is_panic()));
-    engine.observe_lifecycle(|| {});
     engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_panic_in_a_handed_over_vpn_stop_reaches_its_caller() {
-    let (engine, _home) = android_initialized("").await;
+    let (engine, _home) = android_with(Arc::new(PanicsOnRoute), "").await;
     let ticket = engine.life_ticket().unwrap();
-    engine.start_listeners_with(ticket).await.unwrap();
-    engine.observe_lifecycle(|| panic!("the observer panicked"));
+    engine.start_listeners_with(ticket, None).await.unwrap();
+    engine.watch_route(true);
     let caller = tokio::spawn({
         let engine = Arc::clone(&engine);
         async move { engine.stop_vpn_tun().await }
     });
     assert!(caller.await.is_err_and(|err| err.is_panic()));
-    engine.observe_lifecycle(|| {});
     engine.shutdown().await;
 }
 
@@ -410,9 +468,9 @@ async fn ask(engine: &super::Engine, host: &str) {
 
 fn keep_off(engine: &super::Engine, auto_detect: bool) -> KeepOffDevice {
     KeepOffDevice {
-        platform: engine.shared.platform.clone(),
-        sockets: engine.shared.sockets.clone(),
-        tunnel: engine.shared.tunnel.clone(),
+        platform: engine.env.platform.clone(),
+        sockets: engine.env.sockets.clone(),
+        tunnel: engine.env.tunnel.clone(),
         auto_detect,
     }
 }
@@ -441,16 +499,24 @@ async fn the_cores_sockets_are_kept_off_a_device_only_while_it_is_held() {
         ..quiet_config()
     });
     let held = || {
-        let detecting = engine.shared.sockets.auto_detect_interface();
+        let detecting = engine.env.sockets.auto_detect_interface();
         (detecting, lock(&platform.excluded).clone())
     };
     // Each generation takes over with the other setting than the one before it had.
     for auto_detect in [true, false, true] {
         assert_eq!(held(), (false, Vec::new()));
         let starting = kept_off(&engine, auto_detect);
-        engine.tun.lock().await.admit(starting).await.unwrap();
+        engine
+            .config
+            .turn
+            .lock()
+            .await
+            .tun
+            .admit(starting)
+            .await
+            .unwrap();
         assert_eq!(held(), (auto_detect, vec!["tun0".to_owned()]));
-        engine.tun.lock().await.close().await;
+        engine.config.turn.lock().await.tun.close().await;
     }
     assert_eq!(held(), (false, Vec::new()));
 }
@@ -470,7 +536,7 @@ fn a_released_exclusion_takes_its_mark_off_new_sockets() {
     let exclusion = keep_off(&engine, false);
     let mark = || {
         let peer = IpAddr::from(Ipv4Addr::new(192, 0, 2, 1));
-        let sockets = &engine.shared.sockets;
+        let sockets = &engine.env.sockets;
         let socket = sockets.bind_udp(peer, &Default::default()).unwrap();
         socket2::SockRef::from(&socket).mark().unwrap()
     };
@@ -502,7 +568,15 @@ async fn reads_the_system_servers_again(
     .await;
     if held {
         let starting = publishing(&engine);
-        engine.tun.lock().await.admit(starting).await.unwrap();
+        engine
+            .config
+            .turn
+            .lock()
+            .await
+            .tun
+            .admit(starting)
+            .await
+            .unwrap();
     }
     ask(&engine, "one.test").await;
     assert!(asked_before.load(Ordering::SeqCst) > 0);
@@ -522,7 +596,15 @@ async fn reads_the_system_servers_again(
 async fn the_system_servers_are_read_again_once_a_tun_has_published_its_dns() {
     reads_the_system_servers_again(false, async |engine, platform| {
         let starting = publishing(engine);
-        engine.tun.lock().await.admit(starting).await.unwrap();
+        engine
+            .config
+            .turn
+            .lock()
+            .await
+            .tun
+            .admit(starting)
+            .await
+            .unwrap();
         assert_eq!(
             *lock(&platform.tun_dns),
             [IpAddr::from(Ipv4Addr::new(198, 18, 0, 2))]
@@ -535,11 +617,12 @@ async fn the_system_servers_are_read_again_once_a_tun_has_published_its_dns() {
 async fn the_system_servers_are_read_again_once_a_tun_has_stopped() {
     reads_the_system_servers_again(true, async |engine, platform| {
         {
-            let mut state = engine.state.lock().await;
-            let applied: &mut Applied = state.as_mut().unwrap();
+            let mut state = engine.config.turn.lock().await;
+            let state = &mut *state;
+            let applied: &mut Applied = state.applied.as_mut().unwrap();
             applied.tun.enable = false;
             applied.tun.device = "stopped".into();
-            engine.reconcile_tun(applied).await;
+            engine.reconcile_tun(&mut state.tun, applied).await;
         }
         assert!(lock(&platform.tun_dns).is_empty());
     })

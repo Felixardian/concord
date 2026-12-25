@@ -20,6 +20,16 @@ pub fn pick<'a>(candidates: &'a [Candidate], excluded: &[String]) -> Option<&'a 
         .min_by_key(|candidate| (candidate.scoped, candidate.metric))
 }
 
+/// An IPv4 socket cannot leave by an interface that has only IPv6.
+#[cfg(any(windows, test))]
+pub fn pick_v4_first<'a>(
+    v4: &'a [Candidate],
+    v6: &'a [Candidate],
+    excluded: &[String],
+) -> Option<&'a Candidate> {
+    pick(v4, excluded).or_else(|| pick(v6, excluded))
+}
+
 pub struct Subnet {
     pub name: String,
     pub addr: IpAddr,
@@ -133,5 +143,25 @@ mod tests {
             candidate("eth0", 100, false),
         ];
         assert_eq!(pick(&all, &[]).map(|c| c.name.as_str()), Some("eth0"));
+    }
+
+    #[test]
+    fn an_interface_with_only_ipv6_is_the_default_only_without_an_ipv4_one() {
+        let v4 = [candidate("Ethernet", 50, false)];
+        let v6 = [candidate("Tunnel", 5, false)];
+        let name = |found: Option<&Candidate>| found.map(|c| c.name.clone());
+        assert_eq!(
+            name(pick_v4_first(&v4, &v6, &[])).as_deref(),
+            Some("Ethernet")
+        );
+        assert_eq!(
+            name(pick_v4_first(&[], &v6, &[])).as_deref(),
+            Some("Tunnel")
+        );
+        let excluded = ["Ethernet".to_owned()];
+        assert_eq!(
+            name(pick_v4_first(&v4, &v6, &excluded)).as_deref(),
+            Some("Tunnel")
+        );
     }
 }

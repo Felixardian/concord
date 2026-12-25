@@ -19,7 +19,7 @@ const SPLIT_CHUNK_MIN: usize = 100;
 const SPLIT_CHUNK_MAX: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PaddingType {
+pub(crate) enum PaddingType {
     None,
     Variant1,
 }
@@ -33,13 +33,33 @@ impl PaddingType {
         }
     }
 
+    #[cfg(feature = "server")]
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            PaddingType::None => "0",
+            PaddingType::Variant1 => "1",
+        }
+    }
+
     pub(super) fn wrap(self, stream: BoxStream) -> BoxStream {
+        self.wrap_as(Side::Client, stream)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn wrap_server(self, stream: BoxStream) -> BoxStream {
+        self.wrap_as(Side::Server, stream)
+    }
+
+    fn wrap_as(self, side: Side, stream: BoxStream) -> BoxStream {
         match self {
             PaddingType::None => stream,
             PaddingType::Variant1 => Box::new(Padded {
                 inner: stream,
                 unpad: Unpad::default(),
-                pad: Pad::default(),
+                pad: Pad {
+                    side,
+                    ..Pad::default()
+                },
             }),
         }
     }
@@ -161,9 +181,18 @@ impl Chunking {
     }
 }
 
-/// The sending half of Variant1, shaped as naiveproxy shapes the client's writes to the server.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    #[default]
+    Client,
+    #[cfg(any(test, feature = "server"))]
+    Server,
+}
+
+/// The sending half of Variant1.
 #[derive(Default)]
 struct Pad {
+    side: Side,
     frames: u32,
     out: Outgoing,
     chunking: Chunking,
@@ -174,9 +203,9 @@ impl Pad {
         self.frames >= FRAMES && self.out.is_empty() && self.out.is_active()
     }
 
-    fn encode_frame(out: &mut Vec<u8>, data: &[u8]) -> (usize, Chunking) {
+    fn encode_frame(side: Side, out: &mut Vec<u8>, data: &[u8]) -> (usize, Chunking) {
         let mut rng = rand::rng();
-        let padding = if data.len() < SHORT_PAYLOAD {
+        let padding = if side == Side::Client && data.len() < SHORT_PAYLOAD {
             rng.random_range(MAX_PADDING - data.len()..=MAX_PADDING)
         } else {
             rng.random_range(0..=MAX_PADDING)
@@ -187,7 +216,8 @@ impl Pad {
         out.push(u8::try_from(padding).unwrap_or(u8::MAX));
         out.extend_from_slice(data.get(..payload).unwrap_or_default());
         out.resize(out.len() + padding, 0);
-        let chunking = if payload > SPLIT_ABOVE && payload < SPLIT_BELOW {
+        let splits = side == Side::Client && payload > SPLIT_ABOVE && payload < SPLIT_BELOW;
+        let chunking = if splits {
             Chunking::Random
         } else {
             Chunking::Whole
@@ -224,8 +254,9 @@ impl Pad {
         }
         let mut payload = 0;
         let mut chunking = Chunking::Whole;
+        let side = self.side;
         self.out.queue_with(|buf| {
-            let (p, c) = Pad::encode_frame(buf, data);
+            let (p, c) = Pad::encode_frame(side, buf, data);
             payload = p;
             chunking = c;
         });

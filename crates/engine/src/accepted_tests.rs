@@ -20,6 +20,7 @@ fn a_saved_header_reads_back_as_it_was_written() {
         &CoreOptions::default(),
         unsaved,
         BTreeMap::from([("G".to_owned(), "DIRECT".to_owned())]),
+        InboundPorts::default(),
     );
     header.body = Some(body.clone());
     assert_eq!(save_header(&home, &header).unwrap(), Durable::Yes);
@@ -64,7 +65,12 @@ fn a_fresh_header_is_written_as_an_older_core_wrote_it_without_the_trusted_ca() 
         mitm_trusted_ca: Some("CA".to_owned()),
         ..CoreOptions::default()
     };
-    let mut header = Header::new(&trusted, SavedController::default(), BTreeMap::new());
+    let mut header = Header::new(
+        &trusted,
+        SavedController::default(),
+        BTreeMap::new(),
+        InboundPorts::default(),
+    );
     assert_eq!(header.settings.options, CoreOptions::default());
     assert_eq!(serde_json::to_string(&header).unwrap(), OLD_BARE);
     header.settings.options = trusted;

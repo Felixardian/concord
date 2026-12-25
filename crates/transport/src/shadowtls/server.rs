@@ -20,7 +20,7 @@ use tokio::time::timeout;
 use super::conn::{HMAC_HEADER, HMAC_SIZE, HmacSha1, new_hmac, v2_conn, v3_conn};
 use super::frames::{APPLICATION_DATA, CHANGE_CIPHER_SPEC, FrameReader, HANDSHAKE, HEADER};
 use super::hello::{server_name, signed_by};
-use super::tap::{RANDOM_SIZE, SERVER_HELLO, SERVER_RANDOM_INDEX, kdf, server_hello_is_tls13};
+use super::tap::{kdf, server_hello_is_tls13, server_random};
 use crate::http1::invalid;
 
 /// `server.go:146-151`, `v2.go:208`.
@@ -333,16 +333,6 @@ async fn read_frame<R: AsyncRead + Unpin + ?Sized>(
         .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
 }
 
-fn server_random(frame: &[u8]) -> Option<[u8; RANDOM_SIZE]> {
-    if frame.first() != Some(&HANDSHAKE) || frame.get(HEADER) != Some(&SERVER_HELLO) {
-        return None;
-    }
-    frame
-        .get(SERVER_RANDOM_INDEX..SERVER_RANDOM_INDEX + RANDOM_SIZE)?
-        .try_into()
-        .ok()
-}
-
 /// Lets a copy finish the write it is in; one waiting to read stops where it is.
 async fn finish_record<T>(copy: Pin<&mut impl Future<Output = T>>, copying: &Copying) -> Option<T> {
     copying.stop.store(true, Ordering::Release);
@@ -424,7 +414,7 @@ impl WriteSums {
             return;
         };
         if self.wrote {
-            self.previous = hash_of(mac);
+            self.previous = Some(mac.prefix());
         }
         mac.update(data);
         self.wrote = true;
@@ -435,12 +425,8 @@ impl WriteSums {
             return false;
         };
         let same = |sum: &[u8; V2_HASH]| verify_slices_are_equal(sum, hash).is_ok();
-        hash_of(mac).is_some_and(|sum| same(&sum)) || self.previous.as_ref().is_some_and(same)
+        same(&mac.prefix()) || self.previous.as_ref().is_some_and(same)
     }
-}
-
-fn hash_of(mac: &HmacSha1) -> Option<[u8; V2_HASH]> {
-    mac.sum().get(..V2_HASH)?.try_into().ok()
 }
 
 /// Hashes what the handshake server writes, write by write; true when it ended.
@@ -490,11 +476,7 @@ where
         {
             let mut mac = verify.clone();
             mac.update(payload);
-            let sum = mac.sum();
-            if sum
-                .get(..HMAC_SIZE)
-                .is_some_and(|expected| verify_slices_are_equal(expected, tag).is_ok())
-            {
+            if verify_slices_are_equal(&mac.tag(), tag).is_ok() {
                 mac.update(tag);
                 return Ok((payload.to_vec(), mac));
             }
@@ -528,11 +510,10 @@ where
             mac.update(payload);
             let length = u16::try_from(payload.len() + HMAC_SIZE)
                 .map_err(|_| invalid("shadow-tls: record too large"))?;
-            let sum = mac.sum();
             let mut out = Vec::with_capacity(frame.len() + HMAC_SIZE);
             out.extend_from_slice(frame.get(..3).unwrap_or_default());
             out.extend_from_slice(&length.to_be_bytes());
-            out.extend_from_slice(sum.get(..HMAC_SIZE).unwrap_or_default());
+            out.extend_from_slice(&mac.tag());
             out.extend_from_slice(frame.get(HEADER..).unwrap_or_default());
             to.write_all(&out).await?;
         } else {

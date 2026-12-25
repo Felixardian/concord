@@ -61,7 +61,7 @@ fn providers(
     fetcher: Arc<Scripted>,
 ) -> Result<RuleProviders, crate::error::RuleLoadError> {
     let sink: Arc<dyn EventSink> = Arc::new(NullSink);
-    let route = Arc::new(RouteCounters::new(sink.clone()));
+    let route = Arc::new(RouteCounters::new(sink.clone(), Default::default()));
     let geo = GeoUpdater::new(
         Arc::new(GeoStore::new(home)),
         sink.clone(),

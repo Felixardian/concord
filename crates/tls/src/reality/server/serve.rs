@@ -129,7 +129,7 @@ async fn authenticate(
     let answer = answer(&hello, &reader, &auth_key, &server.cert)?;
     client.1.write_all(&answer.wire).await?;
     client.1.flush().await?;
-    let (suite, group) = (answer.suite, answer.group);
+    let suite = answer.suite;
     let mut client = client.0.unsplit(client.1);
     let finished = client_finished(
         &mut client,
@@ -141,7 +141,7 @@ async fn authenticate(
     .await?;
     drop(dest);
     finished
-        .into_stream(client, suite, group, None)
+        .into_stream(client, suite, None)
         .map(ServeOutcome::Established)
 }
 

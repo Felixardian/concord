@@ -10,8 +10,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use concord_common::mesh::InboundPorts;
 use concord_common::{CoreOptions, FindProcessMode, LogLevel, TestUrl, TunnelMode};
+use concord_config::general::{Credential, General};
+use concord_config::geox::GeoConfig;
 use concord_config::mitm::modules::{ModuleTexts, Unreadable as ModuleUnreadable};
 use concord_config::net::IpCidr;
+use concord_config::tun::TunConfig;
 use concord_mitm::{LineError, PinKey, PinRead, Pins};
 use concord_platform::{HomeDir, HomeEntry, ReplaceError};
 use serde::{Deserialize, Serialize};
@@ -46,8 +49,9 @@ pub(crate) struct Header {
     pub(crate) selection: BTreeMap<String, String>,
     #[serde(default, with = "Inbound")]
     pub(crate) inbound: InboundPorts,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) recipe: Option<concord_config::compose::Recipe>,
+    /// What Concord 0.1.1 saved beside a profile a recipe made, read so that its header still does.
+    #[serde(default, rename = "recipe", skip_serializing)]
+    _recipe: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -140,14 +144,14 @@ pub struct GeneralPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unified_delay: Option<bool>,
     /// `user:password` lines, as the profile's own `authentication` is kept in the body.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authentication: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "text::list")]
+    pub authentication: Option<Vec<Credential>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geo_auto_update: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geo_update_interval: Option<i64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub geox_url: BTreeMap<String, String>,
+    pub geo_update_interval: Option<u32>,
+    #[serde(default, skip_serializing_if = "GeoPatch::is_empty")]
+    pub geox_url: GeoPatch,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -160,15 +164,110 @@ pub struct TunPatch {
     pub auto_route: Option<bool>,
 }
 
-impl GeneralPatch {
-    pub(crate) fn withhold_tun(&mut self) {
-        if let Some(tun) = self.tun.as_mut() {
-            tun.enable = false;
+/// The `geox-url` links a patch sets; `None` keeps the one in force.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeoPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmdb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geosite: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown geo resource {0:?}")]
+pub struct UnknownGeoLink(String);
+
+impl GeoPatch {
+    /// A key may be in any case, and a link left empty changes nothing.
+    pub fn parse(links: BTreeMap<String, String>) -> Result<Self, UnknownGeoLink> {
+        let mut patch = GeoPatch::default();
+        for (key, link) in links {
+            let slot = match key.to_ascii_lowercase().as_str() {
+                "mmdb" => &mut patch.mmdb,
+                "asn" => &mut patch.asn,
+                "geosite" => &mut patch.geosite,
+                _ => return Err(UnknownGeoLink(key)),
+            };
+            if !link.is_empty() {
+                *slot = Some(link);
+            }
         }
+        Ok(patch)
     }
 
-    pub(crate) fn tun_on(&self) -> bool {
-        self.tun.as_ref().is_some_and(|tun| tun.enable)
+    fn is_empty(&self) -> bool {
+        *self == GeoPatch::default()
+    }
+
+    pub(crate) fn set_over(&self, urls: &mut GeoConfig) {
+        let GeoPatch { mmdb, asn, geosite } = self;
+        for (link, url) in [
+            (mmdb, &mut urls.mmdb_url),
+            (asn, &mut urls.asn_url),
+            (geosite, &mut urls.geosite_url),
+        ] {
+            if let Some(link) = link {
+                url.clone_from(link);
+            }
+        }
+    }
+}
+
+impl GeneralPatch {
+    /// Sets what this changes of a config's general settings and TUN, as a patch and a replay
+    /// of patches both do. The `geox-url` links are the resources' to set.
+    pub(crate) fn assign(&self, general: &mut General, tun: &mut TunConfig) {
+        fn set<T: Clone>(value: &Option<T>, into: &mut T) {
+            if let Some(value) = value {
+                into.clone_from(value);
+            }
+        }
+        let GeneralPatch {
+            tun: tun_patch,
+            allow_lan,
+            bind_address,
+            lan_allowed_ips,
+            lan_disallowed_ips,
+            mixed_port,
+            find_process_mode,
+            mode,
+            log_level,
+            ipv6,
+            tcp_concurrent,
+            unified_delay,
+            authentication,
+            geo_auto_update,
+            geo_update_interval,
+            geox_url: _,
+        } = self;
+        if let Some(TunPatch {
+            enable,
+            device,
+            auto_route,
+        }) = tun_patch
+        {
+            tun.enable = *enable;
+            set(auto_route, &mut tun.auto_route);
+            set(device, &mut tun.device);
+        }
+        let listen = &mut general.listen;
+        set(allow_lan, &mut listen.allow_lan);
+        set(bind_address, &mut listen.bind_address);
+        set(lan_allowed_ips, &mut listen.lan_allowed_ips);
+        set(lan_disallowed_ips, &mut listen.lan_disallowed_ips);
+        set(mixed_port, &mut listen.mixed_port);
+        set(find_process_mode, &mut general.find_process_mode);
+        set(mode, &mut general.mode);
+        set(log_level, &mut general.log_level);
+        set(ipv6, &mut general.ipv6);
+        set(tcp_concurrent, &mut general.tcp_concurrent);
+        set(unified_delay, &mut general.unified_delay);
+        set(authentication, &mut general.authentication);
+        set(geo_auto_update, &mut general.geo_auto_update);
+        set(geo_update_interval, &mut general.geo_update_interval);
     }
 
     /// Takes every value `later` sets over this one's.
@@ -226,11 +325,10 @@ impl GeneralPatch {
         take(&mut self.authentication, authentication);
         take(&mut self.geo_auto_update, geo_auto_update);
         take(&mut self.geo_update_interval, geo_update_interval);
-        self.geox_url.extend(
-            geox_url
-                .iter()
-                .map(|(kind, link)| (kind.clone(), link.clone())),
-        );
+        let GeoPatch { mmdb, asn, geosite } = geox_url;
+        take(&mut self.geox_url.mmdb, mmdb);
+        take(&mut self.geox_url.asn, asn);
+        take(&mut self.geox_url.geosite, geosite);
     }
 }
 
@@ -272,6 +370,7 @@ impl Header {
         options: &CoreOptions,
         controller: SavedController,
         selection: BTreeMap<String, String>,
+        inbound: InboundPorts,
     ) -> Self {
         Header {
             version: VERSION,
@@ -286,8 +385,8 @@ impl Header {
                 controller,
             },
             selection,
-            inbound: InboundPorts::default(),
-            recipe: None,
+            inbound,
+            _recipe: None,
         }
     }
 }
@@ -295,7 +394,7 @@ impl Header {
 /// What a host apply keeps in its body.
 #[derive(Default)]
 pub(crate) struct Content {
-    /// The profile as the core parsed it, the keys a host owns left out.
+    /// The profile as the host gave it.
     pub(crate) profile: Vec<u8>,
     /// Each module the profile names by a path, as it was read, or why it was not.
     pub(crate) modules: ModuleTexts,
@@ -313,17 +412,13 @@ fn body_path(generation: &str) -> String {
     format!("{BODY_DIR}/{generation}.body")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// Writes `content` as a new body and makes it durable; the pins name its resources where the
 /// body holds them. A body no header names yet is swept by the next commit.
 pub(crate) fn write_body(
     home: &Arc<HomeDir>,
     content: Content,
 ) -> Result<(BodyRef, Pins), Failure> {
-    let generation = hex(&rand::random::<[u8; 16]>());
+    let generation = hex::encode(rand::random::<[u8; 16]>());
     let relative = body_path(&generation);
     let Content {
         profile,
@@ -413,7 +508,7 @@ pub(crate) fn write_body(
     let body = BodyRef {
         generation,
         len: out.len,
-        sha256: hex(&out.hash.finalize()),
+        sha256: hex::encode(out.hash.finalize()),
         sections,
     };
     Ok((body, pins))
@@ -551,7 +646,7 @@ pub(crate) fn read_body(home: &Arc<HomeDir>, body: &BodyRef) -> Result<Loaded, U
     let mut hash = Sha256::new();
     io::copy(&mut (&mut file).take(size), &mut HashWriter(&mut hash))
         .map_err(|err| damaged(format!("{relative}: {err}")))?;
-    if hex(&hash.finalize()) != body.sha256 {
+    if hex::encode(hash.finalize()) != body.sha256 {
         return Err(damaged(format!(
             "{relative}: its content is not what was saved"
         )));

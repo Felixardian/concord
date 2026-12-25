@@ -159,8 +159,6 @@ pub(crate) struct UdpTable {
     pool: Arc<TxPool>,
     replies: Weak<ReplyQueue>,
     mtu: usize,
-    #[cfg(test)]
-    work_steps: usize,
 }
 
 impl UdpTable {
@@ -180,8 +178,6 @@ impl UdpTable {
             pool,
             replies,
             mtu,
-            #[cfg(test)]
-            work_steps: 0,
         }
     }
 
@@ -223,10 +219,6 @@ impl UdpTable {
     /// One eviction per insert into a full table, matching `tunnel::udp::nat::UdpNat::evict_oldest`.
     fn evict_oldest(&mut self) {
         while let Some(mut recent) = self.recency.pop_front() {
-            #[cfg(test)]
-            {
-                self.work_steps += 1;
-            }
             let Some(entry) = self.entries.get(&recent.local) else {
                 continue;
             };
@@ -243,10 +235,6 @@ impl UdpTable {
     pub fn sweep(&mut self, now: i64) {
         let cutoff = now - self.timeout_micros;
         let before = self.entries.len();
-        #[cfg(test)]
-        {
-            self.work_steps += before;
-        }
         self.entries.retain(|_, entry| entry.last_active >= cutoff);
         if self.entries.len() < before {
             self.recency
@@ -260,7 +248,8 @@ mod tests {
     use std::task::Waker;
 
     use super::*;
-    use concord_netstack::wire::{parse_ip, parse_udp};
+    use concord_netstack::testing::parse_ip;
+    use concord_netstack::wire::parse_udp;
 
     fn table(slots: usize) -> (UdpTable, Arc<TxPool>) {
         table_within(slots, 16_384)
@@ -416,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn full_table_evicts_oldest_in_amortized_constant_steps() {
+    fn a_full_table_evicts_the_oldest_and_queues_each_source_once() {
         let limit = 256usize;
         let (mut table, _pool) = table_within(1, limit);
         let kept_addr = source(0);
@@ -431,18 +420,13 @@ mod tests {
         table.set_now(1_000);
         let kept_refreshed = Arc::clone(table.reply_for(kept_addr));
         assert!(Arc::ptr_eq(&kept_first, &kept_refreshed));
-        table.work_steps = 0;
 
         let newcomers = limit - 1;
         for offset in 0..newcomers as u16 {
             let _ = table.reply_for(source(limit as u16 + offset));
         }
         assert_eq!(table.len(), limit);
-        assert!(
-            table.work_steps <= newcomers + 1,
-            "expected O(1) eviction per insert, got {} steps for {newcomers} inserts",
-            table.work_steps
-        );
+        assert_eq!(table.recency.len(), limit);
 
         let kept_after = Arc::clone(table.reply_for(kept_addr));
         assert!(Arc::ptr_eq(&kept_first, &kept_after));

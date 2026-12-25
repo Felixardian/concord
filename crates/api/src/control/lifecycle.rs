@@ -1,13 +1,14 @@
+use std::net::{SocketAddr, SocketAddrV4};
+
 use concord_engine::LifeTicket;
 use concord_proto::ApiError;
 use concord_proto::types::*;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 
 use super::{Control, core_error};
 use crate::convert;
 use crate::service::ServiceInfo;
-use crate::stream::Subscription;
-use crate::watch as streams;
+use crate::stream::{Delivery, Subscription};
 
 impl Control {
     pub(super) fn info(&self) -> ServiceInfo {
@@ -23,11 +24,7 @@ impl Control {
                 privileged: self.options.privileged,
                 capabilities: self.options.capabilities.clone(),
             },
-            features: Features {
-                mitm: capabilities.features.mitm,
-                ech: capabilities.features.ech,
-                system_stack: capabilities.features.system_stack,
-            },
+            features: convert::features(capabilities.features),
             engine: self.state(),
             debug: cfg!(feature = "debug"),
         }
@@ -44,7 +41,6 @@ impl Control {
             .await
             .map_err(core_error);
         self.publish_init(lifetime, outcome.as_ref().err());
-        self.refresh();
         outcome.map(|()| Empty {})
     }
 
@@ -126,14 +122,38 @@ impl Control {
         &self,
         _params: EngineStateParams,
     ) -> Result<Subscription<EngineStatus, EngineStatus>, ApiError> {
-        Ok(streams::engine_state(self.status.subscribe()))
+        let changes = (self.engine.standing(), self.failed.subscribe());
+        let snapshot = self.state();
+        let last = snapshot.clone();
+        let events = stream::unfold(
+            (self.this.clone(), changes, last),
+            |(control, mut changes, last)| async move {
+                loop {
+                    let (standing, failed) = &mut changes;
+                    tokio::select! {
+                        changed = standing.changed() => changed.ok()?,
+                        changed = failed.changed() => changed.ok()?,
+                    }
+                    let data = control.upgrade()?.state();
+                    if data != last {
+                        let event = Delivery::Event {
+                            data: data.clone(),
+                            dropped: 0,
+                        };
+                        return Some((event, (control, changes, data)));
+                    }
+                }
+            },
+        );
+        Ok(Subscription::new(Some(snapshot), events.boxed()))
     }
 
-    pub(super) async fn engine_start(&self, _params: Empty) -> Result<Empty, ApiError> {
+    pub(super) async fn engine_start(&self, params: EngineStartParams) -> Result<Empty, ApiError> {
         let ticket = self.life_ticket()?;
         self.require_initialized()?;
+        let system_proxy = params.system_proxy.as_deref().map(loopback).transpose()?;
         self.engine
-            .start_listeners_with(ticket)
+            .start_listeners_with(ticket, system_proxy)
             .await
             .map_err(core_error)?;
         Ok(Empty {})
@@ -148,4 +168,11 @@ impl Control {
             .map_err(core_error)?;
         Ok(Empty {})
     }
+}
+
+fn loopback(address: &str) -> Result<SocketAddr, ApiError> {
+    let address = address.parse::<SocketAddrV4>().ok();
+    let address = address.filter(|address| address.ip().is_loopback() && address.port() != 0);
+    let address = address.map(SocketAddr::V4);
+    address.ok_or_else(|| ApiError::invalid_field("systemProxy", "not a 127.x.y.z:port"))
 }

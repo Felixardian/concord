@@ -2,8 +2,8 @@
 //! of them, which is a cache rewritten whole.
 //!
 //! `gate` serializes a setup's apply, a refresh's publish and the close of a store, so `managed/`
-//! and the index are written only under it, or while the store opens.
-//! Async lock order: `Engine.state -> gate -> Engine.intent`.
+//! and the index are written only under it.
+//! [`Config`](super::super::config::Config) gives the order of the async locks.
 //! Sync lock order (never held across `.await`): `ResourceStore.state -> Mitm.state`.
 //! Resource events are enqueued only under `state`, so none of a profile's events follows the
 //! change that replaced or closed it.
@@ -128,9 +128,12 @@ pub(crate) struct PostCommitWork {
     gate: Gate,
 }
 
+pub(super) fn stored_in(index: &Index, url: &str) -> Option<String> {
+    index.urls.get(url)?.file.as_deref().map(managed_rel)
+}
+
 impl ResourceStore {
     pub(crate) fn open(handles: StoreHandles) -> Arc<ResourceStore> {
-        let index = disk::open(&handles.home);
         Arc::new(ResourceStore {
             home: handles.home,
             fetcher: handles.fetcher,
@@ -139,7 +142,7 @@ impl ResourceStore {
             io_tasks: handles.io_tasks,
             gate: handles.gate,
             state: Mutex::new(StoreState {
-                index,
+                index: Index::default(),
                 profile: None,
                 next_refresh_id: 0,
                 next_request: 0,
@@ -149,16 +152,14 @@ impl ResourceStore {
         })
     }
 
-    pub(super) fn home(&self) -> &Arc<HomeDir> {
-        &self.home
-    }
-
-    pub(crate) fn stored(&self, url: &str) -> Option<String> {
-        lock(&self.state)
-            .index
-            .urls
-            .get(url)
-            .and_then(|entry| entry.file.as_deref().map(managed_rel))
+    pub(super) fn index_to_read(&self) -> Index {
+        {
+            let state = lock(&self.state);
+            if state.profile.is_some() {
+                return state.index.clone();
+            }
+        }
+        disk::read(&self.home)
     }
 
     pub(super) fn state_of_for_module(
@@ -195,7 +196,7 @@ impl ResourceStore {
 
     fn target(index: &Index, applied: &Applied) -> PrepareTarget {
         let composed = compose(&applied.section, &applied.modules, |url| {
-            index.urls.get(url)?.file.as_deref().map(managed_rel)
+            stored_in(index, url)
         });
         PrepareTarget::from_def(
             composed,
@@ -224,7 +225,10 @@ impl ResourceStore {
         mitm: Arc<Mitm>,
         applied: Arc<Applied>,
     ) -> Result<PreparedApply, Failure> {
-        let gate = self.gate.clone().lock_owned().await;
+        let mut gate = self.gate.clone().lock_owned().await;
+        if lock(&self.state).profile.is_none() {
+            gate = self.take_over(gate).await?;
+        }
         let index = self.next_index(&applied);
         let target = match &index {
             Some(index) => Self::target(index, &applied),
@@ -242,6 +246,17 @@ impl ResourceStore {
             index,
             gate,
         })
+    }
+
+    async fn take_over(&self, gate: Gate) -> Result<Gate, Failure> {
+        let home = Arc::clone(&self.home);
+        let (index, gate) = self
+            .io_tasks
+            .spawn_blocking(move || (disk::take_over(&home), gate))
+            .await
+            .map_err(|err| Failure::core(format!("reading the MITM resources aborted: {err}")))?;
+        lock(&self.state).index = index;
+        Ok(gate)
     }
 
     /// Puts a compiled engine in force. Caller holds `gate` and `state`.

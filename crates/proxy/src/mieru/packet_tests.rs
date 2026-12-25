@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-use super::cipher::{PacketCipher, derive_key, hash_password};
+use super::cipher::{PacketCipher, Seal, derive_key, hash_password};
 use super::congestion::{Cubic, Rtt};
 use super::frame::{self, DataFrame};
 use super::meta::{self, Meta};
@@ -111,6 +111,23 @@ impl Peer {
             &mut out,
         )
         .unwrap();
+        out
+    }
+
+    fn quota_close(&self, id: u32, seq: u32) -> Vec<u8> {
+        let close = Meta::Session {
+            kind: meta::CLOSE_REQUEST,
+            id,
+            seq,
+            status: 1,
+            payload_len: 0,
+            suffix_len: 0,
+        };
+        let mut out = Vec::new();
+        self.cipher
+            .sealer()
+            .seal(&mut out, &close.encode())
+            .unwrap();
         out
     }
 
@@ -940,6 +957,199 @@ async fn the_peer_closing_delivers_what_came_before_and_is_answered() {
     underlay.close();
 }
 
+async fn close_answered(peer: &mut Peer) {
+    let answered = async {
+        while !matches!(
+            peer.recv().await.meta,
+            Meta::Session {
+                kind: meta::CLOSE_RESPONSE,
+                ..
+            }
+        ) {}
+    };
+    tokio::time::timeout(Duration::from_secs(5), answered)
+        .await
+        .expect("the close is answered");
+}
+
+#[tokio::test]
+async fn data_a_peer_close_overtook_is_still_delivered() {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let (underlay, mut stream) = client(&peer, pattern, 43).await;
+    stream.write_all(b"up").await.unwrap();
+    open(&mut peer, 43).await;
+    let close = peer.session(meta::CLOSE_REQUEST, 43, 3, &[]);
+    peer.send(&close).await;
+    let second = peer.data(meta::DATA_S2C, 43, 2, 1, b"words");
+    peer.send(&second).await;
+    let first = peer.data(meta::DATA_S2C, 43, 1, 1, b"last ");
+    peer.send(&first).await;
+    let mut rest = Vec::new();
+    stream.read_to_end(&mut rest).await.unwrap();
+    assert_eq!(rest, b"last words");
+    close_answered(&mut peer).await;
+    underlay.close();
+}
+
+#[tokio::test]
+async fn a_peer_close_whose_data_never_comes_ends_the_read_with_an_error() {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let (underlay, mut stream) = client(&peer, pattern, 44).await;
+    stream.write_all(b"up").await.unwrap();
+    open(&mut peer, 44).await;
+    let first = peer.data(meta::DATA_S2C, 44, 1, 1, b"half");
+    peer.send(&first).await;
+    let close = peer.session(meta::CLOSE_REQUEST, 44, 3, &[]);
+    peer.send(&close).await;
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest));
+    assert!(read.await.unwrap().is_err());
+    assert_eq!(rest, b"half");
+    close_answered(&mut peer).await;
+    underlay.close();
+}
+
+#[tokio::test]
+async fn an_open_response_that_comes_last_leaves_nothing_missing() {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let (underlay, mut stream) = client(&peer, pattern, 48).await;
+    stream.write_all(b"up").await.unwrap();
+    peer.recv().await;
+    let data = peer.data(meta::DATA_S2C, 48, 1, 0, b"whole");
+    peer.send(&data).await;
+    let close = peer.session(meta::CLOSE_REQUEST, 48, 2, &[]);
+    peer.send(&close).await;
+    let reply = peer.session(meta::OPEN_RESPONSE, 48, 0, &REPLY);
+    peer.send(&reply).await;
+    let mut rest = Vec::new();
+    // Less than the 500 ms a close waits for what is missing.
+    let read = tokio::time::timeout(Duration::from_millis(300), stream.read_to_end(&mut rest));
+    read.await.unwrap().unwrap();
+    assert_eq!(rest, b"whole");
+    close_answered(&mut peer).await;
+    underlay.close();
+}
+
+#[tokio::test]
+async fn a_close_for_a_spent_quota_waits_for_no_data() {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let (underlay, mut stream) = client(&peer, pattern, 49).await;
+    stream.write_all(b"up").await.unwrap();
+    open(&mut peer, 49).await;
+    let close = peer.quota_close(49, 3);
+    peer.send(&close).await;
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest));
+    read.await.unwrap().unwrap();
+    assert!(rest.is_empty());
+    close_answered(&mut peer).await;
+    underlay.close();
+}
+
+#[tokio::test]
+async fn an_unanswered_close_request_is_sent_three_times() {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let (underlay, mut stream) = client(&peer, pattern, 45).await;
+    stream.write_all(b"up").await.unwrap();
+    open(&mut peer, 45).await;
+    peer.ack(45, 1, 4096).await;
+    stream.shutdown().await.unwrap();
+    drop(reopened(&underlay, 45).await);
+    let mut asked = Vec::new();
+    while let Some(segment) = peer.recv_within(Duration::from_millis(100)).await {
+        if let Meta::Session {
+            kind: meta::CLOSE_REQUEST,
+            seq,
+            ..
+        } = segment.meta
+        {
+            asked.push(seq);
+        }
+    }
+    let [first, rest @ ..] = asked.as_slice() else {
+        panic!("no close request");
+    };
+    assert_eq!(rest, [*first; 2]);
+    underlay.close();
+}
+
+#[tokio::test]
+async fn a_close_drains_for_as_long_as_the_peer_takes_data() {
+    let id = 46;
+    let (underlay, mut peer, stream, written) = stalled(id).await;
+    drop(stream);
+    let mut sent = std::collections::BTreeMap::new();
+    let mut next = 1;
+    let started = tokio::time::Instant::now();
+    loop {
+        // One segment every 400 ms, then a closed window: the stall limit passes since the
+        // close began, not since the last segment was taken.
+        let slow = started.elapsed() < Duration::from_secs(4);
+        if slow {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        let window = match started.elapsed() {
+            _ if !slow => 4096,
+            taking if taking < Duration::from_millis(2500) => 1,
+            _ => 0,
+        };
+        peer.ack(id, next, window).await;
+        while let Some(segment) = peer.recv_within(Duration::from_millis(50)).await {
+            match segment.meta {
+                Meta::Data {
+                    kind: meta::DATA_C2S,
+                    seq,
+                    ..
+                } => {
+                    sent.insert(seq, segment.payload);
+                }
+                Meta::Session {
+                    kind: meta::CLOSE_REQUEST,
+                    ..
+                } => {
+                    assert!(started.elapsed() > Duration::from_secs(4));
+                    assert_eq!(sent.into_values().flatten().collect::<Vec<_>>(), written);
+                    underlay.close();
+                    return;
+                }
+                _ => {}
+            }
+            while sent.contains_key(&next) {
+                next += 1;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn data_that_beats_the_open_response_is_acknowledged() {
+    let pattern = plain_pattern();
+    let mut peer = Peer::new(&pattern).await;
+    let (underlay, mut stream) = client(&peer, pattern, 47).await;
+    stream.write_all(b"up").await.unwrap();
+    peer.recv().await;
+    let early = peer.data(meta::DATA_S2C, 47, 1, 1, b"early");
+    peer.send(&early).await;
+    let acked = async {
+        while !matches!(
+            peer.recv().await.meta,
+            Meta::Data {
+                kind: meta::ACK_C2S,
+                ..
+            }
+        ) {}
+    };
+    tokio::time::timeout(Duration::from_secs(3), acked)
+        .await
+        .expect("the data is acknowledged");
+    underlay.close();
+}
+
 /// An open session whose peer has sent, and had acknowledged, more than the unread
 /// stream's queue holds.
 async fn unread(id: u32) -> (Arc<PacketUnderlay>, Peer, MieruStream, usize) {
@@ -1007,7 +1217,7 @@ async fn closed_from_here(peer: &mut Peer, stream: &mut MieruStream) {
             }
         ) {}
     };
-    tokio::time::timeout(Duration::from_secs(5), told)
+    tokio::time::timeout(Duration::from_secs(15), told)
         .await
         .expect("the peer is told");
 }

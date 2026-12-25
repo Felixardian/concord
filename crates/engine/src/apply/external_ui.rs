@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use concord_config::ConfigError;
 use concord_config::general::General;
+use concord_net::file_server::ServedDir;
 use concord_platform::HomeDir;
-use concord_platform::file_server::ServedDir;
 
 /// The directory the controller serves for `external-ui`: any inside the home directory, as
 /// mihomo's `IsSafePath` takes it, the home directory itself included.

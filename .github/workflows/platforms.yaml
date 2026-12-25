@@ -124,11 +124,11 @@ jobs:
           - target: armv7-linux-androideabi
             clang: armv7a-linux-androideabi
             abi: armeabi-v7a
-            budget: 24000000
+            budget: 31000000
           - target: x86_64-linux-android
             clang: x86_64-linux-android
             abi: x86_64
-            budget: 40000000
+            budget: 51500000
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

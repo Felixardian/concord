@@ -5,13 +5,13 @@
 )]
 
 //! Three-arm QUIC JLS differential probe and throughput sanity check for ShadowQUIC
-//! (`mihomo alpha 3c0d10a5` vs Concord in-process `Engine` vs Concord `concord-desktop`).
+//! (`mihomo alpha d46a8e8b` vs Concord in-process `Engine` vs Concord `concord-desktop`).
 //!
 //! Run 3-arm probe:
-//! `CONCORD_MIHOMO=<mihomo 3c0d10a5> CONCORD_DESKTOP=<concord-desktop> cargo test -p concord-engine --test shadowquic_probe mihomo_and_concord_answer_shadowquic_probes_alike -- --ignored --nocapture`
+//! `CONCORD_MIHOMO=<mihomo d46a8e8b> CONCORD_DESKTOP=<concord-desktop> cargo test -p concord-engine --test shadowquic_probe mihomo_and_concord_answer_shadowquic_probes_alike -- --ignored --nocapture`
 //!
 //! Run throughput sanity comparison:
-//! `CONCORD_MIHOMO=<mihomo 3c0d10a5> CONCORD_DESKTOP=<concord-desktop> cargo test -p concord-engine --test shadowquic_probe shadowquic_throughput_sanity_vs_mihomo -- --ignored --nocapture`
+//! `CONCORD_MIHOMO=<mihomo d46a8e8b> CONCORD_DESKTOP=<concord-desktop> cargo test -p concord-engine --test shadowquic_probe shadowquic_throughput_sanity_vs_mihomo -- --ignored --nocapture`
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -252,7 +252,7 @@ async fn start_concord_engine(
         .await
         .unwrap();
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -405,7 +405,7 @@ async fn run_concord_shadowquic_client(
         .await
         .map_err(|e| format!("{e:?}"))?;
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source: concord_engine::ProfileSource::Working,
             selected: BTreeMap::new(),
             options: CoreOptions::default(),
@@ -687,7 +687,7 @@ async fn run_probe(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs CONCORD_MIHOMO (alpha 3c0d10a5) and optional CONCORD_DESKTOP"]
+#[ignore = "needs CONCORD_MIHOMO (alpha d46a8e8b) and optional CONCORD_DESKTOP"]
 async fn mihomo_and_concord_answer_shadowquic_probes_alike() {
     let binary = concord_test_support::peer("CONCORD_MIHOMO");
     let desktop = std::env::var("CONCORD_DESKTOP").ok();
@@ -908,7 +908,7 @@ async fn socks5_udp_bulk(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs CONCORD_MIHOMO (alpha 3c0d10a5) and CONCORD_DESKTOP"]
+#[ignore = "needs CONCORD_MIHOMO (alpha d46a8e8b) and CONCORD_DESKTOP"]
 async fn shadowquic_throughput_sanity_vs_mihomo() {
     let mihomo_bin = concord_test_support::peer("CONCORD_MIHOMO");
     let desktop_bin = concord_test_support::peer("CONCORD_DESKTOP");

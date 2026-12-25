@@ -46,6 +46,7 @@ fn whole(home: &std::path::Path) -> ConfigApplyParams {
 fn whole_with(home: &std::path::Path, setup: ApplySetup) -> ConfigApplyParams {
     ConfigApplyParams {
         source: ApplySource::Whole {
+            sha256: None,
             path: home.join("config.yaml").to_str().unwrap().to_string(),
             setup,
         },
@@ -788,7 +789,7 @@ async fn a_stopped_controller_returns_only_after_its_sessions_end() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_controller_outlives_an_engine_stop() {
     let rig = Rig::new(false).await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
     rig.control.engine_stop(Empty {}).await.unwrap();
     assert_eq!(rig.call("GET", "/proxies", None).await.status, 200);
     rig.control.shutdown().await;
@@ -1316,7 +1317,7 @@ async fn plain_get_connections_snapshots_without_subscribing_and_matches_websock
         &format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"),
     )
     .await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let empty = rig.call("GET", "/connections", None).await.json();
     assert_eq!(empty["connections"], json!([]));
@@ -1439,7 +1440,7 @@ async fn connections_rest_and_ws_emit_matching_wire_bytes() {
         &format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"),
     )
     .await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let empty_reply = rig.call("GET", "/connections", None).await;
     assert_eq!(empty_reply.status, 200);
@@ -1828,7 +1829,7 @@ async fn rules_extra_counts_hits_and_misses_and_patch_disable_toggles_until_relo
            - MATCH,DIRECT\n"
     );
     let rig = Rig::with_profile(true, &profile).await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let initial = rig.call("GET", "/rules", None).await.json();
     let r0 = &initial["rules"][0]["extra"];
@@ -1973,7 +1974,7 @@ async fn embedded_controller_allows_patch_rules_disable() {
            - MATCH,DIRECT\n"
     );
     let rig = Rig::with_profile(false, &profile).await;
-    rig.control.engine_start(Empty {}).await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
 
     let disable = rig
         .call("PATCH", "/rules/disable", Some(json!({ "0": true })))
@@ -2406,49 +2407,45 @@ async fn refused(port: u16) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_core_on_its_own_opens_no_controller_on_its_first_apply() {
-    for kind in ["whole", "compose"] {
-        let dir = tempfile::tempdir().unwrap();
-        let bus = EventBus::new();
-        let engine = Engine::new(EngineConfig {
-            sink: bus.clone(),
-            host: concord_engine::HostProfile::native(),
-            platform: Arc::new(NativePlatform::new()),
-        });
-        let options = ControlOptions {
-            profile_controller: true,
-            ..ControlOptions::default()
-        };
-        let control = Control::new(engine, bus, options);
-        let home = dir.path().to_str().unwrap().to_string();
-        let init = CoreInitParams {
-            home,
-            sdk_int: None,
-        };
-        control.core_init(init).await.unwrap();
-        let stop = CancellationToken::new();
-        let served = tokio::spawn(concord_controller::serve(control.clone(), stop.clone()));
-        let port = port_to_bind_later();
-        let listening = format!("{PROFILE}external-controller: 0.0.0.0:{port}\n");
-        std::fs::write(dir.path().join("config.yaml"), &listening).unwrap();
-        let path = dir.path().join("config.yaml").to_str().unwrap().to_string();
-        let setup = ApplySetup::default();
-        let source = match kind {
-            "whole" => ApplySource::Whole { path, setup },
-            _ => ApplySource::Compose {
-                compose: json!({"source": {"path": path}}),
-                setup,
-            },
-        };
-        control
-            .config_apply(ConfigApplyParams { source })
-            .await
-            .unwrap();
-        assert_eq!(control.external_controller().borrow().address, "", "{kind}");
-        assert!(refused(port).await, "{kind}");
-        stop.cancel();
-        served.await.unwrap();
-        control.shutdown().await;
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let bus = EventBus::new();
+    let engine = Engine::new(EngineConfig {
+        sink: bus.clone(),
+        host: concord_engine::HostProfile::native(),
+        platform: Arc::new(NativePlatform::new()),
+    });
+    let options = ControlOptions {
+        profile_controller: true,
+        ..ControlOptions::default()
+    };
+    let control = Control::new(engine, bus, options);
+    let home = dir.path().to_str().unwrap().to_string();
+    let init = CoreInitParams {
+        home,
+        sdk_int: None,
+    };
+    control.core_init(init).await.unwrap();
+    let stop = CancellationToken::new();
+    let served = tokio::spawn(concord_controller::serve(control.clone(), stop.clone()));
+    let port = port_to_bind_later();
+    let listening = format!("{PROFILE}external-controller: 0.0.0.0:{port}\n");
+    std::fs::write(dir.path().join("config.yaml"), &listening).unwrap();
+    let path = dir.path().join("config.yaml").to_str().unwrap().to_string();
+    let setup = ApplySetup::default();
+    let source = ApplySource::Whole {
+        path,
+        sha256: None,
+        setup,
+    };
+    control
+        .config_apply(ConfigApplyParams { source })
+        .await
+        .unwrap();
+    assert_eq!(control.external_controller().borrow().address, "");
+    assert!(refused(port).await);
+    stop.cancel();
+    served.await.unwrap();
+    control.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

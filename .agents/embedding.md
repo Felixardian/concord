@@ -68,9 +68,26 @@ There is no `protect` callback: an extension's own sockets never enter its tunne
 while it is up, so the host sends the network's DNS servers with `network.update`. Lines that cannot reach a session's
 `log.watch` go to unified logging.
 
-The library is built without the script engine (`concord-engine`'s `script` feature), so the scripts of a profile do
-not run, and the iOS host profile applies a profile's `mitm` section as off. Build it on its own, `cargo build --release --target aarch64-apple-ios -p concord-ios`: Cargo
-unifies the features of one build, and another binary in the same build turns the engine back on.
+MITM and scripts run in the extension under the limits of the iOS host profile (`docs/usage.md`, MITM In An iOS Packet
+Tunnel). Build the library with `cargo build --release --target aarch64-apple-ios -p concord-ios`. It allocates with
+jemalloc, set to give freed pages back at once: those the system allocator keeps for reuse leave the extension's
+footprint, then count again when the system compresses its memory. A build for the simulator keeps the system allocator,
+as jemalloc's configure does not know that target.
+
+## Settings An Extension Cannot Carry Out
+
+An extension lacks the privilege or the call some settings need. The core empties them as it reads the profile or a
+provider's nodes, by the platform of the `HostProfile`, reports each as a `warning` (`core.lastWarnings`), and applies
+the rest. An empty value or 0 is not reported. The table is `HostSettings::of` in `crates/config/src/host_settings.rs`.
+
+| Setting | iOS | HarmonyOS |
+|---|---|---|
+| `interface-name`: top level, nodes, `mesh.tailscale` | Applied (`IP_BOUND_IF`) | Ignored: connections leave through the system's default network |
+| `routing-mark`: top level, nodes, `mesh.tailscale`, `listeners`; `dns.listen-routing-mark` | Ignored | Ignored |
+| `redir-port`, `tproxy-port`, `listeners` of `type: redir` or `tproxy` | Not opened | Not opened |
+
+A DNS upstream's `#name` that names no outbound is an interface; on HarmonyOS its queries fail rather than leave
+unbound, since the name may be a misspelt outbound. Desktop and Android keep every setting.
 
 ## In Another Process Of The App (VPN Extension)
 
@@ -83,26 +100,54 @@ which the desktop and Android binaries leave off:
 | `concord_listen(path, token)` | Serve sessions on a Unix socket at `path` (mode 0600, replacing a socket left there) to clients that complete the handshake with `token` |
 | `concord_listen_stop()` | Stop accepting, end the sessions accepted and remove the socket, without waiting for requests already running |
 
-The extension generates nothing: the host makes a new token for every tunnel it starts and hands it over with the
-start options. The app is the initiator (`concord_ipc::initiate`), the core the responder, and the frames are the
-desktop's. Any number of sessions run at once, so an app that reconnects does not wait for its old connection to die,
-and a session ending does not stop the core. A connection that has not finished the handshake within
-`concord_ipc::HANDSHAKE_TIMEOUT` is closed. A core listens on one socket, once: stopping is part of ending the core,
-the next tunnel is a new extension process, and a `concord_listen` after `concord_listen_stop` is refused.
+The core generates no token: its host gives `concord_listen` a new one for every tunnel. The system may start the
+extension without the app (iOS does, on demand or from Settings), so the token is made by the host code in the
+extension, which leaves it where only the app reads it. The app is the initiator (`concord_ipc::initiate`), the core
+the responder, and the frames are the desktop's. Any number of sessions run at once, so an app that reconnects does
+not wait for its old connection to die, and a session ending does not stop the core. A connection that has not
+finished the handshake within `concord_ipc::HANDSHAKE_TIMEOUT` is closed. A core listens on one socket, once: stopping
+is part of ending the core, the next tunnel is a new extension process, and a `concord_listen` after
+`concord_listen_stop` is refused.
+
+An app that also runs a core of its own over the extension's home shares its MITM files, under three rules:
+
+- Only one of the two cores generates the CA; no lock between them stops the other.
+- Once `mitm.generateCertificate` has returned, and not before, the host asks the other core for `mitm.certificate`,
+  which reads the files again. Asked while they are being written, that core drops the CA it had and decrypts nothing
+  until it is asked again.
+- Only the extension's core applies a config. The first apply of a core removes the module files its index does not
+  name, and those the other is downloading are among them.
+
+Besides that, a core reads the files when it first needs the CA and when a config names a CA fingerprint other than the
+one it holds. A config without a fingerprint never makes it read them again.
 
 ## Session
 
 A host sends `core.hello` (version and capabilities) and `core.init` (its home directory, and the SDK level on Android),
 applies a profile with `config.apply`, and opens listeners and TUN with `engine.start`. Streams (`traffic`,
 `connection`, `log`, `dns`, `route`, `events`, `proxy`) are opened with a `*.watch` call and paced by the host's credit;
-each declares one policy (`latest`, `drop_oldest`, `resync`) and never blocks core work. The `log` stream's lowest level
-is `debug`: release builds of `concord`, `libconcord.so` and `libconcord_ios.a` compile out `trace` records, Concord's and its dependencies'
+each declares one policy (`latest`, `drop_oldest`, `resync`) and never blocks core work. A host that wants few wake-ups
+opens a stream with a long `maxBatchMs`. While the stream has credit, a `$/credit` with `n` 0 then has the core send at
+once what it holds, or the next event if it holds none, and a `connection.watch` sends by itself once its queue is half
+full. The `log` stream's lowest level is `debug`: release builds of `concord`, `libconcord.so` and `libconcord_ios.a` compile out `trace` records, Concord's and its dependencies'
 (`tracing` and `log` with `release_max_level_debug`), and other builds send them as `debug`. A `log.watch` stops at
 the higher of its `level` and the profile's `log-level`, unless it sets `ignoreLogLevel`, as the controller's
 `/logs` does to match mihomo, whose subscribers get every entry. Engine state and the route
 counters are the Core's; the host keeps no shadow copy.
 
-A session admits at most `rpc::session::MAX_INFLIGHT` requests at a time, each from its arrival until its final
+An Android host that names an HTTP proxy in its VPN gives the same address to `engine.start` as `systemProxy`, a
+`127.x.y.z:port` it picked for this run; any other address, or port 0, is refused. The core listens there until
+`engine.stop` or the stop of its TUN, across applies, and saves nothing of it. Each connection is served only when `find_owner` names its app, which on Android means one inside this VPN, and
+is closed unread otherwise; it needs no login, whatever `authentication` holds. Rules, scripts and connections show it
+as one on the mixed port, and a request with the `hostCredential` is the host's there too. An `engine.start` without
+`systemProxy` closes it. An address the core cannot bind is a service fault, and the run goes on without it.
+
+`engine.start` answers without an error when a listener or the TUN did not start; the reasons are in the `faults` of
+the engine state by then, read with `core.info` or a new `engine.state`. `engine.stop` clears those of the listeners
+and the TUN, and a shutdown that of `dns.listen` too, so a host that gives a run up over one reads them first: an
+open `engine.state` stream carries the latest state only and may skip one that was replaced at once.
+
+A session admits at most `message::session::MAX_INFLIGHT` requests at a time, each from its arrival until its final
 answer is queued or its stream ends, and the parameters its admitted requests still hold may add up to one message
 (`limits.maxMessage` in the `core.hello` answer). A request past either is answered at once with `unavailable`
 (target `session`) under its own id and never runs; `$/cancel` and `$/credit` are never refused. A message reusing
@@ -116,19 +161,23 @@ backed up, the refusal is dropped and the request times out on the host's side.
 
 ## Saved Apply
 
-Every `config.apply` names its `source`: `whole` (a file that is the whole config), `compose` (a recipe, as
-`docs/usage.md` describes it), `fallback` (the built-in empty config, with the `reason` the host had for it) or
-`replay`. The first three carry, beside their own fields, the `selection`, `options`, `host` and
-`tailscaleInbound` of the apply; `replay` carries only `platform` and `legacy`, and any other field there, even an
+Every `config.apply` names its `source`: `whole` (a file that is the whole config), `fallback` (the built-in empty config, with the `reason` the host had for it) or
+`replay`. A host that wrote the `whole` file itself gives its `sha256`, in lowercase hex: a core running elevated then
+takes only the bytes the host wrote, whatever another program of the same user puts in the file, and answers
+`conflict` with state `profile_changed`, the config in force staying. A core that does so says
+`features.checksProfileSha256` in its `core.hello` answer; an older one ignores the digest and applies the file.
+The first two carry, beside their own fields, the `selection`, `options`, `host` and `tailscaleInbound` of the
+apply; `replay` carries only `platform` and `legacy`, and any other field there, even an
 empty one, makes the request invalid. While a host drives the core, an apply that is accepted, or rejected and
 replaced by the fallback, is saved before it takes effect: `<home>/accepted.json` names a body under
-`<home>/accepted/` that holds the profile as the core parsed it, the text of each module it loads by path and the
+`<home>/accepted/` that holds the profile's file as the host gave it, the text of each module it loads by path and the
 local MITM resources those name, together with the `selection`, the `options` (not `mitmTrustedCa`), the
 `tailscaleInbound` table, the controller address and CORS, and every later `config.patch` and pick. The body keeps
 what the profile itself holds, proxy passwords, `authentication`, provider credentials and the tailnet auth key among
-it, and leaves out the keys a host owns (`external-controller`, `secret`, `external-controller-cors`, `external-ui`,
-`external-ui-name`). Nothing under `host` that grants access (`secret`, `hostCredential`) and no platform trust is
-written. A pick or patch that cannot be saved, or that would put one of the core's own listeners on a port
+it. The keys a host owns (`external-controller`, `secret`, `external-controller-cors`, `external-ui`,
+`external-ui-name`) are ignored in a profile and in what is saved of it, but the body keeps them, so a host takes them
+out of the file it writes. Nothing under `host` that grants access (`secret`, `hostCredential`) and no platform trust
+is written. A pick or patch that cannot be saved, or that would put one of the core's own listeners on a port
 `tailscaleInbound` opens, is refused and changes nothing. A fallback is saved with the patches made over it and
 replays with them. What is saved goes with the config in force: after `core.init` moves the core to another home, a
 patch or pick is checked against the running config and saved with it in the home it was saved in, until an apply or
@@ -153,30 +202,12 @@ the old contract.
 The exit node is part of the config a host applies: under a host, `mesh.setExitNode` answers `unsupported` with
 capability `exit_node_live`.
 
+Under a host the result of an apply gives `digest`, the SHA-256 of the profile it saved, which is that of the file.
+It covers the profile's text only, not the apply's settings or the files the profile names, so a host that skips an
+apply on an equal digest also compares those.
 
-The recipe a `compose` apply was made from is part of the apply: the saved header holds it, a `replay` puts it back in
-force with the profile, and an apply of another source, or a fallback a host sends, clears it. A recipe that makes
-nothing still becomes the one in force, under the built-in default, so that `config.compose` can correct it.
-`config.compose` sets a recipe in part over that one and applies it with the `selection`, `options`, `host` and
-`tailscaleInbound` it carries, and answers `conflict` `no_recipe` while none is in force; each is set over what the
-one before it made, in the order they reach the core. The profile keys a
-`config.patch` sets (`tun`, `allow-lan`, `bind-address`, the LAN lists, `mixed-port`, `find-process-mode`, `mode`,
-`log-level`, `ipv6`, `tcp-concurrent`, `unified-delay`, `authentication` and the geo keys) stay over what the recipe
-makes when `config.compose` makes it again, after its whole patch has run; a `compose` apply starts without them.
-While the recipe in force has `host-effects: false`, the controller stays closed and no port opens to tailnet peers,
-whatever `host` and `tailscaleInbound` say or said before, and a patch that turns TUN on or opens the controller
-answers `conflict` `host_effects`. A recipe the core does not make, or whose profile does not load, is rejected with
-`reason` `compose_source`, `compose_script`, `compose_patch` or `compose_load` and, where the error names one, the
-place at fault as the issue's `path`; under a host the built-in default runs, and a core running on its own keeps the config in force, or runs the
-default when it has none. The result of an apply gives `compose`, what the recipe turned off and the references it
-dropped, and under a host `digest`, the SHA-256 of the profile it saved, the same for the same profile. A script's
-output is kept under `<home>/cache/compose/`, one file per source, and used again while the source, the script and
-the core's build are the same. Each apply enforces the current source permissions on that output.
-A build sets `CONCORD_BUILD_ID` to tell its builds of one version apart. `profile.preview` gives the `digest` an apply of the recipe would answer while its files stay as they are, and
-none while the profile it makes does not read; with `document: true` it also returns the whole profile as YAML, and
-refuses one that does not read with `reason` `compose_load`. The digest covers the profile's text only, not the recipe,
-the apply's settings or the files the profile names, so a host that skips an apply on an equal digest also compares
-those. A core that skips an apply of a profile equal to the one in force is a later change.
+Concord makes no profile itself: a file with a top-level `compose` key, a recipe before, is rejected whoever names it.
+A host that makes one from a source, a script and a patch can use the `concord-compose` crate.
 
 ## Memory Views
 

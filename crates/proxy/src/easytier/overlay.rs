@@ -1,30 +1,14 @@
 use std::net::Ipv4Addr;
-use std::sync::Arc;
+
+use concord_common::domain::has_suffix;
 
 /// EasyTier's magic DNS zone when `tld-dns-zone` is unset.
 const DEFAULT_ZONE: &str = "et.net";
 
-/// One overlay node's name and address, from the instance's own snapshot or its route table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct OverlayNode {
     pub(super) hostname: String,
     pub(super) ipv4: Option<Ipv4Addr>,
-}
-
-impl OverlayNode {
-    /// The nodes of a peers report: one `address hostname` line each.
-    pub(super) fn parse_all(report: &str) -> Arc<[OverlayNode]> {
-        report
-            .lines()
-            .filter_map(|line| {
-                let (address, hostname) = line.split_once(' ')?;
-                Some(OverlayNode {
-                    hostname: hostname.to_string(),
-                    ipv4: Some(address.parse().ok()?),
-                })
-            })
-            .collect()
-    }
 }
 
 fn normalize(name: &str) -> String {
@@ -47,7 +31,7 @@ fn names(hostname: &str, zone: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut out = vec![hostname.clone()];
-    if hostname != zone && !hostname.ends_with(&format!(".{zone}")) {
+    if !has_suffix(&hostname, zone) {
         out.push(format!("{hostname}.{zone}"));
     }
     out
@@ -56,7 +40,7 @@ fn names(hostname: &str, zone: &str) -> Vec<String> {
 /// Whether `host` belongs to the overlay zone, so a miss must not fall through to public DNS.
 pub(super) fn in_zone(host: &str, zone: &str) -> bool {
     let host = normalize(host);
-    !host.is_empty() && (host == zone || host.ends_with(&format!(".{zone}")))
+    !host.is_empty() && has_suffix(&host, zone)
 }
 
 pub(super) fn lookup(host: &str, zone: &str, nodes: &[OverlayNode]) -> Option<Ipv4Addr> {

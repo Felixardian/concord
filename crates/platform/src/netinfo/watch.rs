@@ -28,16 +28,37 @@ fn start() -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(linux_host, target_os = "android", target_os = "macos"))]
+fn watch(socket: &socket2::Socket, changes_tables: impl Fn(&[u8]) -> bool) {
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 16 * 1024];
+    loop {
+        let changed = match socket.recv(&mut buf) {
+            Ok(len) => {
+                // SAFETY: `recv` initialized the first `len` bytes.
+                changes_tables(unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), len) })
+            }
+            // An overflowed queue dropped changes: the tables are stale all the same.
+            Err(err) if err.raw_os_error() == Some(libc::ENOBUFS) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => false,
+            Err(err) => {
+                tracing::debug!("network change watch ended: {err}");
+                return;
+            }
+        };
+        if changed {
+            EPOCH.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 #[cfg(any(linux_host, target_os = "android"))]
 mod netlink {
     use std::io;
-    use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd;
-    use std::sync::atomic::Ordering;
 
     use socket2::{Domain, Protocol, Socket, Type};
 
-    use super::EPOCH;
+    use super::watch;
 
     // rtnetlink.h's group bits; Android's libc leaves them out.
     const RTMGRP_LINK: u32 = 0x1;
@@ -57,7 +78,7 @@ mod netlink {
         let socket = subscribe()?;
         std::thread::Builder::new()
             .name("concord-netwatch".into())
-            .spawn(move || watch(&socket))?;
+            .spawn(move || watch(&socket, |_| true))?;
         Ok(())
     }
 
@@ -84,44 +105,23 @@ mod netlink {
         }
         Ok(socket)
     }
-
-    fn watch(socket: &Socket) {
-        let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
-        loop {
-            match socket.recv(&mut buf) {
-                Ok(_) => {
-                    EPOCH.fetch_add(1, Ordering::Release);
-                }
-                // An overflowed queue dropped changes: the tables are stale all the same.
-                Err(err) if err.raw_os_error() == Some(libc::ENOBUFS) => {
-                    EPOCH.fetch_add(1, Ordering::Release);
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) => {
-                    tracing::debug!("network change watch ended: {err}");
-                    return;
-                }
-            }
-        }
-    }
 }
 
 /// sing-tun `611d83b7` listens on the same socket (`monitor_darwin.go:66`).
 #[cfg(target_os = "macos")]
 mod route_socket {
     use std::io;
-    use std::mem::{MaybeUninit, offset_of};
-    use std::sync::atomic::Ordering;
+    use std::mem::offset_of;
 
     use socket2::{Domain, Socket, Type};
 
-    use super::EPOCH;
+    use super::watch;
 
     pub(super) fn start() -> io::Result<()> {
         let socket = Socket::new(Domain::from(libc::AF_ROUTE), Type::RAW, None)?;
         std::thread::Builder::new()
             .name("concord-netwatch".into())
-            .spawn(move || watch(&socket))?;
+            .spawn(move || watch(&socket, changes_tables))?;
         Ok(())
     }
 
@@ -143,30 +143,6 @@ mod route_socket {
                     .is_some_and(|flags| flags & (libc::RTF_HOST | libc::RTF_LLINFO) == 0)
             }
             _ => false,
-        }
-    }
-
-    fn watch(socket: &Socket) {
-        let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
-        loop {
-            match socket.recv(&mut buf) {
-                Ok(len) => {
-                    // SAFETY: `recv` initialized the first `len` bytes.
-                    let message = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), len) };
-                    if changes_tables(message) {
-                        EPOCH.fetch_add(1, Ordering::Release);
-                    }
-                }
-                // An overflowed queue dropped changes: the tables are stale all the same.
-                Err(err) if err.raw_os_error() == Some(libc::ENOBUFS) => {
-                    EPOCH.fetch_add(1, Ordering::Release);
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) => {
-                    tracing::debug!("network change watch ended: {err}");
-                    return;
-                }
-            }
         }
     }
 

@@ -722,9 +722,8 @@ impl Bbr {
     }
 
     /// `bbr_ssthresh` on entering recovery or loss: the window is kept for the exit.
-    pub fn on_loss(&mut self, window: &Window) -> u32 {
-        self.save_cwnd(window.cwnd);
-        window.ssthresh
+    pub fn on_loss(&mut self, cwnd: u32) {
+        self.save_cwnd(cwnd);
     }
 
     /// `bbr_set_state(TCP_CA_Loss)` after a retransmission timeout.

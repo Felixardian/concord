@@ -59,7 +59,12 @@ impl Realm {
         )?;
         let connector = concord_tls::TlsConnector::new(options, ctx.trust.clone())?;
         Ok(Realm {
-            control: Control::new(opts.server_url.clone(), opts.token.clone(), connector),
+            control: Control::new(
+                opts.server_url.clone(),
+                opts.token.clone(),
+                connector,
+                ctx.tasks.clone(),
+            ),
             id: opts.realm_id.clone(),
             stun: opts.stun_servers.clone(),
         })

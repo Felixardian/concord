@@ -1,8 +1,10 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-use argon2::{Algorithm, Argon2, Params, Version};
-use aws_lc_rs::aead::{AES_128_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use argon2::{Argon2, Params, Version};
+use aws_lc_rs::aead::{
+    AES_128_GCM, Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey,
+};
 use bytes::BytesMut;
 use concord_common::stream_buffer::BufferRequirements;
 
@@ -24,27 +26,33 @@ pub(crate) enum Scheme {
     V4,
 }
 
-pub(super) fn derive(psk: &[u8], salt: &[u8], len: usize) -> io::Result<Vec<u8>> {
+impl Scheme {
+    fn algorithm(self) -> &'static Algorithm {
+        match self {
+            Scheme::Chacha => &CHACHA20_POLY1305,
+            Scheme::Aes | Scheme::V4 => &AES_128_GCM,
+        }
+    }
+}
+
+fn derive(psk: &[u8], salt: &[u8], len: usize) -> io::Result<Vec<u8>> {
     let params = Params::new(8, 3, 1, Some(32)).map_err(|err| io::Error::other(err.to_string()))?;
     let mut key = [0u8; 32];
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+    Argon2::new(argon2::Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(psk, salt, &mut key)
         .map_err(|err| io::Error::other(err.to_string()))?;
     Ok(key.get(..len).unwrap_or_default().to_vec())
 }
 
-struct Aead {
+/// Every snell version counts its nonces up from zero, little-endian.
+pub(super) struct Aead {
     key: LessSafeKey,
     nonce: [u8; NONCE],
 }
 
 impl Aead {
-    fn new(scheme: Scheme, psk: &[u8], salt: &[u8]) -> io::Result<Self> {
-        let (algorithm, len) = match scheme {
-            Scheme::Chacha => (&CHACHA20_POLY1305, 32),
-            Scheme::Aes | Scheme::V4 => (&AES_128_GCM, 16),
-        };
-        let raw = derive(psk, salt, len)?;
+    pub(super) fn new(algorithm: &'static Algorithm, psk: &[u8], salt: &[u8]) -> io::Result<Self> {
+        let raw = derive(psk, salt, algorithm.key_len())?;
         let unbound =
             UnboundKey::new(algorithm, &raw).map_err(|_| io::Error::other("snell key"))?;
         Ok(Aead {
@@ -64,22 +72,36 @@ impl Aead {
         current
     }
 
-    fn seal(&mut self, out: &mut Vec<u8>, plain: &[u8]) -> io::Result<()> {
-        let start = out.len();
-        out.extend_from_slice(plain);
-        let mut tail = out.split_off(start);
+    /// Seals `data` in place; its last [`TAG`] bytes are room for the tag.
+    pub(super) fn seal(&mut self, data: &mut [u8], aad: &[u8]) -> io::Result<()> {
+        let (plain, room) = data
+            .split_last_chunk_mut::<TAG>()
+            .ok_or_else(|| invalid_data("snell tag space"))?;
         let nonce = self.step();
-        self.key
-            .seal_in_place_append_tag(nonce, Aad::empty(), &mut tail)
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce, Aad::from(aad), plain)
             .map_err(|_| io::Error::other("snell seal"))?;
-        out.append(&mut tail);
+        room.copy_from_slice(tag.as_ref());
         Ok(())
     }
 
-    fn open<'a>(&mut self, sealed: &'a mut [u8]) -> io::Result<&'a mut [u8]> {
+    fn append(&mut self, out: &mut Vec<u8>, plain: &[u8]) -> io::Result<()> {
+        let start = out.len();
+        out.reserve(plain.len() + TAG);
+        out.extend_from_slice(plain);
+        out.extend_from_slice(&[0; TAG]);
+        self.seal(out.get_mut(start..).unwrap_or_default(), &[])
+    }
+
+    pub(super) fn open<'a>(
+        &mut self,
+        sealed: &'a mut [u8],
+        aad: &[u8],
+    ) -> io::Result<&'a mut [u8]> {
         let nonce = self.step();
         self.key
-            .open_in_place(nonce, Aad::empty(), sealed)
+            .open_in_place(nonce, Aad::from(aad), sealed)
             .map_err(|_| invalid_data("snell authentication failed"))
     }
 }
@@ -142,7 +164,7 @@ impl Sealer {
 
     fn aead(&mut self) -> io::Result<&mut Aead> {
         if self.state.is_none() {
-            self.state = Some(Aead::new(self.scheme, &self.psk, &self.salt)?);
+            self.state = Some(Aead::new(self.scheme.algorithm(), &self.psk, &self.salt)?);
         }
         self.state
             .as_mut()
@@ -204,8 +226,8 @@ impl Sealer {
         self.put_salt(out);
         let len = u16::try_from(payload.len()).unwrap_or(0).to_be_bytes();
         let aead = self.aead()?;
-        aead.seal(out, &len)?;
-        aead.seal(out, payload)
+        aead.append(out, &len)?;
+        aead.append(out, payload)
     }
 
     pub(super) fn seal_zero(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
@@ -213,7 +235,7 @@ impl Sealer {
             return self.v4_frame(out, &[], 0);
         }
         self.put_salt(out);
-        self.aead()?.seal(out, &[0, 0])
+        self.aead()?.append(out, &[0, 0])
     }
 
     fn v4_frame(&mut self, out: &mut Vec<u8>, payload: &[u8], padding: usize) -> io::Result<()> {
@@ -226,12 +248,12 @@ impl Sealer {
         header[5..7].copy_from_slice(&u16::try_from(payload.len()).unwrap_or(0).to_be_bytes());
         self.put_salt(out);
         let aead = self.aead()?;
-        aead.seal(out, &header)?;
+        aead.append(out, &header)?;
         if payload.is_empty() {
             return Ok(());
         }
         let mut sealed = Vec::with_capacity(payload.len() + TAG);
-        aead.seal(&mut sealed, payload)?;
+        aead.append(&mut sealed, payload)?;
         if padding > 0 {
             let mut pad = v4_padding(&sealed, padding);
             swap_padding(&mut pad, &mut sealed);
@@ -371,7 +393,7 @@ impl Opener {
             {
                 self.salt = salt.first_chunk::<SALT>().copied();
             }
-            self.state = Some(Aead::new(self.scheme, &self.psk, &salt)?);
+            self.state = Some(Aead::new(self.scheme.algorithm(), &self.psk, &salt)?);
         }
         let header_len = self.header_len();
         let Some(aead) = self.state.as_mut() else {
@@ -385,7 +407,7 @@ impl Opener {
                 return Ok(None);
             }
             let mut head = input.split_to(header_len);
-            let opened = aead.open(&mut head)?;
+            let opened = aead.open(&mut head, &[])?;
             let len = (usize::from(*opened.first().unwrap_or(&0)) << 8
                 | usize::from(*opened.get(1).unwrap_or(&0)))
                 & MAX_CHUNK;
@@ -404,7 +426,7 @@ impl Opener {
             return Ok(None);
         }
         let mut body = input.split_to(wanted);
-        plain.extend_from_slice(aead.open(&mut body)?);
+        plain.extend_from_slice(aead.open(&mut body, &[])?);
         self.pending = None;
         Ok(Some(Chunk::Data))
     }
@@ -421,7 +443,7 @@ impl Opener {
                 return Ok(None);
             }
             let mut head = input.split_to(header_len);
-            let opened = aead.open(&mut head)?;
+            let opened = aead.open(&mut head, &[])?;
             if opened.len() != V4_HEADER || opened.first() != Some(&4) {
                 return Err(invalid_data("snell v4 invalid frame header"));
             }
@@ -453,7 +475,7 @@ impl Opener {
         let mut frame = input.split_to(wanted);
         let (pad, sealed) = frame.split_at_mut(padding);
         swap_padding(pad, sealed);
-        plain.extend_from_slice(aead.open(sealed)?);
+        plain.extend_from_slice(aead.open(sealed, &[])?);
         *pending = None;
         Ok(Some(Chunk::Data))
     }

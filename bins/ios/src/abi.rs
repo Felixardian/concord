@@ -7,7 +7,7 @@ use concord_engine::HostProfile;
 use crate::core::{Core, DEFAULT_WORKERS};
 use crate::log;
 
-/// What the extension may choose for its core. A zero field keeps the core's own value.
+/// What the host may choose for its core. A zero field keeps the core's own value.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ConcordIosOptions {
@@ -98,7 +98,7 @@ mod tests {
         let (host, workers) = ConcordIosOptions {
             worker_threads: 3,
             memory_limit: 30 << 20,
-            memory_safety_margin: 0,
+            ..Default::default()
         }
         .resolve();
         assert_eq!(workers.get(), 3);

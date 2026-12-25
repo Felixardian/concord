@@ -61,7 +61,7 @@ async fn a_reload_that_read_its_profile_before_a_restart_is_refused_in_the_next_
         .status()
         .unwrap();
     assert!(made.success());
-    control.set_started_from(Some(fifo.clone()), None);
+    control.set_started_from(Some(fifo.clone()));
 
     let reload = tokio::spawn({
         let control = control.clone();
@@ -124,7 +124,7 @@ async fn a_started_profile_read_before_the_home_switched_is_refused() {
         .status()
         .unwrap();
     assert!(made.success());
-    control.set_started_from(Some(fifo.clone()), None);
+    control.set_started_from(Some(fifo.clone()));
     let reload = tokio::spawn({
         let control = control.clone();
         async move {
@@ -169,7 +169,7 @@ async fn a_refused_reload_from_the_last_lifetime_leaves_the_next_one_as_it_is() 
         .status()
         .unwrap();
     assert!(made.success());
-    control.set_started_from(Some(fifo.clone()), None);
+    control.set_started_from(Some(fifo.clone()));
     let reload = tokio::spawn({
         let control = control.clone();
         async move {
@@ -191,6 +191,7 @@ async fn a_refused_reload_from_the_last_lifetime_leaves_the_next_one_as_it_is() 
     std::fs::write(&profile, "rules:\n  - MATCH,DIRECT\n").unwrap();
     let whole = ConfigApplyParams {
         source: ApplySource::Whole {
+            sha256: None,
             path: profile.to_str().unwrap().to_string(),
             setup: ApplySetup::default(),
         },
@@ -248,7 +249,7 @@ async fn an_apply_goes_ahead_of_a_reload_still_waiting_for_its_profile() {
         .status()
         .unwrap();
     assert!(made.success());
-    control.set_started_from(Some(fifo.clone()), None);
+    control.set_started_from(Some(fifo.clone()));
     let reload = tokio::spawn({
         let control = control.clone();
         async move {
@@ -268,6 +269,7 @@ async fn an_apply_goes_ahead_of_a_reload_still_waiting_for_its_profile() {
     std::fs::write(&profile, "rules:\n  - MATCH,DIRECT\n").unwrap();
     let whole = ConfigApplyParams {
         source: ApplySource::Whole {
+            sha256: None,
             path: profile.to_str().unwrap().to_string(),
             setup: ApplySetup::default(),
         },
@@ -322,38 +324,8 @@ async fn a_reload_refuses_a_pipe_and_takes_a_file_larger_than_a_message() {
     );
     assert!(error.message.contains("open "), "{error:?}");
     timeout(PATIENCE, reload(&huge)).await.unwrap().unwrap();
-    control.set_started_from(Some(huge.clone()), None);
+    control.set_started_from(Some(huge.clone()));
     let started = control.reload_profile_as(Origin::Controller, Reload::Started);
     timeout(PATIENCE, started).await.unwrap().unwrap();
-    control.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_profile_fed_once_is_read_once_however_its_recipe_spells_it() {
-    let home = tempfile::tempdir().unwrap();
-    let (control, _engine) = standalone();
-    init(&control, home.path()).await;
-    let fifo = home.path().join("feed.yaml");
-    let made = std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .unwrap();
-    assert!(made.success());
-    std::fs::create_dir(home.path().join("x")).unwrap();
-    let tweaks = home.path().join("tweaks.yaml");
-    let update = "compose:\n  source: {path: x/../feed.yaml}\n  patch:\n    - {op: replace, path: /mode, value: global}\n";
-    std::fs::write(&tweaks, update).unwrap();
-    control.set_started_from(Some(fifo.clone()), Some(tweaks));
-    let feeder = std::thread::spawn(move || {
-        std::fs::write(&fifo, "mode: direct\nrules: ['MATCH,DIRECT']\n").unwrap();
-    });
-    let reload = control.reload_profile_as(Origin::Controller, Reload::Started);
-    let reloaded = timeout(PATIENCE, reload).await;
-    reloaded
-        .expect("the profile fed once was opened again")
-        .unwrap();
-    feeder.join().unwrap();
-    let general = control.config_general(Empty {}).await.unwrap();
-    assert_eq!(general.mode, TunnelMode::Global);
     control.shutdown().await;
 }

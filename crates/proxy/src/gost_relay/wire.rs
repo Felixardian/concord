@@ -1,10 +1,10 @@
 use std::io;
 
-use concord_common::{Address, CoreError, PacketBuf};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use concord_common::{Address, BoxStream, CoreError, PacketBuf};
 
 use crate::addr_codec::SOCKS;
 use crate::dgram::{Decoded, Decoder, Encoder};
+use crate::reply_head::skip_reply;
 
 const VERSION: u8 = 1;
 const CONNECT: u8 = 1;
@@ -64,10 +64,12 @@ pub(super) fn request(
     Ok(out)
 }
 
-pub(super) async fn response(io: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
-    let mut head = [0; 4];
-    io.read_exact(&mut head).await?;
-    let [version, status, hi, lo] = head;
+/// GOST sends its response along with the target's first bytes unless `nodelay` is set.
+pub(super) fn response_first(stream: BoxStream) -> BoxStream {
+    Box::new(skip_reply(stream, features_len))
+}
+
+fn features_len([version, status, hi, lo]: [u8; 4]) -> io::Result<usize> {
     if version != VERSION {
         return Err(invalid(format!("gost relay bad version: {version}")));
     }
@@ -84,17 +86,7 @@ pub(super) async fn response(io: &mut (impl AsyncRead + Unpin)) -> io::Result<()
         }
         return Err(invalid(message));
     }
-    let mut remaining = usize::from(u16::from_be_bytes([hi, lo]));
-    let mut discard = [0; 256];
-    while remaining != 0 {
-        let count = remaining.min(discard.len());
-        let chunk = discard
-            .get_mut(..count)
-            .ok_or_else(|| invalid("relay feature buffer"))?;
-        io.read_exact(chunk).await?;
-        remaining -= count;
-    }
-    Ok(())
+    Ok(usize::from(u16::from_be_bytes([hi, lo])))
 }
 
 fn status_text(status: u8) -> &'static str {

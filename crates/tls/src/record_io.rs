@@ -9,7 +9,17 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::error::invalid_data;
 
 pub const RECORD_HEADER_LEN: usize = 5;
-const MAX_RECORD_BODY: usize = 0x4800;
+/// RFC 5246 6.2.3 lets a TLS 1.2 record grow by 2048 bytes; TLS 1.3 by 256.
+pub(crate) const MAX_CIPHERTEXT: usize = 16 * 1024 + 2048;
+
+pub(crate) fn record_body_len(header: [u8; RECORD_HEADER_LEN]) -> io::Result<usize> {
+    let [kind, major, _, hi, lo] = header;
+    let body = usize::from(u16::from_be_bytes([hi, lo]));
+    if !(20..=24).contains(&kind) || major != 3 || body > MAX_CIPHERTEXT {
+        return Err(invalid_data("not a tls record"));
+    }
+    Ok(body)
+}
 
 #[derive(Clone, Copy, Debug)]
 enum State {
@@ -210,12 +220,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordIo<S> {
                         this.state = State::Header { have };
                         continue;
                     }
-                    let [kind, major, _, hi, lo] = this.header;
-                    let body = usize::from(u16::from_be_bytes([hi, lo]));
-                    if !(20..=24).contains(&kind) || major != 3 || body > MAX_RECORD_BODY {
-                        this.state = State::Header { have: 0 };
-                        return Poll::Ready(Err(invalid_data("not a tls record")));
-                    }
+                    this.state = State::Header { have: 0 };
+                    let body = record_body_len(this.header)?;
                     this.state = State::HeaderOut { given: 0, body };
                 }
                 State::HeaderOut { given, body } => {

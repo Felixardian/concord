@@ -92,8 +92,10 @@ impl<S: Stream, R: ReadLayer, W: WriteLayer> AsyncWrite for Layered<S, R, W> {
 }
 
 impl<S: Stream, R: ReadLayer, W: WriteLayer> Stream for Layered<S, R, W> {
-    crate::stream_policy!(own: into_split, write_requirements, poll_write_buffer;
-        default: read_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+    crate::stream_policy!(io;
+        forward: peer_addr;
+        own: into_split, write_requirements, poll_write_buffer;
+        default: read_requirements, poll_read_buffer, tcp, needs_handshake, direct, into_tcp);
 
     fn write_requirements(&self) -> BufferRequirements {
         if self.write.passes_owned() {

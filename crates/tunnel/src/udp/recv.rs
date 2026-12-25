@@ -275,16 +275,16 @@ impl ReplySource for Adopted {
             loop {
                 let mut room = out.room();
                 if room == 0 {
-                    // Short of room for a datagram of any size: one is read only once its
-                    // length shows it fits, and the rest wait in the socket.
+                    // Short of room for a datagram of any size: one is read only once `out`
+                    // accepts its length, which may be never this turn, and the rest wait in
+                    // the socket.
                     let next = || session.inner.next_recv_len().ok();
                     if !out.fits(0) || !next().is_some_and(|len| out.fits(len)) {
                         return Poll::Ready(Replies::Received);
                     }
                     room = 1;
                 }
-                batch.limit(room);
-                match session.inner.poll_recv_batch(cx, batch) {
+                match batch.limited(room, |batch| session.inner.poll_recv_batch(cx, batch)) {
                     Poll::Pending if received => return Poll::Ready(Replies::Drained),
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(err)) => {

@@ -65,39 +65,28 @@ enum QueueRole {
     Multi { index: usize, queues: Arc<Queues> },
 }
 
+type Ready = tokio::sync::oneshot::Sender<()>;
+
 pub(super) struct Prepared<D> {
     dev: D,
-    ready: Option<tokio::sync::oneshot::Sender<()>>,
+    ready: Ready,
 }
 
-pub(super) fn prepare<D: Device>(dev: D) -> io::Result<Vec<Prepared<D>>> {
+type QueueStarts<D> = (Vec<Prepared<D>>, Vec<tokio::sync::oneshot::Receiver<()>>);
+
+/// Each queue of `dev`, and what says it is being read.
+pub(super) fn prepare<D: Device>(dev: D) -> io::Result<QueueStarts<D>> {
     dev.into_queues()
         .into_iter()
-        .map(|dev| {
-            let dev = dev.prepare()?;
-            Ok(Prepared { dev, ready: None })
+        .map(|queue| {
+            let dev = queue.prepare()?;
+            let (ready, started) = tokio::sync::oneshot::channel();
+            Ok((Prepared { dev, ready }, started))
         })
         .collect()
 }
 
-impl<D> Prepared<D> {
-    pub fn ready(&mut self) -> tokio::sync::oneshot::Receiver<()> {
-        let (sent, received) = tokio::sync::oneshot::channel();
-        self.ready = Some(sent);
-        received
-    }
-}
-
 pub(super) async fn run<D: Device>(
-    options: StackOptions,
-    dev: D,
-    sink: Arc<dyn FlowSink>,
-    stop: CancellationToken,
-) -> io::Result<()> {
-    run_prepared(options, prepare(dev)?, sink, stop).await
-}
-
-pub(super) async fn run_prepared<D: Device>(
     options: StackOptions,
     devs: Vec<Prepared<D>>,
     sink: Arc<dyn FlowSink>,
@@ -153,20 +142,16 @@ async fn run_queue<D: Device>(
 ) -> io::Result<()> {
     let Prepared { dev, ready } = prepared;
     let stop = stop.child_token();
-    let cancelled = stop.clone();
-    let work = move || async move {
-        let driver = Driver::new(options, budget, dev, sink, queue);
-        drive(driver, stop, ready).await
-    };
-    let _cancel = cancelled.drop_guard();
-    work().await
+    let _cancel = stop.clone().drop_guard();
+    drive(Driver::new(options, budget, dev, sink, queue), stop, ready).await
 }
 
 async fn drive<D: Device>(
     mut driver: Driver<D>,
     stop: CancellationToken,
-    mut ready: Option<tokio::sync::oneshot::Sender<()>>,
+    ready: Ready,
 ) -> io::Result<()> {
+    let mut ready = Some(ready);
     let mut cancelled = Box::pin(stop.cancelled_owned());
     let (own, waker) = OwnWake::new();
     loop {
@@ -532,7 +517,11 @@ mod owner_tests {
             Arc::new(Idle),
             QueueRole::Single,
         );
-        let mut task = std::pin::pin!(drive(driver, CancellationToken::new(), None));
+        let mut task = std::pin::pin!(drive(
+            driver,
+            CancellationToken::new(),
+            tokio::sync::oneshot::channel().0
+        ));
         assert!(poll!(&mut task).is_pending());
         assert!(poll!(&mut task).is_pending());
         for ms in [5, 10, 20, 40, 80, 160, 320, 640, 1000, 1000] {
@@ -593,7 +582,7 @@ mod owner_tests {
         driver.pool.push_filled(reply);
         let stop = CancellationToken::new();
         let (ready, mut started) = tokio::sync::oneshot::channel();
-        let mut task = std::pin::pin!(drive(driver, stop.clone(), Some(ready)));
+        let mut task = std::pin::pin!(drive(driver, stop.clone(), ready));
         assert!(futures_util::poll!(&mut task).is_pending());
         assert_eq!(started.try_recv(), Ok(()));
         assert_eq!(concord_common::sync::lock(&device.0).len(), 1);
@@ -1267,7 +1256,7 @@ mod owner_tests {
                     Arc::new(Idle),
                     QueueRole::Single,
                 );
-                drive(driver, stop, None).await
+                drive(driver, stop, tokio::sync::oneshot::channel().0).await
             });
             tokio::time::timeout(Duration::from_secs(2), task)
                 .await

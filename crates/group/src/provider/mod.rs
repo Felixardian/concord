@@ -1,4 +1,3 @@
-mod info;
 mod nodes;
 mod schedule;
 
@@ -8,16 +7,17 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
-use concord_common::budget::{ByteBudget, DEFAULT_RESOURCE_LIMIT};
+use concord_common::budget::ByteBudget;
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate};
 use concord_config::LoadReport;
 use concord_config::provider::{ProxyProviderDef, ProxySource, parse_provider_content_bounded};
+pub use concord_config::subscription::SubscriptionInfo;
+use concord_config::subscription::{INFO_LIMIT, info_file};
 use concord_download::{FetchRequest, download_spilled};
 use md5::{Digest, Md5};
 use serde_json::{Map, Value};
 
-pub use info::SubscriptionInfo;
 use nodes::Content;
 pub use nodes::ProviderNodes;
 pub(crate) use schedule::run;
@@ -38,8 +38,6 @@ use concord_platform::HomeDir;
 use crate::state_dirs::StateDirs;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-const INFO_SUFFIX: &str = ".subscription-info";
-const SUBSCRIPTION_INFO_LIMIT: u64 = 4096;
 
 type Hash = [u8; 16];
 
@@ -69,7 +67,6 @@ enum Vehicle {
         path: PathBuf,
         proxy: String,
         headers: Vec<(String, String)>,
-        limit: u64,
     },
     Inline,
 }
@@ -79,15 +76,6 @@ struct State {
     updated_at: Option<SystemTime>,
     info: Option<SubscriptionInfo>,
     failures: u32,
-}
-
-pub struct ProviderView {
-    pub name: Arc<str>,
-    pub vehicle: VehicleType,
-    pub count: usize,
-    pub updated_at: Option<SystemTime>,
-    pub path: String,
-    pub subscription: Option<SubscriptionInfo>,
 }
 
 pub struct ProxyProvider {
@@ -104,10 +92,6 @@ pub struct ProxyProvider {
 
 fn md5(bytes: &[u8]) -> Hash {
     Md5::digest(bytes).into()
-}
-
-fn hex(hash: &Hash) -> String {
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 async fn blocking<T: Send + 'static>(
@@ -186,13 +170,6 @@ fn parse_provider_source(
         .map_err(ProviderError::from_io)?
 }
 
-fn initial_payload(def: &ProxyProviderDef) -> &[Map<String, Value>] {
-    match &def.source {
-        ProxySource::Inline { payload } => payload,
-        _ => &def.fallback,
-    }
-}
-
 impl ProxyProvider {
     pub(crate) fn new(
         def: &ProxyProviderDef,
@@ -212,7 +189,10 @@ impl ProxyProvider {
             },
             ProxySource::Http(http) => {
                 let path = if http.path.is_empty() {
-                    confine(&format!("proxies/{}", hex(&md5(http.url.as_bytes()))))?
+                    confine(&format!(
+                        "proxies/{}",
+                        hex::encode(md5(http.url.as_bytes()))
+                    ))?
                 } else {
                     confine(&http.path)?
                 };
@@ -227,14 +207,12 @@ impl ProxyProvider {
                             values.iter().map(move |value| (key.clone(), value.clone()))
                         })
                         .collect(),
-                    limit: http.limit().unwrap_or(DEFAULT_RESOURCE_LIMIT),
                 }
             }
             ProxySource::Inline { .. } => Vehicle::Inline,
         };
-        let payload = initial_payload(def);
-        let initial = if def.override_.expr || payload.is_empty() {
-            // Loading emptied an inline one with a warning: its nodes must not run without the expressions.
+        let payload = def.initial_payload();
+        let initial = if payload.is_empty() {
             Content::default()
         } else {
             items_from_maps(
@@ -267,7 +245,7 @@ impl ProxyProvider {
                 }),
                 gate: Arc::default(),
                 updating: Arc::default(),
-                check: Check::new(params, Source::Provider(weak.clone())),
+                check: Check::new(params, Source::provider(weak.clone())),
                 shared,
             }
         }))
@@ -339,17 +317,6 @@ impl ProxyProvider {
         self.state().info
     }
 
-    pub fn view(&self) -> ProviderView {
-        ProviderView {
-            name: self.name.clone(),
-            vehicle: self.vehicle_type(),
-            count: self.count(),
-            updated_at: self.updated_at(),
-            path: self.path(),
-            subscription: self.subscription_info(),
-        }
-    }
-
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         lock(&self.state)
     }
@@ -361,30 +328,19 @@ impl ProxyProvider {
         }
     }
 
-    fn limit(&self) -> u64 {
-        match &self.vehicle {
-            Vehicle::Http { limit, .. } => *limit,
-            Vehicle::File { .. } | Vehicle::Inline => DEFAULT_RESOURCE_LIMIT,
-        }
-    }
-
     fn save_info(&self, userinfo: &str) {
-        if let Err(err) = ByteBudget::ensure_len(userinfo.len(), SUBSCRIPTION_INFO_LIMIT) {
+        let Some(info) = SubscriptionInfo::read(userinfo.as_bytes()) else {
             tracing::warn!(
-                "[Provider] {} ignore oversized subscription-userinfo: {err}",
-                self.name
+                "[Provider] {} ignore a subscription-userinfo of {} bytes",
+                self.name,
+                userinfo.len()
             );
             return;
-        }
-        self.state().info = Some(SubscriptionInfo::parse(userinfo));
+        };
+        self.state().info = Some(info);
         if let Some(path) = self.file_path() {
-            let mut name = path.clone().into_os_string();
-            name.push(INFO_SUFFIX);
-            if let Err(err) = self
-                .shared
-                .home
-                .write_atomic(PathBuf::from(name), userinfo.as_bytes())
-            {
+            let kept = (self.shared.home).write_atomic(info_file(path), userinfo.as_bytes());
+            if let Err(err) = kept {
                 tracing::debug!("[Provider] {} keep subscription info: {err}", self.name);
             }
         }
@@ -394,13 +350,7 @@ impl ProxyProvider {
         let Some(path) = self.file_path() else {
             return;
         };
-        let mut name = path.clone().into_os_string();
-        name.push(INFO_SUFFIX);
-        let bytes = match self
-            .shared
-            .home
-            .read_bounded(PathBuf::from(name), SUBSCRIPTION_INFO_LIMIT)
-        {
+        let bytes = match (self.shared.home).read_bounded(info_file(path), INFO_LIMIT) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
             Err(err) => {
@@ -411,11 +361,8 @@ impl ProxyProvider {
                 return;
             }
         };
-        let text = String::from_utf8_lossy(&bytes);
         let mut state = self.state();
-        if state.info.is_none() && !text.is_empty() {
-            state.info = Some(SubscriptionInfo::parse(&text));
-        }
+        state.info = state.info.or_else(|| SubscriptionInfo::read(&bytes));
     }
 
     async fn parse_source(&self, source: Arc<Payload>) -> Result<Content, ProviderError> {
@@ -424,7 +371,7 @@ impl ProxyProvider {
             self.shared.factory.clone(),
             self.shared.home.clone(),
             self.name.clone(),
-            self.limit(),
+            self.def.limit(),
         );
         blocking(move || {
             parse_provider_source(&source, &def, factory.as_ref(), &home, &name, limit)
@@ -441,9 +388,7 @@ impl ProxyProvider {
                 group.refresh_provider(self);
             }
         }
-        if self.check.period().is_some() {
-            self.check.kick();
-        }
+        self.check.nodes_loaded();
         self.shared.route.moved();
         self.shared.request_refresh();
     }
@@ -489,7 +434,7 @@ impl ProxyProvider {
             return self.revalidate().await;
         };
         let gate = self.gate.clone().lock_owned().await;
-        let (home, path, limit) = (self.shared.home.clone(), path.clone(), self.limit());
+        let (home, path, limit) = (self.shared.home.clone(), path.clone(), self.def.limit());
         let (gate, res) = with_cache_gate(gate, move || home.read_bounded(&path, limit))
             .await
             .map_err(|err| ProviderError::Io(err.to_string()))?;
@@ -499,16 +444,13 @@ impl ProxyProvider {
     }
 
     async fn revalidate(&self) -> Result<Refresh, ProviderError> {
-        let Vehicle::Http {
-            url, path, limit, ..
-        } = &self.vehicle
-        else {
+        let Vehicle::Http { url, path, .. } = &self.vehicle else {
             return Err(ProviderError::Io(
                 "only a remote provider is fetched".into(),
             ));
         };
         let home = &self.shared.home;
-        Revalidation::read(home, path, url, *limit, self.shared.etag_support)
+        Revalidation::read(home, path, url, self.def.limit(), self.shared.etag_support)
             .await
             .run(
                 &self.gate,
@@ -526,7 +468,6 @@ impl ProxyProvider {
             url,
             proxy,
             headers,
-            limit,
             ..
         } = &self.vehicle
         else {
@@ -540,7 +481,7 @@ impl ProxyProvider {
             url: url.clone(),
             headers,
             via_proxy: Some(proxy.clone()).filter(|proxy| !proxy.is_empty()),
-            limit: *limit,
+            limit: self.def.limit(),
             timeout: HTTP_TIMEOUT,
         };
         let (head, spilled) = download_spilled(
@@ -568,7 +509,7 @@ impl ProxyProvider {
         gate: CacheGuard,
         path: PathBuf,
     ) -> Result<bool, ProviderError> {
-        let (home, limit) = (self.shared.home.clone(), self.limit());
+        let (home, limit) = (self.shared.home.clone(), self.def.limit());
         let (gate, local) =
             with_cache_gate(gate, move || home.read_bounded_with_mtime(&path, limit))
                 .await
@@ -600,7 +541,7 @@ impl ProxyProvider {
         let Vehicle::Http { url, path, .. } = &self.vehicle else {
             return Err(ProviderError::Io("no remote to load from".into()));
         };
-        let condition = Revalidation::new(path, url, self.limit(), self.shared.etag_support);
+        let condition = Revalidation::new(path, url, self.def.limit(), self.shared.etag_support);
         let Response::Body { body, etag } = self.download(&condition).await? else {
             return Err(ProviderError::status(304));
         };
@@ -653,7 +594,7 @@ impl ProxyProvider {
                 "an inline provider takes no side load".into(),
             ));
         };
-        let limit = self.limit();
+        let limit = self.def.limit();
         self.reported(async {
             ByteBudget::ensure_len(data.as_ref().len(), limit)?;
             self.load_source(Payload::SideLoad(data.into(), dest)).await
@@ -721,7 +662,7 @@ impl ProxyProvider {
         let item = snapshot.items().get(index).ok_or(ProviderError::NotFound)?;
         let wanted = item.name().clone();
         let def = self.def.clone();
-        let limit = self.limit();
+        let limit = self.def.limit();
         let home = self.shared.home.clone();
         let path = self.file_path().cloned();
         blocking(move || {
@@ -741,7 +682,7 @@ impl ProxyProvider {
                     })
                     .map_err(ProviderError::from_io)??
             } else {
-                initial_payload(&def).to_vec()
+                def.initial_payload().to_vec()
             };
             def.select_proxies(maps)?
                 .into_iter()

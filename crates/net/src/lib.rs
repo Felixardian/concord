@@ -1,5 +1,6 @@
 mod dial;
 mod fast_open;
+pub mod file_server;
 mod held;
 mod loopback;
 mod relay;

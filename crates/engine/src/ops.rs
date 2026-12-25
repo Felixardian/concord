@@ -3,8 +3,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use concord_config::mitm::module::ModuleLimit;
 use concord_config::proxy::ProxyParse;
-use concord_config::{Map, Platform, crypt, filter, parse_proxy, parse_raw, share_link};
+use concord_config::{
+    Capabilities, Map, Platform, crypt, filter, parse_proxy, parse_raw, share_link,
+};
 pub use concord_config::{ProfileBase, ProfileOutbound};
 use concord_platform::{CallerScope, HomeDir};
 use serde_json::Value;
@@ -18,6 +21,17 @@ const PARSE_STACK_BYTES: usize = 32 * 1024 * 1024;
 /// The longest file the profile parser can take: a byte order mark and the `u32::MAX` bytes of
 /// text `concord_config::yaml::parse_document` indexes. Nothing longer is read.
 pub(crate) const PROFILE_FILE_LIMIT: u64 = u32::MAX as u64 + 3;
+
+/// For work on files, which needs no deep stack.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Failure> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => Ok(value),
+        Err(err) if err.is_panic() => resume_unwind(err.into_panic()),
+        Err(_) => Err(Failure::core("the runtime ended before the work was done")),
+    }
+}
 
 /// YAML, regex and JSON trees all recurse with the depth of the document.
 pub(crate) async fn on_parse_stack<T: Send + 'static>(
@@ -40,7 +54,11 @@ pub(crate) async fn on_parse_stack<T: Send + 'static>(
 
 pub(crate) enum RuleSetSource {
     Downloaded(concord_download::Spilled),
-    Local(Arc<HomeDir>, PathBuf),
+    Local {
+        home: Arc<HomeDir>,
+        path: PathBuf,
+        allow_empty: bool,
+    },
 }
 
 /// Runs `read` over the source, telling it whether an empty set is acceptable: a download
@@ -58,11 +76,15 @@ pub(crate) async fn read_rule_set<T: Send + 'static>(
             drop(mapped);
             Ok((Some(spilled), value))
         }
-        RuleSetSource::Local(home, path) => {
+        RuleSetSource::Local {
+            home,
+            path,
+            allow_empty,
+        } => {
             let bytes = home
                 .read_bounded(path, concord_common::budget::DEFAULT_RESOURCE_LIMIT)
                 .map_err(Failure::from)?;
-            let value = read(&bytes, true).map_err(Failure::RuleSet)?;
+            let value = read(&bytes, allow_empty).map_err(Failure::RuleSet)?;
             Ok((None, value))
         }
     })
@@ -87,6 +109,13 @@ pub struct LoadContext {
     /// Where the MITM modules are read from; none before the engine has a home, or for `-t`.
     pub home: Option<Arc<HomeDir>>,
     pub platform: Platform,
+    pub mitm: Option<crate::host::HostCeilings>,
+}
+
+impl LoadContext {
+    pub(crate) fn module_limit(&self) -> ModuleLimit {
+        self.mitm.map(|host| host.module).unwrap_or_default()
+    }
 }
 
 /// Why applying the profile at `path` would refuse it, as far as loading goes; building the
@@ -101,10 +130,10 @@ pub async fn validate_config(
             Ok(bytes) => bytes,
             Err(failure) => return Some(failure.to_string()),
         };
-        match profile_raw(&scope, &path, &bytes, false) {
-            Ok((raw, _)) => apply::load(raw, &context).err().map(|err| err.to_string()),
-            Err(failure) => Some(failure.to_string()),
-        }
+        parse_raw(&bytes)
+            .and_then(|raw| apply::load(raw, &context))
+            .err()
+            .map(|err| err.to_string())
     })
     .await
 }
@@ -116,7 +145,7 @@ pub async fn check_config(
     path: String,
     context: LoadContext,
 ) -> Result<Vec<WarningView>, Failure> {
-    let (warnings, ()) = checked(scope, path, context, false, |_| ()).await?;
+    let (warnings, _) = checked(scope, path, context).await?;
     Ok(warnings)
 }
 
@@ -132,8 +161,7 @@ pub async fn check_document(
     path: String,
     context: LoadContext,
 ) -> Result<CheckedDocument, Failure> {
-    let host_text = |raw: &concord_config::RawConfig| apply::host_text(raw);
-    let (warnings, text) = checked(scope, path, context, true, host_text).await?;
+    let (warnings, text) = checked(scope, path, context).await?;
     Ok(CheckedDocument {
         warnings,
         digest: apply::profile_digest(&text),
@@ -141,54 +169,17 @@ pub async fn check_document(
     })
 }
 
-async fn checked<T: Send + 'static>(
+async fn checked(
     scope: CallerScope,
     path: String,
     context: LoadContext,
-    staged: bool,
-    keep: impl FnOnce(&concord_config::RawConfig) -> T + Send + 'static,
-) -> Result<(Vec<WarningView>, T), Failure> {
+) -> Result<(Vec<WarningView>, Vec<u8>), Failure> {
     on_parse_stack(move || {
         let bytes = read_yaml(&scope, &path)?;
-        let (raw, composed) = profile_raw(&scope, &path, &bytes, staged)?;
-        let kept = keep(&raw);
-        let (profile, _) = apply::load(raw, &context).map_err(unloaded(staged && composed))?;
-        Ok((crate::views::warning_views(&profile), kept))
+        let (profile, _) = apply::load(parse_raw(&bytes)?, &context)?;
+        Ok((crate::views::warning_views(&profile), bytes))
     })
     .await?
-}
-
-/// What the profile `bytes` makes, read in `scope`; a check keeps nothing in any home.
-fn profile_raw(
-    scope: &CallerScope,
-    path: &str,
-    bytes: &[u8],
-    staged: bool,
-) -> Result<(concord_config::RawConfig, bool), Failure> {
-    use crate::compose::{Document, Reads, document_of};
-    let file = Path::new(path);
-    let reads = Reads {
-        scope,
-        #[cfg(feature = "script")]
-        keep: None,
-    };
-    let dir = file.parent().unwrap_or(Path::new(""));
-    let (document, composed) =
-        match document_of(&reads, (bytes, Some(file), dir), None).map_err(Failure::Config)? {
-            Document::Profile(document) => (document, false),
-            Document::Composed(made, _) => (made.map_err(Failure::Compose)?.document, true),
-        };
-    let raw = concord_config::RawConfig::from_document(document);
-    Ok((raw.map_err(unloaded(staged && composed))?, composed))
-}
-
-fn unloaded(staged: bool) -> impl Fn(concord_config::ConfigError) -> Failure {
-    move |error| match staged {
-        true => Failure::Compose(crate::compose::ComposeError::at(
-            crate::compose::Stage::Load,
-        )(error)),
-        false => Failure::Config(error),
-    }
 }
 
 /// The mapping a configured node was written with, as `config.yaml` has it now.
@@ -245,20 +236,8 @@ pub async fn dump_rule_set(scope: CallerScope, path: String) -> Result<String, F
         .map_err(|errors| Failure::core(errors.join("\n")))
 }
 
-/// The id is rendered from an integer, so the last path element cannot carry a
-/// separator or `..`; that is what keeps this from deleting anything else.
-pub(crate) fn clear_effect(home: &HomeDir, profile_id: i64) -> Result<(), Failure> {
-    if profile_id <= 0 {
-        return Err(Failure::core("invalid profile id"));
-    }
-    let root = std::path::Path::new("profiles").join("providers");
-    home.remove_dir_confined(root.join(profile_id.to_string()))?;
-    let _ = home.remove_dir(&root);
-    Ok(())
-}
-
 pub fn validate_proxies(proxies: &[Map]) -> Vec<ValidationIssue> {
-    let capabilities = crate::apply::capabilities();
+    let capabilities = Capabilities::of_build(Platform::TARGET);
     let mut issues = Vec::new();
     for (index, proxy) in proxies.iter().enumerate() {
         let message = match parse_proxy(proxy, &capabilities) {
@@ -374,6 +353,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_check_names_the_limits_the_host_lowers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "mitm: {enable: true, limits: {max-body-size: 8388608}}\n",
+        )
+        .unwrap();
+        let context = LoadContext {
+            mitm: crate::HostProfile::ios().resources.mitm,
+            ..Default::default()
+        };
+        let path = path.to_string_lossy().into_owned();
+        let warnings = check_config(CallerScope::Standalone, path, context)
+            .await
+            .unwrap();
+        let paths: Vec<_> = warnings.iter().map(|warning| warning.path()).collect();
+        assert_eq!(paths, ["mitm.limits.max-body-size"]);
+    }
+
+    #[tokio::test]
     async fn a_check_reports_the_load_and_the_engine_warnings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
@@ -409,6 +409,7 @@ mod tests {
             let context = LoadContext {
                 home: None,
                 platform,
+                ..Default::default()
             };
             let warnings = check_config(CallerScope::Standalone, path.clone(), context)
                 .await
@@ -460,25 +461,6 @@ mod tests {
             failure.to_string(),
             "open /definitely/not/here: no such file or directory"
         );
-    }
-
-    #[test]
-    fn clearing_effects_only_touches_the_profile_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = HomeDir::new(dir.path());
-        let target = dir.path().join("profiles/providers/7");
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("a.yaml"), "a").unwrap();
-        std::fs::create_dir_all(dir.path().join("profiles/providers/8")).unwrap();
-
-        clear_effect(&home, 7).unwrap();
-        assert!(!target.exists());
-        assert!(dir.path().join("profiles/providers/8").exists());
-
-        clear_effect(&home, 8).unwrap();
-        assert!(!dir.path().join("profiles/providers").exists());
-        assert!(clear_effect(&home, 0).is_err());
-        assert!(clear_effect(&home, -1).is_err());
     }
 
     #[test]
@@ -572,7 +554,11 @@ mod tests {
         );
         assert!(
             read_rule_set(
-                RuleSetSource::Local(elevated_home.clone(), ok_yaml.clone()),
+                RuleSetSource::Local {
+                    home: elevated_home.clone(),
+                    path: ok_yaml.clone(),
+                    allow_empty: true,
+                },
                 concord_rules::compile_rule_set,
             )
             .await
@@ -611,7 +597,11 @@ mod tests {
             assert!(configured_proxy(&elevated_home, bad, "p1").is_err());
             assert!(
                 read_rule_set(
-                    RuleSetSource::Local(elevated_home.clone(), bad.clone()),
+                    RuleSetSource::Local {
+                        home: elevated_home.clone(),
+                        path: bad.clone(),
+                        allow_empty: true,
+                    },
                     concord_rules::compile_rule_set,
                 )
                 .await

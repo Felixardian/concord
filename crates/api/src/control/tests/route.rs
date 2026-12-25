@@ -4,7 +4,6 @@ use std::task::{Context, Wake, Waker};
 
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, EventSink, RouteView};
-use concord_engine::RouteCounters;
 use futures_util::{FutureExt, StreamExt};
 
 use super::*;
@@ -53,7 +52,7 @@ async fn stop_releases_the_last_route_subscription_and_allows_rejoining() {
     let control = Control::new(engine, bus.clone(), ControlOptions::default());
     let home = tempfile::tempdir().unwrap();
     init(&control, home.path()).await;
-    control.engine_start(Empty {}).await.unwrap();
+    control.engine_start(Default::default()).await.unwrap();
     let subscription = control
         .route_watch(RouteWatchParams::default())
         .await
@@ -73,7 +72,7 @@ async fn stop_releases_the_last_route_subscription_and_allows_rejoining() {
         .unwrap();
     let stopped = again.snapshot.unwrap();
     assert!(!stopped.running);
-    control.engine_start(Empty {}).await.unwrap();
+    control.engine_start(Default::default()).await.unwrap();
     let Some(Some(Delivery::Event { data, .. })) = again.events.next().now_or_never() else {
         panic!("missing restart");
     };
@@ -99,11 +98,15 @@ impl Wake for PauseWake {
     }
 }
 
-#[test]
-fn latest_route_survives_a_late_wake_and_concurrent_exit() {
+#[tokio::test]
+async fn latest_route_survives_a_late_wake_and_concurrent_exit() {
     let bus = EventBus::new();
-    let route = Arc::new(RouteCounters::new(bus.clone()));
-    route.watch(true);
+    let engine = Engine::new(EngineConfig {
+        sink: bus.clone(),
+        host: concord_engine::HostProfile::native(),
+        platform: Arc::new(NativePlatform::new()),
+    });
+    engine.watch_route(true);
     let mut leaving = bus.watch_route();
     let mut retained = bus.watch_route();
     let (woke, waiting) = channel();
@@ -120,14 +123,14 @@ fn latest_route_survives_a_late_wake_and_concurrent_exit() {
             .is_pending()
     );
     drop(waker);
-    let first = route.clone();
-    let start = std::thread::spawn(move || first.reset(true));
+    let first = engine.clone();
+    let start = std::thread::spawn(move || first.reset_network());
     waiting.recv_timeout(Duration::from_secs(5)).unwrap();
     drop(leaving);
     let (sent, completed) = channel();
     let stop = std::thread::spawn(move || {
-        route.reset(false);
-        let _ = sent.send(route.view());
+        engine.reset_network();
+        let _ = sent.send(engine.watch_route(true));
     });
     let result = completed.recv_timeout(Duration::from_secs(5));
     resume.send(()).unwrap();
@@ -135,7 +138,6 @@ fn latest_route_survives_a_late_wake_and_concurrent_exit() {
     stop.join().unwrap();
     let view = result.expect("a pending wake blocked the next route change");
     assert_eq!(view.stamp.version, 2);
-    assert!(!view.running);
     assert!(released.upgrade().is_none());
     assert_eq!(
         retained.next().now_or_never(),

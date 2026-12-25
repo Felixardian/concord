@@ -14,7 +14,11 @@ doctest = false
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
 concord-platform = { workspace = true }
-tokio = { workspace = true, features = ["net", "time", "rt", "sync", "io-util", "macros"] }
+bytes = { workspace = true }
+http = { workspace = true }
+percent-encoding = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["fs", "net", "time", "rt", "sync", "io-util", "macros"] }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
@@ -23,6 +27,7 @@ dashmap = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 
 [lints]

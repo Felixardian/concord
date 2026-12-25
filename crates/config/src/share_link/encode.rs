@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::urlx::{EscapeMode, bracketed, escape, query_pairs, user_text, write_pairs};
 use crate::Map;
-use crate::lenient::scalar_text;
+use crate::lenient::{scalar_text, to_bool};
 
 #[derive(Clone, Copy)]
 struct Fields<'a>(Option<&'a Map>);
@@ -20,11 +20,10 @@ impl<'a> Fields<'a> {
     }
 
     fn flag(self, key: &str) -> bool {
-        match self.0.and_then(|map| map.get(key)) {
-            Some(Value::Bool(flag)) => *flag,
-            Some(Value::String(text)) => text == "true",
-            _ => false,
-        }
+        self.0
+            .and_then(|map| map.get(key))
+            .and_then(to_bool)
+            .unwrap_or(false)
     }
 
     fn sub(self, key: &str) -> Fields<'a> {
@@ -432,8 +431,8 @@ fn hysteria2(f: Fields<'_>) -> String {
     }
     let mut host = host_port(f);
     let ports = f.str("ports");
-    if !ports.is_empty() && !f.str("server").contains(':') {
-        host = format!("{}:{ports}", f.str("server"));
+    if !ports.is_empty() {
+        host = format!("{}:{ports}", bracketed(&f.str("server")));
     }
     let password = f.str("password");
     let user = (!password.is_empty()).then(|| user_text(&password, None));

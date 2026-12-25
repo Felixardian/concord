@@ -11,6 +11,8 @@ use arc_swap::ArcSwap;
 use concord_common::sync::lock;
 use tokio::sync::watch;
 
+use crate::probe::{Point, Probes};
+
 pub const SUFFIXES_FILE: &str = "concord-suffixes.json";
 
 /// The longest name the DNS has, as text without the root's dot (RFC 1035 §2.3.4: 255 octets
@@ -19,7 +21,7 @@ const NAME_LIMIT: usize = 253;
 
 pub use concord_common::mesh::StateFile;
 
-/// Suffix persistence mode fixed once at `Mesh::stage` entry (`§13.7 ③.5`, Lead #4473).
+/// Suffix persistence mode fixed once at `Mesh::stage` entry.
 pub(crate) enum SuffixBacking {
     Ephemeral,
     Persistent(Arc<dyn StateFile>),
@@ -44,15 +46,6 @@ struct StoreState {
     writes_idle: watch::Sender<bool>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) type WriteResultHook = Arc<dyn Fn(bool) + Send + Sync>;
-
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) type SharedWriteResultHook = Arc<Mutex<Option<WriteResultHook>>>;
-
-#[cfg(test)]
-pub(crate) type IoLockHook = Box<dyn FnOnce() + Send>;
-
 /// Single write owner for one physical suffix state file (shared across generations and slots for
 /// the same `canonical_dir` while referenced by a live slot or an in-flight write), or an unshared
 /// in-memory owner for ephemeral nodes.
@@ -61,10 +54,7 @@ pub(crate) struct SuffixStore {
     latest_view: ArcSwap<Vec<String>>,
     state: Mutex<StoreState>,
     io_lock: Mutex<()>,
-    #[cfg(any(test, feature = "test-support"))]
-    on_write_result: Option<SharedWriteResultHook>,
-    #[cfg(test)]
-    on_before_io_lock: Mutex<Option<IoLockHook>>,
+    probes: Probes,
 }
 
 /// Deferred off-lock suffix persistence task ordered by its owning `SuffixStore`'s monotonic
@@ -78,13 +68,7 @@ pub struct SuffixWrite {
 
 impl SuffixWrite {
     pub fn commit(mut self) -> bool {
-        #[cfg(test)]
-        {
-            let hook = lock(&self.store.on_before_io_lock).take();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
+        self.store.probes.hit(Point::BeforeSuffixWrite);
         let _io = lock(&self.store.io_lock);
         if self.seq < lock(&self.store.state).next_seq {
             return false;
@@ -110,12 +94,7 @@ impl SuffixWrite {
                 false
             }
         };
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(slot) = self.store.on_write_result.as_ref()
-            && let Some(hook) = lock(slot).clone()
-        {
-            hook(ok);
-        }
+        self.store.probes.tell(Point::SuffixWritten, || ok);
         ok
     }
 }
@@ -141,7 +120,7 @@ fn decode(content: &[u8]) -> io::Result<Vec<String>> {
     }
 }
 
-/// Reads a persistent suffix file off-lock (`§13.7 ③.5` step 2).
+/// Reads a persistent suffix file off-lock.
 pub(crate) fn read_state_file(file: &dyn StateFile) -> LoadedSuffixes {
     let (initial_view, committed) = match file.read() {
         Ok(Some(content)) => match decode(&content) {
@@ -186,17 +165,14 @@ impl SuffixStore {
                 writes_idle,
             }),
             io_lock: Mutex::new(()),
-            #[cfg(any(test, feature = "test-support"))]
-            on_write_result: None,
-            #[cfg(test)]
-            on_before_io_lock: Mutex::new(None),
+            probes: Probes::default(),
         })
     }
 
     pub(crate) fn from_loaded(
         file: Arc<dyn StateFile>,
         loaded: LoadedSuffixes,
-        #[cfg(any(test, feature = "test-support"))] on_write_result: Option<SharedWriteResultHook>,
+        probes: Probes,
     ) -> Arc<Self> {
         let (writes_idle, _) = watch::channel(true);
         Arc::new(Self {
@@ -209,26 +185,12 @@ impl SuffixStore {
                 writes_idle,
             }),
             io_lock: Mutex::new(()),
-            #[cfg(any(test, feature = "test-support"))]
-            on_write_result,
-            #[cfg(test)]
-            on_before_io_lock: Mutex::new(None),
+            probes,
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn open_for_test(file: Arc<dyn StateFile>) -> Arc<Self> {
-        let loaded = read_state_file(&*file);
-        Self::from_loaded(file, loaded, None)
     }
 
     pub(crate) fn is_persistent(&self) -> bool {
         self.file.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_io_lock(&self, hook: Option<IoLockHook>) {
-        *lock(&self.on_before_io_lock) = hook;
     }
 
     /// Lock-free read of the authoritative in-memory suffix snapshot for `PublishedView`.
@@ -239,14 +201,6 @@ impl SuffixStore {
     /// Returns the latest authoritative in-memory snapshot (pending or committed).
     pub(crate) fn snapshot(&self) -> Vec<String> {
         (*self.latest_view.load_full()).clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn committed_snapshot(&self) -> Option<(u64, Vec<String>)> {
-        lock(&self.state)
-            .committed
-            .as_ref()
-            .map(|c| (c.seq, c.suffixes.clone()))
     }
 
     /// Records `suffixes` as the latest authoritative snapshot and plans an off-lock disk write
@@ -300,7 +254,7 @@ struct DirEntry {
 }
 
 /// Versioned per-`canonical_dir` suffix-store table embedded directly inside `Mesh`'s
-/// `CurrentState` (no mutex of its own; `§13.7 ③.5`). `next_ver` is globally monotonic and
+/// `CurrentState` (no mutex of its own). `next_ver` is globally monotonic and
 /// never resets, so lazy pruning + re-insertion always invalidates older read tickets.
 #[derive(Default)]
 pub(crate) struct DirTable {
@@ -384,7 +338,7 @@ impl DirTable {
         ver: u64,
         file: Arc<dyn StateFile>,
         loaded: LoadedSuffixes,
-        #[cfg(any(test, feature = "test-support"))] on_write_result: Option<SharedWriteResultHook>,
+        probes: Probes,
     ) -> Option<Arc<SuffixStore>> {
         let unchanged = matches!(
             self.entries.get(dir),
@@ -396,12 +350,7 @@ impl DirTable {
         if !unchanged {
             return None;
         }
-        let store = SuffixStore::from_loaded(
-            file,
-            loaded,
-            #[cfg(any(test, feature = "test-support"))]
-            on_write_result,
-        );
+        let store = SuffixStore::from_loaded(file, loaded, probes);
         let next_ver = self.alloc_ver();
         self.entries.insert(
             dir.to_path_buf(),
@@ -431,31 +380,6 @@ impl DirTable {
             },
         );
         self.prune_except(Some(dir));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn live_count(&mut self) -> usize {
-        self.prune_except(None);
-        self.entries
-            .values()
-            .filter(|entry| matches!(&entry.store, DirStore::Live(w) if w.strong_count() > 0))
-            .count()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn live_store(&self, dir: &Path) -> Option<Arc<SuffixStore>> {
-        match self.entries.get(dir) {
-            Some(DirEntry {
-                store: DirStore::Live(weak),
-                ..
-            }) => weak.upgrade(),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_entry(&self, dir: &Path) -> bool {
-        self.entries.contains_key(dir)
     }
 }
 
@@ -499,6 +423,34 @@ pub(crate) mod testing {
             self.working()?;
             *lock(&self.content) = None;
             Ok(())
+        }
+    }
+
+    impl SuffixStore {
+        pub(crate) fn open_for_test(file: Arc<dyn StateFile>) -> Arc<Self> {
+            let loaded = read_state_file(&*file);
+            Self::from_loaded(file, loaded, Probes::default())
+        }
+
+        pub(crate) fn committed_snapshot(&self) -> Option<(u64, Vec<String>)> {
+            lock(&self.state)
+                .committed
+                .as_ref()
+                .map(|c| (c.seq, c.suffixes.clone()))
+        }
+    }
+
+    impl DirTable {
+        pub(crate) fn live_count(&mut self) -> usize {
+            self.prune_except(None);
+            self.entries
+                .values()
+                .filter(|entry| matches!(&entry.store, DirStore::Live(w) if w.strong_count() > 0))
+                .count()
+        }
+
+        pub(crate) fn has_entry(&self, dir: &Path) -> bool {
+            self.entries.contains_key(dir)
         }
     }
 }

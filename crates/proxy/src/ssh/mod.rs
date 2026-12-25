@@ -11,9 +11,9 @@ use std::task::{Context, Poll, ready};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use concord_common::session_slot::SessionSlot;
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
-    Tasks,
+    Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, PacketSession, Tasks,
 };
 use concord_config::proxy::{ProxyDef, SshOpts};
 use russh::client::{self, Handle, Handler};
@@ -31,7 +31,6 @@ use tokio::sync::oneshot;
 use self::rsa_key::{RsaSigner, Sign};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Link;
-use crate::session_slot::SessionSlot;
 
 enum Key {
     Plain(Arc<PrivateKey>),
@@ -541,7 +540,7 @@ pub(crate) fn build(
     Ok(Arc::new(Ssh {
         info: link
             .egress
-            .info(OutboundKind::Ssh, &opts.server, opts.port, false),
+            .info(def.kind.outbound_kind(), &opts.server, opts.port, false),
         link,
         username: opts.username.clone(),
         password: opts.password.clone(),

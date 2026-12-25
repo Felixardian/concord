@@ -8,7 +8,7 @@ fn enter_now(pool: &ScriptPool) -> Option<ScriptPermit> {
 
 #[test]
 fn defaults_follow_combo_1() {
-    let limits = resolve_limits(RawLimits::default()).unwrap();
+    let limits = resolve_limits(RawLimits::default(), None).unwrap().0;
     assert_eq!(limits.max_body_size, 10 << 20);
     assert_eq!(limits.script_concurrency, 4);
     assert_eq!(limits.body_buffer, 80 << 20);
@@ -29,25 +29,32 @@ fn capture_bytes_is_its_own_default_whatever_else_is_written() {
         serde_json::from_value(serde_json::Value::Object(raw.mitm)).unwrap();
     let written = concord_config::mitm::MitmDef::read(&section).limits;
 
-    let limits = resolve_limits(written).unwrap();
+    let limits = resolve_limits(written, None).unwrap().0;
     assert_eq!(limits.body_buffer, 10 << 20);
     assert_eq!(limits.capture_bytes, 64 << 20);
 
-    let limits = resolve_limits(RawLimits {
-        capture_bytes: 1 << 20,
-        ..written
-    })
-    .unwrap();
+    let limits = resolve_limits(
+        RawLimits {
+            capture_bytes: 1 << 20,
+            ..written
+        },
+        None,
+    )
+    .unwrap()
+    .0;
     assert_eq!(limits.capture_bytes, 1 << 20);
 }
 
 #[test]
 fn rejects_a_script_pool_below_one_byte_a_slot_and_sizes_past_64_bits() {
-    let err = resolve_limits(RawLimits {
-        script_concurrency: 4,
-        script_memory: 2,
-        ..RawLimits::default()
-    })
+    let err = resolve_limits(
+        RawLimits {
+            script_concurrency: 4,
+            script_memory: 2,
+            ..RawLimits::default()
+        },
+        None,
+    )
     .unwrap_err();
     assert!(matches!(
         err,
@@ -59,11 +66,14 @@ fn rejects_a_script_pool_below_one_byte_a_slot_and_sizes_past_64_bits() {
 
     // Each fits a 32-bit `usize`, so both widths get as far as the derived pool.
     let huge = i64::from(i32::MAX) + 1;
-    let err = resolve_limits(RawLimits {
-        max_body_size: huge,
-        script_concurrency: huge,
-        ..RawLimits::default()
-    })
+    let err = resolve_limits(
+        RawLimits {
+            max_body_size: huge,
+            script_concurrency: huge,
+            ..RawLimits::default()
+        },
+        None,
+    )
     .unwrap_err();
     assert!(matches!(
         err,
@@ -202,4 +212,86 @@ async fn script_pool_checked_add_rejects_usize_max_overflow_and_cancel_head_adva
     drop(p2);
     assert_eq!(pool.active_count(), 0);
     assert_eq!(pool.in_flight_bytes(), 0);
+}
+
+pub(crate) fn ceilings() -> HostCeilings {
+    HostCeilings {
+        limits: Limits {
+            max_body_size: 1 << 20,
+            body_buffer: 2 << 20,
+            certificate_cache: 128,
+            max_sessions: 48,
+            script_concurrency: 1,
+            script_memory: 12 << 20,
+            capture_entries: 500,
+            capture_bytes: 2 << 20,
+            script_body: 1 << 20,
+        },
+        store: 1 << 20,
+        module: concord_config::mitm::module::ModuleLimit::default(),
+        upstream_windows: H2WindowLimit::new(512 << 10, 1 << 20).unwrap(),
+    }
+}
+
+#[test]
+fn a_section_without_limits_runs_with_the_hosts() {
+    let (limits, lowered) = resolve_limits(RawLimits::default(), Some(&ceilings())).unwrap();
+    assert_eq!(limits, ceilings().limits);
+    assert_eq!(lowered, []);
+}
+
+#[test]
+fn a_section_goes_below_the_hosts_limits_and_never_above() {
+    let raw = RawLimits {
+        max_body_size: 10 << 20,
+        max_sessions: 8,
+        script_concurrency: 4,
+        capture_bytes: 1 << 20,
+        ..RawLimits::default()
+    };
+    let (limits, lowered) = resolve_limits(raw, Some(&ceilings())).unwrap();
+    assert_eq!(
+        limits,
+        Limits {
+            max_sessions: 8,
+            capture_bytes: 1 << 20,
+            ..ceilings().limits
+        }
+    );
+    let named: Vec<_> = lowered.iter().map(|it| (it.field, it.held)).collect();
+    assert_eq!(
+        named,
+        [("max-body-size", 1 << 20), ("script-concurrency", 1)]
+    );
+}
+
+#[tokio::test]
+async fn a_script_and_a_jq_rewrite_share_one_slot() {
+    let scripts = ScriptPool::new(12 << 20, 1);
+    let jq = JqGate::sharing(scripts.slots(), JQ_MEMORY);
+    let running = enter_now(&scripts).unwrap();
+    assert!(
+        jq.enter(1, Duration::ZERO)
+            .now_or_never()
+            .flatten()
+            .is_none()
+    );
+    drop(running);
+    assert!(
+        jq.enter(1, Duration::ZERO)
+            .now_or_never()
+            .flatten()
+            .is_some()
+    );
+}
+
+#[test]
+fn a_script_body_fits_a_buffer_the_section_made_smaller() {
+    let raw = RawLimits {
+        max_body_size: 256 << 10,
+        body_buffer: 512 << 10,
+        ..RawLimits::default()
+    };
+    let (limits, _) = resolve_limits(raw, Some(&ceilings())).unwrap();
+    assert_eq!(limits.script_body, 512 << 10);
 }

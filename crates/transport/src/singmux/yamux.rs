@@ -22,6 +22,7 @@ use super::MuxSession;
 use super::inbox::Inbox;
 use crate::h2io::{StreamGuard, reserve_stream};
 use crate::http1::invalid;
+use crate::session_pool::Pooled;
 
 const TYPE_DATA: u8 = 0;
 const TYPE_WINDOW_UPDATE: u8 = 1;
@@ -268,7 +269,7 @@ impl Core {
         expired: fn(&Arc<Core>, &Arc<Entry>),
     ) {
         let (core, entry) = (self.clone(), Arc::downgrade(entry));
-        self.tasks.spawn_detached(async move {
+        self.tasks.spawn(async move {
             if tokio::time::timeout_at(deadline, settled).await.is_err()
                 && let Some(entry) = entry.upgrade()
             {
@@ -755,13 +756,9 @@ impl YamuxSession {
     }
 }
 
-impl MuxSession for YamuxSession {
+impl Pooled for YamuxSession {
     fn reserve(&self) -> StreamGuard {
         reserve_stream(&self.reserved)
-    }
-
-    fn open_reserved(&self, guard: StreamGuard) -> BoxFuture<'_, io::Result<BoxStream>> {
-        Box::pin(async move { Ok(Box::new(self.open_stream(guard).await?) as BoxStream) })
     }
 
     fn streams(&self) -> usize {
@@ -774,6 +771,12 @@ impl MuxSession for YamuxSession {
 
     fn close(&self) {
         self.core.close();
+    }
+}
+
+impl MuxSession for YamuxSession {
+    fn open_reserved(&self, guard: StreamGuard) -> BoxFuture<'_, io::Result<BoxStream>> {
+        Box::pin(async move { Ok(Box::new(self.open_stream(guard).await?) as BoxStream) })
     }
 
     fn can_take_new_request(&self) -> bool {

@@ -68,6 +68,10 @@ impl Platform {
     pub fn host_owns_tun(self) -> bool {
         matches!(self, Platform::Android | Platform::Ios | Platform::Ohos)
     }
+
+    pub fn can_set_clock(self) -> bool {
+        !self.host_owns_tun()
+    }
 }
 
 impl Default for Platform {
@@ -135,6 +139,10 @@ causes! {
     DhcpAsSystem: "dhcp_as_system", All;
     ListenerSkipped: "listener_skipped", All;
     ListenerWithoutTls: "listener_option", All;
+    ListenerClientAuth: "listener_option", All;
+    HostSetting: "not_applied", All;
+    HostNodeOption: "proxy_option", All;
+    HostListenerOption: "listener_option", All;
     PortOutOfRange: "out_of_range", All;
     MitmSection: "mitm_section", All;
     MitmLine: "mitm_line", All;

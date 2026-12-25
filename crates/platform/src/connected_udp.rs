@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::is_lost_connection;
+use crate::listen::is_lost_connection;
 
 /// Whether `err`, on a connected UDP socket, is an ICMP message about an earlier datagram.
 pub fn is_icmp_report(err: &io::Error) -> bool {
@@ -15,6 +15,15 @@ fn is_refused_by_the_path(err: &io::Error) -> bool {
 #[cfg(not(unix))]
 fn is_refused_by_the_path(_: &io::Error) -> bool {
     false
+}
+
+/// Whether `err`, on a UDP socket that is not connected, is an ICMP message about an earlier
+/// datagram to any peer. It is reported once, and the socket goes on working.
+pub fn is_unconnected_icmp_report(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+    )
 }
 
 /// Whether `err`, from a send on a connected UDP socket, says its source address is gone.

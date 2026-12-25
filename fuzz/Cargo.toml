@@ -38,6 +38,9 @@ rustls = { path = "../vendor/rustls" }
 shadowsocks = { path = "../vendor/shadowsocks" }
 tokio = { path = "../vendor/tokio" }
 
+[patch."https://github.com/EasyTier/EasyTier"]
+easytier-proto = { path = "../vendor/easytier-proto" }
+
 [[bin]]
 name = "config_raw"
 path = "fuzz_targets/config_raw.rs"

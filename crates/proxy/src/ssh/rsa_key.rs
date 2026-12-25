@@ -208,7 +208,7 @@ fn pem(text: &str) -> Option<Pem> {
         }
         if let Some(info) = line.strip_prefix("DEK-Info:") {
             let (name, iv) = info.trim().split_once(',')?;
-            cipher = Some((name.trim().to_string(), hex(iv.trim())?));
+            cipher = Some((name.trim().to_string(), hex::decode(iv.trim()).ok()?));
         } else if !line.contains(':') {
             body.push_str(line);
         }
@@ -218,16 +218,6 @@ fn pem(text: &str) -> Option<Pem> {
         cipher,
         der: STANDARD.decode(body).ok()?,
     })
-}
-
-fn hex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
-        .collect()
 }
 
 /// OpenSSL's `EVP_BytesToKey` with MD5 and one round, the key derivation of legacy encrypted PEM.

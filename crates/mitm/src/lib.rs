@@ -33,13 +33,24 @@ mod rewrite;
 #[cfg(test)]
 mod routing_tests;
 mod rules;
+#[cfg_attr(
+    not(feature = "script"),
+    allow(dead_code, reason = "only the interpreter reads what a run is given")
+)]
 mod script;
 #[cfg(test)]
 mod script_tests;
 mod session;
 mod session_script;
+mod shortage;
+#[cfg(test)]
+mod shortage_tests;
 mod sources;
 mod target;
+#[cfg_attr(
+    not(feature = "script"),
+    allow(dead_code, reason = "only the interpreter reads what a run is given")
+)]
 mod task;
 #[cfg(test)]
 mod testing;
@@ -49,31 +60,24 @@ mod view_tests;
 
 pub use ca::{Authority, Ca, CaError, CertificateInfo};
 pub use capture::{
-    Action, AnsweredBy, App, Body, Exchange, ExchangeList, ExchangeSummary, Facets, QueryAnswer,
-    RateBucket, RouteNote,
+    Action, AnsweredBy, App, Body, ContentKind, Exchange, ExchangeFilter, ExchangeList,
+    ExchangeQuery, ExchangeSummary, Facets, QueryAnswer, RateBucket, RouteNote, StatusClass,
 };
 pub use concord_config::mitm::{IssueKind, LineError};
-pub use config::{Config, Issue, LineEntry, RawConfig, SectionError, Validation};
+pub use config::{Issue, LineEntry, RawConfig, SectionError, Validation};
 pub use cron::{LocalClock, UtcClock};
-pub use engine::MitmEngine;
 pub use facade::{
     CommitOutcome, MemoryUsage, Mitm, MitmEnv, PoolBudgets, PrepareError, PrepareTarget,
     PreparedMitm,
 };
 pub use limits::{
-    LimitError, Limits, PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY,
-    RawLimits, resolve_limits,
+    HostCeilings, LimitError, Limits, Lowered, PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS,
+    PRESSURE_NONE, PRESSURE_RELAY, RawLimits, resolve_limits,
 };
 pub use module_view::{IgnoredView, ModuleView, RuleView};
-#[cfg(feature = "script")]
-pub use quickjs::QuickJs;
-#[cfg(feature = "script")]
-pub use quickjs::profile::run_profile_script;
 pub use rules::{PinKey, PinRead, Pins};
 pub use script::{
-    CompileError, ConsoleSink, EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED,
-    HeaderList, ScriptDial, ScriptError, ScriptHost, ScriptInvocation, ScriptProgram,
-    ScriptRequest, ScriptResponse, ScriptResult, ScriptRuntime,
+    EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED, ScriptError,
 };
 pub use task::{ScriptOutput, ScriptRunError};
 pub use view::{

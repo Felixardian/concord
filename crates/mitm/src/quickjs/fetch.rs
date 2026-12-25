@@ -4,7 +4,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use concord_common::Tasks;
 use concord_common::redirect::{RedirectOrigin, is_redirect_status, strip_cross_origin};
-use concord_config::mitm::text::canonical_header;
 use concord_tls::TrustStore;
 use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, HOST};
 use http::{HeaderName, HeaderValue, Method, Request};
@@ -15,9 +14,11 @@ use rustls_pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
-use crate::body::{BodyState, Coding, ResumedBody, collect_body, from_incoming};
+use crate::body::{Coding, ResumedBody, collect_body, from_incoming};
 use crate::body_pool::{BodyLease, BodyPool};
-use crate::script::ScriptDial;
+use crate::headers::to_list;
+use crate::script::{HeaderList, ScriptDial};
+use crate::shortage::Shortage;
 
 const MAX_REDIRECTS: usize = 20;
 
@@ -25,7 +26,7 @@ pub(crate) struct Fetch {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, Vec<String>)>,
-    pub body: Option<Vec<u8>>,
+    pub body: Option<Bytes>,
     pub timeout: Duration,
     pub redirect: bool,
     pub binary: bool,
@@ -34,7 +35,7 @@ pub(crate) struct Fetch {
 
 pub(crate) struct Fetched {
     pub status: u16,
-    pub headers: Vec<(String, Vec<String>)>,
+    pub headers: HeaderList,
     pub body: Bytes,
     pub lease: BodyLease,
 }
@@ -83,20 +84,19 @@ impl Client {
             Method::from_bytes(request.method.as_bytes()).map_err(|err| err.to_string())?;
         let mut url =
             Url::parse(&request.url).map_err(|err| format!("{:?}: {err}", request.url))?;
-        let mut body = request.body.clone();
+        let mut body = request.body;
         let mut from = origin(&url).ok_or_else(|| unfit(&url))?;
-        let mut headers = request.headers.clone();
+        let mut headers = request.headers;
         let mut redirects = 0;
         loop {
             let fetched = self
-                .once(&method, &url, &headers, body.as_deref(), request.insecure)
+                .once(&method, &url, &headers, body.as_ref(), request.insecure)
                 .await?;
             let moved = is_redirect_status(fetched.status);
             let location = fetched
                 .headers
-                .iter()
-                .find(|(name, _)| name == "Location")
-                .and_then(|(_, values)| values.first().cloned());
+                .get("Location")
+                .and_then(|values| values.first().cloned());
             let (true, true, Some(location)) = (request.redirect, moved, location) else {
                 return Ok(fetched);
             };
@@ -128,7 +128,7 @@ impl Client {
         method: &Method,
         url: &Url,
         headers: &[(String, Vec<String>)],
-        body: Option<&[u8]>,
+        body: Option<&Bytes>,
         insecure: bool,
     ) -> Result<Fetched, String> {
         let (tls, host, port) = endpoint(url).ok_or_else(|| unfit(url))?;
@@ -156,7 +156,7 @@ impl Client {
         method: &Method,
         url: &Url,
         headers: &[(String, Vec<String>)],
-        body: Option<&[u8]>,
+        body: Option<&Bytes>,
     ) -> Result<Fetched, String>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -178,7 +178,7 @@ impl Client {
         method: &Method,
         url: &Url,
         headers: &[(String, Vec<String>)],
-        body: Option<&[u8]>,
+        body: Option<&Bytes>,
     ) -> Result<Fetched, String> {
         let mut path = url.path().to_string();
         if let Some(query) = url.query() {
@@ -210,7 +210,7 @@ impl Client {
         if !has_encoding {
             request = request.header(ACCEPT_ENCODING, "gzip");
         }
-        let data = Bytes::copy_from_slice(body.unwrap_or_default());
+        let data = body.cloned().unwrap_or_default();
         let request = request
             .body(Full::new(data))
             .map_err(|err| err.to_string())?;
@@ -235,34 +235,22 @@ impl Client {
         let read = collect_body(source, self.max_body, coding)
             .await
             .map_err(|err| err.to_string())?;
-        let BodyState::Whole { content, lease, .. } = read else {
-            let limit = self.max_body.max(0);
-            return Err(format!(
-                "the response exceeds its {limit}-byte limit or the MITM memory budget is full"
-            ));
-        };
-        let body = content.into_plain(&mut headers);
+        let whole = read.map_err(|(_, why)| match why {
+            Shortage::Encoding => why.to_string(),
+            _ => format!(
+                "the response exceeds its {}-byte limit or the MITM memory budget is full",
+                self.max_body.max(0)
+            ),
+        })?;
         if coding == Coding::Gzip {
+            headers.remove(CONTENT_ENCODING);
             headers.remove(CONTENT_LENGTH);
         }
         Ok(Fetched {
             status: parts.status.as_u16(),
-            headers: group(&headers),
-            body,
-            lease,
+            headers: to_list(&headers),
+            body: whole.content.decoded(),
+            lease: whole.lease,
         })
     }
-}
-
-fn group(headers: &http::HeaderMap) -> Vec<(String, Vec<String>)> {
-    let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    for (name, value) in headers {
-        let name = canonical_header(name.as_str());
-        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
-        match out.iter_mut().find(|(have, _)| *have == name) {
-            Some((_, values)) => values.push(value),
-            None => out.push((name, vec![value])),
-        }
-    }
-    out
 }

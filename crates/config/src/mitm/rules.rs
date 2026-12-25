@@ -250,6 +250,26 @@ fn url_action_of(text: &str) -> Result<UrlAction, LineError> {
         .ok_or_else(|| LineError::unknown(format!("unknown type {}", quote(text))))
 }
 
+pub(crate) fn rewritable_header(name: &str) -> Result<HeaderName, LineError> {
+    let name = canonical_header(name);
+    if matches!(name.as_str(), "Content-Length" | "Transfer-Encoding") {
+        return Err(LineError::unsupported(format!(
+            "{name} frames the message and cannot be rewritten"
+        )));
+    }
+    HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| LineError::invalid(format!("invalid header name {}", quote(&name))))
+}
+
+/// 1xx ends no exchange.
+pub(crate) fn mock_status(text: &str) -> Result<StatusCode, LineError> {
+    text.parse::<u16>()
+        .ok()
+        .filter(|code| (200..=999).contains(code))
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .ok_or_else(|| LineError::invalid(format!("invalid status-code {}", quote(text))))
+}
+
 pub fn parse_header_rewrite(line: &str) -> Result<HeaderRewriteDef, LineError> {
     let mut fields = split_fields(line)?;
     let mut response = false;
@@ -286,14 +306,7 @@ pub fn parse_header_rewrite(line: &str) -> Result<HeaderRewriteDef, LineError> {
             "expected a pattern, an action and a header name",
         ));
     };
-    let name_text = canonical_header(&name_field.text);
-    if matches!(name_text.as_str(), "Content-Length" | "Transfer-Encoding") {
-        return Err(LineError::unsupported(format!(
-            "{name_text} frames the message and cannot be rewritten"
-        )));
-    }
-    let name = HeaderName::from_bytes(name_text.as_bytes())
-        .map_err(|_| LineError::invalid(format!("invalid header name {}", quote(&name_text))))?;
+    let name = rewritable_header(&name_field.text)?;
     let args = rest.get(1..).unwrap_or_default();
     let value = || {
         let text = remainder(line, name_field);
@@ -499,12 +512,7 @@ pub fn parse_map_local(line: &str, request: bool) -> Result<MapLocalDef, LineErr
         ));
     }
     if let Some(text) = params.get("status-code") {
-        status = text
-            .parse::<u16>()
-            .ok()
-            .filter(|code| (200..=999).contains(code))
-            .and_then(|code| StatusCode::from_u16(code).ok())
-            .ok_or_else(|| LineError::invalid(format!("invalid status-code {}", quote(text))))?;
+        status = mock_status(text)?;
     }
     let mut header = HeaderMap::new();
     let header_text = get("header");

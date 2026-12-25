@@ -119,7 +119,7 @@ struct Section {
     heading: String,
     /// The backticked names that open a bullet, before its first colon.
     files: Vec<String>,
-    /// Whether a line states the SHA-256 of the package archive.
+    /// Whether a line states the SHA-256 of the package archive, or the revision of a git package.
     checksum: bool,
 }
 
@@ -147,8 +147,13 @@ fn sections(blocks: &[Block<'_>]) -> Result<BTreeMap<String, Section>, String> {
         };
         for &(_, line) in &block.lines {
             let hash = line.split('`').nth(1).unwrap_or_default();
-            section.checksum |= line.contains("archive checksum")
-                && hash.len() == 64
+            let length = match line {
+                _ if line.contains("archive checksum") => 64,
+                _ if line.starts_with("Git revision `") => 40,
+                _ => 0,
+            };
+            section.checksum |= length > 0
+                && hash.len() == length
                 && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
             let Some(bullet) = line.strip_prefix("- `") else {
                 continue;
@@ -175,7 +180,7 @@ fn sections(blocks: &[Block<'_>]) -> Result<BTreeMap<String, Section>, String> {
 fn checksum_problem(section: &Section, go_module: bool) -> Option<String> {
     (!go_module && !section.checksum).then(|| {
         format!(
-            "{PATCHES}: `## {}` does not state its package archive checksum",
+            "{PATCHES}: `## {}` does not state its package archive checksum or git revision",
             section.heading
         )
     })
@@ -576,6 +581,16 @@ mod tests {
         if let Err(problems) = check(&root) {
             panic!("{problems}");
         }
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+        let manifest: toml_edit::DocumentMut = read("Cargo.toml").parse().unwrap();
+        for name in ["easytier-core", "easytier-proto"] {
+            let rev = &manifest["workspace"]["dependencies"][name]["rev"];
+            let stated = format!("Git revision `{}` of", rev.as_str().unwrap());
+            assert!(
+                read(PATCHES).contains(&stated),
+                "{name} is not at the vendored revision"
+            );
+        }
     }
 
     fn map(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -940,6 +955,20 @@ mod tests {
             .replace("\n\n## x 1.0", "\n```\n\n## x 1.0");
         let found = table(&blocks(&body), NEED, &NEED_HEADER).unwrap_err();
         assert!(found.contains("has no table"), "{found}");
+    }
+
+    #[test]
+    fn a_git_section_states_its_whole_revision() {
+        let revision = "a".repeat(40);
+        let patches = format!(
+            "## whole 1.0\n\nGit revision `{revision}` of <https://example.com/x>.\n\n\
+             ## short 1.0\n\nGit revision `aaaaaaa` of <https://example.com/x>.\n\n\
+             ## swapped 1.0\n\nThe package archive checksum is `{revision}`.\n"
+        );
+        let found = sections(&blocks(&patches)).unwrap();
+        assert_eq!(checksum_problem(&found["whole"], false), None);
+        assert!(checksum_problem(&found["short"], false).is_some());
+        assert!(checksum_problem(&found["swapped"], false).is_some());
     }
 
     #[test]

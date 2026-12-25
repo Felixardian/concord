@@ -706,6 +706,56 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods, reason = "loopback sockets")]
+    async fn a_receive_retried_after_an_empty_read_keeps_its_limit() {
+        /// Queues three replies after a read that found nothing, and stays ready.
+        struct Late {
+            peer: std::net::UdpSocket,
+            to: SocketAddr,
+        }
+
+        impl SocketWatch for Late {
+            fn poll_read_ready(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn try_read(&self, read: &mut dyn FnMut() -> io::Result<usize>) -> io::Result<usize> {
+                let received = read();
+                if received.is_err() {
+                    for _ in 0..3 {
+                        self.peer.send_to(b"late", self.to)?;
+                    }
+                    // Loopback delivers in order, so the replies are queued once this is.
+                    self.peer.send_to(b"last", self.peer.local_addr()?)?;
+                    self.peer.recv(&mut [0; 4])?;
+                }
+                received
+            }
+        }
+
+        struct Watcher(Arc<Late>);
+
+        impl SocketWatcher for Watcher {
+            fn watch(&self, _socket: Arc<std::net::UdpSocket>) -> io::Result<Arc<dyn SocketWatch>> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let (session, _platform, _peer) = session_to(Arc::new(MapResolver::default())).await;
+        let to = SocketAddr::from(([127, 0, 0, 1], session.local_addr().unwrap().port()));
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        session.watch(&Watcher(Arc::new(Late { peer, to })));
+
+        let mut batch = RecvBatch::default();
+        let cx = &mut Context::from_waker(Waker::noop());
+        let polled = batch.limited(1, |batch| session.poll_recv_batch(cx, batch));
+
+        assert!(matches!(polled, Poll::Ready(Ok(()))));
+        assert_eq!(batch.iter().count(), 1);
+    }
+
     #[cfg(target_os = "linux")]
     mod watched {
         use std::sync::atomic::AtomicUsize;

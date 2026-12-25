@@ -1,8 +1,11 @@
 //! Which wrongly typed values refuse a profile as it is read, which wait until it is applied, and
 //! which refuse it at neither point.
 
+use concord_config::proxy::Transport;
 use concord_config::raw::RawConfig;
-use concord_config::{Capabilities, ConfigError, LoadOptions, Platform, load_raw, parse_raw_str};
+use concord_config::{
+    Capabilities, ConfigError, LoadOptions, Platform, ProxyKind, load_raw, load_str, parse_raw_str,
+};
 use serde_json::{Value, json};
 
 fn read(text: &str) -> Option<ConfigError> {
@@ -11,8 +14,10 @@ fn read(text: &str) -> Option<ConfigError> {
 
 fn apply_on(text: &str, platform: Platform) -> Result<(), ConfigError> {
     let options = LoadOptions {
-        capabilities: Capabilities::default(),
-        platform,
+        capabilities: Capabilities {
+            platform,
+            ..Capabilities::default()
+        },
         ..LoadOptions::default()
     };
     load_raw(parse_raw_str(text)?, &options).map(drop)
@@ -179,6 +184,28 @@ fn a_wrongly_typed_ntp_value_is_refused_on_read() {
 }
 
 #[test]
+fn a_map_where_a_list_belongs_is_refused() {
+    let cases = [
+        (
+            "dns: {enable: true, nameserver: [1.1.1.1], nameserver-policy: {a.test: {b: 1.1.1.1}}}\n",
+            "nameserver-policy",
+        ),
+        ("hosts: {a.test: {b: 1.1.1.1}}\n", "hosts"),
+        (
+            "sniffer: {enable: true, sniff: {TLS: {ports: {a: 443}}}}\n",
+            "ports",
+        ),
+    ];
+    assert_each(&cases, |(text, key)| {
+        let err = read(text).or_else(|| apply_on(text, Platform::Linux).err());
+        match err {
+            None => Some(format!("applied: {text}")),
+            Some(err) => (!err.to_string().contains(key)).then(|| format!("{text}: {err}")),
+        }
+    });
+}
+
+#[test]
 fn the_fallback_filter_is_judged_only_beside_a_fallback_that_is_asked() {
     assert_refused_on_read(&[
         (
@@ -280,6 +307,8 @@ fn weakly_typed_values_still_read_and_load() {
         "tun: {mtu: '1500', gso: 1, device: 5, exclude-dst-port: 53}",
         "sniffer: {enable: 'true', force-domain: a.test}",
         "ntp: {port: '123', interval: 999999999999, server: 1}",
+        "dns: {ipv6-timeout: 18446744073709551616.0}",
+        "ntp: {port: 9223372036854775808.0}",
     ]);
 }
 
@@ -469,9 +498,9 @@ fn a_bad_value_after_one_left_to_the_apply_is_still_refused_on_read() {
 #[test]
 fn a_number_mihomo_reads_is_left_to_the_apply() {
     assert_refused_on_apply(&[
-        ("tun: {mtu: 1500.0}", "tun.mtu"),
-        ("tun: {udp-timeout: 1e3}", "tun.udp-timeout"),
-        ("tun: {udp-timeout: 08}", "tun.udp-timeout"),
+        ("tun: {mtu: 1500.50}", "tun.mtu"),
+        ("tun: {udp-timeout: 15e-1}", "tun.udp-timeout"),
+        ("tun: {udp-timeout: 08.5}", "tun.udp-timeout"),
         ("tun: {udp-timeout: 1__000}", "tun.udp-timeout"),
         ("tun: {udp-timeout: -1e40}", "tun.udp-timeout"),
         (
@@ -495,20 +524,64 @@ fn a_number_mihomo_reads_is_left_to_the_apply() {
             "tun: {include-uid: [-9223372036854775809]}",
             "tun.include-uid",
         ),
+        ("tun: {include-uid: [1000.50]}", "tun.include-uid"),
+        ("tun: {exclude-dst-port: [53.50]}", "tun.exclude-dst-port"),
+        ("dns: {ipv6-timeout: 100.50}", "dns.ipv6-timeout"),
+        ("dns: {fake-ip-ttl: 1.50}", "dns.fake-ip-ttl"),
+        ("dns: {cache-max-size: 15e-1}", "dns.cache-max-size"),
         (
-            "dns: {ipv6-timeout: 18446744073709551616.0}",
-            "dns.ipv6-timeout",
+            "dns: {listen-routing-mark: 1.50}",
+            "dns.listen-routing-mark",
         ),
-        ("ntp: {port: 9223372036854775808.0}", "ntp.port"),
-        ("tun: {include-uid: [1000.0]}", "tun.include-uid"),
-        ("tun: {exclude-dst-port: [53.0]}", "tun.exclude-dst-port"),
-        ("dns: {ipv6-timeout: 100.0}", "dns.ipv6-timeout"),
-        ("dns: {fake-ip-ttl: 1.0}", "dns.fake-ip-ttl"),
-        ("dns: {cache-max-size: 1e3}", "dns.cache-max-size"),
-        ("dns: {listen-routing-mark: 1.0}", "dns.listen-routing-mark"),
-        ("ntp: {port: 123.0}", "ntp.port"),
-        ("ntp: {interval: 3e1}", "ntp.interval"),
+        ("ntp: {port: 123.50}", "ntp.port"),
+        ("ntp: {interval: 35e-1}", "ntp.interval"),
     ]);
+}
+
+#[test]
+fn an_integer_written_as_a_float_is_read_and_text_keeps_its_spelling() {
+    let options = LoadOptions {
+        capabilities: Capabilities::full(),
+        ..LoadOptions::default()
+    };
+    let load = |period: &str| {
+        let text = format!(
+            "proxies:
+  - {{name: 1.10, type: ss, server: a.test, port: 443.0, cipher: aes-128-gcm, password: 30.0}}
+  - name: v
+    type: vless
+    server: a.test
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    network: xhttp
+    reality-opts: {{public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA, short-id: 1e10}}
+    xhttp-opts: {{path: /, reuse-settings: {{h-keep-alive-period: {period}}}}}
+"
+        );
+        load_str(&text, &options)
+    };
+    for (written, expected) in [("30.0", 30), ("30.5", 30), ("1e3", 1000), ("\"30.0\"", 30)] {
+        let profile = load(written).unwrap_or_else(|err| panic!("{written}: {err}"));
+        let [ss, vless] = profile.proxies.as_slice() else {
+            panic!("{written}: {:?}", profile.proxies);
+        };
+        let (ProxyKind::Ss(ss_opts), ProxyKind::Vless(vless)) = (&ss.kind, &vless.kind) else {
+            panic!("{written}: {:?}", profile.proxies);
+        };
+        assert_eq!(
+            (ss.name.as_str(), ss_opts.password.as_str(), ss_opts.port),
+            ("1.10", "30.0", 443)
+        );
+        assert_eq!(vless.tls.reality.as_ref().unwrap().short_id, "1e10");
+        let Transport::Xhttp(xhttp) = &vless.transport else {
+            panic!("{written}: {:?}", vless.transport);
+        };
+        let period = xhttp.reuse.as_ref().unwrap().h_keep_alive_period;
+        assert_eq!(period, expected, "{written}");
+    }
+    let err = load("\"30.5\"").unwrap_err().to_string();
+    assert!(err.contains("h-keep-alive-period"), "{err}");
 }
 
 #[test]

@@ -255,12 +255,10 @@ fn fallback_filters(config: &DnsConfig, rules: &dyn RuleEnv) -> Result<Filters, 
             "DNS fallback-filter.geoip is on without a geoip-code; the GeoIP filter is skipped"
         );
     } else if source.geoip {
-        let lookup = rules.geoip().map_err(|err| {
+        let country = rules.geoip(&source.geoip_code).map_err(|err| {
             DnsError::rule(format!("load GeoIP dns fallback filter error, {err}"), err)
         })?;
-        filters
-            .ip
-            .push(Arc::new(GeoFallback::new(lookup, &source.geoip_code)));
+        filters.ip.push(Arc::new(GeoFallback { country }));
     }
     if !source.ipcidr.is_empty() {
         filters
@@ -329,6 +327,7 @@ fn enhancer(
             enhancer.mode = DnsMode::FakeIp;
             enhancer.skipper = Some(skipper(config, rules)?);
             enhancer.fake_ttl = config.fake_ip_ttl.max(1);
+            enhancer.map_answers = !config.fake_ip_disable_mapping;
             let old4 = previous.and_then(|old| old.enhancer.pool4.as_ref());
             let old6 = previous.and_then(|old| old.enhancer.pool6.as_ref());
             let (v4, v6) = config
@@ -339,6 +338,34 @@ fn enhancer(
         }
     }
     Ok(enhancer.with_mapping())
+}
+
+enum Role<'a> {
+    Serving {
+        previous: Option<&'a Resolver>,
+        own: Option<Arc<Resolver>>,
+    },
+    /// The joined network's own lookups, which want real addresses and serve no client.
+    OwnLookups(Option<BoundListener>),
+}
+
+type Settled = (Enhancer, Option<Arc<Resolver>>, Option<BoundListener>);
+
+impl Role<'_> {
+    fn settle(
+        self,
+        config: &DnsConfig,
+        ipv6: bool,
+        stored: bool,
+        rules: &dyn RuleEnv,
+    ) -> Result<Settled, DnsError> {
+        Ok(match self {
+            Role::Serving { previous, own } => {
+                (enhancer(config, ipv6, stored, rules, previous)?, own, None)
+            }
+            Role::OwnLookups(listener) => (Enhancer::plain(config.use_hosts, ipv6), None, listener),
+        })
+    }
 }
 
 impl Resolver {
@@ -367,23 +394,20 @@ impl Resolver {
                 let own = deps.for_own_lookups();
                 let listener = bound.filter(|_| config.enhanced_mode == EnhancedMode::FakeIp);
                 let system = system.clone();
-                Some(Self::assemble(
-                    config, hosts, own, None, system, None, listener,
-                )?)
+                let role = Role::OwnLookups(listener);
+                Some(Self::assemble(config, hosts, own, system, role)?)
             }
             None => None,
         };
-        Self::assemble(config, hosts, deps, own, system, previous, None)
+        Self::assemble(config, hosts, deps, system, Role::Serving { previous, own })
     }
 
     fn assemble(
         config: &DnsConfig,
         hosts: &HostsConfig,
         deps: ResolverDeps,
-        own: Option<Arc<Self>>,
         system: Arc<SystemServers>,
-        previous: Option<&Resolver>,
-        listener: Option<BoundListener>,
+        role: Role<'_>,
     ) -> Result<Arc<Self>, DnsError> {
         let mut builder = Builder::new(config, &deps, system.clone());
         let tasks = builder.shared.tasks.clone();
@@ -413,7 +437,7 @@ impl Resolver {
 
         let ipv6 = config.ipv6 && deps.ipv6;
         let rules = deps.rules.as_ref();
-        let enhancer = enhancer(config, ipv6, deps.store_fake_ip, rules, previous)?;
+        let (enhancer, own, listener) = role.settle(config, ipv6, deps.store_fake_ip, rules)?;
         let hosts = Hosts::from_config(hosts, config.enable && config.use_system_hosts)?;
 
         if !config.enable {

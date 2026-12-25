@@ -375,7 +375,8 @@ impl Dispatcher {
         let (host, override_dest) = match self.sniff_domain(stream, head, candidates).await {
             Ok(found) => found,
             Err(err) => {
-                if !force {
+                // Says nothing of what the address serves, as a browser's speculative connection.
+                if !force && err != SniffError::Closed {
                     self.skip_list().record_failure(dst);
                 }
                 tracing::debug!(?dst, %err, "[Sniffer] all sniffing failed");
@@ -516,6 +517,7 @@ async fn peek<S: AsyncRead + Unpin>(
     head.truncate(filled);
     match open {
         Ok(open) if filled >= want => Ok(open),
+        Ok(_) if filled == 0 => Err(SniffError::Closed),
         _ => Err(SniffError::Read),
     }
 }

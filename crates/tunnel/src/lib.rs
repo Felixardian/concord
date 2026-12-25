@@ -4,6 +4,8 @@
 mod dns_upstream;
 mod fixed;
 mod flow;
+mod inner;
+mod metered;
 mod route;
 mod runtime;
 mod smart;

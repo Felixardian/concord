@@ -44,7 +44,7 @@ fn tls12_iv(suite: &Tls12CipherSuite, iv: &Iv) -> io::Result<(Vec<u8>, Vec<u8>)>
 }
 
 /// The suite's own AEAD, as rustls builds it for itself.
-fn encrypter(
+pub(crate) fn encrypter(
     suite: SupportedCipherSuite,
     secrets: ConnectionTrafficSecrets,
     seq: u64,
@@ -70,24 +70,7 @@ fn encrypter(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn test_encrypter(
-    suite: SupportedCipherSuite,
-    secrets: ConnectionTrafficSecrets,
-    seq: u64,
-) -> io::Result<Box<dyn MessageEncrypter>> {
-    encrypter(suite, secrets, seq)
-}
-
-#[cfg(test)]
-pub(crate) fn test_decrypter(
-    suite: SupportedCipherSuite,
-    secrets: ConnectionTrafficSecrets,
-) -> io::Result<Box<dyn MessageDecrypter>> {
-    decrypter(suite, secrets)
-}
-
-fn decrypter(
+pub(crate) fn decrypter(
     suite: SupportedCipherSuite,
     secrets: ConnectionTrafficSecrets,
 ) -> io::Result<Box<dyn MessageDecrypter>> {

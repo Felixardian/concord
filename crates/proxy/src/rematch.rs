@@ -15,9 +15,9 @@ pub(crate) struct Rematch {
 }
 
 impl Rematch {
-    pub(crate) fn new(name: &str, opts: &RematchOpts) -> Self {
+    pub(crate) fn new(name: &str, kind: OutboundKind, opts: &RematchOpts) -> Self {
         Self {
-            closed: Reject::new(name, OutboundKind::Rematch),
+            closed: Reject::new(name, kind),
             update: concord_common::outbound::Rematch {
                 name: opts.target_rematch_name.as_deref().map(Arc::from),
                 sub_rule: opts.target_sub_rule.as_deref().map(Arc::from),

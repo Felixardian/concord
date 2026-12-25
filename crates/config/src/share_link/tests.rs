@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 
+use super::decode::decode_subscription_text;
 use super::*;
 use crate::lenient::scalar_text;
 
@@ -37,7 +38,7 @@ fn check(proxy: Value, prefix: &str, want: &[(&str, &str)]) {
         link.starts_with(prefix),
         "link {link:?} does not start with {prefix:?}"
     );
-    let read = decode_subscription(&link).unwrap_or_default();
+    let read = decode_subscription_text(&link).unwrap_or_default();
     assert_eq!(read.len(), 1, "link {link:?} read back as {read:?}");
     for (path, expected) in want {
         let got = go_sprint(lookup(&read[0], path));
@@ -185,7 +186,7 @@ fn vless_links_read_back() {
 fn trojan_and_quic_links_read_back() {
     check(
         json!({"name": "trojan", "type": "trojan", "server": "e.example", "port": 443,
-            "password": "pass word", "sni": "sni.example", "skip-cert-verify": true,
+            "password": "pass word", "sni": "sni.example", "skip-cert-verify": 1,
             "alpn": ["h2", "http/1.1"], "network": "grpc", "grpc-opts": {"grpc-service-name": "g"}}),
         "",
         &[
@@ -231,6 +232,17 @@ fn trojan_and_quic_links_read_back() {
             ("obfs-password", "op"),
             ("sni", "hy2.example"),
             ("skip-cert-verify", "true"),
+        ],
+    );
+    check(
+        json!({"name": "hy2-v6", "type": "hysteria2", "server": "2001:db8::1", "port": 443,
+            "ports": "443,20000-30000", "password": "p@ss:w/%"}),
+        "",
+        &[
+            ("server", "2001:db8::1"),
+            ("port", "443"),
+            ("ports", "443,20000-30000"),
+            ("password", "p@ss:w/%"),
         ],
     );
     check(
@@ -366,13 +378,13 @@ fn decoding_answers_each_line_on_its_own() {
 #[test]
 fn subscriptions_dedupe_names_and_accept_base64() {
     let text = "trojan://a@x.example:443#n\ntrojan://b@y.example:443#n\n";
-    let proxies = decode_subscription(text).unwrap();
+    let proxies = decode_subscription_text(text).unwrap();
     assert_eq!(proxies[0]["name"], "n");
     assert_eq!(proxies[1]["name"], "n-01");
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
-    assert_eq!(decode_subscription(&encoded).unwrap().len(), 2);
-    assert!(decode_subscription("nothing here").is_err());
+    assert_eq!(decode_subscription_text(&encoded).unwrap().len(), 2);
+    assert!(decode_subscription_text("nothing here").is_err());
 }
 
 const GBK_COMMENT: &[u8] = b"# \xb6\xa9\xd4\xc4\xd0\xc5\xcf\xa2\n";
@@ -437,7 +449,7 @@ fn subscriptions_accept_url_safe_base64() {
     let url = base64::engine::general_purpose::URL_SAFE.encode(text);
     assert!(std.contains(['+', '/']) && url.contains(['-', '_']));
     for encoded in [url.clone(), url.trim_end_matches('=').to_string()] {
-        let proxies = decode_subscription(&encoded).unwrap();
+        let proxies = decode_subscription_text(&encoded).unwrap();
         assert_eq!(proxies.len(), 2);
         assert_eq!(proxies[0]["server"], "x.example");
         assert_eq!(proxies[1]["server"], "y.example");
@@ -448,16 +460,43 @@ fn subscriptions_accept_url_safe_base64() {
         .map(|c| std::str::from_utf8(c).unwrap())
         .collect::<Vec<_>>()
         .join("\r\n");
-    assert_eq!(decode_subscription(&wrapped).unwrap().len(), 2);
+    assert_eq!(decode_subscription_text(&wrapped).unwrap().len(), 2);
 }
 
 #[test]
 fn hysteria2_port_hopping_links() {
     let proxies =
-        decode_subscription("hysteria2://pw@h.example:443,20000-30000/?sni=s#hop").unwrap();
+        decode_subscription_text("hysteria2://pw@h.example:443,20000-30000/?sni=s#hop").unwrap();
     assert_eq!(proxies[0]["port"], "443");
     assert_eq!(proxies[0]["ports"], "443,20000-30000");
     assert_eq!(proxies[0]["password"], "pw");
+    for (link, server, port, ports) in [
+        (
+            "hysteria2://pw@[2001:db8::1]:20000-30000/?sni=s#v6",
+            "2001:db8::1",
+            "20000",
+            "20000-30000",
+        ),
+        (
+            "hy2://pw@[2001:db8::1]:443,20000-30000#v6",
+            "2001:db8::1",
+            "443",
+            "443,20000-30000",
+        ),
+    ] {
+        let read = decode_link(link);
+        assert_eq!(read[0]["server"], server, "{link}");
+        assert_eq!(read[0]["port"], port, "{link}");
+        assert_eq!(read[0]["ports"], ports, "{link}");
+    }
+    for (link, port) in [
+        ("hysteria2://pw@[2001:db8::1]:8443#v6", "8443"),
+        ("hysteria2://pw@[2001:db8::1]#v6", "443"),
+    ] {
+        let read = decode_link(link);
+        assert_eq!(read[0]["port"], port, "{link}");
+        assert!(read[0].get("ports").is_none(), "{link}");
+    }
 }
 
 #[test]
@@ -658,9 +697,9 @@ fn protocol_line_decoders_cover_realm_tuic_socks_ss_and_mieru_variants() {
         })
     );
     let hy2_escaped = decode_link("hysteria2://p%40ss@h.example:443#esc");
-    assert_eq!(hy2_escaped[0]["password"], "p%40ss");
+    assert_eq!(hy2_escaped[0]["password"], "p@ss");
     let hy2_canonical = decode_link("hysteria2://p%61ss:w%3a1@h.example:443#canon");
-    assert_eq!(hy2_canonical[0]["password"], "pass:w%3A1");
+    assert_eq!(hy2_canonical[0]["password"], "pass:w:1");
     assert!(decode_link("hysteria2://p%zz@h.example:443#bad").is_empty());
 
     let tuic = decode_link("tuic://tok@t.example:443?disable_sni=1#tv4");

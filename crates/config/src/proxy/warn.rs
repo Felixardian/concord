@@ -1,6 +1,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
+use super::ProxyKind;
 use super::types::*;
 
 /// A WireGuard `dns` entry the core can use, and whether it is TCP: plain UDP, or `udp://` or `tcp://` with an
@@ -45,6 +46,8 @@ fn tls_of(kind: &ProxyKind) -> Option<&TlsOpts> {
         ProxyKind::Socks5(o) => Some(&o.tls),
         ProxyKind::Http(o) => Some(&o.tls),
         ProxyKind::Hysteria(o) => Some(&o.tls),
+        ProxyKind::GostRelay(o) => Some(&o.tls),
+        ProxyKind::TrustTunnel(o) => Some(&o.tls),
         _ => None,
     }
 }
@@ -88,10 +91,27 @@ fn unavailable_congestion(kind: &ProxyKind) -> Option<&str> {
     name.eq_ignore_ascii_case("bbr3").then_some(name.as_str())
 }
 
+/// Why a node that asks for `udp` does not offer it.
+fn udp_unavailable(def: &ProxyDef) -> Option<&'static str> {
+    if !def.common.udp {
+        return None;
+    }
+    match &def.kind {
+        ProxyKind::Masque(o) if o.network == "h3-l4proxy" => {
+            Some("udp is not available with network h3-l4proxy, so the node carries TCP only")
+        }
+        ProxyKind::Naive(o) if !o.udp_over_tcp => {
+            Some("udp needs udp-over-tcp, so the node carries TCP only")
+        }
+        _ => None,
+    }
+}
+
 /// What the node's options say that the app should show, beyond the keys it ignores and what makes
 /// it unsupported.
 pub(crate) fn proxy_notes(def: &ProxyDef) -> Vec<String> {
     let mut out = Vec::new();
+    out.extend(udp_unavailable(def).map(str::to_string));
     if let Some(name) = unavailable_congestion(&def.kind) {
         out.push(format!(
             "ip-stack.congestion-controller {name} is not available, so cubic runs instead"
@@ -221,6 +241,39 @@ mod tests {
                 ["client-fingerprint `chrome_psk` is deprecated and is treated as `chrome`"],
                 "{case}"
             );
+        }
+    }
+
+    #[test]
+    fn a_node_that_asks_for_udp_it_cannot_carry_is_named() {
+        let masque = |network: &str, udp: bool| {
+            warnings(json!({
+                "name": "m", "type": "masque", "server": "h.test", "port": 443, "udp": udp,
+                "private-key": "cA==", "public-key": "cA==", "ip": "172.16.0.2/32",
+                "network": network,
+            }))
+        };
+        let naive = |uot: bool, udp: bool| {
+            warnings(json!({
+                "name": "n", "type": "naive", "server": "h.test", "port": 443,
+                "username": "u", "password": "p", "udp": udp, "udp-over-tcp": uot,
+            }))
+        };
+        assert_eq!(
+            masque("h3-l4proxy", true),
+            ["udp is not available with network h3-l4proxy, so the node carries TCP only"]
+        );
+        assert_eq!(
+            naive(false, true),
+            ["udp needs udp-over-tcp, so the node carries TCP only"]
+        );
+        for quiet in [
+            masque("h3-l4proxy", false),
+            masque("h2", true),
+            naive(true, true),
+            naive(false, false),
+        ] {
+            assert_eq!(quiet, Vec::<String>::new());
         }
     }
 

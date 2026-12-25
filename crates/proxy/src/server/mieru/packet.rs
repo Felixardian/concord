@@ -11,6 +11,7 @@ use concord_common::serve::{
     HeldUdp, InboundCx, Peer, ReloadOutcome, StartedUdp, UdpEndpoint, UdpReload, UdpServe,
 };
 use concord_common::task::until_cancelled;
+use concord_platform::is_unconnected_icmp_report;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -124,14 +125,7 @@ pub(super) async fn send_datagram(
     };
     match until_cancelled(&socket.stop, socket.udp.socket().send_to(datagram, target)).await {
         Some(Ok(_)) => Ok(()),
-        Some(Err(err))
-            if matches!(
-                err.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-            ) =>
-        {
-            Ok(())
-        }
+        Some(Err(err)) if is_unconnected_icmp_report(&err) => Ok(()),
         Some(Err(err)) => Err(err),
         None => Err(io::ErrorKind::BrokenPipe.into()),
     }
@@ -159,10 +153,7 @@ async fn udp_loop(
             got = socket.udp.socket().recv_from(&mut buf) => {
                 let (len, from) = match got {
                     Ok(got) => got,
-                    Err(err) if matches!(
-                        err.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                    ) => continue,
+                    Err(err) if is_unconnected_icmp_report(&err) => continue,
                     Err(err) => {
                         tracing::debug!(%err, "mieru server: udp recv failed");
                         break;
@@ -376,6 +367,7 @@ mod tests {
     use super::*;
     use crate::mieru::cipher::PacketCipher;
     use crate::mieru::pattern::Pattern;
+    use crate::mieru::session::{OutAction, SessionRole};
 
     fn datagrams() -> Arc<Datagrams> {
         let pattern = Arc::new(Pattern::parse("").unwrap());
@@ -438,6 +430,7 @@ mod tests {
         ] {
             inbound.try_send(segment).ok().unwrap();
         }
+        let from_client = inbound.clone();
         let close = session_segment(meta::CLOSE_REQUEST, 3);
         if by_peer {
             inbound.try_send(close).ok().unwrap();
@@ -476,6 +469,12 @@ mod tests {
                 let reply = cipher.open(&acked[..NONCE_LEN], sealed).unwrap();
                 !matches!(Meta::decode(&reply).unwrap(), Meta::Data { unack: 3, .. })
             } {}
+            // The client takes the open response, so the close has nothing to wait for.
+            let mut ack = data_segment(2);
+            if let Meta::Data { kind, unack, .. } = &mut ack.meta {
+                (*kind, *unack) = (meta::ACK_C2S, 1);
+            }
+            from_client.send(ack).await.ok().unwrap();
             stream.shutdown().await.unwrap();
         }
         let told = if by_peer {
@@ -552,6 +551,100 @@ mod tests {
             closed.stream.read_to_end(&mut got).await.unwrap();
             assert_eq!(got, [0, 0], "closed by the peer: {by_peer}");
         }
+    }
+
+    type Sent = (Duration, Vec<u8>);
+
+    struct Vanished {
+        datagrams: Arc<Datagrams>,
+        die: CancellationToken,
+        started: tokio::time::Instant,
+        sent: Arc<Mutex<Vec<Sent>>>,
+    }
+
+    impl SessionRole for Vanished {
+        const KINDS: &'static meta::Kinds = &meta::SERVER;
+        const DEFER_DATA: bool = false;
+        const REPLY_OPEN_ON_IN: bool = true;
+
+        fn die(&self) -> &CancellationToken {
+            &self.die
+        }
+
+        fn datagrams(&self) -> &Datagrams {
+            &self.datagrams
+        }
+
+        fn classify_out(&self, _: Out) -> Option<OutAction> {
+            None
+        }
+
+        async fn transmit(&self, datagram: &[u8]) -> io::Result<()> {
+            lock(&self.sent).push((self.started.elapsed(), datagram.to_vec()));
+            Ok(())
+        }
+
+        fn reply_detached(&self, _: Vec<u8>) {}
+
+        fn on_remove(&self, _: u32) {}
+    }
+
+    /// mieru v3.41.0 waits 2 s, 3 s and 4.5 s for the three transmissions a stalled close
+    /// allows (`pkg/protocol/session.go:1383-1390`).
+    #[tokio::test(start_paused = true)]
+    async fn a_close_to_a_vanished_client_ends_after_three_backed_off_transmissions() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let role = Vanished {
+            datagrams: datagrams(),
+            die: CancellationToken::new(),
+            started: tokio::time::Instant::now(),
+            sent: sent.clone(),
+        };
+        let (events, _events) = mpsc::channel(1);
+        let (out, out_rx) = mpsc::channel(1);
+        let (inbound, inbound_rx) = mpsc::channel(1);
+        let open = Inbound {
+            meta: Meta::Session {
+                kind: meta::OPEN_REQUEST,
+                id: 1,
+                seq: 0,
+                status: 0,
+                payload_len: 0,
+                suffix_len: 0,
+            },
+            payload: Vec::new(),
+        };
+        inbound.try_send(open).ok().unwrap();
+        tokio::join!(
+            Session::new(role, 1, events, inbound_rx).run(out_rx),
+            async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                drop(out);
+            }
+        );
+
+        let cipher = PacketCipher::new(&[0; 32], "alice", Pattern::parse("").unwrap().nonce);
+        let timed: Vec<(u8, u128)> = lock(&sent)
+            .iter()
+            .filter_map(|(at, datagram)| {
+                let head = cipher
+                    .open(&datagram[..NONCE_LEN], &datagram[NONCE_LEN..NON_HEADER])
+                    .unwrap();
+                match Meta::decode(&head).unwrap() {
+                    Meta::Session { kind, .. } => Some((kind, (at.as_millis() + 50) / 100)),
+                    Meta::Data { .. } => None,
+                }
+            })
+            .collect();
+        assert_eq!(
+            timed,
+            [
+                (meta::OPEN_RESPONSE, 0),
+                (meta::OPEN_RESPONSE, 20),
+                (meta::OPEN_RESPONSE, 50),
+                (meta::CLOSE_REQUEST, 95),
+            ]
+        );
     }
 
     #[tokio::test]

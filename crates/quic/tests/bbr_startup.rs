@@ -448,8 +448,10 @@ impl BbrHarness {
             ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_tls).unwrap()));
         client_cfg.transport_config(Arc::new(client_transport));
 
-        let mut client_ep = Endpoint::new(Arc::new(client_ep_cfg), None, true, None);
-        let server_ep = Endpoint::new(Default::default(), Some(Arc::new(server_cfg)), false, None);
+        // quinn skips packet numbers at random, which can put a packet past the loss threshold.
+        let seed = Some([7; 32]);
+        let mut client_ep = Endpoint::new(Arc::new(client_ep_cfg), None, true, seed);
+        let server_ep = Endpoint::new(Default::default(), Some(Arc::new(server_cfg)), false, seed);
         let start = Instant::now();
         let client_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 41001));
         let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 41002));

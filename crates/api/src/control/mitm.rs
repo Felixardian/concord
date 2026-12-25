@@ -1,4 +1,4 @@
-use concord_common::exchange_query::{ExchangeFilter, ExchangeQuery};
+use concord_engine::mitm_types::{ExchangeFilter, ExchangeQuery};
 use concord_engine::{Engine, Failure};
 use concord_proto::ApiError;
 use concord_proto::types::*;
@@ -59,6 +59,7 @@ impl Control {
                     &params.arguments,
                     &params.attachments,
                     params.language,
+                    params.system_version,
                 )
             })
             .await?;
@@ -241,7 +242,7 @@ fn exchange_query(params: MitmQueryParams) -> Result<ExchangeQuery, ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use concord_common::exchange_query::{ContentKind, StatusClass};
+    use concord_engine::mitm_types::{ContentKind, StatusClass};
     use concord_proto::ErrorData;
 
     use super::*;

@@ -3,26 +3,28 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::sync::lock;
+use concord_config::mitm::modules::MITM_DIR;
 use concord_platform::{HomeDir, StringMapFile};
-
-use crate::ca::AUTHORITY_DIR;
 
 /// Surge manual (`$persistentStore.write`): 4 MB on iOS, 32 MB on Mac; Concord uses 4 MiB on
 /// both platforms.
 const MAX_VALUE: usize = 4 << 20;
-const MAX_SIZE: usize = 8 << 20;
+pub(crate) const MAX_SIZE: usize = 8 << 20;
 const FLUSH_DELAY: Duration = Duration::from_millis(10);
 
 pub struct Store {
     home: Arc<HomeDir>,
+    /// What the values may take together.
+    limit: usize,
     file: Mutex<Option<Arc<StringMapFile>>>,
     scheduled: AtomicBool,
 }
 
 impl Store {
-    pub fn new(home: Arc<HomeDir>) -> Arc<Store> {
+    pub fn new(home: Arc<HomeDir>, limit: usize) -> Arc<Store> {
         Arc::new(Store {
             home,
+            limit,
             file: Mutex::default(),
             scheduled: AtomicBool::new(false),
         })
@@ -31,8 +33,8 @@ impl Store {
     fn file(&self) -> Option<Arc<StringMapFile>> {
         let mut slot = lock(&self.file);
         if slot.is_none() {
-            let name = format!("{AUTHORITY_DIR}/store.json");
-            match StringMapFile::open(self.home.clone(), &name, MAX_SIZE) {
+            let name = format!("{MITM_DIR}/store.json");
+            match StringMapFile::open(self.home.clone(), &name, self.limit) {
                 Ok(file) => *slot = Some(Arc::new(file)),
                 Err(err) => tracing::warn!("[MITM] opening the script store: {err}"),
             }
@@ -65,7 +67,10 @@ impl Store {
             return false;
         };
         if !file.update(key, value) {
-            tracing::warn!("[MITM] the script store is full at {} MB", MAX_SIZE >> 20);
+            tracing::warn!(
+                "[MITM] the script store is full at {} KiB",
+                self.limit >> 10
+            );
             return false;
         }
         if file.dirty() && !self.scheduled.swap(true, Ordering::AcqRel) {
@@ -103,18 +108,27 @@ mod tests {
     fn values_persist_across_stores_and_obey_the_limits() {
         let dir = tempfile::tempdir().unwrap();
         let home = Arc::new(HomeDir::new(dir.path()));
-        let store = Store::new(home.clone());
+        let store = Store::new(home.clone(), MAX_SIZE);
         assert!(store.write("k", "v"));
         assert!(!store.write("big", &"x".repeat(MAX_VALUE + 1)));
         store.flush();
-        let again = Store::new(home);
+        let again = Store::new(home, MAX_SIZE);
         assert_eq!(again.read("k").as_deref(), Some("v"));
         assert!(again.remove("k"));
         again.flush();
         assert_eq!(
-            Store::new(Arc::new(HomeDir::new(dir.path()))).read("k"),
+            Store::new(Arc::new(HomeDir::new(dir.path())), MAX_SIZE).read("k"),
             None
         );
+    }
+
+    #[test]
+    fn a_host_keeps_the_store_smaller() {
+        let dir = tempfile::tempdir().unwrap();
+        let most = 1 << 20;
+        let engine = super::super::QuickJs::new(Arc::new(HomeDir::new(dir.path())), most);
+        assert!(engine.store.write("a", &"x".repeat(most / 2)));
+        assert!(!engine.store.write("b", &"x".repeat(most / 2)));
     }
 
     #[cfg(unix)]
@@ -122,7 +136,7 @@ mod tests {
     fn the_store_file_is_private() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(Arc::new(HomeDir::new(dir.path())));
+        let store = Store::new(Arc::new(HomeDir::new(dir.path())), MAX_SIZE);
         store.write("k", "v");
         store.flush();
         let mode = std::fs::metadata(dir.path().join("mitm/store.json"))
@@ -139,11 +153,11 @@ mod tests {
         let file = dir.path().join("mitm/store.json");
         home.write_private(&file, br#"{"keep":"kept","remove":"old"}"#)
             .unwrap();
-        let store = Store::new(home.clone());
+        let store = Store::new(home.clone(), MAX_SIZE);
         assert_eq!(store.read("remove").as_deref(), Some("old"));
         assert!(store.remove("remove"));
         store.flush();
-        let again = Store::new(home);
+        let again = Store::new(home, MAX_SIZE);
         assert_eq!(again.read("remove"), None);
         assert_eq!(again.read("keep").as_deref(), Some("kept"));
     }

@@ -54,7 +54,7 @@ impl MeshConfig {
 
     /// Whether `mesh` joins the tailnet, from `enable` alone, so that a field a patch has yet to
     /// resolve leaves the answer as written. Omitted, empty or null `tailscale:` does not join.
-    pub(crate) fn joins(map: &Map) -> Result<bool> {
+    pub fn joins(map: &Map) -> Result<bool> {
         match Fields::new(map, "mesh", false).sub("tailscale")? {
             Some(mut fields) => fields.boolean("enable"),
             None => Ok(false),

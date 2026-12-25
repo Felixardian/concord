@@ -4,7 +4,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::Path;
 
-use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_OPEN};
+use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
 use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
@@ -14,7 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::{
     Guard, delete_handle, file_info, is_name_surrogate_handle, nt_create_relative, open_dir,
-    split_name, verify_plain_directory,
+    split_name,
 };
 
 pub(in crate::home) fn list_children_with_type(
@@ -113,19 +113,6 @@ fn remove_entry_handle(root: OwnedHandle) -> io::Result<()> {
             delete_handle(frame.handle.as_raw_handle())?;
         }
     }
-}
-
-pub(in crate::home) fn remove_dir(
-    base: &Path,
-    names: &[OsString],
-    guard: &Guard,
-) -> io::Result<()> {
-    let (parents, name) = split_name(names)?;
-    let parent = open_dir(base, parents, false, false, guard)?;
-    let access = DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-    let handle = nt_create_relative(&parent, name, access, FILE_OPEN, FILE_DIRECTORY_FILE, None)?;
-    verify_plain_directory(&handle)?;
-    delete_handle(handle.as_raw_handle())
 }
 
 pub(in crate::home) fn remove_dir_all(

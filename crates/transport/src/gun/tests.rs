@@ -292,7 +292,7 @@ async fn a_dead_connection_is_replaced() {
     drop(client.dial(&Default::default()).await.unwrap());
     {
         let transport = lock(&client.pool).first().cloned().unwrap();
-        transport.close();
+        transport.reset();
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut conn = client.dial(&Default::default()).await.unwrap();
@@ -331,6 +331,29 @@ async fn echo_once(conn: &mut BoxStream, byte: u8) {
     let mut back = [0u8; 1];
     conn.read_exact(&mut back).await.unwrap();
     assert_eq!(back[0], byte);
+}
+
+#[tokio::test]
+async fn a_reset_ends_the_streams_of_pooled_connections() {
+    let seen = Arc::new(Seen::default());
+    let client = GunClient::with_windows(
+        opts(),
+        dial_to_server(seen.clone(), 200),
+        concord_common::Tasks::current(Default::default(), Default::default()),
+        None,
+    );
+    let mut old = client.dial(&Default::default()).await.unwrap();
+    echo_once(&mut old, 1).await;
+    client.reset_sessions();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), old.read(&mut byte)).await;
+    assert!(!matches!(
+        read.expect("the stream outlived the reset"),
+        Ok(1)
+    ));
+    let mut new = client.dial(&Default::default()).await.unwrap();
+    echo_once(&mut new, 2).await;
+    assert_eq!(seen.connections.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -728,12 +751,12 @@ async fn mid_flight_lower_peer_limit_opens_another_connection() {
     lower.notify_one();
     lowered.notified().await;
     for _ in 0..40 {
-        if lock(&client.pool)[0].peer_max_streams() == 2 {
+        if !lock(&client.pool)[0].has_capacity() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(lock(&client.pool)[0].peer_max_streams(), 2);
+    assert!(!lock(&client.pool)[0].has_capacity());
 
     let mut third = tokio::time::timeout(Duration::from_secs(2), client.dial(&Default::default()))
         .await

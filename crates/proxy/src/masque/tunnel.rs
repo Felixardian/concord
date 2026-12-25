@@ -7,23 +7,19 @@ use concord_netstack::icmp;
 use gotatun::packet::{Packet, PacketBufPool};
 use gotatun::tun::{IpRecv, IpSend};
 use tokio::io::AsyncReadExt;
-use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, ReusableBoxFuture};
 
 use super::body::{Body, Sent};
 use super::config::Config;
-use super::h3::{Client, Driver};
+use super::h3::Client;
 use super::{capsule, datagram};
+use crate::stack::net::{StackTunnel, TunnelNet};
 use crate::stack::{Stack, StackConfig, StackDriver, StackRecv, StackSend};
-use crate::wireguard::dns::RemoteDns;
 
 pub(super) struct Tunnel {
-    pub(super) stack: Arc<Stack>,
-    pub(super) dns: RemoteDns,
+    net: TunnelNet,
     stop: CancellationToken,
     _driver: StackDriver,
-    _send: JoinHandle<()>,
-    _recv: JoinHandle<()>,
 }
 
 impl Drop for Tunnel {
@@ -32,10 +28,17 @@ impl Drop for Tunnel {
     }
 }
 
-impl Tunnel {
-    pub(super) fn usable(&self) -> bool {
+impl StackTunnel for Tunnel {
+    fn net(&self) -> &TunnelNet {
+        &self.net
+    }
+
+    fn usable(&self) -> bool {
         !self.stop.is_cancelled()
     }
+}
+
+impl Tunnel {
     pub(super) fn close(&self) {
         self.stop.cancel();
     }
@@ -63,7 +66,6 @@ impl Tunnel {
             config.tcp_buffers,
             tasks,
         );
-        let stack = wired.stack;
         let (read, mut write) = body.into_split();
         if h3.is_some() {
             capsule::send(&mut write, 3, &capsule::routes()).await?;
@@ -74,17 +76,17 @@ impl Tunnel {
         } else {
             h2_operations(wired.send, wired.recv, read, write, mtu)
         };
-        let (send, recv) = (spawn_io(send, &stop, tasks), spawn_io(recv, &stop, tasks));
+        spawn_io(send, &stop, tasks);
+        spawn_io(recv, &stop, tasks);
         Ok(Arc::new(Self {
-            stack,
-            dns: RemoteDns::new(
-                config.dns.clone(),
-                config.addrs.iter().any(|ip| ip.is_ipv6()),
+            net: TunnelNet::new(
+                wired.stack,
+                &config.dns,
+                config.link.egress.version(),
+                config.congestion,
             ),
             stop,
             _driver: wired.driver,
-            _send: send,
-            _recv: recv,
         }))
     }
 }
@@ -119,10 +121,6 @@ enum Task {
     Io {
         operation: Operation,
         stop: CancellationToken,
-    },
-    Connection {
-        driver: Box<Driver>,
-        conn: quinn::Connection,
     },
     Finish {
         sending: ReusableBoxFuture<'static, Sent>,
@@ -178,10 +176,6 @@ async fn drive(task: Task) {
                 }
             }
         },
-        Task::Connection { mut driver, conn } => {
-            driver.wait_idle().await;
-            conn.close(quinn::VarInt::from_u32(0), b"HTTP/3 driver ended");
-        }
         Task::Finish { sending, client } => {
             let (mut stream, result) = sending.await;
             if result.is_ok() {
@@ -192,27 +186,16 @@ async fn drive(task: Task) {
     }
 }
 
-fn spawn_io(operation: Operation, stop: &CancellationToken, tasks: &Tasks) -> JoinHandle<()> {
+fn spawn_io(operation: Operation, stop: &CancellationToken, tasks: &Tasks) {
     tasks.spawn(drive(Task::Io {
         operation,
         stop: stop.clone(),
-    }))
-}
-
-pub(super) fn spawn_driver(
-    driver: Driver,
-    conn: quinn::Connection,
-    tasks: &Tasks,
-) -> JoinHandle<()> {
-    tasks.spawn(drive(Task::Connection {
-        driver: Box::new(driver),
-        conn,
-    }))
+    }));
 }
 
 pub(super) fn finish_write(sending: ReusableBoxFuture<'static, Sent>, client: Arc<Client>) {
     let tasks = client.tasks.clone();
-    tasks.spawn_detached(drive(Task::Finish { sending, client }));
+    tasks.spawn(drive(Task::Finish { sending, client }));
 }
 
 fn h3_operations(

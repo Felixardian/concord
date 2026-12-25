@@ -12,6 +12,7 @@ mod easytier;
 mod masque;
 mod naive;
 mod transport;
+mod trusttunnel;
 use self::transport::{shadow_tls_opts, smux_opts, transport};
 mod wireguard;
 use self::wireguard::parse_wireguard;
@@ -21,10 +22,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use indexmap::IndexMap;
 use serde_json::Value;
 
+use super::ProxyKind;
 use super::types::*;
 use crate::Map;
+use crate::congestion::{bbr_profile, congestion_controller};
 use crate::error::{ConfigError, Result};
+use crate::host_settings::HostSettings;
 use crate::lenient::Fields;
+use crate::report::Platform;
 
 pub const T0_PROXY_TYPES: &[&str] = &[
     "direct",
@@ -55,51 +60,45 @@ pub const T1_PROXY_TYPES: &[&str] = &[
     "naive",
     "easytier",
     "cns",
+    "trusttunnel",
 ];
-pub const T2_PROXY_TYPES: &[&str] = &["tailscale", "zerotier", "sudoku", "trusttunnel"];
+pub const T2_PROXY_TYPES: &[&str] = &["tailscale", "zerotier", "sudoku"];
 
-const T0_NETWORKS: &[&str] = &["ws", "grpc", "h2", "http"];
-const T1_NETWORKS: &[&str] = &["xhttp", "httpupgrade"];
+pub const TRANSPORTS: &[&str] = &["ws", "grpc", "h2", "http", "xhttp", "httpupgrade"];
 const T2_NETWORKS: &[&str] = &["mkcp", "kcp", "mekya"];
-const T0_SS_PLUGINS: &[&str] = &["obfs", "v2ray-plugin"];
-const T1_SS_PLUGINS: &[&str] = &["shadow-tls", "jls", "gost-plugin"];
+pub const SS_PLUGINS: &[&str] = &["obfs", "v2ray-plugin", "shadow-tls", "jls", "gost-plugin"];
 const T2_SS_PLUGINS: &[&str] = &["restls", "kcptun"];
+
+pub fn proxy_type_names() -> impl Iterator<Item = &'static str> {
+    T0_PROXY_TYPES.iter().chain(T1_PROXY_TYPES).copied()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capabilities {
-    pub proxy_types: Vec<&'static str>,
-    pub transports: Vec<&'static str>,
+    /// Whose rules a profile is read and reported by.
+    pub platform: Platform,
     pub rule_types: Vec<&'static str>,
-    pub ss_plugins: Vec<&'static str>,
-    pub ech: bool,
-    pub smux: bool,
 }
 
 impl Capabilities {
     pub fn full() -> Capabilities {
         Capabilities {
-            proxy_types: T0_PROXY_TYPES
-                .iter()
-                .chain(T1_PROXY_TYPES)
-                .copied()
-                .collect(),
-            transports: [T0_NETWORKS, T1_NETWORKS].concat(),
+            platform: Platform::TARGET,
             rule_types: crate::rule::rule_type_names().collect(),
-            ss_plugins: [T0_SS_PLUGINS, T1_SS_PLUGINS].concat(),
-            ech: true,
-            smux: true,
         }
     }
 
-    pub fn tier0() -> Capabilities {
-        Capabilities {
-            proxy_types: T0_PROXY_TYPES.to_vec(),
-            transports: T0_NETWORKS.to_vec(),
-            rule_types: crate::rule::T0_RULE_TYPES.to_vec(),
-            ss_plugins: T0_SS_PLUGINS.to_vec(),
-            ech: false,
-            smux: false,
+    /// What a core built for this target runs: a rule outside it refuses the config. mihomo reads
+    /// a UID only on Linux and Android (`rules/common/uid.go::NewUid`).
+    pub fn of_build(platform: Platform) -> Capabilities {
+        let mut capabilities = Capabilities {
+            platform,
+            ..Capabilities::full()
+        };
+        if !matches!(Platform::TARGET, Platform::Linux | Platform::Android) {
+            capabilities.rule_types.retain(|name| *name != "UID");
         }
+        capabilities
     }
 }
 
@@ -147,6 +146,15 @@ fn quarantine<T>(reason: impl Into<String>) -> R<T> {
     Err(Fail::Quarantine(reason.into()))
 }
 
+fn uot_version(f: &mut Fields<'_>, key: &str) -> R<u8> {
+    let version = f.u32(key)?;
+    u8::try_from(version).map_err(|_| {
+        Fail::Hard(ConfigError::new(format!(
+            "'{key}': unknown udp over tcp protocol version: {version}"
+        )))
+    })
+}
+
 pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyParse> {
     let Some(Value::String(type_name)) = map.get("type") else {
         return Err(ConfigError::new("missing type"));
@@ -154,8 +162,8 @@ pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyParse> {
     let mut f = Fields::tracked(map, true);
     f.require("name");
     let name = f.string("name")?;
-    match parse_typed(&mut f, type_name, caps) {
-        Ok((kind, common, smux)) => {
+    match parse_typed(&mut f, type_name) {
+        Ok((kind, mut common, smux)) => {
             // Provider overrides can set these even on protocols that do not read them.
             f.note_unknown(|key| {
                 matches!(
@@ -168,8 +176,9 @@ pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyParse> {
                         | "name-cert-verify"
                 )
             });
-            let ignored = f.take_ignored();
+            let mut ignored = f.take_ignored();
             f.finish()?;
+            ignored.extend(HostSettings::of(caps.platform).node(&mut common));
             Ok(ProxyParse::Ok(Box::new(ProxyDef {
                 name,
                 common,
@@ -190,7 +199,6 @@ pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyParse> {
 fn parse_typed(
     f: &mut Fields<'_>,
     type_name: &str,
-    caps: &Capabilities,
 ) -> R<(ProxyKind, CommonOpts, Option<SmuxOpts>)> {
     if T2_PROXY_TYPES.contains(&type_name) {
         return quarantine(if type_name == "tailscale" {
@@ -199,11 +207,8 @@ fn parse_typed(
             format!("proxy type '{type_name}' is not supported by this core")
         });
     }
-    if !T0_PROXY_TYPES.contains(&type_name) && !T1_PROXY_TYPES.contains(&type_name) {
+    if !proxy_type_names().any(|name| name == type_name) {
         return quarantine(format!("unknown proxy type '{type_name}'"));
-    }
-    if !caps.proxy_types.contains(&type_name) {
-        return quarantine(format!("proxy type '{type_name}' is not implemented yet"));
     }
     if matches!(type_name, "vmess" | "vless" | "trojan" | "anytls") {
         if restls_asked(f)? {
@@ -222,32 +227,33 @@ fn parse_typed(
         f.ignore("tlsmirror-opts", "this type does not use TLSMirror");
     }
     let common = common_opts(f)?;
-    let smux = smux_opts(f, caps)?;
+    let smux = smux_opts(f)?;
     let kind = match type_name {
         "direct" => ProxyKind::Direct(DirectOpts),
         "reject" => ProxyKind::Reject(RejectOpts),
         "dns" => ProxyKind::Dns(DnsOpts),
         "rematch" => ProxyKind::Rematch(super::rematch::parse(f)?),
-        "ss" => ProxyKind::Ss(parse_ss(f, caps)?),
-        "vmess" => ProxyKind::Vmess(Box::new(parse_vmess(f, caps)?)),
-        "vless" => ProxyKind::Vless(Box::new(parse_vless(f, caps)?)),
-        "trojan" => ProxyKind::Trojan(Box::new(parse_trojan(f, caps)?)),
-        "hysteria2" => ProxyKind::Hysteria2(Box::new(parse_hysteria2(f, caps)?)),
-        "tuic" => ProxyKind::Tuic(Box::new(parse_tuic(f, caps)?)),
-        "anytls" => ProxyKind::AnyTls(Box::new(parse_anytls(f, caps)?)),
+        "ss" => ProxyKind::Ss(parse_ss(f)?),
+        "vmess" => ProxyKind::Vmess(Box::new(parse_vmess(f)?)),
+        "vless" => ProxyKind::Vless(Box::new(parse_vless(f)?)),
+        "trojan" => ProxyKind::Trojan(Box::new(parse_trojan(f)?)),
+        "hysteria2" => ProxyKind::Hysteria2(Box::new(parse_hysteria2(f)?)),
+        "tuic" => ProxyKind::Tuic(Box::new(parse_tuic(f)?)),
+        "anytls" => ProxyKind::AnyTls(Box::new(parse_anytls(f)?)),
         "socks5" => ProxyKind::Socks5(parse_socks5(f)?),
         "gost-relay" => ProxyKind::GostRelay(Box::new(gost_relay_opts(f)?)),
         "http" => ProxyKind::Http(parse_http(f)?),
         "wireguard" => ProxyKind::WireGuard(Box::new(parse_wireguard(f)?)),
         "masque" => ProxyKind::Masque(Box::new(masque::parse(f)?)),
         "openvpn" => ProxyKind::OpenVpn(Box::new(super::openvpn::parse(f)?)),
-        "hysteria" => ProxyKind::Hysteria(Box::new(parse_hysteria(f, caps)?)),
+        "hysteria" => ProxyKind::Hysteria(Box::new(parse_hysteria(f)?)),
         "ssr" => ProxyKind::Ssr(parse_ssr(f)?),
         "snell" => ProxyKind::Snell(parse_snell(f)?),
         "mieru" => ProxyKind::Mieru(parse_mieru(f)?),
         "ssh" => ProxyKind::Ssh(parse_ssh(f)?),
         "shadowquic" => ProxyKind::ShadowQuic(Box::new(parse_shadowquic(f)?)),
-        "naive" => ProxyKind::Naive(Box::new(naive::parse(f, caps)?)),
+        "naive" => ProxyKind::Naive(Box::new(naive::parse(f)?)),
+        "trusttunnel" => ProxyKind::TrustTunnel(Box::new(trusttunnel::parse(f)?)),
         "easytier" => ProxyKind::EasyTier(Box::new(easytier::parse(f)?)),
         "cns" => ProxyKind::Cns(parse_cns(f)?),
         _ => return quarantine(format!("unknown proxy type '{type_name}'")),
@@ -289,17 +295,17 @@ fn packet_fields(f: &mut Fields<'_>) -> R<(bool, bool, String)> {
     ))
 }
 
-fn parse_vmess(f: &mut Fields<'_>, caps: &Capabilities) -> R<VmessOpts> {
+fn parse_vmess(f: &mut Fields<'_>) -> R<VmessOpts> {
     let (server, port) = server_port(f)?;
     let uuid = f.req_string("uuid")?;
     let cipher = f.req_string("cipher")?;
-    let mut tls = tls_opts(f, "servername", caps)?;
+    let mut tls = tls_opts(f, "servername")?;
     tls.enabled = f.boolean("tls")?;
     let network = f.string("network")?;
     // Templates may keep these VMess options when a different network is selected.
     f.has("mekya-opts");
     f.has("mkcp-opts");
-    let transport = transport(f, &network, caps)?;
+    let transport = transport(f, &network)?;
     ignore_ws_reality(f, &tls, &transport);
     let (packet_addr, xudp, packet_encoding) = packet_fields(f)?;
     Ok(VmessOpts {
@@ -318,13 +324,13 @@ fn parse_vmess(f: &mut Fields<'_>, caps: &Capabilities) -> R<VmessOpts> {
     })
 }
 
-fn parse_vless(f: &mut Fields<'_>, caps: &Capabilities) -> R<VlessOpts> {
+fn parse_vless(f: &mut Fields<'_>) -> R<VlessOpts> {
     let (server, port) = server_port(f)?;
     let uuid = f.req_string("uuid")?;
-    let mut tls = tls_opts(f, "servername", caps)?;
+    let mut tls = tls_opts(f, "servername")?;
     tls.enabled = f.boolean("tls")?;
     let network = f.string("network")?;
-    let transport = transport(f, &network, caps)?;
+    let transport = transport(f, &network)?;
     ignore_ws_reality(f, &tls, &transport);
     let (packet_addr, xudp, packet_encoding) = packet_fields(f)?;
     Ok(VlessOpts {
@@ -341,14 +347,14 @@ fn parse_vless(f: &mut Fields<'_>, caps: &Capabilities) -> R<VlessOpts> {
     })
 }
 
-fn parse_trojan(f: &mut Fields<'_>, caps: &Capabilities) -> R<TrojanOpts> {
+fn parse_trojan(f: &mut Fields<'_>) -> R<TrojanOpts> {
     let (server, port) = server_port(f)?;
     let password = f.req_string("password")?;
-    let mut tls = tls_opts(f, "sni", caps)?;
+    let mut tls = tls_opts(f, "sni")?;
     tls.enabled = true;
     let network = f.string("network")?;
     // mihomo's trojan speaks only ws and grpc; any other network is plain TCP.
-    let transport = match transport(f, &network, caps)? {
+    let transport = match transport(f, &network)? {
         Transport::H2(_) | Transport::Http(_) => Transport::Tcp,
         other => other,
     };
@@ -381,28 +387,33 @@ fn port_or_ports(f: &mut Fields<'_>, port: u16, ports_key: &str, what: &str) -> 
     Ok(ports)
 }
 
-fn parse_hysteria2(f: &mut Fields<'_>, caps: &Capabilities) -> R<Hysteria2Opts> {
+/// The fields a node and a listener share; each checks what it needs of them.
+pub(crate) fn hysteria2_realm(r: &mut Fields<'_>) -> Result<Hysteria2Realm> {
+    Ok(Hysteria2Realm {
+        enable: r.boolean("enable")?,
+        server_url: r.string("server-url")?,
+        token: r.string("token")?,
+        realm_id: r.string("realm-id")?,
+        stun_servers: r.strings("stun-servers")?,
+        sni: r.string("sni")?,
+        skip_cert_verify: r.boolean("skip-cert-verify")?,
+        name_cert_verify: r.string("name-cert-verify")?,
+        fingerprint: r.string("fingerprint")?,
+        certificate: r.string("certificate")?,
+        private_key: r.string("private-key")?,
+        alpn: r.strings("alpn")?,
+    })
+}
+
+fn parse_hysteria2(f: &mut Fields<'_>) -> R<Hysteria2Opts> {
     let server = f.req_string("server")?;
     let port = f.u16("port")?;
     let ports = port_or_ports(f, port, "ports", "hysteria2")?;
-    let mut tls = tls_without_reality(f, "sni", caps)?;
+    let mut tls = tls_without_reality(f, "sni")?;
     tls.enabled = true;
     let realm = match f.sub("realm-opts")? {
         Some(mut r) => {
-            let mut realm = Hysteria2Realm {
-                enable: r.boolean("enable")?,
-                server_url: r.string("server-url")?,
-                token: r.string("token")?,
-                realm_id: r.string("realm-id")?,
-                stun_servers: r.strings("stun-servers")?,
-                sni: r.string("sni")?,
-                skip_cert_verify: r.boolean("skip-cert-verify")?,
-                name_cert_verify: r.string("name-cert-verify")?,
-                fingerprint: r.string("fingerprint")?,
-                certificate: r.string("certificate")?,
-                private_key: r.string("private-key")?,
-                alpn: r.strings("alpn")?,
-            };
+            let mut realm = hysteria2_realm(&mut r)?;
             if realm.enable && realm.server_url.is_empty() {
                 return Err(Fail::Hard(ConfigError::new(
                     "realm-opts: server-url is required",
@@ -429,7 +440,7 @@ fn parse_hysteria2(f: &mut Fields<'_>, caps: &Capabilities) -> R<Hysteria2Opts> 
         obfs_max_packet_size: f.loose("obfs-max-packet-size", 0)?,
         tls,
         cwnd: f.loose("cwnd", 0)?,
-        bbr_profile: f.string("bbr-profile")?,
+        bbr_profile: bbr_profile(f)?,
         udp_mtu: f.loose("udp-mtu", 0)?,
         handshake_timeout: f.loose("handshake-timeout", 0)?,
         realm,
@@ -440,9 +451,9 @@ fn parse_hysteria2(f: &mut Fields<'_>, caps: &Capabilities) -> R<Hysteria2Opts> 
     })
 }
 
-fn parse_tuic(f: &mut Fields<'_>, caps: &Capabilities) -> R<TuicOpts> {
+fn parse_tuic(f: &mut Fields<'_>) -> R<TuicOpts> {
     let (server, port) = server_port(f)?;
-    let mut tls = tls_without_reality(f, "sni", caps)?;
+    let mut tls = tls_without_reality(f, "sni")?;
     tls.enabled = true;
     f.boolean("reduce-rtt")?;
     let out = TuicOpts {
@@ -456,19 +467,19 @@ fn parse_tuic(f: &mut Fields<'_>, caps: &Capabilities) -> R<TuicOpts> {
         tls,
         request_timeout: f.loose("request-timeout", 0)?,
         udp_relay_mode: f.string("udp-relay-mode")?,
-        congestion_controller: f.string("congestion-controller")?,
+        congestion_controller: congestion_controller(f)?,
         disable_sni: f.boolean("disable-sni")?,
         max_udp_relay_packet_size: f.loose("max-udp-relay-packet-size", 0)?,
         fast_open: f.boolean("fast-open")?,
         max_open_streams: f.loose("max-open-streams", 0)?,
         cwnd: f.loose("cwnd", 0)?,
-        bbr_profile: f.string("bbr-profile")?,
+        bbr_profile: bbr_profile(f)?,
         recv_window_conn: f.loose("recv-window-conn", 0)?,
         recv_window: f.loose("recv-window", 0)?,
         disable_mtu_discovery: f.boolean("disable-mtu-discovery")?,
         max_datagram_frame_size: f.loose("max-datagram-frame-size", 0)?,
         udp_over_stream: f.boolean("udp-over-stream")?,
-        udp_over_stream_version: u8::try_from(f.u32("udp-over-stream-version")?).unwrap_or(0),
+        udp_over_stream_version: uot_version(f, "udp-over-stream-version")?,
     };
     if out.token.is_empty() && (out.uuid.is_empty() || out.password.is_empty()) {
         return quarantine("tuic: either 'token' or both 'uuid' and 'password' must be set");
@@ -476,10 +487,10 @@ fn parse_tuic(f: &mut Fields<'_>, caps: &Capabilities) -> R<TuicOpts> {
     Ok(out)
 }
 
-fn parse_anytls(f: &mut Fields<'_>, caps: &Capabilities) -> R<AnyTlsOpts> {
+fn parse_anytls(f: &mut Fields<'_>) -> R<AnyTlsOpts> {
     let (server, port) = server_port(f)?;
     let password = f.req_string("password")?;
-    let mut tls = tls_without_reality(f, "sni", caps)?;
+    let mut tls = tls_without_reality(f, "sni")?;
     tls.jls = jls_opts(f)?;
     tls.enabled = true;
     tls.shadow_tls = shadow_tls_layer(f)?.flatten();
@@ -501,10 +512,8 @@ fn parse_anytls(f: &mut Fields<'_>, caps: &Capabilities) -> R<AnyTlsOpts> {
 
 fn parse_socks5(f: &mut Fields<'_>) -> R<Socks5Opts> {
     let (server, port) = server_port(f)?;
-    let tls = TlsOpts {
-        server_name: String::new(),
-        ..plain_tls(f)?
-    };
+    let tls = plain_tls(f)?;
+    f.ignore("sni", "a socks5 node verifies the server's own name");
     Ok(Socks5Opts {
         server,
         port,
@@ -516,7 +525,10 @@ fn parse_socks5(f: &mut Fields<'_>) -> R<Socks5Opts> {
 
 fn parse_http(f: &mut Fields<'_>) -> R<HttpProxyOpts> {
     let (server, port) = server_port(f)?;
-    let tls = plain_tls(f)?;
+    let tls = TlsOpts {
+        server_name: f.string("sni")?,
+        ..plain_tls(f)?
+    };
     Ok(HttpProxyOpts {
         server,
         port,
@@ -556,14 +568,14 @@ fn parse_cns(f: &mut Fields<'_>) -> R<CnsOpts> {
     })
 }
 
-fn parse_hysteria(f: &mut Fields<'_>, caps: &Capabilities) -> R<HysteriaOpts> {
+fn parse_hysteria(f: &mut Fields<'_>) -> R<HysteriaOpts> {
     let server = f.req_string("server")?;
     let port = f.u16("port")?;
     let ports = f.string("ports")?;
     if port == 0 && ports.is_empty() {
         return quarantine("hysteria: either 'port' or 'ports' must be set");
     }
-    let mut tls = tls_without_reality(f, "sni", caps)?;
+    let mut tls = tls_without_reality(f, "sni")?;
     tls.enabled = true;
     Ok(HysteriaOpts {
         server,
@@ -683,11 +695,11 @@ fn parse_shadowquic(f: &mut Fields<'_>) -> R<ShadowQuicOpts> {
         quic_versions: f.strings("quic-versions")?,
         udp_over_stream: f.boolean("udp-over-stream")?,
         keep_alive_interval: f.loose("keep-alive-interval", 0)?,
-        congestion_controller: f.string("congestion-controller")?,
+        congestion_controller: congestion_controller(f)?,
         up: f.string("up")?,
         down: f.string("down")?,
         cwnd: f.loose("cwnd", 0)?,
-        bbr_profile: f.string("bbr-profile")?,
+        bbr_profile: bbr_profile(f)?,
         recv_window_conn: f.loose("recv-window-conn", 0)?,
         recv_window: f.loose("recv-window", 0)?,
         disable_mtu_discovery: f.boolean("disable-mtu-discovery")?,
@@ -1055,7 +1067,7 @@ mod tests {
 
     #[test]
     fn unsupported_things_are_quarantined_not_rejected() {
-        for kind in ["zerotier", "sudoku", "trusttunnel"] {
+        for kind in ["zerotier", "sudoku"] {
             let reason = quarantined(json!({"name": "n", "type": kind}));
             assert!(reason.contains(kind), "{reason}");
         }
@@ -1079,34 +1091,6 @@ mod tests {
                 json!({"name": "n", "type": "ss", "server": "x", "port": 1, "cipher": "c", "password": "p", "plugin": plugin}),
             );
         }
-    }
-
-    #[test]
-    fn capabilities_gate_tier_one_features() {
-        let caps = Capabilities::tier0();
-        let wg =
-            json!({"name": "w", "type": "wireguard", "server": "x", "port": 1, "private-key": "k"});
-        let Value::Object(map) = wg.clone() else {
-            return;
-        };
-        assert!(matches!(
-            parse_proxy(&map, &caps),
-            Ok(ProxyParse::Quarantined { .. })
-        ));
-        assert!(matches!(parse(wg), Ok(ProxyParse::Ok(_))));
-        let Value::Object(map) = json!({"name": "n", "type": "ss", "server": "x", "port": 1, "cipher": "c", "password": "p",
-            "smux": {"enabled": true}})
-        else {
-            return;
-        };
-        assert!(matches!(
-            parse_proxy(&map, &caps),
-            Ok(ProxyParse::Quarantined { .. })
-        ));
-        assert!(matches!(
-            parse_proxy(&map, &Capabilities::full()),
-            Ok(ProxyParse::Ok(_))
-        ));
     }
 
     #[test]
@@ -1486,6 +1470,56 @@ mod jls_tests {
             assert!(
                 parse_proxy(node.as_object().unwrap(), &Capabilities::full()).is_err(),
                 "{config:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_xhttp_receive_buffer_is_bounded_and_inherited_by_the_download_side() {
+        let read = |main: Value, download: Value| {
+            let node = json!({"name": "x", "type": "vless", "server": "h", "port": 443,
+                "uuid": "00000000-0000-4000-8000-000000000001", "network": "xhttp",
+                "xhttp-opts": {"max-receive-buffer-per-stream": main,
+                    "download-settings": download}});
+            match parse_proxy(node.as_object().unwrap(), &Capabilities::full()) {
+                Ok(ProxyParse::Ok(def)) => match def.kind {
+                    ProxyKind::Vless(opts) => match opts.transport {
+                        Transport::Xhttp(xhttp) => Ok((
+                            xhttp.max_receive_buffer_per_stream,
+                            xhttp.download.unwrap().max_receive_buffer_per_stream,
+                        )),
+                        other => panic!("{other:?}"),
+                    },
+                    other => panic!("{other:?}"),
+                },
+                Ok(_) => panic!("quarantined"),
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        let key = "max-receive-buffer-per-stream";
+        assert_eq!(
+            read(json!(8 << 20), json!({"path": "/"})),
+            Ok((8 << 20, None))
+        );
+        assert_eq!(read(json!(0), json!({key: 0})), Ok((0, Some(0))));
+        assert_eq!(
+            read(json!(2_147_483_647), json!({key: 1})),
+            Ok((2_147_483_647, Some(1)))
+        );
+        for bad in [json!(-1), json!(2_147_483_648_u32)] {
+            let main = read(bad.clone(), json!({"path": "/"})).unwrap_err();
+            assert!(
+                main.contains(&format!(
+                    "xhttp {key} must be between 0 and 2147483647 bytes"
+                )),
+                "{main}"
+            );
+            let download = read(json!(0), json!({key: bad})).unwrap_err();
+            assert!(
+                download.contains(&format!(
+                    "xhttp download-settings.{key} must be between 0 and 2147483647 bytes"
+                )),
+                "{download}"
             );
         }
     }

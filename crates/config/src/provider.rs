@@ -66,7 +66,6 @@ impl Eq for NameRewrite {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OverrideDef {
-    pub expr: bool,
     pub tfo: Option<bool>,
     pub mptcp: Option<bool>,
     pub udp: Option<bool>,
@@ -183,34 +182,29 @@ fn http_source(f: &mut Fields<'_>) -> Result<HttpSource> {
     })
 }
 
-fn opt_override(f: &mut Fields<'_>, key: &str) -> Result<Option<String>> {
-    f.opt_string(key)
-}
-
 fn parse_override(f: &mut Fields<'_>) -> Result<OverrideDef> {
     let Some(mut o) = f.sub("override")? else {
         return Ok(OverrideDef::default());
     };
     let mut def = OverrideDef {
-        expr: o.has("override-expr"),
         tfo: o.opt_bool("tfo")?,
         mptcp: o.opt_bool("mptcp")?,
         udp: o.opt_bool("udp")?,
         udp_over_tcp: o.opt_bool("udp-over-tcp")?,
-        up: opt_override(&mut o, "up")?,
-        down: opt_override(&mut o, "down")?,
-        dialer_proxy: opt_override(&mut o, "dialer-proxy")?,
+        up: o.opt_string("up")?,
+        down: o.opt_string("down")?,
+        dialer_proxy: o.opt_string("dialer-proxy")?,
         skip_cert_verify: o.opt_bool("skip-cert-verify")?,
-        name_cert_verify: opt_override(&mut o, "name-cert-verify")?,
-        interface_name: opt_override(&mut o, "interface-name")?,
+        name_cert_verify: o.opt_string("name-cert-verify")?,
+        interface_name: o.opt_string("interface-name")?,
         routing_mark: if o.has("routing-mark") {
             Some(o.mark("routing-mark")?)
         } else {
             None
         },
-        ip_version: opt_override(&mut o, "ip-version")?,
-        additional_prefix: opt_override(&mut o, "additional-prefix")?,
-        additional_suffix: opt_override(&mut o, "additional-suffix")?,
+        ip_version: o.opt_string("ip-version")?,
+        additional_prefix: o.opt_string("additional-prefix")?,
+        additional_suffix: o.opt_string("additional-suffix")?,
         proxy_name: Vec::new(),
     };
     let rewrites = match o.raw("proxy-name") {
@@ -327,6 +321,23 @@ pub(crate) fn read_proxy_provider(
 }
 
 impl ProxyProviderDef {
+    /// Of a file's bytes.
+    pub fn limit(&self) -> u64 {
+        match &self.source {
+            ProxySource::Http(source) => source.limit(),
+            ProxySource::File { .. } | ProxySource::Inline { .. } => None,
+        }
+        .unwrap_or(DEFAULT_RESOURCE_LIMIT)
+    }
+
+    /// Its nodes until a load succeeds.
+    pub fn initial_payload(&self) -> &[Map] {
+        match &self.source {
+            ProxySource::Inline { payload } => payload,
+            _ => &self.fallback,
+        }
+    }
+
     pub fn select_proxies(&self, mut proxies: Vec<Map>) -> Result<Vec<Map>> {
         let excluded_types = (!self.exclude_type.is_empty()).then(|| self.exclude_type.split('|'));
         let mut seen = std::collections::HashSet::new();
@@ -334,12 +345,7 @@ impl ProxyProviderDef {
         // A mapping's latest selection stays in `proxies`, where later segments match and
         // rewrite it; only a second selection needs the first as a copy.
         let mut slots = vec![None; proxies.len()];
-        let limit = match &self.source {
-            ProxySource::Http(source) => source.limit(),
-            ProxySource::File { .. } | ProxySource::Inline { .. } => None,
-        }
-        .unwrap_or(DEFAULT_RESOURCE_LIMIT);
-        let mut name_bytes = ByteBudget::new(limit.min(max_slice_bytes()));
+        let mut name_bytes = ByteBudget::new(self.limit().min(max_slice_bytes()));
         for part in self.filters.include.1.parts() {
             for (mapping, slot) in proxies.iter_mut().zip(&mut slots) {
                 if let Some(mut types) = excluded_types.clone()

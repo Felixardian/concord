@@ -20,6 +20,7 @@ fn read(text: &str, values: &[(&str, &str)]) -> ModuleDef {
     let environment = Environment {
         system: String::new(),
         language: String::new(),
+        system_version: String::new(),
     };
     read_module(
         text,
@@ -27,8 +28,10 @@ fn read(text: &str, values: &[(&str, &str)]) -> ModuleDef {
             arguments: &values,
             attachments: &attachments,
             environment: &environment,
+            limit: super::ModuleLimit::default(),
         },
     )
+    .unwrap()
 }
 
 fn ignored(def: &ModuleDef) -> Vec<(u32, IgnoreReason)> {
@@ -376,6 +379,45 @@ fn a_stash_override_reads_with_its_arguments() {
     let nameserver = def.network.nameserver.as_ref().unwrap();
     assert!(nameserver.replace);
     assert_eq!(def.network.hosts[0].domain, "router.test");
+}
+
+#[test]
+fn a_stash_override_with_a_bracketed_line_is_not_read_as_surge() {
+    let def = read("http:\n  mitm:\n    [a.test]\n", &[]);
+    assert_eq!(def.format, ModuleFormat::Stash);
+    assert_eq!(def.lists.hostname.len(), 1);
+}
+
+#[test]
+fn a_stash_line_that_would_break_the_exchange_is_left_out() {
+    let kept = |header: &str, status: &str, size: &str| {
+        let def = read(
+            &format!(
+                "http:\n  header-rewrite:\n    - ^https://a request-replace {header} 1\n  \
+                 mock:\n    - match: ^https://a\n      status-code: {status}\n      text: x\n  \
+                 script:\n    - match: ^https://a\n      name: s\n      type: request\n      \
+                 max-size: {size}\nscript-providers:\n  s:\n    url: https://a.test/s.js\n"
+            ),
+            &[],
+        );
+        let lists = &def.lists;
+        [
+            lists
+                .header_rewrite
+                .iter()
+                .filter(|line| line.def.is_ok())
+                .count(),
+            lists
+                .map_local
+                .iter()
+                .filter(|line| line.def.is_ok())
+                .count(),
+            lists.script.iter().filter(|line| line.def.is_ok()).count(),
+        ]
+    };
+    assert_eq!(kept("X-A", "201", "100"), [1, 1, 1]);
+    assert_eq!(kept("Content-Length", "100", "big"), [0, 0, 0]);
+    assert_eq!(kept("Transfer-Encoding", "201", "100"), [0, 1, 1]);
 }
 
 #[test]

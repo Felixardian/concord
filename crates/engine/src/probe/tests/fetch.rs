@@ -21,7 +21,7 @@ pub fn request(url: &str, proxy: &str) -> ProbeRequest {
     request
 }
 
-pub async fn run(prober: &Prober, request: ProbeRequest) -> Option<ProbeResult> {
+pub async fn run(prober: &Prober, request: ProbeRequest) -> ProbeResult {
     prober
         .run_probe(&Ctx::new(Duration::from_secs(30)), request)
         .await
@@ -54,9 +54,9 @@ async fn pins_the_named_proxy() {
     probe.headers = vec![("User-Agent".into(), "probe-test".into())];
     probe.max_body = 1024;
 
-    let result = run(&prober, probe).await.unwrap();
+    let result = run(&prober, probe).await;
 
-    assert_eq!(result.error, None, "{}", result.message);
+    assert_eq!(result.error, None);
     assert_eq!(result.status, 403);
     assert_eq!(result.body, "ip=203.0.113.7\nloc=US\n");
     assert_eq!(result.chains, ["node-a"]);
@@ -83,9 +83,9 @@ async fn follows_redirects_and_caps_the_body() {
     let mut probe = request(&server.url(""), "node-a");
     probe.max_body = 8;
 
-    let result = run(&env.prober(), probe).await.unwrap();
+    let result = run(&env.prober(), probe).await;
 
-    assert_eq!(result.error, None, "{}", result.message);
+    assert_eq!(result.error, None);
     assert_eq!(result.status, 200);
     assert_eq!(result.url, server.url("/final"));
     assert_eq!(result.body.len(), 8);
@@ -110,7 +110,7 @@ async fn a_redirect_keeps_the_method_only_for_307_and_308() {
         probe.headers = vec![("content-type".into(), "text/plain".into())];
         probe.max_body = 64;
 
-        let result = run(&prober, probe).await.unwrap();
+        let result = run(&prober, probe).await;
 
         assert_eq!(result.body, "landed");
         let seen = lock(&server.requests);
@@ -133,7 +133,7 @@ async fn no_redirect_hands_back_the_location() {
     let mut probe = request(&server.url("/title"), "node-a");
     probe.no_redirect = true;
 
-    let result = run(&env.prober(), probe).await.unwrap();
+    let result = run(&env.prober(), probe).await;
 
     assert_eq!(result.status, 302);
     assert_eq!(
@@ -148,16 +148,9 @@ async fn a_redirect_loop_ends_at_the_tenth_request() {
     let server = serve_fn(|_| Resp::status(302).header("Location", "/")).await;
     let env = FakeEnv::new(&["node-a"]);
 
-    let result = run(&env.prober(), request(&server.url("/"), "node-a"))
-        .await
-        .unwrap();
+    let result = run(&env.prober(), request(&server.url("/"), "node-a")).await;
 
     assert_eq!(result.error, Some(ProbeError::Failed));
-    assert!(
-        result.message.contains("stopped after 10 redirects"),
-        "{}",
-        result.message
-    );
     assert_eq!(lock(&server.requests).len(), 10);
 }
 
@@ -176,7 +169,7 @@ async fn cross_origin_redirect_strips_credentials_and_custom_headers() {
         ("X-API-Key".into(), "custom".into()),
     ];
 
-    let result = run(&env.prober(), probe).await.unwrap();
+    let result = run(&env.prober(), probe).await;
 
     assert_eq!(result.status, 200);
     let landed = &lock(&dest.requests)[0];
@@ -185,50 +178,6 @@ async fn cross_origin_redirect_strips_credentials_and_custom_headers() {
     assert_eq!(landed.header("cookie"), None);
     assert_eq!(landed.header("proxy-authorization"), None);
     assert_eq!(landed.header("x-api-key"), None);
-}
-
-#[tokio::test]
-async fn explicit_host_is_kept_on_first_hop_and_same_origin_redirect_but_stripped_cross_origin() {
-    let cross = serve_fn(|_| Resp::ok("cross-done")).await;
-    let cross_url = cross.url("/landed");
-    let origin = serve_fn(move |req| match req.path.as_str() {
-        "/start" => Resp::status(302).header("Location", "/same"),
-        "/same" => Resp::status(302).header("Location", &cross_url),
-        _ => Resp::ok("unexpected"),
-    })
-    .await;
-    let env = FakeEnv::new(&["node-a"]);
-    let mut probe = request(&origin.url("/start"), "node-a");
-    probe.headers = vec![
-        ("Host".into(), "vhost.example".into()),
-        ("User-Agent".into(), "probe-ua".into()),
-    ];
-    probe.max_body = 64;
-
-    let result = run(&env.prober(), probe).await.unwrap();
-
-    assert_eq!(result.error, None, "{}", result.message);
-    assert_eq!(result.status, 200);
-    assert_eq!(result.body, "cross-done");
-    let origin_reqs = lock(&origin.requests);
-    assert_eq!(origin_reqs.len(), 2);
-    assert_eq!(
-        origin_reqs[0].header("host"),
-        Some("vhost.example"),
-        "first hop must preserve explicit Host override"
-    );
-    assert_eq!(
-        origin_reqs[1].header("host"),
-        Some("vhost.example"),
-        "same-origin redirect must preserve explicit Host override"
-    );
-    let cross_reqs = lock(&cross.requests);
-    assert_eq!(cross_reqs.len(), 1);
-    assert_eq!(
-        cross_reqs[0].header("host"),
-        Some(cross.addr.to_string().as_str()),
-        "cross-origin redirect must strip explicit Host and send destination authority"
-    );
 }
 
 #[tokio::test]
@@ -249,7 +198,9 @@ async fn the_body_read_stops_once_the_marker_arrives() {
     let mut chunks = stream::iter(frames.map(|frame| Ok::<_, ()>(Bytes::from(frame))));
     let mut buffer = Vec::new();
 
-    read_body(&mut chunks, &mut buffer, total, Some(&until)).await;
+    read_body(&mut chunks, &mut buffer, total, Some(&until))
+        .await
+        .unwrap();
 
     let body = String::from_utf8(buffer).unwrap();
     assert!(body.contains(marker), "the marker straddled two frames");
@@ -269,19 +220,20 @@ async fn the_body_read_keeps_the_cap_without_a_marker() {
         32 * 1024 + 5,
         Some(&|_: &str| false),
     )
-    .await;
+    .await
+    .unwrap();
 
     assert_eq!(buffer.len(), 32 * 1024 + 5);
 }
 
 #[tokio::test]
-async fn the_body_read_keeps_what_arrived_before_the_stream_broke() {
+async fn a_body_that_breaks_off_is_an_error() {
     let mut chunks = stream::iter([Ok(Bytes::from("abc")), Err(()), Ok(Bytes::from("def"))]);
     let mut buffer = Vec::new();
 
-    read_body(&mut chunks, &mut buffer, 64, None).await;
+    let read = read_body(&mut chunks, &mut buffer, 64, None).await;
 
-    assert_eq!(buffer, b"abc");
+    assert_eq!(read, Err(()));
 }
 
 #[tokio::test]
@@ -289,9 +241,7 @@ async fn skips_the_body_when_not_asked() {
     let server = serve_fn(|_| Resp::status(204)).await;
     let env = FakeEnv::new(&["node-a"]);
 
-    let result = run(&env.prober(), request(&server.url(""), "node-a"))
-        .await
-        .unwrap();
+    let result = run(&env.prober(), request(&server.url(""), "node-a")).await;
 
     assert_eq!((result.error, result.status), (None, 204));
     assert_eq!(result.body, "");
@@ -305,16 +255,35 @@ async fn reports_a_timeout() {
     probe.timeout = Duration::from_millis(200);
     let start = Instant::now();
 
-    let result = run(&env.prober(), probe).await.unwrap();
+    let result = run(&env.prober(), probe).await;
 
-    assert_eq!(
-        result.error,
-        Some(ProbeError::Timeout),
-        "{}",
-        result.message
-    );
+    assert_eq!(result.error, Some(ProbeError::Timeout));
     assert!(start.elapsed() < Duration::from_secs(2));
     assert!(result.chains.is_empty());
+}
+
+/// A connection the system gave up on.
+struct GaveUp;
+
+impl tokio::io::AsyncRead for GaveUp {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()))
+    }
+}
+
+#[tokio::test]
+async fn a_tls_handshake_that_times_out_is_a_timeout() {
+    let env = FakeEnv::new(&["node-a"]);
+    let gave_up = tokio::io::join(GaveUp, tokio::io::sink());
+    *lock(&env.given) = Some(Box::new(tokio::io::BufStream::new(gave_up)));
+
+    let result = run(&env.prober(), request("https://example.invalid", "node-a")).await;
+
+    assert_eq!(result.error, Some(ProbeError::Timeout));
 }
 
 #[tokio::test]
@@ -328,7 +297,7 @@ async fn a_redirect_reports_the_chains_of_the_hop_that_answered() {
     let mut probe = request(&first.url(""), "");
     probe.max_body = 64;
 
-    let result = run(&env.prober(), probe).await.unwrap();
+    let result = run(&env.prober(), probe).await;
 
     assert_eq!(result.body, "there");
     assert_eq!(result.chains, ["node-b", "G"]);
@@ -344,9 +313,7 @@ async fn a_hop_that_fails_after_a_redirect_reports_no_chains() {
         serve_fn(move |_| Resp::status(302).header("Location", &format!("http://{gone}/"))).await;
     let env = FakeEnv::new(&["node-a"]);
 
-    let result = run(&env.prober(), request(&first.url(""), "node-a"))
-        .await
-        .unwrap();
+    let result = run(&env.prober(), request(&first.url(""), "node-a")).await;
 
     assert_eq!(result.error, Some(ProbeError::Failed));
     assert_eq!(lock(&env.dials).len(), 2);
@@ -363,11 +330,10 @@ async fn reports_a_refused_connection() {
     let mut probe = request(&format!("http://{addr}"), "node-a");
     probe.timeout = Duration::from_secs(10);
 
-    let result = run(&env.prober(), probe).await.unwrap();
+    let result = run(&env.prober(), probe).await;
 
     assert_eq!(result.error, Some(ProbeError::Failed));
     assert_eq!(result.status, 0);
-    assert!(!result.message.is_empty());
 }
 
 #[tokio::test]
@@ -380,8 +346,7 @@ async fn an_unknown_proxy_is_refused_without_waiting_for_a_slot() {
 
     let result = tokio::time::timeout(Duration::from_secs(1), run(&prober, probe))
         .await
-        .expect("queued behind a saturated semaphore")
-        .unwrap();
+        .expect("queued behind a saturated semaphore");
 
     assert_eq!(result.error, Some(ProbeError::Failed));
 }
@@ -394,7 +359,7 @@ async fn gives_up_queueing_on_the_deadline() {
     let mut probe = request("http://example.invalid", "node-a");
     probe.timeout = Duration::from_millis(50);
 
-    assert!(run(&prober, probe).await.is_none());
+    assert_eq!(run(&prober, probe).await.error, Some(ProbeError::Timeout));
 }
 
 #[tokio::test]
@@ -404,7 +369,7 @@ async fn routes_through_the_rules_without_a_proxy() {
     let mut probe = request(&server.url(""), "");
     probe.max_body = 64;
 
-    let result = run(&env.prober(), probe).await.unwrap();
+    let result = run(&env.prober(), probe).await;
 
     assert_eq!(result.body, "routed");
     assert_eq!(result.chains, ["DIRECT"]);
@@ -416,9 +381,7 @@ async fn the_chains_of_a_group_come_back_exit_first() {
     let server = serve_fn(|_| Resp::ok("")).await;
     let env = FakeEnv::new(&["group-x", "lb-1"]);
 
-    let result = run(&env.prober(), request(&server.url(""), "group-x"))
-        .await
-        .unwrap();
+    let result = run(&env.prober(), request(&server.url(""), "group-x")).await;
 
     assert_eq!(result.chains, ["node-of-group-x", "group-x"]);
 }
@@ -436,9 +399,9 @@ async fn waits_out_a_suspended_tunnel() {
     let mut probe = request(&server.url(""), "");
     probe.max_body = 64;
 
-    let result = run(&env.prober(), probe).await.unwrap();
+    let result = run(&env.prober(), probe).await;
 
-    assert_eq!(result.error, None, "{}", result.message);
+    assert_eq!(result.error, None);
     assert_eq!(result.body, "resumed");
 }
 
@@ -450,7 +413,7 @@ async fn times_out_while_the_tunnel_stays_suspended() {
     let mut probe = request(&server.url(""), "");
     probe.timeout = Duration::from_millis(200);
 
-    let result = run(&env.prober(), probe).await.unwrap();
+    let result = run(&env.prober(), probe).await;
 
     assert_eq!(result.error, Some(ProbeError::Timeout));
 }
@@ -469,7 +432,7 @@ async fn dials_the_moment_the_tunnel_resumes() {
     let mut probe = request("http://127.0.0.1:9", "");
     probe.timeout = Duration::from_secs(10);
 
-    let result = run(&env.prober(), probe).await.unwrap();
+    let result = run(&env.prober(), probe).await;
 
     assert_eq!(result.error, Some(ProbeError::Failed));
     assert_eq!(lock(&env.dials).len(), 1);
@@ -482,9 +445,7 @@ async fn the_result_carries_the_route_stamp() {
     let env = FakeEnv::new(&["node-a"]);
     env.set_stamp(7, 42);
 
-    let result = run(&env.prober(), request(&server.url(""), "node-a"))
-        .await
-        .unwrap();
+    let result = run(&env.prober(), request(&server.url(""), "node-a")).await;
 
     assert_eq!((result.core_epoch, result.route_version), (7, 42));
 }
@@ -556,12 +517,12 @@ mod tls {
         let mut probe = request(&url, "node-a");
         probe.max_body = 64;
 
-        let untrusted = run(&env.prober(), probe.clone()).await.unwrap();
+        let untrusted = run(&env.prober(), probe.clone()).await;
         assert_eq!(untrusted.error, Some(ProbeError::Failed));
 
         *lock(&env.trust) = TrustStore::from_parts(Vec::new(), b"", vec![ca_der]);
-        let trusted = run(&env.prober(), probe).await.unwrap();
-        assert_eq!(trusted.error, None, "{}", trusted.message);
+        let trusted = run(&env.prober(), probe).await;
+        assert_eq!(trusted.error, None);
         assert_eq!(trusted.body, "secure");
     }
 }

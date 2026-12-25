@@ -1,6 +1,6 @@
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 
 use arc_swap::ArcSwap;
 use concord_common::sync::lock;
@@ -10,6 +10,7 @@ use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::launch::ManagedNode;
+use crate::probe::{Point, Probes};
 use crate::slot::{ExitReason, LifecycleReceipt, TailnetSlot};
 use crate::via::Via;
 
@@ -97,19 +98,13 @@ pub(crate) enum GateReject {
     StaleRev,
 }
 
-#[cfg(test)]
-pub(crate) type GatePause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
-
 /// Gate owning an attempt's one-shot launch permit, FFI handle submission lock, and sole
 /// `CloseTicket`. Lock order: never acquired while holding `Mesh.current`, `SlotInner.state`,
 /// `DirReceipts.map`, or `Bridge.desired_lock`.
 pub(crate) struct NodeSlot {
     rev: AtomicU64,
     inner: Mutex<NodeSlotInner>,
-    #[cfg(test)]
-    before_gate_ffi: Mutex<Option<GatePause>>,
-    #[cfg(test)]
-    on_drain_contended: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub(crate) probes: Probes,
 }
 
 impl NodeSlot {
@@ -120,56 +115,24 @@ impl NodeSlot {
                 stage: GateStage::Unstarted,
                 ticket: Some(CloseTicket::empty(tracker)),
             }),
-            #[cfg(test)]
-            before_gate_ffi: Mutex::new(None),
-            #[cfg(test)]
-            on_drain_contended: Mutex::new(None),
+            probes: Probes::default(),
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_before_gate_ffi(&self, pause: Option<GatePause>) {
-        *lock(&self.before_gate_ffi) = pause;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_on_drain_contended(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *lock(&self.on_drain_contended) = hook;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_for_test(node: ManagedNode) -> Arc<Self> {
-        Self::new_for_test_with_receipt(node).0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_for_test_with_receipt(node: ManagedNode) -> (Arc<Self>, LifecycleReceipt) {
-        let tracker = TaskTracker::new();
-        let slot = Self::empty(&tracker);
-        tracker.close();
-        assert!(slot.launch(|| Ok(node)).is_ok());
-        (slot, tracker)
-    }
-
     /// Writes the slot's current view revision (`SeqCst`) under `SlotInner.state`; Gate 2/3 read
-    /// it inside `NodeSlot.inner` without introducing a lock edge (`§13.7 ②`).
+    /// it inside `NodeSlot.inner` without introducing a lock edge.
     pub(crate) fn set_rev(&self, rev: u64) {
         self.rev.store(rev, Ordering::SeqCst);
     }
 
-    /// Invalidation barrier (`§13.7 ③.2` stage 2): acquires and releases `NodeSlot.inner` off
+    /// Invalidation barrier: acquires and releases `NodeSlot.inner` off
     /// slot/current locks so any synchronous FFI call that already passed the `(Open, rev)`
     /// check finishes enqueuing before the new view becomes visible.
     pub(crate) fn drain(&self) {
-        #[cfg(test)]
-        if matches!(
-            self.inner.try_lock(),
-            Err(std::sync::TryLockError::WouldBlock)
-        ) && let Some(hook) = lock(&self.on_drain_contended).clone()
-        {
-            hook();
+        if let Err(TryLockError::WouldBlock) = self.inner.try_lock() {
+            self.probes.hit(Point::DrainWaits);
+            drop(lock(&self.inner));
         }
-        drop(lock(&self.inner));
     }
 
     /// One-way revocation (Step 2 of teardown). Idempotent; must be called off slot/current locks.
@@ -235,7 +198,7 @@ impl NodeSlot {
 
     /// Gate 2 (view-authorized DNS): checks `(Open, rev)` inside `NodeSlot.inner`
     /// and executes `f(node)` under that same lock so view revision invalidation (`set_rev` +
-    /// `drain()`) and FFI submission are strictly serialized (`§13.7 ③.2`, 三审 3).
+    /// `drain()`) and FFI submission are strictly serialized.
     pub(crate) fn with_admitted_rev<R>(
         &self,
         rev: u64,
@@ -243,11 +206,7 @@ impl NodeSlot {
     ) -> Result<R, GateReject> {
         let mut inner = lock(&self.inner);
         let node = self.admitted_node(&mut inner, rev)?;
-        #[cfg(test)]
-        if let Some((entered, release)) = lock(&self.before_gate_ffi).take() {
-            let _ = entered.send(());
-            let _ = release.recv_timeout(std::time::Duration::from_secs(5));
-        }
+        self.probes.hit(Point::AdmittedCall);
         Ok(f(node))
     }
 
@@ -317,10 +276,42 @@ impl Attempt {
         self.conns.seal();
     }
 
+    pub(crate) fn teardown(&self) -> Teardown {
+        Teardown(Some(self.clone()))
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new_for_unit(id: u64, tasks: &Tasks) -> (Self, Tasks) {
         let env = Arc::new(ArcSwap::from_pointee(crate::testing::test_env()));
         Self::new(id, Arc::from("ts"), None, env, tasks)
+    }
+}
+
+#[must_use]
+#[derive(Default)]
+pub(crate) struct Teardown(Option<Attempt>);
+
+impl Teardown {
+    /// Off the current and slot locks, as `Attempt::revoke` is.
+    pub(crate) fn revoke(self) -> Revoked {
+        Revoked(self.0.map(|attempt| {
+            attempt.revoke();
+            attempt.id
+        }))
+    }
+
+    pub(crate) fn into_stop(self) -> Option<CancellationToken> {
+        self.0.map(|attempt| attempt.stop)
+    }
+}
+
+#[must_use]
+#[derive(Clone, Copy)]
+pub(crate) struct Revoked(Option<u64>);
+
+impl Revoked {
+    pub(crate) fn is(self, attempt: &Attempt) -> bool {
+        self.0 == Some(attempt.id)
     }
 }
 
@@ -380,5 +371,26 @@ impl Drop for AttemptExit {
                 state.drop_reason.clone()
             });
         self.finalize(reason);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl NodeSlot {
+        pub(crate) fn new_for_test(node: ManagedNode) -> Arc<Self> {
+            Self::new_for_test_with_receipt(node).0
+        }
+
+        pub(crate) fn new_for_test_with_receipt(
+            node: ManagedNode,
+        ) -> (Arc<Self>, LifecycleReceipt) {
+            let tracker = TaskTracker::new();
+            let slot = Self::empty(&tracker);
+            tracker.close();
+            assert!(slot.launch(|| Ok(node)).is_ok());
+            (slot, tracker)
+        }
     }
 }

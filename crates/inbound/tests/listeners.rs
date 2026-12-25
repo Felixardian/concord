@@ -16,9 +16,7 @@ use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, FlowHandler, FlowMeta, InboundKind, Tasks, UdpFlow, UdpPayload, UdpReply,
 };
-use concord_inbound::{
-    ListenSpec, ListenerId, ListenerKind, Listeners, TproxyDatagram, Transparent,
-};
+use concord_inbound::{ListenSpec, ListenerId, ListenerKind, TproxyDatagram, Transparent};
 use concord_test_support::port_to_bind_later;
 use socket2::Socket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -74,7 +72,7 @@ async fn a_changed_port_is_rebound_and_live_connections_survive() {
 
 #[tokio::test]
 async fn a_connection_outlives_a_port_change_and_ends_when_its_tasks_stop() {
-    let listeners = Listeners::new();
+    let listeners = listeners();
     let tracker = tokio_util::task::TaskTracker::new();
     let stop = tokio_util::sync::CancellationToken::new();
     let tasks = Tasks::current(tracker.clone(), stop.clone());
@@ -152,7 +150,7 @@ async fn removing_a_port_or_stopping_closes_the_listener() {
 async fn a_bind_conflict_is_reported_and_the_other_ports_stay_up() {
     let taken = StdListener::bind("127.0.0.1:0").unwrap();
     let taken_port = taken.local_addr().unwrap().port();
-    let listeners = Listeners::new();
+    let listeners = listeners();
     let spec = ListenSpec {
         mixed_port: Some(0),
         http_port: Some(taken_port),
@@ -176,7 +174,7 @@ async fn a_bind_conflict_is_reported_and_the_other_ports_stay_up() {
 
 #[tokio::test]
 async fn a_lan_address_that_is_not_an_ip_is_an_error_for_every_listener() {
-    let listeners = Listeners::new();
+    let listeners = listeners();
     let spec = ListenSpec {
         mixed_port: Some(0),
         http_port: Some(0),
@@ -275,11 +273,22 @@ async fn a_source_under_skip_auth_prefixes_connects_without_credentials() {
     wait_for(|| fake.flow_count() == 1).await;
 }
 
+struct NoTproxy;
+
+impl Transparent for NoTproxy {
+    fn original_dst(&self, _: &TcpStream) -> io::Result<SocketAddr> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn make_transparent(&self, _: &Socket, _: bool) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 #[tokio::test]
-async fn redir_and_tproxy_without_platform_support_are_reported() {
-    let listeners = Listeners::new();
+async fn a_tproxy_port_the_platform_cannot_serve_is_reported_and_the_others_open() {
+    let listeners = listeners_on(Arc::new(NoTproxy));
     let spec = ListenSpec {
-        redir_port: Some(0),
         tproxy_port: Some(0),
         mixed_port: Some(0),
         ..Default::default()
@@ -291,12 +300,11 @@ async fn redir_and_tproxy_without_platform_support_are_reported() {
             Tasks::current(Default::default(), Default::default()),
         )
         .await;
-    let failed: Vec<_> = errors.iter().map(|error| error.id.clone()).collect();
-    assert_eq!(
-        failed,
-        [ListenerKind::Redir, ListenerKind::TProxy].map(ListenerId::Global)
-    );
-    assert_eq!(errors[0].source.kind(), io::ErrorKind::Unsupported);
+    let [error] = errors.as_slice() else {
+        panic!("{errors:?}");
+    };
+    assert_eq!(error.id, ListenerId::Global(ListenerKind::TProxy));
+    assert_eq!(error.source.kind(), io::ErrorKind::Unsupported);
     assert_eq!(listeners.bound().await.len(), 1);
 }
 
@@ -315,7 +323,7 @@ impl Transparent for FixedOrigin {
 #[tokio::test]
 async fn redir_reports_the_destination_the_platform_recovers() {
     let original: SocketAddr = "203.0.113.5:8443".parse().unwrap();
-    let listeners = Listeners::with_transparent(Arc::new(FixedOrigin(original)));
+    let listeners = listeners_on(Arc::new(FixedOrigin(original)));
     let fake = Fake::echo();
     let spec = ListenSpec {
         redir_port: Some(0),
@@ -344,8 +352,7 @@ async fn redir_reports_the_destination_the_platform_recovers() {
 
 #[tokio::test]
 async fn tproxy_takes_the_accepted_local_address_as_the_destination() {
-    let listeners =
-        Listeners::with_transparent(Arc::new(FixedOrigin("0.0.0.0:1".parse().unwrap())));
+    let listeners = listeners_on(Arc::new(FixedOrigin("0.0.0.0:1".parse().unwrap())));
     let fake = Fake::echo();
     let spec = ListenSpec {
         tproxy_port: Some(0),
@@ -373,7 +380,7 @@ async fn tproxy_takes_the_accepted_local_address_as_the_destination() {
 
 #[tokio::test]
 async fn the_native_redir_listener_binds() {
-    let listeners = Listeners::native();
+    let listeners = listeners();
     let spec = ListenSpec {
         redir_port: Some(0),
         ..Default::default()
@@ -405,7 +412,7 @@ impl Transparent for NoOrigin {
 
 #[tokio::test]
 async fn redir_drops_a_connection_whose_destination_cannot_be_recovered() {
-    let listeners = Listeners::with_transparent(Arc::new(NoOrigin));
+    let listeners = listeners_on(Arc::new(NoOrigin));
     let fake = Fake::echo();
     let spec = ListenSpec {
         redir_port: Some(0),
@@ -503,7 +510,7 @@ impl FlowHandler for TproxyEcho {
 
 async fn answer_from(kind: ListenerKind) {
     let transparent = Interposed::new("203.0.113.9:5353");
-    let listeners = Listeners::with_transparent(transparent.clone());
+    let listeners = listeners_on(transparent.clone());
     let echo = TproxyEcho::new();
     let mut spec = ListenSpec::default();
     match kind {
@@ -579,8 +586,7 @@ async fn a_redirect_port_answers_udp_as_tproxy_does() {
 
 #[tokio::test]
 async fn a_udp_listener_that_cannot_start_leaves_the_tcp_one_running() {
-    let listeners =
-        Listeners::with_transparent(Arc::new(FixedOrigin("203.0.113.5:8443".parse().unwrap())));
+    let listeners = listeners_on(Arc::new(FixedOrigin("203.0.113.5:8443".parse().unwrap())));
     let spec = ListenSpec {
         redir_port: Some(0),
         ..Default::default()
@@ -615,7 +621,7 @@ async fn closed_within(stream: &mut TcpStream, limit: Duration) -> bool {
 
 #[tokio::test]
 async fn a_client_that_stalls_before_its_request_is_closed() {
-    let listeners = Listeners::new();
+    let listeners = listeners();
     let tracker = tokio_util::task::TaskTracker::new();
     let stop = tokio_util::sync::CancellationToken::new();
     let tasks = Tasks::current(tracker.clone(), stop.clone());

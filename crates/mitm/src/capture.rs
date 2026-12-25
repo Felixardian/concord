@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use concord_common::exchange_query::{ContentKind, StatusClass};
 use concord_common::intercept::{ConnTag, RuleLabel};
 use concord_common::sync::lock;
 use time::OffsetDateTime;
@@ -11,6 +10,9 @@ use time::OffsetDateTime;
 use crate::limits::{Limits, PRESSURE_NO_BODIES, Pressure};
 use crate::script::HeaderList;
 
+pub use self::ask::{ContentKind, ExchangeFilter, ExchangeQuery, StatusClass};
+
+mod ask;
 mod query;
 mod wire;
 

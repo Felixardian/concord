@@ -26,7 +26,7 @@ async fn a_dot_upstream_with_reuse_disabled_keeps_no_connection() {
     let client = client("tls://localhost#disable-reuse=true");
     let (socket, _peer) = tokio::io::duplex(64);
     let ticket = lock(&client.idle).resets.ticket();
-    client.put_idle(Box::new(socket), ticket);
+    client.put_idle(Box::new(socket), &ticket);
     assert!(lock(&client.idle).conns.is_empty());
 }
 
@@ -51,9 +51,8 @@ async fn reset_never_leaves_an_old_idle_connection_beside_a_new_ticket() {
     lock(&client.idle).conns.push(Box::new(socket));
 
     let observer = Arc::new(Observer(client, AtomicBool::new(false)));
-    let resets = lock(&observer.0.idle).resets.clone();
-    let mut dial =
-        std::pin::pin!(resets.dial(resets.ticket(), std::future::pending::<io::Result<()>>()));
+    let ticket = lock(&observer.0.idle).resets.ticket();
+    let mut dial = std::pin::pin!(ticket.dial(std::future::pending::<io::Result<()>>()));
     let waker = Waker::from(observer.clone());
     assert!(
         dial.as_mut()

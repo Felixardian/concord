@@ -4,13 +4,15 @@
 use std::collections::BTreeMap;
 
 use http::StatusCode;
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderValue;
 use serde_json::{Map, Value};
 
-use super::action::{content_type, header_name, jq_path, json_edit, local};
+use super::action::{content_type, jq_path, json_edit, local};
 use super::condition::Match;
 use super::{Out, Refusal, unreadable};
-use crate::mitm::module::ArgumentDef;
+use crate::mitm::module::arguments::{ArgumentDef, Arguments, Expansion};
+use crate::mitm::module::source::unquote;
+use crate::mitm::rules::{mock_status, rewritable_header};
 use crate::mitm::script::split_script_line;
 use crate::mitm::text::{decode_base64, quote};
 use crate::mitm::{
@@ -67,7 +69,10 @@ fn tokens(line: &str) -> Option<Vec<Token>> {
     Some(tokens)
 }
 
-pub(in crate::mitm::module) fn read_legacy(line: &str) -> Result<Vec<Out>, Refusal> {
+pub(in crate::mitm::module) fn read_legacy(
+    line: &str,
+    expansion: &Expansion,
+) -> Result<Vec<Out>, Refusal> {
     let tokens = tokens(line).ok_or_else(|| unreadable("unclosed quote"))?;
     let (Some(first), Some(second)) = (tokens.first(), tokens.get(1)) else {
         return Err(unreadable("expected a pattern and an action"));
@@ -122,7 +127,7 @@ pub(in crate::mitm::module) fn read_legacy(line: &str) -> Result<Vec<Out>, Refus
     if action == "url" {
         return Ok(vec![Out::Url(parse_url_rewrite(line))]);
     }
-    if tokens.len() == 2 && !action.contains('-') {
+    if tokens.len() == 2 && second.text.contains("://") {
         return Ok(vec![url(&second.text, UrlAction::Header)]);
     }
     let (response, verb) = match action.strip_prefix("response-") {
@@ -140,22 +145,26 @@ pub(in crate::mitm::module) fn read_legacy(line: &str) -> Result<Vec<Out>, Refus
     Ok(match verb {
         "header-add" | "header-del" | "header-replace" | "header-replace-regex" => {
             match header_edits(verb, &values) {
-                Ok(edits) => edits
-                    .into_iter()
-                    .map(|edit| {
-                        Out::Header(Ok(HeaderRewriteDef {
-                            response,
-                            pattern: pattern.clone(),
-                            conditions: HeadConditionsDef::default(),
-                            edit,
-                        }))
-                    })
-                    .collect(),
+                Ok(edits) => {
+                    let copies = edits.len().saturating_sub(1);
+                    expansion.charge(copies.saturating_mul(pattern.len()))?;
+                    edits
+                        .into_iter()
+                        .map(|edit| {
+                            Out::Header(Ok(HeaderRewriteDef {
+                                response,
+                                pattern: pattern.clone(),
+                                conditions: HeadConditionsDef::default(),
+                                edit,
+                            }))
+                        })
+                        .collect()
+                }
                 Err(err) => vec![Out::Header(Err(err))],
             }
         }
         "body-replace-regex" => vec![body(replacements(&values))],
-        "body-json-jq" => vec![body(Ok(BodyActionDef::Jq(unquoted(rest).to_string())))],
+        "body-json-jq" => vec![body(Ok(BodyActionDef::Jq(unquote(rest).to_string())))],
         "body-json-add" | "body-json-replace" | "body-json-del" => {
             let edit = verb.rsplit('-').next().unwrap_or_default();
             vec![body(json_edits(edit, rest).map(BodyActionDef::Jq))]
@@ -211,7 +220,7 @@ fn header_edits(verb: &str, values: &[&str]) -> Result<Vec<HeaderEditDef>, LineE
     values
         .chunks(width)
         .map(|chunk| {
-            let name = name(chunk.first().copied().unwrap_or_default())?;
+            let name = rewritable_header(chunk.first().copied().unwrap_or_default())?;
             let value = |at: usize| {
                 let text = chunk.get(at).copied().unwrap_or_default();
                 HeaderValue::from_str(text).map_err(|_| {
@@ -232,10 +241,6 @@ fn header_edits(verb: &str, values: &[&str]) -> Result<Vec<HeaderEditDef>, LineE
         .collect()
 }
 
-fn name(text: &str) -> Result<HeaderName, LineError> {
-    header_name(text).map_err(|(_, detail)| LineError::unsupported(detail.unwrap_or_default()))
-}
-
 fn replacements(values: &[&str]) -> Result<BodyActionDef, LineError> {
     if values.is_empty() || !values.len().is_multiple_of(2) {
         return Err(LineError::syntax("a regex is missing its replacement"));
@@ -249,15 +254,6 @@ fn replacements(values: &[&str]) -> Result<BodyActionDef, LineError> {
             })
             .collect(),
     ))
-}
-
-fn unquoted(text: &str) -> &str {
-    for mark in ['\'', '"'] {
-        if text.len() >= 2 && text.starts_with(mark) && text.ends_with(mark) {
-            return text.get(1..text.len() - 1).unwrap_or_default();
-        }
-    }
-    text
 }
 
 /// `path value path value` or with `del` `path path`, as one jq expression.
@@ -331,12 +327,7 @@ fn literal(text: &str) -> String {
     if let Ok(value) = serde_json::from_str::<Value>(text) {
         return value.to_string();
     }
-    let mut inner = text;
-    for mark in ['"', '\''] {
-        if text.len() > 1 && text.starts_with(mark) && text.ends_with(mark) {
-            inner = text.get(1..text.len() - 1).unwrap_or_default();
-        }
-    }
+    let inner = unquote(text);
     let mut out = String::with_capacity(inner.len());
     let mut rest = inner;
     while let Some(at) = rest.find("\\x") {
@@ -399,12 +390,7 @@ fn mock_def(
     };
     let mut status = StatusCode::OK;
     if let Some(text) = params.get("status-code").filter(|_| !request) {
-        status = text
-            .parse::<u16>()
-            .ok()
-            .filter(|code| (200..=599).contains(code))
-            .and_then(|code| StatusCode::from_u16(code).ok())
-            .ok_or_else(|| LineError::invalid(format!("invalid status-code {}", quote(text))))?;
+        status = mock_status(text)?;
     }
     Ok(local(matched, body, data, status, content_type, request))
 }
@@ -413,9 +399,20 @@ fn mock_def(
 /// name and keeping their types (Loon's script docs, on the old syntax and the new).
 pub(in crate::mitm::module) fn legacy_script(
     raw: &str,
-    arguments: &[ArgumentDef],
-    values: &BTreeMap<String, String>,
-) -> Option<Value> {
+    arguments: &Arguments<'_>,
+) -> Result<Option<Value>, Refusal> {
+    let Some(named) = named_arguments(raw, arguments) else {
+        return Ok(None);
+    };
+    let mut object = Map::new();
+    for argument in named {
+        let value = arguments.typed(argument)?.unwrap_or(Value::Null);
+        object.insert(argument.name.clone(), value);
+    }
+    Ok((!object.is_empty()).then_some(Value::Object(object)))
+}
+
+fn named_arguments<'a>(raw: &str, arguments: &Arguments<'a>) -> Option<Vec<&'a ArgumentDef>> {
     let (_, _, params) = split_script_line(raw).ok()?;
     let text = params.get("argument")?.trim();
     let names: Vec<&str> =
@@ -431,13 +428,8 @@ pub(in crate::mitm::module) fn legacy_script(
             let list = text.strip_prefix('{')?.strip_suffix('}')?;
             list.split(',').map(str::trim).collect()
         };
-    let mut object = Map::new();
-    for name in names {
-        let argument = arguments.iter().find(|argument| argument.name == name)?;
-        object.insert(
-            name.to_string(),
-            argument.typed(values).unwrap_or(Value::Null),
-        );
-    }
-    (!object.is_empty()).then_some(Value::Object(object))
+    names
+        .into_iter()
+        .map(|name| arguments.declared(name))
+        .collect()
 }

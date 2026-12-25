@@ -329,14 +329,16 @@ async fn drive_periodic_ping_timeout_drops_connection_and_sends_fin() {
     });
 
     let tasks = Tasks::current(Default::default(), Default::default());
-    let (sender, activity) = spawn_handshake(
-        &client_builder_within(None),
-        Box::new(near),
-        &tasks,
-        Some(Duration::from_secs(10)),
-    )
-    .await
-    .unwrap();
+    let (sender, activity) = parts(
+        spawn_handshake(
+            &client_builder_within(None),
+            Box::new(near),
+            &tasks,
+            Some(Duration::from_secs(10)),
+        )
+        .await
+        .unwrap(),
+    );
 
     // Sleep under paused time so `drive` registers and fires its 10s idle timer (sending PING)
     // and then hits the 15s PONG timeout deterministically.
@@ -364,9 +366,11 @@ async fn mt_drop_wakes_active_flush_and_queued_writers_without_sleep() {
     let (client_io, server_io, ctrl) = controlled_duplex(1 << 16);
     let server = echo_server(server_io);
     let tasks = Tasks::current(Default::default(), Default::default());
-    let (sender, activity) = checked_handshake(&client_builder_within(None), client_io, &tasks)
-        .await
-        .unwrap();
+    let (sender, activity) = parts(
+        checked_handshake(&client_builder_within(None), client_io, &tasks)
+            .await
+            .unwrap(),
+    );
 
     let (r1, s1) = sender
         .clone()

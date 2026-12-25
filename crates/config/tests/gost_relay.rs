@@ -30,3 +30,29 @@ fn gost_relay_options_parse_and_require_a_server() {
     value["server"] = json!("");
     assert!(parse_proxy(value.as_object().unwrap(), &Capabilities::full()).is_err());
 }
+
+#[test]
+fn gost_relay_websocket_options_default_to_gosts_path() {
+    let read = |extra: serde_json::Value| {
+        let mut value = json!({"name":"r", "type":"gost-relay", "server":"relay", "port":443});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let parsed = parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap();
+        let ProxyParse::Ok(def) = parsed else {
+            panic!("quarantined")
+        };
+        let ProxyKind::GostRelay(opts) = def.kind else {
+            panic!("wrong type")
+        };
+        opts.ws
+    };
+    assert_eq!(read(json!({})), None);
+    assert_eq!(read(json!({"ws-opts": {"path": "/x"}})), None);
+    assert_eq!(read(json!({"ws": true})).unwrap().path, "/ws");
+    let ws =
+        read(json!({"ws": true, "ws-opts": {"path": "/x", "headers": {"Host": "h"}}})).unwrap();
+    assert_eq!(ws.path, "/x");
+    assert_eq!(ws.headers["Host"], "h");
+}

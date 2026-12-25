@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::{DialEnv, EventSink, NodeDialer, Outbound, Tasks};
+use concord_config::builtin::Builtin;
 use concord_config::proxy::ProxyDef;
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -28,18 +29,6 @@ pub trait TestDefaults: Send + Sync {
 pub struct NoDefaults;
 
 impl TestDefaults for NoDefaults {}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Builtin {
-    Direct,
-    Reject,
-    /// One of [concord_config::builtin::REJECT_REPLIES], named so.
-    RejectReply(&'static str),
-    RejectDrop,
-    Compatible,
-    Pass,
-    PassRule,
-}
 
 pub struct BuildFailure {
     pub message: String,

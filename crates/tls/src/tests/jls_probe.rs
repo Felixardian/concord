@@ -3,11 +3,11 @@
     reason = "the 3-arm JLS differential probe talks to loopback listeners directly"
 )]
 
-//! Three-arm differential probe for TCP JLS (`mihomo alpha 3c0d10a5` vs Concord direct
+//! Three-arm differential probe for TCP JLS (`mihomo alpha d46a8e8b` vs Concord direct
 //! `JlsServer::admit` vs Concord `concord-desktop` listener).
 //!
 //! Run with:
-//! `CONCORD_MIHOMO=<mihomo 3c0d10a5> CONCORD_DESKTOP=<concord-desktop> cargo test -p concord-tls jls_probe -- --ignored --nocapture`
+//! `CONCORD_MIHOMO=<mihomo d46a8e8b> CONCORD_DESKTOP=<concord-desktop> cargo test -p concord-tls jls_probe -- --ignored --nocapture`
 
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -936,7 +936,7 @@ struct Arm {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs CONCORD_MIHOMO (alpha 3c0d10a5 with JLS) and optional CONCORD_DESKTOP"]
+#[ignore = "needs CONCORD_MIHOMO (alpha d46a8e8b with JLS) and optional CONCORD_DESKTOP"]
 async fn mihomo_and_concord_answer_jls_probes_alike() {
     let binary = concord_test_support::peer("CONCORD_MIHOMO");
     let ca = Ca::new();

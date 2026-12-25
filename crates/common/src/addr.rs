@@ -129,7 +129,7 @@ pub fn split_host_port(text: &str) -> Option<(&str, u16)> {
 }
 
 /// mihomo's INNER metadata leaves the port at zero if unsigned 16-bit parsing fails
-/// (`constant/metadata.go:336-354`). A malformed host/port split is still an error.
+/// (`constant/metadata.go:341-359`). A malformed host/port split is still an error.
 pub fn split_inner_host_port(text: &str) -> Option<(&str, u16)> {
     let (host, port) = split_host_service(text)?;
     if host.contains(['[', ']']) || port.contains(['[', ']', ':']) {

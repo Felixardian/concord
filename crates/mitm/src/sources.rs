@@ -3,9 +3,9 @@
 use std::net::IpAddr;
 
 use concord_common::cidr::IpCidrSet;
-use concord_config::mitm::SourceEntryDef;
+use concord_config::mitm::{Items, SourceEntryDef};
 
-use crate::view::SourceEntryView;
+use crate::view::{LineView, SourceEntryView, SourcesView};
 
 /// Every client while it names none, as Surge leaves MITM on for all clients without the key;
 /// an entry with `-` leaves its clients out whatever else names them.
@@ -16,39 +16,18 @@ pub(crate) struct SourceList {
 }
 
 impl SourceList {
-    pub(crate) fn add(&mut self, entries: &[SourceEntryDef]) -> Vec<SourceEntryView> {
-        self.include.extend(
+    pub(crate) fn new<'a>(entries: impl Iterator<Item = &'a SourceEntryDef> + Clone) -> Self {
+        let networks = |exclude| {
             entries
-                .iter()
-                .filter(|entry| !entry.exclude)
-                .map(|entry| (entry.network.ip(), entry.network.prefix())),
-        );
-        self.exclude.extend(
-            entries
-                .iter()
-                .filter(|entry| entry.exclude)
-                .map(|entry| (entry.network.ip(), entry.network.prefix())),
-        );
-        entries
-            .iter()
-            .map(|entry| SourceEntryView {
-                network: entry.network.to_string(),
-                exclude: entry.exclude,
-            })
-            .collect()
-    }
-
-    /// The entries before a bad one stay added, and come back with its error.
-    #[cfg(test)]
-    pub(crate) fn add_line(
-        &mut self,
-        line: &str,
-    ) -> (
-        Vec<SourceEntryView>,
-        Result<(), concord_config::mitm::LineError>,
-    ) {
-        let (entries, error) = concord_config::mitm::parse_source_line(line);
-        (self.add(&entries), error.map_or(Ok(()), Err))
+                .clone()
+                .filter(move |entry| entry.exclude == exclude)
+                .map(|entry| (entry.network.ip(), entry.network.prefix()))
+                .collect()
+        };
+        SourceList {
+            include: networks(false),
+            exclude: networks(true),
+        }
     }
 
     pub(crate) fn allows(&self, ip: IpAddr) -> bool {
@@ -57,16 +36,33 @@ impl SourceList {
     }
 }
 
+pub(crate) fn sources_view(read: &Items<SourceEntryDef>) -> Option<LineView> {
+    let entries: Vec<_> = read
+        .items
+        .iter()
+        .map(|entry| SourceEntryView {
+            network: entry.network.to_string(),
+            exclude: entry.exclude,
+        })
+        .collect();
+    (!entries.is_empty()).then_some(LineView::Sources(SourcesView { entries }))
+}
+
 #[cfg(test)]
 mod tests {
+    use concord_config::mitm::parse_source_line;
+
     use super::*;
 
     fn list(lines: &[&str]) -> SourceList {
-        let mut list = SourceList::default();
-        for line in lines {
-            list.add_line(line).1.unwrap();
-        }
-        list
+        let entries: Vec<_> = lines.iter().flat_map(|line| read(line)).collect();
+        SourceList::new(entries.iter())
+    }
+
+    fn read(line: &str) -> Vec<SourceEntryDef> {
+        let (entries, error) = parse_source_line(line);
+        assert!(error.is_none(), "{line}: {error:?}");
+        entries
     }
 
     fn ip(text: &str) -> IpAddr {
@@ -84,12 +80,11 @@ mod tests {
         let skipped = list(&["-192.168.4.50", "-192.168.4.51"]);
         assert!(skipped.allows(ip("192.168.4.52")));
         assert!(!skipped.allows(ip("192.168.4.51")));
-        let mut bad = SourceList::default();
-        assert!(bad.add_line("192.168.1.0/24, lan").1.is_err());
+        assert!(parse_source_line("192.168.1.0/24, lan").1.is_some());
     }
 
     #[test]
-    fn source_list_agrees_with_linear_scan_and_preserves_views() {
+    fn source_list_agrees_with_linear_scan() {
         let probes: Vec<IpAddr> = [
             "0.0.0.0",
             "10.0.0.1",
@@ -117,36 +112,39 @@ mod tests {
         ];
 
         for lines in cases {
-            let mut sources = SourceList::default();
-            let mut raw_include = Vec::new();
-            let mut raw_exclude = Vec::new();
-            for line in *lines {
-                let (entries, err) = concord_config::mitm::parse_source_line(line);
-                assert!(err.is_none());
-                let expected_views: Vec<SourceEntryView> = entries
-                    .iter()
-                    .map(|e| SourceEntryView {
-                        network: e.network.to_string(),
-                        exclude: e.exclude,
-                    })
-                    .collect();
-                let views = sources.add(&entries);
-                assert_eq!(views, expected_views);
-                for entry in entries {
-                    if entry.exclude {
-                        raw_exclude.push(entry.network);
-                    } else {
-                        raw_include.push(entry.network);
-                    }
-                }
-            }
+            let sources = list(lines);
+            let (raw_exclude, raw_include): (Vec<_>, Vec<_>) = lines
+                .iter()
+                .flat_map(|line| read(line))
+                .partition(|entry| entry.exclude);
             for &addr in &probes {
                 let canonical = addr.to_canonical();
-                let linear = !raw_exclude.iter().any(|net| net.contains(canonical))
+                let linear = !raw_exclude
+                    .iter()
+                    .any(|entry| entry.network.contains(canonical))
                     && (raw_include.is_empty()
-                        || raw_include.iter().any(|net| net.contains(canonical)));
+                        || raw_include
+                            .iter()
+                            .any(|entry| entry.network.contains(canonical)));
                 assert_eq!(sources.allows(addr), linear, "case={lines:?} ip={addr}");
             }
+        }
+    }
+    #[test]
+    fn thousands_of_lines_read_as_one_by_one() {
+        let lines: Vec<String> = (0..5000u32)
+            .rev()
+            .map(|n| {
+                let sign = if n % 5 == 0 { "-" } else { "" };
+                format!("{sign}10.{}.{}.1", n / 256, n % 256)
+            })
+            .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let sources = list(&lines);
+        for n in 0..5001u32 {
+            let ip = |last| ip(&format!("10.{}.{}.{last}", n / 256, n % 256));
+            assert_eq!(sources.allows(ip(1)), n < 5000 && n % 5 != 0, "{n}");
+            assert!(!sources.allows(ip(2)), "{n}");
         }
     }
 }

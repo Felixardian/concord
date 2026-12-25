@@ -42,49 +42,96 @@ struct Cubic {
     w_est: f64,
 }
 
+impl Cubic {
+    /// How far to grow for `acked` bytes, in 1024ths of a byte.
+    fn grow(&mut self, cwnd: u32, mss: u32, acked: u32, now: u64, srtt: u64) -> u64 {
+        let mss = f64::from(mss);
+        let cwnd = f64::from(cwnd) / mss;
+        let start = *self.epoch_start.get_or_insert_with(|| {
+            if cwnd < self.w_max {
+                self.k = ((self.w_max - cwnd) / CUBIC_C).cbrt();
+                self.origin = self.w_max;
+            } else {
+                self.k = 0.0;
+                self.origin = cwnd;
+            }
+            self.w_est = cwnd;
+            now
+        });
+        let t = (now.saturating_sub(start) + srtt) as f64 / 1e6;
+        let w_cubic = CUBIC_C * (t - self.k).powi(3) + self.origin;
+        let alpha = 3.0 * (1.0 - CUBIC_BETA) / (1.0 + CUBIC_BETA);
+        self.w_est += alpha * (f64::from(acked) / mss) / cwnd;
+        let target = if w_cubic < self.w_est {
+            self.w_est
+        } else {
+            w_cubic.clamp(cwnd, 1.5 * cwnd)
+        };
+        if target <= cwnd {
+            return 0;
+        }
+        ((target - cwnd) / cwnd * f64::from(acked) * 1024.0) as u64
+    }
+}
+
 /// Window growth and reduction. For CUBIC and Reno, loss detection and the window during
 /// recovery live in the connection, and this only answers how much to grow on delivery and where
 /// to cut on loss. BBR sets the window and the pacing rate itself on every ACK.
 pub(crate) struct Controller {
-    kind: Congestion,
+    algorithm: Algorithm,
     pub cwnd: u32,
     pub ssthresh: u32,
     mss: u32,
     carry: u64,
-    cubic: Cubic,
-    bbr: Option<Box<Bbr>>,
+}
+
+enum Algorithm {
+    Reno,
+    Cubic(Cubic),
+    Bbr(Box<Bbr>),
 }
 
 impl Controller {
     pub fn new(kind: Congestion, mss: u32, seed: u32, now: u64) -> Self {
         let cwnd = initial_window(mss);
         Controller {
-            kind,
+            algorithm: match kind {
+                Congestion::Reno => Algorithm::Reno,
+                Congestion::Cubic => Algorithm::Cubic(Cubic::default()),
+                Congestion::Bbr => Algorithm::Bbr(Box::new(Bbr::new(cwnd, seed, now))),
+            },
             cwnd,
             ssthresh: u32::MAX,
             mss,
             carry: 0,
-            cubic: Cubic::default(),
-            bbr: (kind == Congestion::Bbr).then(|| Box::new(Bbr::new(cwnd, seed, now))),
         }
     }
 
     /// Whether the controller owns the window and paces the sends: BBR.
     pub fn paced(&self) -> bool {
-        self.bbr.is_some()
+        self.bbr().is_some()
     }
 
     /// Bytes per second, under BBR.
     pub fn pacing_rate(&self) -> Option<u64> {
-        self.bbr.as_deref().map(Bbr::pacing_rate)
+        self.bbr().map(Bbr::pacing_rate)
     }
 
     pub fn min_tso_segments(&self) -> u32 {
-        self.bbr.as_deref().map_or(1, Bbr::min_tso_segments)
+        self.bbr().map_or(1, Bbr::min_tso_segments)
+    }
+
+    fn bbr(&self) -> Option<&Bbr> {
+        match &self.algorithm {
+            Algorithm::Bbr(bbr) => Some(bbr),
+            Algorithm::Reno | Algorithm::Cubic(_) => None,
+        }
     }
 
     fn with_bbr<R>(&mut self, run: impl FnOnce(&mut Bbr, &mut Window) -> R) -> Option<R> {
-        let bbr = self.bbr.as_deref_mut()?;
+        let Algorithm::Bbr(bbr) = &mut self.algorithm else {
+            return None;
+        };
         let mut window = Window {
             cwnd: self.cwnd,
             ssthresh: self.ssthresh,
@@ -107,7 +154,7 @@ impl Controller {
 
     /// The window on leaving fast recovery; BBR restores its own on the next ACK.
     pub fn end_recovery(&mut self) {
-        if self.bbr.is_none() {
+        if !self.paced() {
             self.cwnd = self.ssthresh.max(self.mss);
         }
     }
@@ -115,7 +162,7 @@ impl Controller {
     /// A tail-loss probe repaired a real loss: reduce once, as on entering CWR.
     pub fn on_probe_loss(&mut self) {
         let ssthresh = self.on_loss();
-        if self.bbr.is_none() {
+        if !self.paced() {
             self.cwnd = ssthresh;
         }
     }
@@ -145,74 +192,41 @@ impl Controller {
                 return;
             }
         }
-        match self.kind {
-            Congestion::Reno => self.reno(acked),
-            Congestion::Cubic | Congestion::Bbr => self.cubic(acked, now, srtt),
-        }
-        self.cwnd = self.cwnd.min(MAX_CWND);
-    }
-
-    fn reno(&mut self, acked: u32) {
-        self.carry += u64::from(acked);
         let cwnd = u64::from(self.cwnd.max(self.mss));
-        if self.carry >= cwnd {
-            let steps = self.carry / cwnd;
-            self.carry %= cwnd;
-            self.cwnd = self
-                .cwnd
-                .saturating_add((steps * u64::from(self.mss)) as u32);
-        }
-    }
-
-    fn cubic(&mut self, acked: u32, now: u64, srtt: u64) {
-        let mss = f64::from(self.mss);
-        let cwnd = f64::from(self.cwnd) / mss;
-        let state = &mut self.cubic;
-        let start = *state.epoch_start.get_or_insert_with(|| {
-            if cwnd < state.w_max {
-                state.k = ((state.w_max - cwnd) / CUBIC_C).cbrt();
-                state.origin = state.w_max;
-            } else {
-                state.k = 0.0;
-                state.origin = cwnd;
+        let grow = match &mut self.algorithm {
+            Algorithm::Reno => {
+                self.carry += u64::from(acked);
+                let steps = self.carry / cwnd;
+                self.carry %= cwnd;
+                steps * u64::from(self.mss)
             }
-            state.w_est = cwnd;
-            now
-        });
-        let t = (now.saturating_sub(start) + srtt) as f64 / 1e6;
-        let w_cubic = CUBIC_C * (t - state.k).powi(3) + state.origin;
-        let alpha = 3.0 * (1.0 - CUBIC_BETA) / (1.0 + CUBIC_BETA);
-        state.w_est += alpha * (f64::from(acked) / mss) / cwnd;
-        let target = if w_cubic < state.w_est {
-            state.w_est
-        } else {
-            w_cubic.clamp(cwnd, 1.5 * cwnd)
+            Algorithm::Cubic(cubic) => {
+                self.carry += cubic.grow(self.cwnd, self.mss, acked, now, srtt);
+                let whole = self.carry / 1024;
+                self.carry %= 1024;
+                whole
+            }
+            Algorithm::Bbr(_) => 0,
         };
-        if target <= cwnd {
-            return;
-        }
-        let grow = (target - cwnd) / cwnd * f64::from(acked);
-        self.carry += (grow * 1024.0) as u64;
-        let whole = self.carry / 1024;
-        self.carry %= 1024;
         self.cwnd = self
             .cwnd
-            .saturating_add(whole.min(u64::from(u32::MAX)) as u32);
+            .saturating_add(u32::try_from(grow).unwrap_or(u32::MAX))
+            .min(MAX_CWND);
     }
 
     /// Sets `ssthresh` for a loss in the current window and returns it. BBR keeps `ssthresh` and
     /// notes the window to restore after recovery.
     pub fn on_loss(&mut self) -> u32 {
-        if let Some(ssthresh) = self.with_bbr(|bbr, window| bbr.on_loss(window)) {
-            return ssthresh;
-        }
         let floor = 2 * self.mss;
         self.carry = 0;
-        let ssthresh = match self.kind {
-            Congestion::Reno => self.cwnd / 2,
-            Congestion::Cubic | Congestion::Bbr => {
+        let ssthresh = match &mut self.algorithm {
+            Algorithm::Bbr(bbr) => {
+                bbr.on_loss(self.cwnd);
+                return self.ssthresh;
+            }
+            Algorithm::Reno => self.cwnd / 2,
+            Algorithm::Cubic(state) => {
                 let cwnd = f64::from(self.cwnd) / f64::from(self.mss);
-                let state = &mut self.cubic;
                 state.w_max = if cwnd < state.w_max {
                     cwnd * (1.0 + CUBIC_BETA) / 2.0
                 } else {
@@ -232,7 +246,7 @@ impl Controller {
             self.on_loss();
         }
         self.cwnd = self.mss;
-        if let Some(bbr) = self.bbr.as_deref_mut() {
+        if let Algorithm::Bbr(bbr) = &mut self.algorithm {
             bbr.on_rto(flow);
         }
     }
@@ -240,7 +254,9 @@ impl Controller {
     /// Restarts the cubic epoch after the sender was idle, so time spent idle is not
     /// counted as time spent probing.
     pub fn on_idle(&mut self) {
-        self.cubic.epoch_start = None;
+        if let Algorithm::Cubic(cubic) = &mut self.algorithm {
+            cubic.epoch_start = None;
+        }
     }
 }
 

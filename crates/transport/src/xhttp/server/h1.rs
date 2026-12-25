@@ -13,7 +13,7 @@ use super::dispatch::{
     Classified, PacketBody, PacketUpData, Route, admit_packet_up, classify, headers_bytes,
     prepare_download, prepare_stream_up, push_date_if_absent, stream_one_headers, write_keepalive,
 };
-use super::parse::{HeadError, Headers, parse_h1_head};
+use super::parse::{HeadError, Headers, header_first, parse_h1_head};
 use super::{HttpSession, XhttpServer, XhttpServerStream};
 use crate::http1::{HeadReader, READ_CHUNK, SimpleResponse, invalid};
 use crate::server::{
@@ -64,7 +64,9 @@ fn classify_h1(
         keep_alive: head.keep_alive,
     };
     let target = Target {
-        version: Version::Http1,
+        version: Version::Http1 {
+            upgrade: header_first(&head.headers, "Upgrade"),
+        },
         method: &head.method,
         path: &head.path,
     };

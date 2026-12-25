@@ -6,6 +6,7 @@
 )]
 
 mod fixture;
+mod names;
 mod review;
 
 use std::io;
@@ -414,4 +415,30 @@ async fn the_hosts_tcp_buffer_ceilings_reach_the_stack() {
     let egress = crate::node::Egress::new(&def.name, &def.common);
     let config = super::config::Config::new(opts, egress, &ctx).unwrap();
     assert_eq!(config.tcp_buffers, ceilings);
+}
+
+#[tokio::test]
+async fn masque_l4_goaway_moves_new_streams_and_keeps_the_open_one() {
+    let options = fixture::H3Options {
+        goaway_after_first: true,
+        ..Default::default()
+    };
+    let server = fixture::h3_server_options(true, 200, options).await;
+    let node = client(&server, "h3-l4proxy", json!({"ip":"", "ipv6":""}));
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let target = Address::new("10.8.0.1", 7);
+    let mut old = node.connect(&cx, &target).await.unwrap();
+    let mut byte = [0; 1];
+    old.write_all(b"a").await.unwrap();
+    old.read_exact(&mut byte).await.unwrap();
+    tcp_echo(&*node, &target, b"after-fin").await;
+    let connections = server
+        .connections
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(connections, 2);
+    old.write_all(b"b").await.unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(5), old.read_exact(&mut byte));
+    read.await.unwrap().unwrap();
+    assert_eq!(&byte, b"b");
 }

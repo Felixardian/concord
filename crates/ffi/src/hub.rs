@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use concord_api::Control;
 use concord_common::sync::lock;
-use concord_rpc::{Incoming, MessageChannel, MessageReader, MessageWriter, SendError, Server};
+use concord_message::{Incoming, MessageChannel, MessageReader, MessageWriter, SendError};
+use concord_rpc::Server;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 

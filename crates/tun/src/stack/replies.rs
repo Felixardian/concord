@@ -17,6 +17,8 @@ use super::pool::{Slot, TxPool};
 use super::reply_packet::{ReplyPacket, most_reply_slots, reply_slots};
 use super::stats::StackStats;
 
+const ASKS_LENGTH: bool = !cfg!(target_os = "macos");
+
 /// What other threads hand the driver: newly adopted sources and the ones that became ready.
 pub(crate) struct ReplyQueue {
     pending: Mutex<Pending>,
@@ -126,6 +128,9 @@ impl ReplySources {
         let pool = Arc::clone(&self.queue.pool);
         let mut more = false;
         for _ in 0..self.order.len() {
+            if !ASKS_LENGTH && !self.servable() {
+                break;
+            }
             let Some(index) = self.order.pop_front() else {
                 break;
             };
@@ -260,8 +265,9 @@ impl ReplyOut for SlotOut<'_> {
 
     /// A reply that cannot be cut, or needs more slots than the pool has, fits nowhere ever, so
     /// it is taken and dropped rather than left to stop its source for good.
+    /// Without [`ASKS_LENGTH`] nothing fits, and [`room`](Self::room) lets such a reply in.
     fn fits(&mut self, len: usize) -> bool {
-        if self.used >= self.quota {
+        if self.used >= self.quota || !ASKS_LENGTH {
             return false;
         }
         match reply_slots(len, self.local, self.mtu) {
@@ -330,7 +336,8 @@ impl SlotOut<'_> {
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use concord_netstack::wire::{parse_ip, parse_udp};
+    use concord_netstack::testing::parse_ip;
+    use concord_netstack::wire::parse_udp;
 
     use super::*;
     use crate::stack::udp::UdpTable;
@@ -363,6 +370,7 @@ mod tests {
             let from = Address::Socket("1.1.1.1:53".parse().unwrap());
             let mut script = lock(&self.script);
             let endless = script.is_empty();
+            let mut room = 0;
             loop {
                 let next = if endless {
                     vec![0]
@@ -371,10 +379,15 @@ mod tests {
                 } else {
                     break;
                 };
-                if out.room() == 0 && !out.fits(next.len()) {
-                    break;
+                if room == 0 {
+                    room = out.room();
+                    if room == 0 && !out.fits(next.len()) {
+                        break;
+                    }
+                    room = room.max(1);
                 }
                 out.put(&next, &from).unwrap();
+                room -= 1;
                 script.pop_front();
             }
             if self.drains.load(Ordering::SeqCst) {
@@ -523,6 +536,27 @@ mod tests {
     }
 
     #[test]
+    fn large_replies_behind_a_source_that_always_fills_its_turn_all_go_out() {
+        let (mut replies, pool) = sources_at(64, 1500);
+        let sources = [Queued::new([10; 640]), Queued::new([8000; 10])];
+        adopt_queued(&replies, &sources);
+
+        for _ in 0..4 {
+            replies.drain();
+            written(&pool);
+        }
+
+        assert!(sources[0].left() > 0, "the first still fills its turns");
+        assert_eq!(sources[1].left(), 0);
+        assert_eq!(replies.stats.udp_oversize.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            replies.stats.udp_replies.load(Ordering::Relaxed),
+            (640 - sources[0].left() + 10) as u64
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
     fn after_a_burst_a_source_reads_only_the_replies_the_pool_still_fits() {
         let (mut replies, pool) = sources_at(64, 1500);
         let sources = [Queued::new([8000; 7]), Queued::new([8000; 4])];
@@ -540,6 +574,7 @@ mod tests {
         assert_eq!(replies.stats.udp_oversize.load(Ordering::Relaxed), 0);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn replies_that_fit_are_read_while_the_pool_is_short_of_the_longest() {
         let (mut replies, pool) = sources_at(64, 1500);

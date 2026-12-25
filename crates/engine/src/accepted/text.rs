@@ -53,6 +53,16 @@ impl Text for concord_config::net::IpCidr {
     }
 }
 
+/// As the profile's `user:password` lines.
+impl Text for concord_config::general::Credential {
+    fn read(text: &str) -> Option<Self> {
+        Self::parse(text)
+    }
+    fn write(&self) -> String {
+        format!("{}:{}", self.user, self.pass)
+    }
+}
+
 fn read<T: Text, E: serde::de::Error>(text: &str) -> Result<T, E> {
     T::read(text).ok_or_else(|| E::custom(format!("{text:?} does not read")))
 }

@@ -14,7 +14,7 @@ doctest = false
 [features]
 default = ["io"]
 # `config` and `rules` stay free of tokio, so everything async sits behind this.
-io = ["dep:bytes", "dep:thiserror", "dep:tokio", "dep:tokio-util", "dep:futures-util", "dep:pin-project-lite", "dep:async-trait", "dep:uuid"]
+io = ["dep:base64", "dep:bytes", "dep:thiserror", "dep:time", "dep:tokio", "dep:tokio-util", "dep:futures-util", "dep:pin-project-lite", "dep:async-trait", "dep:uuid"]
 hyper = ["io", "dep:hyper"]
 testing = []
 fuzzing = ["io", "tokio/test-util"]
@@ -22,8 +22,10 @@ zstd = ["dep:ruzstd"]
 
 [dependencies]
 compact_str = { workspace = true }
+base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["net", "io-util", "time", "sync", "rt", "macros"] }
 tokio-util = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }

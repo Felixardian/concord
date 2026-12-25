@@ -476,21 +476,23 @@ async fn force_domain_is_evaluated_once_on_matching_port_and_skipped_off_port() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_initial_read_failure_is_cached_once() {
-    let (waiting, seen) = stub(|d| need(d.len() + 1));
-    let dispatcher = with_stubs(pure_ip(), vec![(waiting, false)]);
-    let mut reader = ChunkedReader::new(&[]).ending(End::Error);
-    let mut meta = Meta::new(80);
-    let mut head = Vec::new();
+async fn a_stream_that_closes_before_its_first_byte_is_not_a_failure() {
+    for end in [End::Error, End::Eof] {
+        let (waiting, seen) = stub(|d| need(d.len() + 1));
+        let dispatcher = with_stubs(pure_ip(), vec![(waiting, false)]);
+        let mut reader = ChunkedReader::new(&[]).ending(end);
+        let mut meta = Meta::new(80);
+        let mut head = Vec::new();
 
-    let sniffed = dispatcher
-        .sniff_tcp(&mut reader, &mut head, &mut meta.target())
-        .await;
+        let sniffed = dispatcher
+            .sniff_tcp(&mut reader, &mut head, &mut meta.target())
+            .await;
 
-    assert!(!sniffed);
-    assert!(lock(&seen).is_empty());
-    assert_eq!(failures(&dispatcher, &meta), Some(1));
-    assert!(head.is_empty());
+        assert!(!sniffed);
+        assert!(lock(&seen).is_empty());
+        assert_eq!(failures(&dispatcher, &meta), None);
+        assert!(head.is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]

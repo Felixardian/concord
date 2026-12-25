@@ -26,6 +26,8 @@ pub enum SniffError {
     BufferFull,
     #[error("reading ahead failed")]
     Read,
+    #[error("closed before the first byte")]
+    Closed,
     #[error("all sniffer failed")]
     AllFailed,
 }

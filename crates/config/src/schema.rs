@@ -3,6 +3,7 @@ use serde_json::{Map, Value, json};
 use concord_common::options::{CONGESTION_CONTROLLERS, FindProcessMode, LogLevel, TunnelMode};
 
 use crate::dns::{CacheAlgorithm, EnhancedMode, FakeIpFilterMode};
+use crate::group::GroupKind;
 use crate::keys;
 use crate::proxy::{T0_PROXY_TYPES, T1_PROXY_TYPES, T2_PROXY_TYPES};
 use crate::rule::{T0_RULE_TYPES, T1_RULE_TYPES};
@@ -75,7 +76,7 @@ pub fn config_schema() -> Value {
     );
     schema.insert(
         "group-types".into(),
-        json!(["select", "url-test", "fallback", "load-balance", "smart"]),
+        names(&GroupKind::ALL, GroupKind::as_str),
     );
     schema.insert("proxy-groups".into(), key_tiers(&keys::GROUP, json!({})));
     Value::Object(schema)
@@ -151,7 +152,7 @@ mod tests {
             assert_eq!(parse_enhanced(&mode).unwrap().as_str(), mode);
             let mut map = keys::dns_defaults();
             map.insert("enhanced-mode".into(), json!(mode));
-            assert!(DnsConfig::from_map(&map, true).is_ok(), "{mode}");
+            assert!(DnsConfig::read(&map, true).is_ok(), "{mode}");
         }
         for mode in listed("dns", "fake-ip-filter-mode") {
             assert_eq!(parse_filter_mode(&mode).unwrap().as_str(), mode);

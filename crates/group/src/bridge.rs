@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use concord_common::Outbound;
+use concord_config::builtin::Builtin;
 use concord_config::proxy::{Capabilities, ProxyDef, ProxyParse, parse_proxy};
 use concord_proxy::{BuildCtx, build_outbound, builtin};
 use serde_json::{Map, Value};
 
-use crate::deps::{BuildFailure, Built, Builtin, NodeFactory};
+use crate::deps::{BuildFailure, Built, NodeFactory};
 
 /// Builds nodes with the real protocol crate.
 pub struct ProxyFactory {
@@ -22,17 +23,17 @@ impl ProxyFactory {
 impl NodeFactory for ProxyFactory {
     fn builtin(&self, which: Builtin) -> Arc<dyn Outbound> {
         match which {
-            Builtin::Direct => {
-                builtin::direct_with("DIRECT", self.ctx.loopback.clone(), self.ctx.tasks.clone())
-            }
-            Builtin::Reject => builtin::reject(),
-            Builtin::RejectReply(name) => builtin::reject_named(name),
-            Builtin::RejectDrop => builtin::reject_drop(),
-            Builtin::Compatible => {
-                builtin::compatible_with(self.ctx.loopback.clone(), self.ctx.tasks.clone())
-            }
-            Builtin::Pass => builtin::pass(),
-            Builtin::PassRule => builtin::pass_rule(),
+            Builtin::Direct | Builtin::Compatible => builtin::direct(
+                which.name(),
+                which.kind(),
+                self.ctx.loopback.clone(),
+                self.ctx.tasks.clone(),
+            ),
+            Builtin::Reject
+            | Builtin::RejectDrop
+            | Builtin::RejectReply(_)
+            | Builtin::Pass
+            | Builtin::PassRule => builtin::reject(which.name(), which.kind()),
         }
     }
 

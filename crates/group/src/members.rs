@@ -1,17 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub use concord_config::members::Emptiness;
+
 use crate::health::HealthWatch;
 use crate::node::{Ghost, Leaf, Node};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Emptiness {
-    NotEmpty,
-    /// Nothing to pick, and the empty fallback answers.
-    Fallback,
-    /// Every member that would match is a node the core dropped.
-    Quarantined,
-}
 
 pub struct Members {
     id: u64,

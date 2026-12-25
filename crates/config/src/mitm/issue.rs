@@ -2,7 +2,7 @@ use std::fmt;
 
 /// What is wrong with a line of the section, for a host that marks lines by kind; the
 /// message says the rest to a person.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IssueKind {
     Syntax,
     Missing,
@@ -15,7 +15,7 @@ pub enum IssueKind {
     Script,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LineError {
     pub kind: IssueKind,
     pub message: String,

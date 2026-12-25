@@ -1,13 +1,13 @@
 use std::io;
 
+use crate::bbr::CaState;
 use crate::cc::{CLOCK_GRANULARITY, MAX_RTO};
 use crate::stream::SharedState;
 use crate::wire::FLAG_ACK;
 
 use super::send::Resent;
 use super::{
-    Egress, KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_PROBES, Phase, Probe, Sent, State, Tcb,
-    Wakes,
+    Egress, KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_PROBES, Probe, State, Tcb, Wakes,
 };
 
 const RETRANSMIT_LIMIT: u32 = 8;
@@ -55,7 +55,7 @@ impl Tcb {
     pub(super) fn arm_probe(&mut self, now: u64) {
         self.probe_at = None;
         if !self.sack_ok
-            || self.phase != Phase::Open
+            || self.phase != CaState::Open
             || self.probe.is_some()
             || self.snd_una == self.snd_nxt
         {
@@ -127,7 +127,7 @@ impl Tcb {
             self.reorder_at = None;
             let inflight = self.inflight();
             self.rack_detect(now);
-            if self.phase == Phase::Open && self.lost_bytes > 0 {
+            if self.phase == CaState::Open && self.lost_bytes > 0 {
                 self.enter_recovery(inflight);
                 self.prr_update(0);
             }
@@ -147,24 +147,12 @@ impl Tcb {
             return;
         }
         let queued_end = self.send_base + state.send.len() as u32;
-        let (len, _) = self.sendable(self.snd_nxt, queued_end, false, self.payload_room(0));
+        let room = self.payload_room(self.sack_blocks_due());
+        let (len, _) = self.sendable(self.snd_nxt, queued_end, false, room);
         if len > 0 {
-            let start = self.snd_nxt;
-            if self.emit(egress, state, start, len as usize, FLAG_ACK, now) {
+            if self.emit(egress, state, self.snd_nxt, len as usize, FLAG_ACK, now) {
                 self.rto_at = Some(now + self.rto());
-                self.advance_pacing(now, len, 1);
-                let stamp = self.stamp(now);
-                self.sent.push_back(Sent {
-                    start,
-                    end: start + len,
-                    fin: false,
-                    sent_at: now,
-                    sacked: false,
-                    lost: false,
-                    retrans: false,
-                    stamp,
-                });
-                self.snd_nxt = start + len;
+                self.record_sent(len, false, len, now);
                 self.sync_sent(state);
                 self.probe = Some(Probe {
                     end: self.snd_nxt,
@@ -232,11 +220,11 @@ impl Tcb {
             self.abort(state, wakes, io::ErrorKind::TimedOut);
             return;
         }
-        let first = self.phase != Phase::Loss;
+        let first = self.phase != CaState::Loss;
         for i in 0..self.sent.len() {
             self.mark_lost_at(i);
         }
-        self.phase = Phase::Loss;
+        self.phase = CaState::Loss;
         let flow = self.flow(now);
         self.cc.on_rto(first, &flow);
         self.recover = self.snd_nxt;

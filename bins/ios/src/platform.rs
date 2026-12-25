@@ -1,8 +1,6 @@
-use std::net::SocketAddr;
-
 use async_trait::async_trait;
 use concord_common::{FlowKey, ProcessInfo, RawSocket};
-use concord_platform::{FdPressure, InterfaceInfo, Platform, Protection};
+use concord_platform::{FdPressure, Platform, Protection};
 
 pub struct IosPlatform {
     pressure: FdPressure,
@@ -25,15 +23,6 @@ impl Platform for IosPlatform {
 
     async fn find_owner(&self, _flow: &FlowKey) -> Option<ProcessInfo> {
         None
-    }
-
-    fn default_interface(&self) -> Option<InterfaceInfo> {
-        None
-    }
-
-    /// The system resolver is the tunnel's own while it is up; the host sends the network's servers.
-    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
-        Some(Vec::new())
     }
 
     fn fd_pressure(&self) -> bool {

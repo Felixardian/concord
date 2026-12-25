@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{BoxStream, FlowKey, IcmpAnswer, UdpReply};
-use concord_tun::testing::fake_device;
-use concord_tun::{FlowSink, IpStack, NetStack, StackOptions};
+use concord_tun::testing::{fake_device, run_stack};
+use concord_tun::{FlowSink, StackOptions};
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{Icmpv4DstUnreachable, Icmpv4Packet, Icmpv4Repr, IpProtocol, Ipv4Repr};
 use support::{split_ip, wrap_ip};
@@ -56,7 +56,7 @@ async fn a_forwarded_echo_is_answered_when_the_sink_says_so() {
             Default::default(),
         ))
     };
-    let task = tokio::spawn(NetStack::new(options).run(device, sink.clone(), stop.clone()));
+    let task = tokio::spawn(run_stack(options, device, sink.clone(), stop.clone()));
     let (src, dst): (IpAddr, IpAddr) = ("10.0.0.2".parse().unwrap(), "1.1.1.1".parse().unwrap());
 
     net.inject(&echo_request(src, dst));
@@ -105,7 +105,7 @@ async fn disabled_forwarding_never_reaches_the_sink() {
             Default::default(),
         ))
     };
-    let task = tokio::spawn(NetStack::new(options).run(device, sink.clone(), stop.clone()));
+    let task = tokio::spawn(run_stack(options, device, sink.clone(), stop.clone()));
     let (src, dst): (IpAddr, IpAddr) = ("10.0.0.2".parse().unwrap(), "1.1.1.1".parse().unwrap());
 
     net.inject(&echo_request(src, dst));
@@ -158,7 +158,7 @@ async fn an_icmp_error_from_the_host_is_not_forwarded_as_an_echo() {
             Default::default(),
         ))
     };
-    let task = tokio::spawn(NetStack::new(options).run(device, sink.clone(), stop.clone()));
+    let task = tokio::spawn(run_stack(options, device, sink.clone(), stop.clone()));
     let (app, remote): (IpAddr, IpAddr) = ("10.0.0.2".parse().unwrap(), "1.1.1.1".parse().unwrap());
 
     net.inject(&port_unreachable(app, remote));

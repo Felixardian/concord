@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
+pub(super) fn parse_ss(f: &mut Fields<'_>) -> R<SsOpts> {
     let (server, port) = server_port(f)?;
     let password = f.req_string("password")?;
     let cipher = f.req_string("cipher")?;
@@ -11,13 +11,6 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
         name if T2_SS_PLUGINS.contains(&name) => {
             return quarantine(format!(
                 "shadowsocks plugin '{name}' is not supported by this core"
-            ));
-        }
-        name if !caps.ss_plugins.contains(&name)
-            && (T0_SS_PLUGINS.contains(&name) || T1_SS_PLUGINS.contains(&name)) =>
-        {
-            return quarantine(format!(
-                "shadowsocks plugin '{name}' is not implemented yet"
             ));
         }
         "obfs" => {
@@ -35,14 +28,15 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
         }
         "v2ray-plugin" | "gost-plugin" => {
             let mut o = plugin_fields(&plugin_map);
-            let plugin = websocket_plugin(&mut o, caps, plugin_name == "gost-plugin").map_err(
-                |failure| match failure {
-                    Fail::Hard(error) if plugin_name == "gost-plugin" => {
-                        Fail::Hard(error.prefixed("initialize gost-plugin error: "))
+            let plugin =
+                websocket_plugin(&mut o, plugin_name == "gost-plugin").map_err(|failure| {
+                    match failure {
+                        Fail::Hard(error) if plugin_name == "gost-plugin" => {
+                            Fail::Hard(error.prefixed("initialize gost-plugin error: "))
+                        }
+                        other => other,
                     }
-                    other => other,
-                },
-            )?;
+                })?;
             if plugin.mode != "websocket" {
                 return Err(Fail::Hard(ConfigError::new(format!(
                     "'plugin-opts.mode': obfs mode error: {}",
@@ -69,12 +63,12 @@ pub(super) fn parse_ss(f: &mut Fields<'_>, caps: &Capabilities) -> R<SsOpts> {
         cipher,
         plugin,
         udp_over_tcp: f.boolean("udp-over-tcp")?,
-        udp_over_tcp_version: u8::try_from(f.u32("udp-over-tcp-version")?).unwrap_or(0),
+        udp_over_tcp_version: uot_version(f, "udp-over-tcp-version")?,
         client_fingerprint: f.string("client-fingerprint")?,
     })
 }
 
-fn websocket_plugin(o: &mut Fields<'_>, caps: &Capabilities, gost: bool) -> R<V2rayPlugin> {
+fn websocket_plugin(o: &mut Fields<'_>, gost: bool) -> R<V2rayPlugin> {
     let tls = o.boolean("tls")?;
     Ok(V2rayPlugin {
         mode: o.string("mode")?,
@@ -84,7 +78,7 @@ fn websocket_plugin(o: &mut Fields<'_>, caps: &Capabilities, gost: bool) -> R<V2
         path: o.string("path")?,
         tls,
         ech: if tls {
-            ech_opts(o, caps)?
+            ech_opts(o)?
         } else {
             if !gost {
                 let _ = o.sub("ech-opts")?;

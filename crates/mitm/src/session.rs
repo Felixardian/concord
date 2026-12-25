@@ -481,7 +481,13 @@ impl Session {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let sender = if h2 {
-            let (sender, conn) = client2::Builder::new(self.tasks.clone())
+            let mut builder = client2::Builder::new(self.tasks.clone());
+            if let Some(windows) = self.core.shared.upstream_windows {
+                builder
+                    .initial_stream_window_size(windows.stream())
+                    .initial_connection_window_size(windows.connection());
+            }
+            let (sender, conn) = builder
                 .handshake(TokioIo::new(io))
                 .await
                 .map_err(io::Error::other)?;
@@ -616,6 +622,10 @@ async fn idle_watch(activity: Arc<Activity>) {
     }
 }
 
+#[cfg_attr(
+    not(feature = "script"),
+    allow(dead_code, reason = "only the interpreter reads what a run is given")
+)]
 pub(crate) struct SessionDial {
     pub session: Arc<Session>,
 }

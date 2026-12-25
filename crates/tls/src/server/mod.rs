@@ -3,6 +3,7 @@
 //! modes of Go's `tls.ClientAuthType`, and server-side ECH through BoringSSL.
 
 mod boring;
+mod own_cert;
 
 pub use crate::ech::EchKeyError;
 pub use crate::jls::quic::{
@@ -37,6 +38,7 @@ use tokio_rustls::TlsAcceptor;
 
 pub use self::boring::EchKeys;
 use self::boring::{BoringCert, BoringServer};
+use self::own_cert::OrOwnCert;
 use crate::TlsConn;
 use crate::policy::provider;
 
@@ -375,7 +377,7 @@ fn client_verifier(
         } else {
             builder
         };
-        Ok((builder.build()?, cas))
+        Ok((Arc::new(OrOwnCert::new(builder.build()?, &cas)), cas))
     };
     Ok(match options.client_auth {
         ClientAuth::None => (WebPkiClientVerifier::no_client_auth(), Vec::new()),

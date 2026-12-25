@@ -1,33 +1,26 @@
 mod amnezia;
-pub(crate) mod config;
-pub(crate) mod dns;
-mod session;
+mod config;
 mod transport;
 mod tunnel;
 
 #[cfg(test)]
 mod tests;
 
-use std::future::poll_fn;
 use std::io;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use concord_common::error::context;
+use concord_common::session_slot::SessionSlot;
 use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession, Tasks, UdpIp,
+    Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession, Tasks, UdpIp,
 };
 use concord_config::proxy::{ProxyDef, WireGuardOpts};
-use concord_net::dial_found;
-use tokio::time::timeout;
 
 use self::config::WgConfig;
 use self::tunnel::{Tunnel, watch_idle};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::{Egress, info};
-use crate::session_slot::SessionSlot;
-use crate::stack::IpStream;
+use crate::stack::net::{self, StackTunnel as _};
 
 pub(crate) struct Shared {
     info: OutboundInfo,
@@ -44,7 +37,7 @@ struct WireGuard {
 impl Shared {
     #[cfg(test)]
     fn current(&self) -> Option<Arc<Tunnel>> {
-        self.slot.get(Tunnel::usable).0
+        self.slot.get(Tunnel::usable)
     }
 
     fn retire(&self, tunnel: &Arc<Tunnel>) {
@@ -55,7 +48,7 @@ impl Shared {
         if cx.barred().is_some() {
             return Tunnel::build(cx, &self.egress, &self.config, &self.tasks).await;
         }
-        if let (Some(tunnel), _) = self.slot.get(Tunnel::usable) {
+        if let Some(tunnel) = self.slot.get(Tunnel::usable) {
             tunnel.touch();
             tunnel
                 .refresh_endpoints(cx, &self.egress, &self.config)
@@ -100,40 +93,7 @@ impl Outbound for WireGuard {
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-        let shared = &self.shared;
-        let tunnel = shared.tunnel(cx).await?;
-        let wait = cx.remaining();
-        let open = |target: SocketAddr| {
-            let tunnel = &tunnel;
-            async move {
-                let mut conn = tunnel.tcp(target, &shared.config)?;
-                let established = poll_fn(|cx| conn.poll_established(cx));
-                match wait {
-                    Some(wait) => timeout(wait, established).await.map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "wireguard connect timed out")
-                    })??,
-                    None => established.await?,
-                }
-                Ok(conn)
-            }
-        };
-        let conn = match dst {
-            Address::Socket(addr) => open(*addr).await?,
-            Address::Domain(host, _) => {
-                let version = shared.egress.version();
-                let found = tunnel
-                    .lookup(
-                        &shared.config,
-                        &*cx.env.resolver,
-                        host,
-                        version,
-                        cx.initiator,
-                    )
-                    .await?;
-                dial_found(cx, found, dst, version, open).await?
-            }
-        };
-        Ok(Box::new(IpStream::new(conn, tunnel)))
+        net::connect(self.shared.tunnel(cx).await?, cx, dst).await
     }
 
     async fn associate(
@@ -141,43 +101,12 @@ impl Outbound for WireGuard {
         cx: &DialCx<'_>,
         hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>> {
-        let shared = &self.shared;
-        let tunnel = shared.tunnel(cx).await?;
-        let session = session::open(
-            tunnel.clone(),
-            shared.clone(),
-            cx.env.session_resolver().clone(),
-            cx.initiator,
-        )?;
-        if let Address::Domain(host, _) = hint {
-            session.seed(host).await?;
-        }
-        Ok(Arc::new(session))
+        net::associate(self.shared.tunnel(cx).await?, cx, hint).await
     }
 
     async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<UdpIp>> {
-        let shared = &self.shared;
-        if shared.config.remote_dns.is_empty() {
-            return None;
-        }
-        let resolved = async {
-            let tunnel = shared.tunnel(cx).await?;
-            tunnel
-                .resolve(
-                    &shared.config,
-                    &*cx.env.resolver,
-                    host,
-                    shared.egress.version(),
-                    cx.initiator,
-                )
-                .await
-        };
-        Some(
-            resolved
-                .await
-                .map(Into::into)
-                .map_err(|err| context(err, "can't resolve ip")),
-        )
+        let servers = &self.shared.config.remote_dns;
+        net::resolve_udp(servers, self.shared.tunnel(cx), cx, host).await
     }
 
     fn reset_sessions(&self) {
@@ -206,7 +135,7 @@ fn construct(
     let egress = Egress::new(&def.name, &def.common);
     let info = info(
         egress.name().clone(),
-        OutboundKind::WireGuard,
+        def.kind.outbound_kind(),
         &first.server,
         first.port,
         def.common.udp,

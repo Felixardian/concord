@@ -13,15 +13,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::crypto::{Aead, Ctr};
 use super::padding::Padding;
-use super::record::{Encrypted, Session};
+use super::record::{Encrypted, Receive, Session};
 use super::wire::{
-    EXPIRED_NOISE_MAX, EXPIRED_NOISE_MIN, GapFlush, HASH32_LEN, IV_LEN, MAX_NONCE, MAX_RECORD_BODY,
-    MIN_PFS_LEN, MIN_RECORD_BODY, MLKEM768_CT_LEN, MLKEM768_SEED_LEN, PFS_EXCHANGE_LEN,
-    PFS_OFFER_LEN, PFS_SECRET_LEN, PfsOffer, PfsReply, SEALED_LEN_SIZE, SEALED_TICKET_SIZE,
-    TAG_LEN, TICKET_LEN, TicketWire, X25519_KEY_LEN, append_sealed, append_sealed_padding,
-    make_pfs_secret, unite_secrets, write_paced, x25519_agree, x25519_from_raw, x25519_public,
+    EXPIRED_NOISE_MAX, EXPIRED_NOISE_MIN, GapFlush, HASH32_LEN, IV_LEN, MAX_NONCE, MIN_PFS_LEN,
+    MLKEM768_CT_LEN, MLKEM768_SEED_LEN, PFS_EXCHANGE_LEN, PFS_OFFER_LEN, PFS_SECRET_LEN, PfsOffer,
+    PfsReply, SEALED_LEN_SIZE, SEALED_TICKET_SIZE, TAG_LEN, TICKET_LEN, TicketWire, X25519_KEY_LEN,
+    append_sealed, append_sealed_padding, make_pfs_secret, record_body_len, unite_secrets,
+    write_paced, x25519_agree, x25519_from_raw, x25519_public,
 };
-use super::{Mode, decode_raw_url_base64, invalid, parse_mlkem_public, parse_mode};
+use super::{Mode, Spec, invalid, parse_mlkem_public};
 use crate::ctx::BuildError;
 
 const TICKET_GRACE: Duration = Duration::from_secs(120);
@@ -168,24 +168,11 @@ impl Server {
     }
 
     fn parse_enabled(value: &str) -> io::Result<Self> {
-        let parts: Vec<_> = value.split('.').collect();
-        let ["mlkem768x25519plus", mode, seconds, segments @ ..] = parts.as_slice() else {
-            return Err(invalid("invalid decryption value"));
-        };
-        if segments.is_empty() {
-            return Err(invalid("invalid decryption value"));
-        }
-        let mode = parse_mode(mode)?;
-        let (seconds_from, seconds_to) = parse_seconds(seconds)?;
+        let spec = Spec::parse(value)?;
+        let (seconds_from, seconds_to) = parse_seconds(spec.resumption)?;
         let mut relays = Vec::new();
-        let mut padding = Vec::new();
         let mut relays_length = 0usize;
-        for part in segments {
-            if part.len() < 20 {
-                padding.push(*part);
-                continue;
-            }
-            let bytes = decode_raw_url_base64(part)?;
+        for bytes in spec.keys {
             let (key, public_bytes, wire_len) = match bytes.len() {
                 X25519_KEY_LEN => {
                     let raw: [u8; X25519_KEY_LEN] = bytes.as_slice().try_into().map_err(invalid)?;
@@ -219,16 +206,13 @@ impl Server {
                 hash,
             });
         }
-        if relays.is_empty() {
-            return Err(invalid("empty secret keys"));
-        }
         Ok(Self {
             relays,
             relays_length: relays_length - HASH32_LEN,
-            mode,
+            mode: spec.mode,
             seconds_from,
             seconds_to,
-            padding: Padding::parse(&padding)?,
+            padding: spec.padding,
             sessions: Mutex::default(),
         })
     }
@@ -385,13 +369,13 @@ impl Server {
             Session {
                 united,
                 send,
-                recv: Some(recv),
-                aes: use_aes,
+                receive: Receive::Keyed {
+                    aead: recv,
+                    iv,
+                    padding: None,
+                },
                 iv: server_random,
-                recv_iv: Some(iv),
-                padding: None,
                 prewrite: server_random.to_vec(),
-                resume: None,
                 random: self.mode == Mode::Random,
             },
         ))
@@ -464,13 +448,13 @@ impl Server {
             Session {
                 united,
                 send,
-                recv: Some(recv),
-                aes: use_aes,
+                receive: Receive::Keyed {
+                    aead: recv,
+                    iv,
+                    padding: None,
+                },
                 iv: ticket,
-                recv_iv: Some(iv),
-                padding: None,
                 prewrite: Vec::new(),
-                resume: None,
                 random: self.mode == Mode::Random,
             },
         ))
@@ -525,15 +509,10 @@ fn parse_seconds(token: &str) -> io::Result<(u16, u16)> {
     Ok((from as u16, to as u16))
 }
 
-fn valid_record_header(h: &[u8]) -> bool {
-    let Some(&[b0, b1, b2, b3, b4]) = h.get(..5) else {
-        return false;
-    };
-    if b0 != 23 || b1 != 3 || b2 != 3 {
-        return false;
-    }
-    let len = usize::from(u16::from_be_bytes([b3, b4]));
-    (MIN_RECORD_BODY..=MAX_RECORD_BODY).contains(&len)
+fn starts_a_record(bytes: &[u8]) -> bool {
+    bytes
+        .first_chunk()
+        .is_some_and(|header| record_body_len(*header).is_some())
 }
 
 fn expired_ticket_noise() -> Vec<u8> {
@@ -542,10 +521,10 @@ fn expired_ticket_noise() -> Vec<u8> {
     let mut noise = vec![0u8; len];
     loop {
         rng.fill_bytes(&mut noise);
-        if !valid_record_header(&noise)
+        if !starts_a_record(&noise)
             && noise
                 .get(IV_LEN..)
-                .is_some_and(|tail| !valid_record_header(tail))
+                .is_some_and(|tail| !starts_a_record(tail))
         {
             return noise;
         }

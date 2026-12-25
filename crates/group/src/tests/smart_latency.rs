@@ -27,7 +27,8 @@ fn probes(rig: &Rig, delays: [u16; 3]) {
 }
 
 fn route(rig: &Rig, site: &str) -> Box<[Arc<str>]> {
-    let Resolved::Route { chain, .. } = rig.out.resolve("s", &Rig::flow(site), None, Touch::Yes)
+    let Resolved::Route(Route { chain, .. }) =
+        rig.out.resolve("s", &Rig::flow(site), None, Touch::Yes)
     else {
         panic!("no route");
     };

@@ -15,8 +15,6 @@ use std::time::Instant;
 
 use aws_lc_rs::kem::{EncapsulationKey, ML_KEM_768};
 use base64::Engine;
-#[cfg(test)]
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use concord_common::BoxStream;
 use concord_tls::aes_gcm_hardware;
@@ -52,12 +50,44 @@ struct Ticket {
     bytes: [u8; 16],
 }
 
-pub(super) struct Client {
+pub(crate) struct Client {
     relays: Vec<Relay>,
     mode: Mode,
     resume: bool,
     padding: Padding,
     ticket: Mutex<Option<Ticket>>,
+}
+
+struct Spec<'a> {
+    mode: Mode,
+    /// `0rtt` or `1rtt` on a client, how many seconds a ticket lasts on a server.
+    resumption: &'a str,
+    padding: Padding,
+    keys: Vec<Vec<u8>>,
+}
+
+impl<'a> Spec<'a> {
+    fn parse(value: &'a str) -> io::Result<Self> {
+        let mut parts = value.split('.');
+        let (Some("mlkem768x25519plus"), Some(mode), Some(resumption)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid("not mlkem768x25519plus.<mode>.<rtt>.<keys>"));
+        };
+        let (padding, keys): (Vec<_>, Vec<_>) = parts.partition(|part| part.len() < 20);
+        if keys.is_empty() {
+            return Err(invalid("no keys"));
+        }
+        Ok(Self {
+            mode: parse_mode(mode)?,
+            resumption,
+            padding: Padding::parse(&padding)?,
+            keys: keys
+                .into_iter()
+                .map(decode_raw_url_base64)
+                .collect::<io::Result<_>>()?,
+        })
+    }
 }
 
 fn invalid(error: impl Display) -> io::Error {
@@ -68,7 +98,7 @@ fn invalid(error: impl Display) -> io::Error {
 }
 
 impl Client {
-    pub(super) fn parse(value: &str) -> Result<Option<Arc<Self>>, BuildError> {
+    pub(crate) fn parse(value: &str) -> Result<Option<Arc<Self>>, BuildError> {
         if matches!(value, "" | "none") {
             return Ok(None);
         }
@@ -78,27 +108,14 @@ impl Client {
     }
 
     fn parse_enabled(value: &str) -> io::Result<Self> {
-        let parts: Vec<_> = value.split('.').collect();
-        let ["mlkem768x25519plus", mode, rtt, segments @ ..] = parts.as_slice() else {
-            return Err(invalid("invalid encryption value"));
-        };
-        if segments.is_empty() {
-            return Err(invalid("invalid encryption value"));
-        }
-        let mode = parse_mode(mode)?;
-        let resume = match *rtt {
+        let spec = Spec::parse(value)?;
+        let resume = match spec.resumption {
             "1rtt" => false,
             "0rtt" => true,
             _ => return Err(invalid("invalid RTT mode")),
         };
         let mut relays = Vec::new();
-        let mut padding = Vec::new();
-        for part in segments {
-            if part.len() < 20 {
-                padding.push(*part);
-                continue;
-            }
-            let bytes = decode_raw_url_base64(part)?;
+        for bytes in spec.keys {
             let key = match bytes.len() {
                 wire::X25519_KEY_LEN => PublicKey::X25519(
                     <[u8; wire::X25519_KEY_LEN]>::try_from(bytes.as_slice()).map_err(invalid)?,
@@ -112,19 +129,16 @@ impl Client {
                 bytes,
             });
         }
-        if relays.is_empty() {
-            return Err(invalid("empty public keys"));
-        }
         Ok(Self {
             relays,
-            mode,
+            mode: spec.mode,
             resume,
-            padding: Padding::parse(&padding)?,
+            padding: spec.padding,
             ticket: Mutex::new(None),
         })
     }
 
-    pub(super) async fn handshake(self: &Arc<Self>, io: BoxStream) -> io::Result<Encrypted> {
+    pub(crate) async fn handshake(self: &Arc<Self>, io: BoxStream) -> io::Result<Encrypted> {
         self.handshake_with_cipher(io, aes_gcm_hardware()).await
     }
 

@@ -110,6 +110,32 @@ async fn a_doq_upstream_answers_over_one_connection() {
 }
 
 #[tokio::test]
+async fn an_ipv4_mapped_upstream_literal_answers_over_udp_and_quic() {
+    let udp = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 11)), Duration::ZERO).await;
+    let quic = serve_quic(answer_with(Ipv4Addr::new(10, 0, 0, 12))).await;
+    for (url, want) in [
+        (
+            format!("udp://[::ffff:127.0.0.1]:{}", udp.addr.port()),
+            "10.0.0.11",
+        ),
+        (
+            format!(
+                "quic://[::ffff:127.0.0.1]:{}#skip-cert-verify=true",
+                quic.addr.port()
+            ),
+            "10.0.0.12",
+        ),
+    ] {
+        let (resolver, _) = build(&config(std::slice::from_ref(&url)));
+        assert_eq!(
+            lookup_v4(&resolver, "mapped.test").await.unwrap(),
+            vec![ip(want)],
+            "{url}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_doh_upstream_with_h3_true_speaks_http3() {
     let server = serve_h3(answer_with(Ipv4Addr::new(10, 0, 0, 8))).await;
     let url = format!(
@@ -482,14 +508,10 @@ impl crate::IpMatch for CnIp {
     }
 }
 
-struct CnCodes;
-impl crate::GeoIpLookup for CnCodes {
-    fn country_codes(&self, ip: IpAddr) -> Vec<String> {
-        if crate::IpMatch::matches(&CnIp, ip) {
-            vec!["CN".into()]
-        } else {
-            Vec::new()
-        }
+struct LanIp;
+impl crate::IpMatch for LanIp {
+    fn matches(&self, ip: IpAddr) -> bool {
+        concord_common::addr::is_lan(ip)
     }
 }
 
@@ -505,8 +527,12 @@ impl crate::RuleEnv for PolicyEnv {
             other => Err(format!("not found rule-set: {other}").into()),
         }
     }
-    fn geoip(&self) -> Result<Arc<dyn crate::GeoIpLookup>, crate::RuleError> {
-        Ok(Arc::new(CnCodes))
+    fn geoip(&self, code: &str) -> Result<Arc<dyn crate::IpMatch>, crate::RuleError> {
+        match code.to_ascii_lowercase().as_str() {
+            "cn" => Ok(Arc::new(CnIp)),
+            "lan" => Ok(Arc::new(LanIp)),
+            other => Err(format!("geoip {other} is not available").into()),
+        }
     }
     fn ip_rule_set(&self, name: &str) -> Result<Arc<dyn crate::IpMatch>, crate::RuleError> {
         match name {
@@ -836,8 +862,7 @@ async fn hosts_win_over_upstreams_and_literals_are_not_asked() {
             .is_err()
     );
     assert_eq!(server.hits(), 0);
-    let (value, ok) = resolver.hosts().search("alias.test", true);
-    assert!(ok && value.unwrap().domain == "pinned.test");
+    assert_eq!(resolver.hosts().alias("alias.test"), Some("pinned.test"));
 }
 
 #[tokio::test]
@@ -1483,6 +1508,46 @@ async fn redir_host_remembers_answers_and_hosts_answer_the_server_path() {
 }
 
 #[tokio::test]
+async fn a_disabled_fake_ip_mapping_forgets_answers_but_not_hosts() {
+    let server = serve_udp(answer_with(Ipv4Addr::new(93, 184, 216, 34)), Duration::ZERO).await;
+    let hosts = HostsConfig {
+        entries: vec![HostEntry {
+            domain: "pinned.test".into(),
+            value: ConfigHostValue::Ips(vec![ip("192.0.2.9")]),
+        }],
+    };
+    for (mode, disabled, remembered) in [
+        (EnhancedMode::FakeIp, false, true),
+        (EnhancedMode::FakeIp, true, false),
+        (EnhancedMode::RedirHost, true, true),
+    ] {
+        let mut cfg = config(&[server.udp_url()]);
+        cfg.enhanced_mode = mode;
+        cfg.fake_ip_range = IpCidr::parse("198.18.0.1/16");
+        cfg.fake_ip_filter = vec!["+.site.test".into()];
+        cfg.fake_ip_disable_mapping = disabled;
+        cfg.use_hosts = true;
+        let (resolver, _) = build_with_hosts(&cfg, &hosts);
+        let reply = ask_a(&resolver, "site.test").await;
+        assert_eq!(first_a(&reply), Some(ip("93.184.216.34")));
+        let found = resolver.find_host_by_ip(ip("93.184.216.34"));
+        assert_eq!(found.is_some(), remembered, "{mode:?} {disabled}");
+        ask_a(&resolver, "pinned.test").await;
+        assert_eq!(
+            resolver.find_host_by_ip(ip("192.0.2.9")).as_deref(),
+            Some("pinned.test")
+        );
+        if mode == EnhancedMode::FakeIp {
+            let fake = first_a(&ask_a(&resolver, "other.test").await).unwrap();
+            assert_eq!(
+                resolver.find_host_by_ip(fake).as_deref(),
+                Some("other.test")
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_hijacked_udp_answer_fits_what_the_client_advertised() {
     let big: Handler = Arc::new(|req: &Message| {
         let query = req.queries.first()?;
@@ -1775,7 +1840,6 @@ async fn dns_memory_counts_distinct_caches_and_pools_once() {
     let (mut own, _) = build(&cfg);
     let inner = Arc::get_mut(&mut own).unwrap();
     inner.main = resolver.main.clone();
-    inner.enhancer.pool4 = resolver.enhancer.pool4.clone();
     Arc::get_mut(&mut resolver).unwrap().own = Some(own);
     assert_eq!(resolver.memory_usage(), single);
     resolver.clear_cache();

@@ -10,7 +10,7 @@ use concord_common::serve::InboundCx;
 use concord_common::waiters::Ticket;
 use concord_common::{
     Address, BoxStream, InboundInfo, PacketBuf, PacketSession, PacketSessionExt, SendFuture,
-    UdpFlow, UdpPayload, UdpReply,
+    UdpFlow, UdpPayload, UdpReply, open_udp_assoc,
 };
 use concord_quic::Inbox;
 use tokio::time::Sleep;
@@ -144,6 +144,8 @@ pub(super) async fn serve_session(
         session: session.clone(),
     });
     let conn = concord_common::next_conn();
+    // Dropped, not closed: what the client sent before it ended its stream still goes out.
+    let assoc = open_udp_assoc(cx.handler.clone());
     loop {
         let mut packet = PacketBuf::take();
         let dst = match poll_fn(|poll| session.poll_recv(poll, &mut packet)).await {
@@ -157,8 +159,7 @@ pub(super) async fn serve_session(
             dst,
             dscp: 0,
         };
-        cx.handler
-            .handle_udp(flow, UdpPayload::Owned(packet), &reply);
+        assoc.handle(flow, UdpPayload::Owned(packet), &reply);
     }
     session.close();
 }
@@ -223,13 +224,95 @@ impl Decoder for LengthFrames {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "unit tests")]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::task::Waker;
 
     use bytes::Bytes;
+    use concord_common::{FlowHandler, FlowMeta, InboundKind, UdpAssoc};
     use concord_quic::{Fragment, Sessions};
+    use tokio::io::AsyncWriteExt as _;
 
     use super::*;
+    use crate::server::quic_testing::inbound_cx;
+
+    #[derive(Clone, Default)]
+    struct Assocs {
+        handled: Arc<Mutex<Vec<u64>>>,
+        closed: Arc<AtomicBool>,
+        dropped: Arc<Mutex<Vec<u64>>>,
+    }
+
+    struct Assoc(Assocs, AtomicU64);
+
+    impl FlowHandler for Assocs {
+        fn handle_tcp(&self, _meta: FlowMeta, _stream: BoxStream) {}
+
+        fn handle_udp(&self, _: UdpFlow<'_>, _: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {
+            panic!("a datagram went round its association");
+        }
+
+        fn open_udp_assoc(&self) -> Option<Arc<dyn UdpAssoc>> {
+            Some(Arc::new(Assoc(self.clone(), AtomicU64::new(0))))
+        }
+    }
+
+    impl UdpAssoc for Assoc {
+        fn handle(&self, flow: UdpFlow<'_>, _: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {
+            self.1.store(flow.conn, Ordering::SeqCst);
+            lock(&self.0.handled).push(flow.conn);
+        }
+
+        fn close(&self) {
+            self.0.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for Assoc {
+        fn drop(&mut self) {
+            lock(&self.0.dropped).push(self.1.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ends_lets_go_of_its_own_association_without_closing_it() {
+        let assocs = Assocs::default();
+        let cx = inbound_cx(Arc::new(assocs.clone()));
+        let start = || {
+            let (client, server) = tokio::io::duplex(1 << 10);
+            let dst = Address::new("1.1.1.1", 53);
+            let src = SocketAddr::from(([127, 0, 0, 1], 1));
+            let inbound = cx.inbound(InboundKind::Vless, src, None);
+            let served = serve(
+                Box::new(server),
+                LengthFrames,
+                LengthFrames,
+                dst,
+                inbound,
+                src,
+                cx.clone(),
+            );
+            (client, tokio::spawn(served))
+        };
+        let (mut ending, ended) = start();
+        let (mut staying, _serving) = start();
+        ending.write_all(b"\0\x01a").await.unwrap();
+        drop(ending);
+        ended.await.unwrap();
+        let first = lock(&assocs.handled).clone();
+        assert_eq!(first.len(), 1);
+        assert_eq!(*lock(&assocs.dropped), first);
+        assert!(!assocs.closed.load(Ordering::SeqCst));
+
+        staying.write_all(b"\0\x01b").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lock(&assocs.handled).len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the other session stopped");
+        assert_eq!(*lock(&assocs.dropped), first);
+    }
 
     struct MockSender {
         fail: bool,

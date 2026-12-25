@@ -105,8 +105,9 @@ function formProblems(form, found) {
 }
 
 // A release tag must be the latest release; a commit must be on main and no older than the latest release, or than
-// UNRELEASED_COMMIT_DAYS while there is no release.
-async function versionProblems(github, repo, value) {
+// UNRELEASED_COMMIT_DAYS while there is no release. Only the first word counts: some write both.
+async function versionProblems(github, repo, text) {
+  const [value] = text.split(/\s/, 1);
   const wanted = 'Concord version: give the latest release tag or a full commit hash on `main` since that release.';
   let latest = null;
   try {
@@ -139,9 +140,9 @@ function referenceProblems(form, found) {
   if (!link || link === EMPTY) return [];
   const source = form.fields.find((field) => field.id === 'reference-source');
   const project = source && found.get(source.heading);
-  const patterns = REFERENCES[project];
-  if (patterns) {
-    return patterns.some((pattern) => pattern.test(link)) ? [] : [`"${reference.heading}" does not link to ${project}.`];
+  if (Object.hasOwn(REFERENCES, project)) {
+    const linked = REFERENCES[project].some((pattern) => pattern.test(link));
+    return linked ? [] : [`"${reference.heading}" does not link to ${project}.`];
   }
   return HTTPS_LINK.test(link) ? [] : [`"${reference.heading}" is not an https link.`];
 }

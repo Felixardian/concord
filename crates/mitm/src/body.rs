@@ -6,6 +6,8 @@ use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
 use concord_platform::HomeDir;
+use flate2::Decompress;
+use flate2::bufread::ZlibDecoder;
 use http::HeaderMap;
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
@@ -14,6 +16,7 @@ use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use crate::body_pool::{BodyLease, reserve_charged};
 pub(crate) use crate::rewrite::{BoundedText, Charge};
 use crate::rules::LOCAL_PIECE;
+use crate::shortage::Shortage;
 
 pub(crate) type Body = UnsyncBoxBody<Bytes, io::Error>;
 
@@ -91,56 +94,90 @@ impl Coding {
         };
         match encoding.as_str() {
             "" | "identity" => Some(Self::Identity),
+            coding => Self::named(coding),
+        }
+    }
+
+    pub(crate) fn named(token: &str) -> Option<Self> {
+        match token {
             "gzip" | "x-gzip" => Some(Self::Gzip),
             "deflate" => Some(Self::Deflate),
             _ => None,
         }
     }
+
+    pub(crate) fn decoder(self, data: &[u8]) -> Box<dyn Read + Send + '_> {
+        match self {
+            Self::Identity => Box::new(data),
+            Self::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(data)),
+            Self::Deflate => {
+                let inflate = Decompress::new(looks_like_zlib(data));
+                Box::new(OneStream(ZlibDecoder::new_with_decompress(data, inflate)))
+            }
+        }
+    }
 }
 
-/// What `decoder` yields, charged for as it grows beside the `held` bytes of the buffer it
-/// reads from; `None` once it passes `cap` or what `lease` can cover.
+/// `deflate` names a single stream: data past its end means the body is not what it says.
+struct OneStream<'a>(ZlibDecoder<&'a [u8]>);
+
+impl Read for OneStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.0.read(buf)?;
+        if read == 0 && !buf.is_empty() && !self.0.get_ref().is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(read)
+    }
+}
+
+/// Some servers send `deflate` without its zlib wrapper (RFC 9110, section 8.4.1.2).
+fn looks_like_zlib(data: &[u8]) -> bool {
+    match data {
+        [cmf, flg, ..] => cmf & 0x0f == 8 && u16::from_be_bytes([*cmf, *flg]) % 31 == 0,
+        _ => false,
+    }
+}
+
 async fn read_decoded(
     mut decoder: impl Read + Send,
     held: usize,
     cap: usize,
     lease: &mut BodyLease,
-) -> io::Result<Option<Vec<u8>>> {
+) -> Result<Vec<u8>, Shortage> {
     let mut out = Vec::new();
     let mut piece = vec![0u8; 8192];
     loop {
-        let read = decoder.read(&mut piece)?;
+        let read = decoder.read(&mut piece).map_err(|_| Shortage::Encoding)?;
         if read == 0 {
-            return Ok(Some(out));
+            return Ok(out);
         }
         let data = piece.get(..read).unwrap_or_default();
-        if !append(&mut out, data, cap, held, lease) {
-            return Ok(None);
-        }
+        append(&mut out, data, cap, held, lease)?;
         tokio::task::consume_budget().await;
     }
 }
 
 /// Appends `data` to `buf`, whose capacity doubles up to `cap` once `lease` covers it beside
-/// `beside` other bytes; `false` when either has no room for it, with nothing changed.
+/// `beside` other bytes; an error, when either has no room for it, leaves both as they were.
 fn append(
     buf: &mut Vec<u8>,
     data: &[u8],
     cap: usize,
     beside: usize,
     lease: &mut BodyLease,
-) -> bool {
+) -> Result<(), Shortage> {
     let need = buf.len().saturating_add(data.len());
     if need > cap {
-        return false;
+        return Err(Shortage::Size);
     }
     if !reserve_charged(buf, need, cap, |target| {
         lease.ensure(beside.saturating_add(target))
     }) {
-        return false;
+        return Err(Shortage::Bodies);
     }
     buf.extend_from_slice(data);
-    true
+    Ok(())
 }
 
 /// `data` keeping `lease` until the last holder of it drops.
@@ -219,8 +256,8 @@ impl ResumedBody {
     }
 
     /// For one read to its end: `content` is all of it.
-    fn into_whole(self, content: Content) -> BodyState {
-        BodyState::Whole {
+    fn into_whole(self, content: Content) -> WholeBody {
+        WholeBody {
             content,
             trailers: self.trailers,
             length: self.length,
@@ -304,7 +341,7 @@ pub(crate) enum Content {
     Plain(Bytes),
     Encoded {
         wire: Bytes,
-        decoded: Vec<u8>,
+        decoded: Bytes,
     },
 }
 
@@ -329,28 +366,25 @@ impl Content {
         }
     }
 
-    /// The decoded bytes, taking the coding that no longer describes them off `header`.
-    pub(crate) fn into_plain(self, header: &mut HeaderMap) -> Bytes {
+    pub(crate) fn decoded(&self) -> Bytes {
         match self {
-            Content::Plain(data) => data,
-            Content::Encoded { decoded, .. } => {
-                header.remove(http::header::CONTENT_ENCODING);
-                Bytes::from(decoded)
-            }
+            Content::Plain(data) | Content::Encoded { decoded: data, .. } => data.clone(),
         }
     }
+}
+
+pub(crate) struct WholeBody {
+    pub(crate) content: Content,
+    pub(crate) trailers: Option<HeaderMap>,
+    pub(crate) length: Option<u64>,
+    pub(crate) lease: BodyLease,
 }
 
 pub(crate) enum BodyState {
     /// Not read, or reading it stopped: what was taken replays ahead of the rest, and
     /// collecting may go on from there.
     Open(ResumedBody),
-    Whole {
-        content: Content,
-        trailers: Option<HeaderMap>,
-        length: Option<u64>,
-        lease: BodyLease,
-    },
+    Whole(WholeBody),
     /// A rewrite of it failed once it was read to its end: it is sent as it came and is not
     /// buffered again.
     Sealed(ResumedBody),
@@ -373,7 +407,7 @@ impl ExchangeBody {
     pub(crate) fn length(&self) -> Option<u64> {
         match &self.state {
             BodyState::Open(rest) | BodyState::Sealed(rest) => rest.length,
-            BodyState::Whole { length, .. } => *length,
+            BodyState::Whole(whole) => whole.length,
         }
     }
 
@@ -383,7 +417,7 @@ impl ExchangeBody {
         let trailers = match &self.state {
             BodyState::Open(rest) if rest.tail.is_some() => return None,
             BodyState::Open(rest) | BodyState::Sealed(rest) => &rest.trailers,
-            BodyState::Whole { trailers, .. } => trailers,
+            BodyState::Whole(whole) => &whole.trailers,
         };
         Some(trailers.as_ref().filter(|trailers| !trailers.is_empty()))
     }
@@ -402,7 +436,7 @@ impl ExchangeBody {
     pub(crate) fn lease_mut(&mut self) -> &mut BodyLease {
         match &mut self.state {
             BodyState::Open(rest) | BodyState::Sealed(rest) => &mut rest.lease,
-            BodyState::Whole { lease, .. } => lease,
+            BodyState::Whole(whole) => &mut whole.lease,
         }
     }
 
@@ -437,22 +471,36 @@ impl ExchangeBody {
         let held = self.lease_mut();
         let sibling = held.sibling();
         let lease = std::mem::replace(held, sibling);
-        self.state = BodyState::Whole {
+        self.state = BodyState::Whole(WholeBody {
             content: Content::Plain(data),
             trailers,
             length,
             lease,
-        };
+        });
     }
 
-    /// Reads an [`BodyState::Open`] body whole within `limit`; one that does not fit stays
-    /// open. An error leaves an empty body, for the caller to say what takes its place.
-    pub(crate) async fn read_whole(&mut self, coding: Coding, limit: i64) -> io::Result<()> {
-        self.state = match self.take_state() {
-            BodyState::Open(source) => collect_body(source, limit, coding).await?,
-            state => state,
+    /// Takes the body out read whole within `limit`; one that does not fit or decode stays, to
+    /// go on as it came. An error leaves an empty body.
+    pub(crate) async fn read_whole(
+        &mut self,
+        coding: Coding,
+        limit: i64,
+    ) -> io::Result<Result<WholeBody, Shortage>> {
+        let source = match self.take_state() {
+            BodyState::Open(source) => source,
+            BodyState::Whole(whole) => return Ok(Ok(whole)),
+            sealed @ BodyState::Sealed(_) => {
+                self.state = sealed;
+                return Ok(Err(Shortage::Rewrite));
+            }
         };
-        Ok(())
+        Ok(match collect_body(source, limit, coding).await? {
+            Ok(whole) => Ok(whole),
+            Err((rest, why)) => {
+                self.state = BodyState::Open(rest);
+                Err(why)
+            }
+        })
     }
 
     /// The body to send under `headers`. Beside a declared trailer it leaves its size unsaid:
@@ -474,14 +522,10 @@ impl BodyState {
         match self {
             BodyState::Open(rest) => rest.into_body(),
             BodyState::Sealed(rest) => rest.boxed_unsync(),
-            BodyState::Whole {
-                content,
-                trailers,
-                length,
-                lease,
-            } => {
-                let wire = content.into_wire();
-                ResumedBody::from_buffered(wire, lease, trailers, length).boxed_unsync()
+            BodyState::Whole(whole) => {
+                let wire = whole.content.into_wire();
+                ResumedBody::from_buffered(wire, whole.lease, whole.trailers, whole.length)
+                    .boxed_unsync()
             }
         }
     }
@@ -489,12 +533,10 @@ impl BodyState {
 
 /// Passes a body through once collecting stops: `wire` replays first, then whatever `source`
 /// still holds.
-fn fall_back(mut source: ResumedBody, wire: Vec<u8>) -> BodyState {
+fn fall_back(mut source: ResumedBody, wire: Vec<u8>) -> ResumedBody {
     source.head = freeze(wire);
-    if source.head.is_empty() {
-        source.lease.release();
-    }
-    BodyState::Open(source)
+    source.lease.shrink(source.head.len());
+    source
 }
 
 fn freeze(mut buf: Vec<u8>) -> Bytes {
@@ -503,15 +545,15 @@ fn freeze(mut buf: Vec<u8>) -> Bytes {
 }
 
 /// Reads `source` whole, which its caller found to be encoded as `coding` and, by its
-/// declared length, within `limit`. One that turns out not to fit comes back open.
+/// declared length, within `limit`. One that does not fit or decode comes back, with why.
 pub(crate) async fn collect_body(
     mut source: ResumedBody,
     limit: i64,
     coding: Coding,
-) -> io::Result<BodyState> {
+) -> io::Result<Result<WholeBody, (ResumedBody, Shortage)>> {
     let cap = usize::try_from(limit).unwrap_or(0);
     if source.head.len() > cap {
-        return Ok(BodyState::Open(source));
+        return Ok(Err((source, Shortage::Size)));
     }
     // The wire bytes stay in one buffer, so that no list of frames grows with them. A prefix
     // is already charged and its allocation is taken over.
@@ -528,24 +570,23 @@ pub(crate) async fn collect_body(
         });
     }
     while let Some(data) = std::future::poll_fn(|cx| source.poll_data(cx)).await? {
-        if !append(&mut wire, &data, cap, 0, &mut source.lease) {
+        if let Err(why) = append(&mut wire, &data, cap, 0, &mut source.lease) {
             source.overflow = Some(data);
-            return Ok(fall_back(source, wire));
+            return Ok(Err((fall_back(source, wire), why)));
         }
     }
-    let held = wire.capacity();
-    let decoder: Box<dyn Read + Send + '_> = match coding {
-        Coding::Identity => return Ok(source.into_whole(Content::Plain(freeze(wire)))),
-        Coding::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(&wire[..])),
-        Coding::Deflate => Box::new(flate2::bufread::ZlibDecoder::new(&wire[..])),
-    };
-    let Some(decoded) = read_decoded(decoder, held, cap, &mut source.lease).await? else {
-        return Ok(fall_back(source, wire));
-    };
-    Ok(source.into_whole(Content::Encoded {
-        wire: freeze(wire),
-        decoded,
-    }))
+    if coding == Coding::Identity {
+        return Ok(Ok(source.into_whole(Content::Plain(freeze(wire)))));
+    }
+    let (decoder, held) = (coding.decoder(&wire), wire.capacity());
+    let decoded = read_decoded(decoder, held, cap, &mut source.lease).await;
+    Ok(match decoded {
+        Ok(decoded) => Ok(source.into_whole(Content::Encoded {
+            wire: freeze(wire),
+            decoded: freeze(decoded),
+        })),
+        Err(why) => Err((fall_back(source, wire), why)),
+    })
 }
 
 pub(crate) type DataHook = Box<dyn FnMut(&Bytes) + Send>;

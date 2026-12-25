@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 
-use concord_common::{Network, ProcessInfo};
+use concord_common::addr::unmap_socket;
+use concord_common::{FlowKey, Network, ProcessInfo};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, TCP_TABLE_OWNER_PID_CONNECTIONS, UDP_TABLE_OWNER_PID,
@@ -11,14 +13,16 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
+use super::batch::Batch;
 use super::mib::{Table, find_pid};
+use super::nsi::established_owner;
 
 const SYSTEM_IDLE_PID: u32 = 0;
 const SYSTEM_PID: u32 = 4;
 const MAX_LONG_PATH: usize = 32_768;
 
 /// # Safety
-/// `out` must either be null (for a size probe) or point to a writable buffer of at least `*size` bytes.
+/// `out` must point to a writable buffer of at least `*size` bytes.
 unsafe fn call_table(
     network: Network,
     family: u32,
@@ -36,27 +40,21 @@ unsafe fn call_table(
     }
 }
 
-fn read_table(network: Network, v6: bool) -> Option<Vec<u8>> {
+/// `capacity` outlives the call because probing for the size costs as much as the read.
+fn read_table(network: Network, v6: bool, capacity: &mut usize) -> Option<Vec<u8>> {
     let family = u32::from(if v6 { AF_INET6 } else { AF_INET });
-    let mut size = 0u32;
-    // SAFETY: null `out` probes only the required byte length.
-    if unsafe { call_table(network, family, std::ptr::null_mut(), &mut size) }
-        != ERROR_INSUFFICIENT_BUFFER
-    {
-        return None;
-    }
-    let mut prev = 0u32;
-    while let Some(next) = super::next_table_size(prev, size) {
-        prev = next;
-        let mut buf = vec![0u8; next as usize];
-        // SAFETY: `buf` has length `next == size` and is writable for `*size` bytes.
+    loop {
+        let mut buf = vec![0u8; *capacity];
+        let mut size = u32::try_from(buf.len()).ok()?;
+        // SAFETY: `buf` is writable for `size` bytes, its length.
         match unsafe { call_table(network, family, buf.as_mut_ptr().cast(), &mut size) } {
             NO_ERROR => return Some(buf),
-            ERROR_INSUFFICIENT_BUFFER => continue,
+            ERROR_INSUFFICIENT_BUFFER if size as usize > *capacity => {
+                *capacity = super::next_capacity(*capacity, size as usize, u32::MAX as usize)?;
+            }
             _ => return None,
         }
     }
-    None
 }
 
 fn image_path(pid: u32) -> Option<String> {
@@ -80,15 +78,7 @@ fn image_path(pid: u32) -> Option<String> {
     (ok != 0).then(|| String::from_utf16_lossy(buf.get(..size as usize).unwrap_or_default()))
 }
 
-pub fn find(network: Network, src: SocketAddr) -> Option<ProcessInfo> {
-    let v6 = src.is_ipv6();
-    let table = match (network, v6) {
-        (Network::Tcp, false) => Table::Tcp4,
-        (Network::Tcp, true) => Table::Tcp6,
-        (Network::Udp, false) => Table::Udp4,
-        (Network::Udp, true) => Table::Udp6,
-    };
-    let pid = find_pid(table, &read_table(network, v6)?, src.ip(), src.port())?;
+fn process(pid: u32) -> Option<ProcessInfo> {
     let path = image_path(pid)?;
     let name = Path::new(&path)
         .file_name()
@@ -99,6 +89,50 @@ pub fn find(network: Network, src: SocketAddr) -> Option<ProcessInfo> {
         name,
         path,
     })
+}
+
+fn owners_in_table(
+    network: Network,
+    v6: bool,
+    capacity: &mut usize,
+    sources: &[SocketAddr],
+) -> Vec<Option<ProcessInfo>> {
+    let Some(rows) = read_table(network, v6, capacity) else {
+        return vec![None; sources.len()];
+    };
+    let mut processes = HashMap::new();
+    sources
+        .iter()
+        .map(|src| {
+            let pid = find_pid(Table::of(network, v6), &rows, src.ip(), src.port())?;
+            processes.entry(pid).or_insert_with(|| process(pid)).clone()
+        })
+        .collect()
+}
+
+#[derive(Default)]
+pub struct Owners {
+    tables: [Batch<SocketAddr, Option<ProcessInfo>, usize>; 4],
+}
+
+impl Owners {
+    /// The UDP table refuses keyed reads (`ERROR_NOT_SUPPORTED`).
+    pub async fn find(&self, flow: &FlowKey) -> Option<ProcessInfo> {
+        let FlowKey { network, src, dst } = *flow;
+        if network == Network::Tcp {
+            let keyed = move || established_owner(src, unmap_socket(dst)).map(process);
+            if let Some(found) = super::blocking(keyed).await? {
+                return found;
+            }
+        }
+        let v6 = src.is_ipv6();
+        self.tables[Table::of(network, v6) as usize]
+            .ask(src, move |capacity, sources| {
+                owners_in_table(network, v6, capacity, sources)
+            })
+            .await
+            .flatten()
+    }
 }
 
 #[cfg(test)]
@@ -114,7 +148,9 @@ mod tests {
     )]
     fn this_process_owns_its_udp_socket() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let info = find(Network::Udp, socket.local_addr().unwrap()).unwrap();
+        let src = socket.local_addr().unwrap();
+        let found = owners_in_table(Network::Udp, false, &mut 0, &[src]);
+        let info = found[0].as_ref().unwrap();
         let exe = std::env::current_exe().unwrap();
         assert_eq!(Path::new(&info.path).file_name(), exe.file_name());
     }

@@ -4,11 +4,12 @@ use concord_config::mitm::{IssueKind, LineError, parses, regex_source};
 use fancy_regex::{Captures, Regex};
 
 use crate::body::{BoundedText, Charge};
+use crate::shortage::Shortage;
 
 pub(crate) enum ReplaceOutcome {
     Unchanged,
     Replaced(String),
-    Overflow,
+    Overflow(Shortage),
     Failed,
 }
 
@@ -100,7 +101,7 @@ impl Pattern {
         match self.replace_impl(text, template, all, |len| Ok(BoundedText::for_header(len))) {
             ReplaceOutcome::Unchanged => Some(None),
             ReplaceOutcome::Replaced(out) => Some(Some(out)),
-            ReplaceOutcome::Overflow | ReplaceOutcome::Failed => None,
+            ReplaceOutcome::Overflow(_) | ReplaceOutcome::Failed => None,
         }
     }
 
@@ -124,7 +125,7 @@ impl Pattern {
         text: &str,
         template: &str,
         all: bool,
-        start: impl FnOnce(usize) -> Result<BoundedText<'a>, ()>,
+        start: impl FnOnce(usize) -> Result<BoundedText<'a>, Shortage>,
     ) -> ReplaceOutcome {
         let Some(regex) = self.regex() else {
             return ReplaceOutcome::Failed;
@@ -135,8 +136,9 @@ impl Pattern {
             Some(Err(_)) => return ReplaceOutcome::Failed,
             Some(first) => first,
         };
-        let Ok(mut buf) = start(text.len()) else {
-            return ReplaceOutcome::Overflow;
+        let mut buf = match start(text.len()) {
+            Ok(buf) => buf,
+            Err(why) => return ReplaceOutcome::Overflow(why),
         };
         let mut last = 0;
         for caps in std::iter::once(first).chain(matches) {
@@ -149,10 +151,11 @@ impl Pattern {
             let Some(prefix) = text.get(last..whole.start()) else {
                 return ReplaceOutcome::Failed;
             };
-            if buf.push_str(prefix).is_err()
-                || Self::expand(regex, &caps, template, text, &mut buf).is_err()
-            {
-                return ReplaceOutcome::Overflow;
+            let grown = buf
+                .push_str(prefix)
+                .and_then(|()| Self::expand(regex, &caps, template, text, &mut buf));
+            if let Err(why) = grown {
+                return ReplaceOutcome::Overflow(why);
             }
             last = whole.end();
             if !all {
@@ -162,8 +165,8 @@ impl Pattern {
         let Some(tail) = text.get(last..) else {
             return ReplaceOutcome::Failed;
         };
-        if buf.push_str(tail).is_err() {
-            return ReplaceOutcome::Overflow;
+        if let Err(why) = buf.push_str(tail) {
+            return ReplaceOutcome::Overflow(why);
         }
         ReplaceOutcome::Replaced(buf.into_string())
     }
@@ -175,7 +178,7 @@ impl Pattern {
         template: &str,
         input: &str,
         out: &mut BoundedText<'_>,
-    ) -> Result<(), ()> {
+    ) -> Result<(), Shortage> {
         let bytes = template.as_bytes();
         let mut i = 0;
         while let Some(&c) = bytes.get(i) {
@@ -271,7 +274,7 @@ impl Pattern {
         caps: &Captures<'_, str>,
         name: &str,
         out: &mut BoundedText<'_>,
-    ) -> Result<bool, ()> {
+    ) -> Result<bool, Shortage> {
         if let Ok(n) = name.parse::<usize>() {
             if n >= caps.len() {
                 return Ok(false);
@@ -289,7 +292,11 @@ impl Pattern {
     }
 }
 
-fn push_group(caps: &Captures<'_, str>, n: usize, out: &mut BoundedText<'_>) -> Result<(), ()> {
+fn push_group(
+    caps: &Captures<'_, str>,
+    n: usize,
+    out: &mut BoundedText<'_>,
+) -> Result<(), Shortage> {
     if let Some(group) = caps.get(n) {
         out.push_str(group.as_str())?;
     }

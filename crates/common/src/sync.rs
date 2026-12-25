@@ -21,3 +21,21 @@ pub fn read<T: ?Sized>(rwlock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
 pub fn write<T: ?Sized>(rwlock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     rwlock.write().unwrap_or_else(PoisonError::into_inner)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_a_panic_poisoned_still_guards_its_value() {
+        let mutex = Mutex::new(1);
+        concord_test_support::poison(&mutex);
+        *lock(&mutex) = 2;
+        assert_eq!(*lock(&mutex), 2);
+
+        let rwlock = RwLock::new(1);
+        concord_test_support::poison_rwlock(&rwlock);
+        *write(&rwlock) = 2;
+        assert_eq!(*read(&rwlock), 2);
+    }
+}

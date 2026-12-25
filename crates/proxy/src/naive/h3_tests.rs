@@ -129,10 +129,25 @@ where
 }
 
 fn quic_node(port: u16) -> Arc<dyn Outbound> {
-    let raw = json!({
+    quic_node_with(port, json!({}))
+}
+
+fn quic_node_with(port: u16, extra: serde_json::Value) -> Arc<dyn Outbound> {
+    quic_node_in(
+        port,
+        extra,
+        &BuildCtx::new(TrustStore::new(b"", vec![]), crate::testing::test_tasks()),
+    )
+}
+
+fn quic_node_in(port: u16, extra: serde_json::Value, ctx: &BuildCtx) -> Arc<dyn Outbound> {
+    let mut raw = json!({
         "name": "naive", "type": "naive", "server": "127.0.0.1", "port": port, "quic": true,
         "username": "user", "password": "pass", "sni": "localhost", "skip-cert-verify": true,
     });
+    raw.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
     let ProxyParse::Ok(def) = parse_proxy(raw.as_object().unwrap(), &Capabilities::full()).unwrap()
     else {
         panic!("naive was quarantined");
@@ -140,12 +155,27 @@ fn quic_node(port: u16) -> Arc<dyn Outbound> {
     let concord_config::proxy::ProxyKind::Naive(opts) = &def.kind else {
         unreachable!()
     };
-    build(
-        &def,
-        opts,
-        &BuildCtx::new(TrustStore::new(b"", vec![]), crate::testing::test_tasks()),
-    )
-    .unwrap()
+    build(&def, opts, ctx).unwrap()
+}
+
+#[tokio::test]
+async fn a_connection_the_server_closed_frees_its_socket_and_keeps_the_reason() {
+    let (_seen, port, endpoint) = h3_server(None).await;
+    let tracked = crate::testing::Tracked::new();
+    let node = quic_node_in(port, json!({}), &tracked.ctx());
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let dst = Address::Domain("example.com".into(), 443);
+    let mut stream = node.connect(&cx, &dst).await.unwrap();
+    let mut got = [0; 5];
+    stream.write_all(b"hello").await.unwrap();
+    stream.flush().await.unwrap();
+    stream.read_exact(&mut got).await.unwrap();
+    let internal_error = ::h3::error::Code::H3_INTERNAL_ERROR.value();
+    endpoint.close(internal_error.try_into().unwrap(), b"");
+    assert!(tracked.ended_within(Duration::from_secs(5)).await);
+    let read = stream.read(&mut got).await;
+    assert_eq!(read.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
 }
 
 #[tokio::test]
@@ -240,6 +270,29 @@ async fn a_closed_quic_tunnel_sends_its_writes_then_resets_the_stream() {
     assert_eq!(held.got.len(), data.len());
     assert!(held.got == data);
     cancelled(&held);
+}
+
+#[tokio::test]
+async fn a_datagram_sent_right_before_its_quic_tunnel_session_closes_arrives() {
+    let (hold, mut held) = tokio::sync::mpsc::unbounded_channel();
+    let (_seen, port, _endpoint) = h3_server(Some(hold)).await;
+    let node = quic_node_with(port, json!({"udp": true, "udp-over-tcp": true}));
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let dst = Address::Domain("example.com".into(), 53);
+    let session = node.associate(&cx, &dst).await.unwrap();
+    let mut packet = concord_common::PacketBuf::with_headroom(session.headroom());
+    packet.extend_from_slice(b"last words");
+    concord_common::send_packet(&*session, &mut packet, &dst)
+        .await
+        .unwrap();
+    session.close();
+    drop(session);
+    let held = tokio::time::timeout(Duration::from_secs(5), held.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(held.got.ends_with(b"last words"), "{:?}", held.got);
 }
 
 /// The server read the client's data to a RESET_STREAM H3_REQUEST_CANCELLED rather than a FIN, and
@@ -433,13 +486,6 @@ fn recorded<'a>(start: &str, key: &str) -> Vec<&'a str> {
         .collect()
 }
 
-fn hex(text: &str) -> Vec<u8> {
-    (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
-        .collect()
-}
-
 fn number(text: &str) -> u64 {
     match text.strip_prefix("0x") {
         Some(hex) => u64::from_str_radix(hex, 16).unwrap(),
@@ -565,7 +611,7 @@ async fn quic_tunnels_open_and_end_as_naiveproxy_does() {
     ids.sort_unstable();
     assert_eq!(ids, [0, 4]);
     let updates = recorded("control frame type=0xf0700", "raw=");
-    let mut value = &hex(updates[0])[..];
+    let mut value = &hex::decode(updates[0]).unwrap()[..];
     varint(&mut value);
     for ((kind, payload), id) in kinds[2..].iter().zip(&payloads[2..]).zip(&ids) {
         assert_eq!(*kind, 0xf0700);
@@ -577,7 +623,7 @@ async fn quic_tunnels_open_and_end_as_naiveproxy_does() {
     let ends = recorded("end ", "code=");
     let code = number(ends[0]);
     assert!(ends.iter().all(|end| number(end) == code));
-    let start = &hex(recorded("req ", "block=")[0])[..3];
+    let start = &hex::decode(recorded("req ", "block=")[0]).unwrap()[..3];
     for (_, bytes, reset) in requests.iter() {
         assert_eq!(*reset, Some(code));
         let frames = frames(bytes);

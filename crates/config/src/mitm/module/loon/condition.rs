@@ -7,8 +7,10 @@ use serde_json::Value;
 
 use super::lexer::Token;
 use super::{Cursor, Refusal, Scope, condition, unreadable};
+use crate::mitm::module::arguments::Expansion;
 use crate::mitm::pattern::syntax_parses;
 use crate::mitm::relax;
+use crate::rule::MAX_RULE_NESTING;
 
 #[derive(Debug)]
 enum Cond {
@@ -54,13 +56,27 @@ pub(super) struct Match {
     pub response: Option<String>,
 }
 
+impl Match {
+    pub(super) fn len(&self) -> usize {
+        [
+            Some(&self.url),
+            self.request.as_ref(),
+            self.response.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::len)
+        .sum()
+    }
+}
+
 /// `if` up to `then`; `None` when the arguments rule the line out.
 pub(super) fn read(
     cursor: &mut Cursor,
     scope: &mut Scope<'_>,
     response: bool,
 ) -> Result<Option<Match>, Refusal> {
-    let tree = any(cursor, scope, response)?;
+    let tree = any(cursor, scope, response, MAX_RULE_NESTING)?;
     match fold(tree) {
         Cond::Known(false) => Ok(None),
         Cond::Known(true) => Ok(Some(Match {
@@ -71,10 +87,15 @@ pub(super) fn read(
     }
 }
 
-fn any(cursor: &mut Cursor, scope: &mut Scope<'_>, response: bool) -> Result<Cond, Refusal> {
-    let mut branches = vec![all(cursor, scope, response)?];
+fn any(
+    cursor: &mut Cursor,
+    scope: &mut Scope<'_>,
+    response: bool,
+    nesting: usize,
+) -> Result<Cond, Refusal> {
+    let mut branches = vec![all(cursor, scope, response, nesting)?];
     while cursor.symbol("||") {
-        branches.push(all(cursor, scope, response)?);
+        branches.push(all(cursor, scope, response, nesting)?);
     }
     Ok(if branches.len() == 1 {
         branches.remove(0)
@@ -83,11 +104,19 @@ fn any(cursor: &mut Cursor, scope: &mut Scope<'_>, response: bool) -> Result<Con
     })
 }
 
-fn all(cursor: &mut Cursor, scope: &mut Scope<'_>, response: bool) -> Result<Cond, Refusal> {
+fn all(
+    cursor: &mut Cursor,
+    scope: &mut Scope<'_>,
+    response: bool,
+    nesting: usize,
+) -> Result<Cond, Refusal> {
     let mut items = Vec::new();
     loop {
         if cursor.symbol("(") {
-            items.push(any(cursor, scope, response)?);
+            let nesting = nesting
+                .checked_sub(1)
+                .ok_or_else(|| unreadable("the groups nest too deep"))?;
+            items.push(any(cursor, scope, response, nesting)?);
             cursor.expect(")")?;
         } else {
             items.push(test(cursor, scope, response)?);
@@ -330,7 +359,7 @@ fn translate(tree: Cond, scope: &mut Scope<'_>) -> Result<Match, Refusal> {
         {
             captures.push((name.clone(), *groups));
         }
-        match piece(item)? {
+        match piece(item, &scope.arguments.expansion)? {
             Piece::Url { regex, plain } => {
                 plain_urls += usize::from(plain);
                 urls.push(regex);
@@ -370,20 +399,20 @@ fn all_of(regexes: &[String]) -> String {
     format!("^{lookaheads}")
 }
 
-fn piece(cond: Cond) -> Result<Piece, Refusal> {
+fn piece(cond: Cond, expansion: &Expansion) -> Result<Piece, Refusal> {
     match cond {
-        Cond::Test(test) => Ok(test_piece(test)),
+        Cond::Test(test) => test_piece(test, expansion),
         Cond::All(items) => {
             let pieces = items
                 .into_iter()
-                .map(piece)
+                .map(|item| piece(item, expansion))
                 .collect::<Result<Vec<_>, _>>()?;
             join(pieces, false)
         }
         Cond::Any(branches) => {
             let pieces = branches
                 .into_iter()
-                .map(piece)
+                .map(|item| piece(item, expansion))
                 .collect::<Result<Vec<_>, _>>()?;
             join(pieces, true)
         }
@@ -448,22 +477,28 @@ fn join(pieces: Vec<Piece>, any: bool) -> Result<Piece, Refusal> {
     })
 }
 
-fn test_piece(test: Test) -> Piece {
+fn test_piece(test: Test, expansion: &Expansion) -> Result<Piece, Refusal> {
     let Test { subject, check, .. } = test;
+    let charged = |regex: &str, start: &str, end: &str| {
+        let starts = regex.matches('^').count().saturating_mul(start.len());
+        let ends = regex.matches('$').count().saturating_mul(end.len());
+        expansion.charge(starts.saturating_add(ends))?;
+        Ok::<_, Refusal>(anchored(regex, start, end))
+    };
     let (response, lookahead) = match subject {
         Subject::Url => {
             let regex = match check {
                 Check::Equals(value) => format!("^{}$", escape(&value.unwrap_or_default())),
                 Check::Finds(regex) => regex,
             };
-            return Piece::Url { regex, plain: true };
+            return Ok(Piece::Url { regex, plain: true });
         }
         Subject::Method => (
             false,
             match check {
                 Check::Equals(value) => format!("(?={} )", escape(&value.unwrap_or_default())),
                 Check::Finds(regex) => {
-                    format!("(?=[^ ]*?(?:{})[^ ]* )", anchored(&regex, "^", "(?= )"))
+                    format!("(?=[^ ]*?(?:{})[^ ]* )", charged(&regex, "^", "(?= )")?)
                 }
             },
         ),
@@ -478,7 +513,7 @@ fn test_piece(test: Test) -> Piece {
                 }
                 Check::Finds(regex) => format!(
                     "(?=\\S+ \\d*?(?:{})\\d*(?: |\\r\\n))",
-                    anchored(&regex, "(?<= )", "(?=[ \\r])")
+                    charged(&regex, "(?<= )", "(?=[ \\r])")?
                 ),
             },
         ),
@@ -493,16 +528,16 @@ fn test_piece(test: Test) -> Piece {
                     }
                     Check::Finds(regex) => format!(
                         "(?=[\\s\\S]*\\r\\n{name}: [^\\r\\n]*?(?:{})[^\\r\\n]*\\r\\n)",
-                        anchored(&regex, &format!("(?<=\\n{name}: )"), "(?=\\r\\n)")
+                        charged(&regex, &format!("(?<=\\n{name}: )"), "(?=\\r\\n)")?
                     ),
                 },
             )
         }
     };
-    Piece::Head {
+    Ok(Piece::Head {
         response,
         lookahead,
-    }
+    })
 }
 
 /// `regex` with its `^` and `$` outside classes standing for the start and end of the value
@@ -537,7 +572,11 @@ fn anchored(regex: &str, start: &str, end: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::mitm::module::ModuleLimit;
+    use crate::mitm::module::arguments::Arguments;
 
     #[test]
     fn anchors_stand_for_the_value() {
@@ -546,7 +585,7 @@ mod tests {
 
     #[test]
     fn a_header_regex_anchored_with_an_alternation_matches_its_header() {
-        let piece = test_piece(Test {
+        let test = Test {
             subject: Subject::Header {
                 response: true,
                 name: "Content-Type".into(),
@@ -554,7 +593,10 @@ mod tests {
             check: Check::Finds(scoped(r"^application\/json(?:;|$)", "i")),
             capture: None,
             groups: None,
-        });
+        };
+        let values = BTreeMap::new();
+        let expansion = Arguments::new(&[], &values, ModuleLimit::default()).expansion;
+        let piece = test_piece(test, &expansion).unwrap();
         let Piece::Head { lookahead, .. } = piece else {
             panic!("not a head piece");
         };

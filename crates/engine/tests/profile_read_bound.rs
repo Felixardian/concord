@@ -44,7 +44,7 @@ async fn setup_error(engine: &Arc<Engine>, source: ProfileSource) -> String {
         selected: Default::default(),
         options: Default::default(),
     };
-    engine.setup(request).await.unwrap_err().to_string()
+    engine.host_setup(request).await.unwrap_err().to_string()
 }
 
 #[tokio::test]
@@ -73,6 +73,7 @@ async fn a_profile_a_host_applies_whole() {
     let engine = engine(home.path()).await;
     let path = oversized(&home.path().join("whole.yaml"));
     let source = ProfileSource::Whole {
+        sha256: None,
         path: path.to_str().unwrap().to_string(),
     };
     let err = setup_error(&engine, source).await;
@@ -98,11 +99,7 @@ async fn the_file_a_core_was_started_with() {
     let home = tempfile::tempdir().unwrap();
     let engine = engine(home.path()).await;
     let path = oversized(&home.path().join("started.yaml"));
-    let file = Some((CallerScope::Standalone, path));
-    engine.set_started_from(concord_engine::StartedFrom {
-        file,
-        compose: None,
-    });
+    engine.set_started_from(Some((CallerScope::Standalone, path)));
     let err = setup_error(&engine, ProfileSource::Started).await;
     assert!(err.contains(REFUSED), "{err}");
     engine.shutdown().await;

@@ -3,14 +3,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use concord_common::mesh::MeshClaims;
-#[cfg(test)]
-use concord_common::sync::lock;
 use concord_config::mesh::TailscaleMesh;
 
 use super::{CurrentState, Mesh};
+use crate::probe::Point;
 use crate::remembered::{PendingDirStage, StateFile, SuffixBacking, SuffixStore, read_state_file};
 use crate::service_start::{Staged, StagedToken};
-use crate::slot::{ScopedClaims, StagedGuard, TailnetSlot};
+use crate::slot::{StagedGuard, TailnetSlot};
 use crate::slot_view::{NodeIdentity, canonical_dir_key};
 use crate::tailnet::Tailnet;
 
@@ -71,36 +70,19 @@ impl Mesh {
             match pending {
                 PendingDirStage::WaitDraining { ver, mut rx } => {
                     let _ = rx.wait_for(|idle| *idle).await;
-                    #[cfg(test)]
-                    {
-                        let pause = lock(&self.inner.after_draining_wait).take();
-                        if let Some((entered, release)) = pause {
-                            let _ = entered.send(());
-                            let _ = release.await;
-                        }
-                    }
+                    self.probes().pause(Point::WritesEnded).await;
                     self.lock_current().dirs.settle_draining(canonical_dir, ver);
                 }
                 PendingDirStage::LoadDisk { ver } => {
                     let loaded = read_state_file(&*file);
-                    #[cfg(test)]
-                    {
-                        let pause = lock(&self.inner.after_disk_read).take();
-                        if let Some((entered, release)) = pause {
-                            let _ = entered.send(());
-                            let _ = release.await;
-                        }
-                    }
+                    self.probes().pause(Point::StateRead).await;
                     let mut current = self.lock_current();
-                    #[cfg(any(test, feature = "test-support"))]
-                    let hook = Some(self.inner.on_write_result.clone());
                     if let Some(store) = current.dirs.publish_loaded(
                         canonical_dir,
                         ver,
                         file.clone(),
                         loaded,
-                        #[cfg(any(test, feature = "test-support"))]
-                        hook,
+                        self.probes().clone(),
                     ) {
                         return self.bind_candidate_locked(
                             &current,
@@ -114,7 +96,7 @@ impl Mesh {
         }
     }
 
-    /// Side-effect-free candidate staging (§13.7 ③.5, T1): never stops or awaits the active
+    /// Side-effect-free candidate staging: never stops or awaits the active
     /// node. Storage backing is fixed once at entry: `Ephemeral` always builds a private fileless
     /// store and never touches `dirs`; `Persistent` binds via the versioned directory protocol.
     pub async fn stage(
@@ -150,7 +132,7 @@ impl Mesh {
                 self.stage_persistent(&canonical_dir, &identity, file).await
             }
         };
-        let claims: Arc<dyn MeshClaims> = Arc::new(ScopedClaims::new(slot.clone()));
+        let claims: Arc<dyn MeshClaims> = Arc::new(slot.clone());
         let outbound = self.outbound_for(slot.clone(), &identity.config);
         Ok(Staged {
             token: StagedToken {

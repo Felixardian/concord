@@ -5,7 +5,7 @@ use std::convert::Infallible;
 
 use bytes::Bytes;
 use concord_common::Tasks;
-use concord_platform::file_server::{Body as FileServerBody, FileServer, Reply, ServedDir};
+use concord_net::file_server::{Body as FileServerBody, FileServer, Reply, ServedDir};
 use futures_util::stream;
 use http::header::{self, HeaderMap, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Uri};

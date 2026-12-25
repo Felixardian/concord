@@ -38,7 +38,12 @@ pub fn or_default(value: impl Into<u64>, fallback: u64) -> u64 {
 
 /// The BBR initial window in bytes for a node's `cwnd` in packets.
 pub fn bbr_window(cwnd: u32) -> u64 {
-    or_default(cwnd, DEFAULT_CWND) * INITIAL_PACKET_SIZE
+    bbr_window_of(cwnd, INITIAL_PACKET_SIZE)
+}
+
+/// As [`bbr_window`], for a connection whose first packets are of `packet` bytes.
+pub fn bbr_window_of(cwnd: u32, packet: u64) -> u64 {
+    or_default(cwnd, DEFAULT_CWND) * packet
 }
 
 #[derive(Clone)]

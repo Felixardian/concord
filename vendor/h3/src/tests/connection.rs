@@ -863,6 +863,71 @@ async fn graceful_shutdown_client() {
     tokio::join!(server_fut, client_fut);
 }
 
+// Concord: a request that never gets as far as its headers must not stay counted as ongoing.
+async fn ends_before_its_headers(end: &str) {
+    init_tracing();
+    let mut pair = Pair::default();
+    let mut server = pair.server();
+    let (accepted_send, accepted) = oneshot::channel();
+
+    let client_fut = async {
+        let connection = pair.client_inner().await;
+        let mut control = connection.open_uni().await.unwrap();
+        let mut buf = BytesMut::new();
+        StreamType::CONTROL.encode(&mut buf);
+        Frame::<Bytes>::Settings(Settings::default()).encode(&mut buf);
+        control.write_all(&buf[..]).await.unwrap();
+
+        let (mut request, _response) = connection.open_bi().await.unwrap();
+        if end == "finished" {
+            request.finish().unwrap();
+        } else {
+            request.write_all(&[1]).await.unwrap();
+        }
+        accepted.await.unwrap();
+        if end == "reset" {
+            request.reset(0x10cu32.into()).unwrap();
+        }
+        let mut buf = BytesMut::new();
+        Frame::<Bytes>::Goaway(VarInt(0)).encode(&mut buf);
+        control.write_all(&buf[..]).await.unwrap();
+        connection.closed().await;
+    };
+
+    let server_fut = async {
+        let conn = server.next().await;
+        let mut incoming = server::Connection::new(conn).await.unwrap();
+        let resolver = incoming.accept().await.unwrap().unwrap();
+        accepted_send.send(()).unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(100), incoming.accept()).await;
+        assert!(early.is_err(), "{end}: ended with a request still open");
+
+        let read = resolver.resolve_request();
+        let read = tokio::time::timeout(Duration::from_millis(100), read).await;
+        assert!(!matches!(read, Ok(Ok(_))), "{end}");
+        let last = tokio::time::timeout(Duration::from_secs(5), incoming.accept()).await;
+        let last = last.unwrap_or_else(|_| panic!("{end}: the request is still ongoing"));
+        assert!(last.unwrap().is_none(), "{end}");
+    };
+
+    tokio::join!(server_fut, client_fut);
+}
+
+#[tokio::test]
+async fn a_request_finished_before_its_headers_is_no_longer_ongoing() {
+    ends_before_its_headers("finished").await;
+}
+
+#[tokio::test]
+async fn a_request_reset_before_its_headers_is_no_longer_ongoing() {
+    ends_before_its_headers("reset").await;
+}
+
+#[tokio::test]
+async fn a_request_given_up_before_its_headers_is_no_longer_ongoing() {
+    ends_before_its_headers("given up").await;
+}
+
 #[tokio::test]
 // This test is to ensure that the server does still process requests even if a stream is started but has not sent any data
 async fn server_not_blocking_on_idle_request() {

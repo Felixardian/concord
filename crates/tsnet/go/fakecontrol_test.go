@@ -38,6 +38,8 @@ type fakeControl struct {
 	derp *tailcfg.DERPMap
 	// peers are the other nodes of every netmap; set before a node connects.
 	peers []*tailcfg.Node
+	// dns is the DNS configuration of every netmap; set before a node connects.
+	dns *tailcfg.DNSConfig
 
 	mu sync.Mutex
 	// mapped is the key of the node that last asked for a netmap.
@@ -193,6 +195,7 @@ func (f *fakeControl) netmap(w http.ResponseWriter, r *http.Request, req *tailcf
 			Node:         self,
 			DERPMap:      f.derp,
 			Peers:        f.peers,
+			DNSConfig:    f.dns,
 			Domain:       "fake.test",
 			UserProfiles: []tailcfg.UserProfile{{ID: 1, LoginName: fakeUser}},
 		})

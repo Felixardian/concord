@@ -210,6 +210,7 @@ fn environment() -> Environment {
     Environment {
         system: String::new(),
         language: "zh-Hans".to_string(),
+        system_version: String::new(),
     }
 }
 
@@ -222,6 +223,7 @@ fn every_module_reads_as_its_expectation_says() {
         arguments: &arguments,
         attachments: &attachments,
         environment: &environment,
+        limit: concord_config::mitm::module::ModuleLimit::default(),
     };
     let (mut stale, mut missing) = (Vec::new(), Vec::new());
     for dir in corpora() {
@@ -231,7 +233,7 @@ fn every_module_reads_as_its_expectation_says() {
                 continue;
             };
             let text = fs::read_to_string(&path).unwrap();
-            let actual = render(&read_module(&text, &input));
+            let actual = render(&read_module(&text, &input).unwrap());
             let expected = dir.join(format!("{name}{EXPECT}"));
             if bless {
                 fs::write(&expected, &actual).unwrap();

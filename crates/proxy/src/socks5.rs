@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Initiator, IpVersion, Outbound, OutboundInfo,
-    OutboundKind, PacketBuf, PacketSession,
+    Address, BoxStream, CoreError, DialCx, Initiator, IpVersion, Outbound, OutboundInfo, PacketBuf,
+    PacketSession,
 };
 use concord_config::proxy::{ProxyDef, Socks5Opts};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -226,7 +226,7 @@ pub(crate) fn build(
     let auth = (!opts.username.is_empty()).then(|| (opts.username.clone(), opts.password.clone()));
     Ok(Arc::new(Socks5 {
         info: link.egress.info(
-            OutboundKind::Socks5,
+            def.kind.outbound_kind(),
             &opts.server,
             opts.port,
             def.common.udp,

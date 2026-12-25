@@ -328,7 +328,7 @@ impl BodyEncoder {
         self.data.as_ref()?;
         Some(BufferRequirements {
             mtu: CHUNK,
-            front: 2 + if self.length.is_some() { OVERHEAD } else { 0 },
+            front: self.length_len(),
             rear: OVERHEAD
                 + if self.option & OPT_GLOBAL_PADDING != 0 {
                     MAX_PADDING
@@ -355,22 +355,31 @@ impl BodyEncoder {
         buffer.append(OVERHEAD)?.copy_from_slice(tag.as_ref());
         rand::rng().fill(buffer.append(padding)?);
         let total = buffer.len();
-        if let Some(length) = self.length.as_mut() {
-            let value =
-                u16::try_from(total - OVERHEAD).map_err(|_| invalid_data("chunk too long"))?;
-            let nonce = length.next_nonce();
-            let field = buffer.prepend(2 + OVERHEAD)?;
-            let (plain, tag_room) = field.split_at_mut(2);
-            plain.copy_from_slice(&value.to_be_bytes());
-            let tag = length
-                .key
-                .seal_in_place_separate_tag(nonce, Aad::empty(), plain)
-                .map_err(|_| invalid_data("seal failed"))?;
-            tag_room.copy_from_slice(tag.as_ref());
-        } else {
-            let value = u16::try_from(total).map_err(|_| invalid_data("chunk too long"))? ^ mask;
-            buffer.prepend(2)?.copy_from_slice(&value.to_be_bytes());
-        }
+        let field = buffer.prepend(self.length_len())?;
+        self.write_length(field, total, mask)
+    }
+
+    fn length_len(&self) -> usize {
+        2 + if self.length.is_some() { OVERHEAD } else { 0 }
+    }
+
+    /// Writes the length of the `total` bytes that follow `field`, which is `length_len` long.
+    fn write_length(&mut self, field: &mut [u8], total: usize, mask: u16) -> io::Result<()> {
+        let too_long = |_| invalid_data("chunk too long");
+        let Some(length) = self.length.as_mut() else {
+            let value = u16::try_from(total).map_err(too_long)? ^ mask;
+            field.copy_from_slice(&value.to_be_bytes());
+            return Ok(());
+        };
+        let value = u16::try_from(total - OVERHEAD).map_err(too_long)?;
+        let nonce = length.next_nonce();
+        let (plain, tag_room) = field.split_at_mut(2);
+        plain.copy_from_slice(&value.to_be_bytes());
+        let tag = length
+            .key
+            .seal_in_place_separate_tag(nonce, Aad::empty(), plain)
+            .map_err(|_| invalid_data("seal failed"))?;
+        tag_room.copy_from_slice(tag.as_ref());
         Ok(())
     }
 
@@ -386,13 +395,11 @@ impl BodyEncoder {
 
     fn frame(&mut self, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         let start = out.len();
-        let authenticated = self.length.is_some();
         let (padding, mask) = match self.shake.as_mut() {
             Some(shake) => (shake.padding(), shake.mask()),
             None => (0, 0),
         };
-        let length_field = if authenticated { 2 + OVERHEAD } else { 2 };
-        out.resize(start + length_field, 0);
+        out.resize(start + self.length_len(), 0);
         let body_start = out.len();
         if self.security == Security::Legacy {
             out.extend_from_slice(&fnv1a(payload).to_be_bytes());
@@ -416,29 +423,10 @@ impl BodyEncoder {
         if let Some(pad) = out.get_mut(pad_at..) {
             rand::rng().fill(pad);
         }
-        let total = sealed + padding;
-        if let Some(length) = self.length.as_mut() {
-            let value =
-                u16::try_from(total - OVERHEAD).map_err(|_| invalid_data("chunk too long"))?;
-            let nonce = length.next_nonce();
-            let field = out
-                .get_mut(start..body_start)
-                .ok_or_else(|| invalid_data("buffer"))?;
-            let (plain, tag_room) = field.split_at_mut(2);
-            plain.copy_from_slice(&value.to_be_bytes());
-            let tag = length
-                .key
-                .seal_in_place_separate_tag(nonce, Aad::empty(), plain)
-                .map_err(|_| invalid_data("seal failed"))?;
-            tag_room.copy_from_slice(tag.as_ref());
-        } else {
-            let value = u16::try_from(total).map_err(|_| invalid_data("chunk too long"))? ^ mask;
-            let field = out
-                .get_mut(start..body_start)
-                .ok_or_else(|| invalid_data("buffer"))?;
-            field.copy_from_slice(&value.to_be_bytes());
-        }
-        Ok(())
+        let field = out
+            .get_mut(start..body_start)
+            .ok_or_else(|| invalid_data("buffer"))?;
+        self.write_length(field, sealed + padding, mask)
     }
 }
 

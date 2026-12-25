@@ -114,6 +114,7 @@ func (n *node) request(raw []byte) (_ []byte, err error) {
 		err := n.backend.setExitNode(ctx, req.ExitNode)
 		if err == nil {
 			n.exitSet.Store(&req.ExitNode)
+			n.digestChanged()
 		}
 		return []byte("{}"), err
 	case "logout":

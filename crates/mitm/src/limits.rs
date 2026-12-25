@@ -2,6 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use concord_common::H2WindowLimit;
+
 use crate::body_pool::{BodyPermit, BodyPool};
 
 pub(crate) const DEFAULT_SCRIPT_CONCURRENCY: i64 = 4;
@@ -13,7 +15,7 @@ pub(crate) const DEFAULT_CAPTURE_ENTRIES: i64 = 2000;
 const DEFAULT_CAPTURE_BYTES: i64 = 64 << 20;
 
 const BODY_PERMITS_PER_SCRIPT: i64 = 2;
-const SCRIPT_HEAP_PER_BODY: i64 = 12;
+pub(crate) const SCRIPT_HEAP_PER_BODY: i64 = 12;
 
 pub(crate) const BODY_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const JQ_MEMORY: usize = 128 << 20;
@@ -49,6 +51,86 @@ pub struct Limits {
     pub script_memory: u64,
     pub capture_entries: usize,
     pub capture_bytes: i64,
+    pub script_body: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostCeilings {
+    /// What a section that sets no limit runs with, and the most it may set.
+    pub limits: Limits,
+    /// What scripts keep in the persistent store together.
+    pub store: usize,
+    /// On each module's text, and on what reading it adds.
+    pub module: concord_config::mitm::module::ModuleLimit,
+    /// On the HTTP/2 connections a session opens to its servers.
+    pub upstream_windows: H2WindowLimit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lowered {
+    pub field: &'static str,
+    pub written: i64,
+    pub held: i64,
+}
+
+impl std::fmt::Display for Lowered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Lowered { written, held, .. } = self;
+        write!(
+            f,
+            "{written} is more than this device allows, {held} is used"
+        )
+    }
+}
+
+impl HostCeilings {
+    fn hold(&self, mut raw: RawLimits) -> (RawLimits, Vec<Lowered>) {
+        let most = &self.limits;
+        let count = |value: usize| i64::try_from(value).unwrap_or(i64::MAX);
+        let mut lowered = Vec::new();
+        for (field, value, held) in [
+            ("max-body-size", &mut raw.max_body_size, most.max_body_size),
+            ("body-buffer", &mut raw.body_buffer, most.body_buffer),
+            (
+                "certificate-cache",
+                &mut raw.certificate_cache,
+                count(most.certificate_cache),
+            ),
+            (
+                "max-sessions",
+                &mut raw.max_sessions,
+                count(most.max_sessions),
+            ),
+            (
+                "script-concurrency",
+                &mut raw.script_concurrency,
+                count(most.script_concurrency),
+            ),
+            (
+                "script-memory",
+                &mut raw.script_memory,
+                i64::try_from(most.script_memory).unwrap_or(i64::MAX),
+            ),
+            (
+                "capture-entries",
+                &mut raw.capture_entries,
+                count(most.capture_entries),
+            ),
+            ("capture-bytes", &mut raw.capture_bytes, most.capture_bytes),
+        ] {
+            if *value > held {
+                lowered.push(Lowered {
+                    field,
+                    written: *value,
+                    held,
+                });
+            }
+            if *value <= 0 || *value > held {
+                *value = held;
+            }
+        }
+        (raw, lowered)
+    }
 }
 
 impl Limits {
@@ -63,6 +145,7 @@ impl Limits {
             script_memory: (SCRIPT_HEAP_PER_BODY * c * DEFAULT_MAX_BODY_SIZE) as u64,
             capture_entries: DEFAULT_CAPTURE_ENTRIES as usize,
             capture_bytes: DEFAULT_CAPTURE_BYTES,
+            script_body: BODY_PERMITS_PER_SCRIPT * c * DEFAULT_MAX_BODY_SIZE,
         }
     }
 }
@@ -75,8 +158,22 @@ fn check_usize_bound(field: &'static str, value: i64) -> Result<usize, LimitErro
     })
 }
 
-/// The limits in force for those written, each default standing in for one left out.
-pub fn resolve_limits(raw: RawLimits) -> Result<Limits, LimitError> {
+/// The limits in force for those written, and the ones a host's `ceilings` lowered. One left out
+/// is the host's, or the default where it has none.
+pub fn resolve_limits(
+    raw: RawLimits,
+    ceilings: Option<&HostCeilings>,
+) -> Result<(Limits, Vec<Lowered>), LimitError> {
+    let Some(host) = ceilings else {
+        return Ok((resolve_written(raw)?, Vec::new()));
+    };
+    let (raw, lowered) = host.hold(raw);
+    let mut limits = resolve_written(raw)?;
+    limits.script_body = limits.script_body.min(host.limits.script_body);
+    Ok((limits, lowered))
+}
+
+fn resolve_written(raw: RawLimits) -> Result<Limits, LimitError> {
     let base = Limits::defaults();
     let pick = |value: i64, default: i64| if value <= 0 { default } else { value };
 
@@ -127,6 +224,7 @@ pub fn resolve_limits(raw: RawLimits) -> Result<Limits, LimitError> {
         script_memory,
         capture_entries,
         capture_bytes,
+        script_body: body_buffer,
     })
 }
 
@@ -185,8 +283,12 @@ pub(crate) struct JqPermit {
 
 impl JqGate {
     pub fn new(concurrency: usize, quota: usize) -> Self {
+        Self::sharing(BodyPool::new(concurrency), quota)
+    }
+
+    pub fn sharing(slots: Arc<BodyPool>, quota: usize) -> Self {
         Self {
-            slots: BodyPool::new(concurrency),
+            slots,
             memory: BodyPool::new(quota),
             quota,
         }
@@ -224,6 +326,10 @@ pub(crate) fn script_slot_bytes(pool_bytes: usize, concurrency: usize) -> usize 
 }
 
 impl ScriptPool {
+    pub fn slots(&self) -> Arc<BodyPool> {
+        self.slots.clone()
+    }
+
     pub fn usage(&self) -> ((u64, u64), (u64, u64)) {
         (self.slots.usage(), self.bytes.usage())
     }
@@ -267,4 +373,4 @@ impl ScriptPool {
 
 #[cfg(test)]
 #[path = "limits_tests.rs"]
-mod tests;
+pub(crate) mod tests;

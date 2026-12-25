@@ -1,7 +1,7 @@
 //! A module's refresh: downloads without any lock, then under `gate` places the new files,
 //! compiles from them and only when that passes writes the index and installs that engine.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,6 +10,7 @@ use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
 use concord_common::sync::lock;
 use concord_common::{ResourceKind, ResourcePhase, ResourceUpdate};
 use concord_config::mitm::modules::stored_name_of;
+use concord_config::mitm::text::shown_start;
 use concord_download::Spilled;
 use concord_mitm::{Mitm, SectionError};
 use tokio_util::sync::CancellationToken;
@@ -56,33 +57,33 @@ fn unix_now() -> u64 {
 /// Puts back each file this refresh changed that a line with a new error reads, recording the
 /// error on its URL. `false` when an error is on no such file: the whole refresh is refused then.
 fn hold_back(index: &mut Index, held: &Index, applied: &Applied, errors: &[SectionError]) -> bool {
-    let mut blamed = Vec::new();
-    for error in errors {
-        let line = u32::try_from(error.line).unwrap_or(u32::MAX);
-        let urls: Vec<&String> = applied
-            .modules
-            .iter()
-            .filter(|module| module.in_force() && Some(&module.origin()) == error.module.as_ref())
-            .flat_map(|module| &module.def.resources)
-            .filter(|resource| resource.lines.contains(&line))
-            .map(|resource| &resource.url)
-            .filter(|url| {
-                index.urls.get(*url).and_then(|entry| entry.file.as_ref())
-                    != held.urls.get(*url).and_then(|entry| entry.file.as_ref())
-            })
-            .collect();
-        if urls.is_empty() {
-            return false;
+    let file = |index: &Index, url| index.urls.get(url).and_then(|entry| entry.file.clone());
+    let mut changed: HashMap<(Arc<str>, usize), Vec<&String>> = HashMap::new();
+    for module in applied.modules.iter().filter(|module| module.in_force()) {
+        let origin = module.origin();
+        let resources = module.def.resources.iter();
+        for resource in resources.filter(|each| file(index, &each.url) != file(held, &each.url)) {
+            for line in &resource.lines {
+                let read = changed.entry((origin.clone(), *line as usize)).or_default();
+                read.push(&resource.url);
+            }
         }
-        blamed.extend(
-            urls.into_iter()
-                .map(|url| (url.clone(), error.message.clone())),
-        );
+    }
+    // Each file is told the last error of the lines that read it.
+    let mut blamed = HashMap::new();
+    for error in errors.iter().rev() {
+        let line = error.module.clone().map(|module| (module, error.line));
+        let Some(urls) = line.and_then(|line| changed.get_mut(&line)) else {
+            return false;
+        };
+        for url in std::mem::take(urls) {
+            blamed.entry(url).or_insert(&error.error.message);
+        }
     }
     for (url, message) in blamed {
-        let mut entry = held.urls.get(&url).cloned().unwrap_or_default();
-        entry.error = Some(FetchFailure::other(message));
-        index.urls.insert(url, entry);
+        let mut entry = held.urls.get(url).cloned().unwrap_or_default();
+        entry.error = Some(FetchFailure::other(shown_start(message)));
+        index.urls.insert(url.clone(), entry);
     }
     true
 }
@@ -251,7 +252,7 @@ impl ResourceStore {
     /// Caller holds `gate`. An answer to a request older than the one already published for its
     /// URL is dropped. Content that brings an error the profile in force lacks changes
     /// neither the index nor the engine; its files keep their content names, no index entry
-    /// naming them, until the next open.
+    /// naming them, until the next run's first apply.
     async fn publish(
         self: &Arc<Self>,
         job: &RefreshJob,
@@ -314,16 +315,16 @@ impl ResourceStore {
             if let Some(first) = refused.first() {
                 let held = lock(&self.state).index.clone();
                 if !hold_back(&mut index, &held, &job.applied, &refused) {
-                    return Err(FetchFailure::other(&first.text));
+                    return Err(FetchFailure::other(first));
                 }
-                failure.get_or_insert_with(|| first.text.clone());
+                failure.get_or_insert_with(|| first.to_string());
                 checked = job
                     .mitm
                     .prepare(Self::target(&index, &job.applied), &job.applied.tasks)
                     .await
                     .map_err(FetchFailure::other)?;
                 if let Some(error) = job.mitm.new_errors(&checked).first() {
-                    return Err(FetchFailure::other(&error.text));
+                    return Err(FetchFailure::other(error));
                 }
             }
             engine = Some(checked);

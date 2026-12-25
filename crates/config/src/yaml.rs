@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use granit_parser::{Event, Options, Parser, ScalarStyle, StructureStyle, Tag};
+use indexmap::IndexMap;
 use serde_json::{Number, Value};
 
 use crate::Map;
@@ -10,7 +11,7 @@ use crate::rule::RuleLines;
 mod emit;
 #[cfg(test)]
 pub(crate) use emit::to_yaml;
-pub use emit::{write_entry, write_map, write_map_list, write_rules};
+pub use emit::{write_entry, write_map, write_rules};
 
 /// go-yaml's alias guard, which mihomo decodes profiles with: past 100 aliased and 1000 decoded
 /// nodes, the aliased share may not exceed 99% up to the low count, 10% from the high one.
@@ -24,12 +25,15 @@ pub struct SourceLines {
     pub proxies: Vec<u32>,
     pub proxy_groups: Vec<u32>,
     pub rules: Vec<u32>,
-    /// By list name, the lines of the `mitm` section's list items.
-    pub mitm: BTreeMap<String, Vec<u32>>,
-    /// Read by [parse_override] only: by `top.list`, the lines of the items of a list one
-    /// level down, and by `top` or `top.key`, the line of each key two levels deep at most.
-    pub nested: BTreeMap<String, Vec<u32>>,
-    pub keys: BTreeMap<String, u32>,
+    /// By top-level key: every one under [parse_override], else `mitm` alone.
+    pub keys: IndexMap<String, KeyLines>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyLines {
+    pub line: u32,
+    pub keys: IndexMap<String, KeyLines>,
+    pub items: Vec<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -38,12 +42,36 @@ pub struct ParsedDocument {
     pub lines: SourceLines,
     /// The first document's top-level rule strings; `root` then has none.
     pub rules: Option<RuleLines>,
-    /// Keys whose value defines an anchor or carries one an alias or merge copied in, by their
-    /// path segments; a list item's segment is its index.
-    pub anchored: HashSet<Vec<String>>,
+    pub anchored: Templates,
     /// Whether a scalar carries a tag other than `!!str`, under which mihomo's decoder may read a
     /// key or value that is not the text here.
     pub tagged: bool,
+}
+
+/// The keys whose value holds an anchor; a list item's key is its index.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Templates(BTreeMap<String, Templates>);
+
+impl Templates {
+    pub fn get(&self, key: &str) -> Option<&Templates> {
+        self.0.get(key)
+    }
+}
+
+impl ParsedDocument {
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        for (key, value) in &self.root {
+            write_entry(&mut out, key, value);
+        }
+        if let Some(rules) = &self.rules {
+            write_rules(&mut out, "rules", rules);
+        }
+        if out.is_empty() {
+            out.push_str("{}\n");
+        }
+        out
+    }
 }
 
 pub fn parse_document(text: &str) -> Result<ParsedDocument> {
@@ -109,36 +137,36 @@ impl Key {
     }
 }
 
-type Paths = Vec<Vec<String>>;
-
 struct Anchor {
     value: Value,
     scalar_spelling: Option<String>,
-    templates: Paths,
+    templates: Option<Templates>,
 }
 
 enum Frame {
     Seq {
         items: Sequence,
         anchor: usize,
-        templates: Paths,
+        templates: Option<Templates>,
         text: bool,
     },
     Map {
         map: Map,
         rules: Option<RootRules>,
         key: Option<Key>,
-        merges: Vec<(Value, Paths)>,
+        merges: Vec<(Value, Option<Templates>)>,
         anchor: usize,
-        templates: Paths,
+        templates: Option<Templates>,
         text: bool,
     },
 }
 
 struct Builder {
+    /// The parser's own limit for blocks.
+    nesting: usize,
     frames: Vec<Frame>,
     anchors: HashMap<usize, Anchor>,
-    anchored: HashSet<Vec<String>>,
+    anchored: Templates,
     decoded: usize,
     aliased: usize,
     root: Option<Value>,
@@ -156,7 +184,7 @@ fn error_at(message: impl Into<String>, line: usize) -> ConfigError {
 fn build_with(text: &str, mode: ParseMode) -> Result<ParsedDocument> {
     let mut options = Options::default();
     options.emit_comments = false;
-    let mut builder = Builder::new(mode);
+    let mut builder = Builder::new(mode, options.block_nesting_limit);
     for event in Parser::new_from_str_with_options(text, options) {
         let (event, span) = event.map_err(|err| error_at(err.info(), err.marker().line()))?;
         let line = span.start.line();
@@ -183,7 +211,7 @@ fn build_with(text: &str, mode: ParseMode) -> Result<ParsedDocument> {
                         Sequence::Values(Vec::new())
                     },
                     anchor,
-                    templates: Vec::new(),
+                    templates: None,
                     text,
                 });
             }
@@ -198,7 +226,7 @@ fn build_with(text: &str, mode: ParseMode) -> Result<ParsedDocument> {
                     key: None,
                     merges: Vec::new(),
                     anchor,
-                    templates: Vec::new(),
+                    templates: None,
                     text,
                 });
             }
@@ -265,42 +293,37 @@ fn build_with(text: &str, mode: ParseMode) -> Result<ParsedDocument> {
     Ok(parsed)
 }
 
-/// Moves into `templates` the paths each merge source carries under the keys it adds.
-fn merge_into(map: &mut Map, source: Value, carried: Paths, templates: &mut Paths) {
-    let listed = source.is_array();
-    let sources = match source {
-        Value::Array(items) => items,
-        other => vec![other],
+fn merge_into(
+    map: &mut Map,
+    source: Value,
+    mut carried: Option<Templates>,
+    templates: &mut Option<Templates>,
+) {
+    let (listed, sources) = match source {
+        Value::Array(items) => (true, items),
+        other => (false, vec![other]),
     };
-    let mut added = HashSet::new();
     for (index, item) in sources.into_iter().enumerate() {
+        let mut carried = match (&mut carried, listed) {
+            (Some(items), true) => items.0.remove(&index.to_string()),
+            (whole, _) => whole.take(),
+        };
         if let Value::Object(inner) = item {
             for (key, value) in inner {
                 if !map.contains_key(&key) {
-                    added.insert((index, key.clone()));
+                    if let Some(inside) = carried.as_mut().and_then(|inner| inner.0.remove(&key)) {
+                        mark(templates, key.clone(), Some(inside));
+                    }
                     map.insert(key, value);
                 }
             }
         }
     }
-    templates.extend(carried.into_iter().filter_map(|path| {
-        let (index, rest) = match listed {
-            true => (path.first()?.parse().ok()?, path.get(1..)?),
-            false => (0, path.as_slice()),
-        };
-        added
-            .contains(&(index, rest.first()?.clone()))
-            .then(|| rest.to_vec())
-    }));
 }
 
-/// `inner` under `key`, with `key` itself first.
-fn nest(key: &str, inner: Paths) -> impl Iterator<Item = Vec<String>> {
-    let key = key.to_string();
-    std::iter::once(vec![key.clone()]).chain(inner.into_iter().map(move |mut path| {
-        path.insert(0, key.clone());
-        path
-    }))
+fn mark(templates: &mut Option<Templates>, key: String, inside: Option<Templates>) {
+    let marked = templates.get_or_insert_default();
+    marked.0.insert(key, inside.unwrap_or_default());
 }
 
 fn allowed_alias_ratio(decoded: usize) -> f64 {
@@ -329,6 +352,14 @@ fn count_nodes(value: &Value) -> usize {
     }
 }
 
+fn depth(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+        Value::Object(map) => 1 + map.values().map(depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 fn count_text(text: &str) -> usize {
     1 + text.len() / 64
 }
@@ -346,11 +377,12 @@ fn charge_alias(decoded: &mut usize, aliased: &mut usize, nodes: usize, line: us
 }
 
 impl Builder {
-    fn new(mode: ParseMode) -> Builder {
+    fn new(mode: ParseMode, nesting: usize) -> Builder {
         Builder {
+            nesting,
             frames: Vec::new(),
             anchors: HashMap::new(),
-            anchored: HashSet::new(),
+            anchored: Templates::default(),
             decoded: 0,
             aliased: 0,
             root: None,
@@ -373,35 +405,32 @@ impl Builder {
         }
     }
 
+    fn keeps_lines(&self, top: &str) -> bool {
+        self.mode == ParseMode::Override || top == "mitm"
+    }
+
     fn record_key(&mut self, key: &str, line: usize) {
-        if self.mode != ParseMode::Override {
-            return;
-        }
-        let line = u32::try_from(line).unwrap_or(u32::MAX);
-        let path = match self.frames.as_slice() {
-            [_] => key.to_string(),
-            [Frame::Map { key: Some(top), .. }, Frame::Map { .. }] => {
-                format!("{}.{key}", top.as_str())
+        let keys = match self.frames.as_slice() {
+            [_] if self.keeps_lines(key) => &mut self.lines.keys,
+            [Frame::Map { key: Some(top), .. }, Frame::Map { .. }]
+                if self.keeps_lines(top.as_str()) =>
+            {
+                let Some((_, top)) = self.lines.keys.last_mut() else {
+                    return;
+                };
+                &mut top.keys
             }
             _ => return,
         };
-        self.lines.keys.entry(path).or_insert(line);
+        let line = u32::try_from(line).unwrap_or(u32::MAX);
+        keys.entry(key.to_string()).or_insert(KeyLines {
+            line,
+            ..KeyLines::default()
+        });
     }
 
     fn record_line(&mut self, line: usize) {
         let line = u32::try_from(line).unwrap_or(u32::MAX);
-        if self.mode == ParseMode::Override
-            && let [
-                Frame::Map { key: Some(top), .. },
-                Frame::Map {
-                    key: Some(list), ..
-                },
-                Frame::Seq { .. },
-            ] = self.frames.as_slice()
-        {
-            let path = format!("{}.{}", top.as_str(), list.as_str());
-            self.lines.nested.entry(path).or_default().push(line);
-        }
         let target = match self.frames.as_slice() {
             [Frame::Map { key: Some(key), .. }, Frame::Seq { .. }] => match key.as_str() {
                 "proxies" => &mut self.lines.proxies,
@@ -411,15 +440,15 @@ impl Builder {
             },
             [
                 Frame::Map { key: Some(top), .. },
-                Frame::Map {
-                    key: Some(list), ..
-                },
+                Frame::Map { .. },
                 Frame::Seq { .. },
-            ] if top.as_str() == "mitm" => self
-                .lines
-                .mitm
-                .entry(list.as_str().to_string())
-                .or_default(),
+            ] if self.keeps_lines(top.as_str()) => {
+                let top = self.lines.keys.last_mut();
+                let Some((_, list)) = top.and_then(|(_, top)| top.keys.last_mut()) else {
+                    return;
+                };
+                &mut list.items
+            }
             _ => return,
         };
         target.push(line);
@@ -457,6 +486,9 @@ impl Builder {
         } else {
             let nodes = count_nodes(&anchor.value);
             charge_alias(&mut self.decoded, &mut self.aliased, nodes, line)?;
+            if self.frames.len() + depth(&anchor.value) > self.nesting {
+                return Err(error_at("an alias nests the document too deep", line));
+            }
             let (value, templates) = (anchor.value.clone(), anchor.templates.clone());
             self.record_line(line);
             self.finish(value, 0, None, templates, line)
@@ -505,14 +537,14 @@ impl Builder {
             let value = resolve_scalar(text, style, tag, !is_key && self.child_text());
             let scalar_spelling = (anchor != 0 && !value.is_string()).then(|| text.to_string());
             if !is_key {
-                return self.finish(value, anchor, scalar_spelling, Vec::new(), line);
+                return self.finish(value, anchor, scalar_spelling, None, line);
             }
             self.anchors.insert(
                 anchor,
                 Anchor {
                     value,
                     scalar_spelling,
-                    templates: Vec::new(),
+                    templates: None,
                 },
             );
         }
@@ -527,16 +559,21 @@ impl Builder {
         Ok(())
     }
 
-    /// `inner` holds the template paths inside `value`, relative to it.
     fn finish(
         &mut self,
         value: Value,
         anchor: usize,
         scalar_spelling: Option<String>,
-        inner: Paths,
+        inner: Option<Templates>,
         line: usize,
     ) -> Result<()> {
         if anchor != 0 {
+            // go-yaml shares the node an anchor names, where this copies it: once over is no more
+            // than the text holds, but each anchor around another copies the inner one again.
+            if inner.is_some() {
+                let nodes = count_nodes(&value);
+                charge_alias(&mut self.decoded, &mut self.aliased, nodes, line)?;
+            }
             self.anchors.insert(
                 anchor,
                 Anchor {
@@ -546,12 +583,12 @@ impl Builder {
                 },
             );
         }
-        let defines = anchor != 0 || !inner.is_empty();
+        let defines = anchor != 0 || inner.is_some();
         let root = self.frames.len() == 1;
         match self.frames.last_mut() {
             None => {
                 self.root = Some(value);
-                self.anchored = inner.into_iter().collect();
+                self.anchored = inner.unwrap_or_default();
             }
             Some(Frame::Seq {
                 items, templates, ..
@@ -561,7 +598,7 @@ impl Builder {
                         Sequence::Values(items) => items.len(),
                         Sequence::Rules(prior) => prior.len(),
                     };
-                    templates.extend(nest(&index.to_string(), inner));
+                    mark(templates, index.to_string(), inner);
                 }
                 match items {
                     Sequence::Values(items) => items.push(value),
@@ -590,7 +627,7 @@ impl Builder {
                             .is_some_and(|items| items.iter().all(Value::is_object)) =>
                 {
                     if defines {
-                        templates.push(Vec::new());
+                        templates.get_or_insert_default();
                     }
                     merges.push((value, inner));
                 }
@@ -606,7 +643,7 @@ impl Builder {
                         _ => key.as_str().to_owned(),
                     };
                     if defines {
-                        templates.extend(nest(&name, inner));
+                        mark(templates, name.clone(), inner);
                     }
                     if root && name == "rules" {
                         set_rules(rules, RootRules::Value(map.len(), value), line)?;

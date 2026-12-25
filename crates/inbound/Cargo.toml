@@ -32,6 +32,7 @@ tracing = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 concord-common = { workspace = true, features = ["io", "fuzzing"] }
 concord-test-support = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }

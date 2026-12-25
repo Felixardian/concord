@@ -17,6 +17,7 @@ concord-common = { workspace = true, features = ["io"] }
 concord-api = { workspace = true }
 concord-engine = { workspace = true }
 concord-ipc = { workspace = true }
+concord-message = { workspace = true }
 concord-platform = { workspace = true }
 concord-rpc = { workspace = true }
 concord-test-support = { workspace = true }

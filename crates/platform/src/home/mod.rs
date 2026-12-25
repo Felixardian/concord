@@ -11,6 +11,8 @@ mod plain;
 mod reclaim;
 #[cfg(unix)]
 mod secure;
+#[cfg(all(windows, feature = "testing"))]
+mod testing;
 #[cfg(any(windows, test))]
 mod win_policy;
 #[cfg(windows)]
@@ -305,22 +307,8 @@ impl HomeDir {
     }
 
     #[cfg(windows)]
-    pub fn with_windows_guard(
-        root: impl Into<PathBuf>,
-        owner_sid: Option<&str>,
-    ) -> io::Result<Self> {
-        let guard = win_secure::Guard::for_testing(owner_sid)?;
-        Ok(Self::from_backend(root, |_| Backend::Windows(guard)))
-    }
-
-    #[cfg(windows)]
     pub fn unprivileged(root: impl Into<PathBuf>) -> Self {
         Self::from_backend(root, |_| Backend::Plain)
-    }
-
-    #[cfg(windows)]
-    pub fn current_windows_sid() -> io::Result<String> {
-        win_secure::Guard::current_process_sid()
     }
 
     pub fn root(&self) -> &Path {
@@ -416,18 +404,6 @@ impl HomeDir {
             #[cfg(windows)]
             Resolved::Windows { base, names, guard } => {
                 win_secure::remove_dir_all(&base, &names, guard)
-            }
-        }
-    }
-
-    pub fn remove_dir(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        match self.resolve(path)? {
-            Resolved::Plain(confined) => std::fs::remove_dir(confined),
-            #[cfg(unix)]
-            Resolved::Unix { base, names, .. } => secure::remove_dir(base, &names),
-            #[cfg(windows)]
-            Resolved::Windows { base, names, guard } => {
-                win_secure::remove_dir(&base, &names, guard)
             }
         }
     }
@@ -677,6 +653,18 @@ impl HomeDir {
                 win_secure::create_temp_file(&base, &names, &temp, guard)
             }
         }
+    }
+
+    /// The file an unfinished atomic write named `temp` was going to be.
+    pub fn staged_for(temp: &str) -> Option<&str> {
+        let (rest, unique) = temp
+            .strip_prefix('.')?
+            .strip_suffix(".tmp")?
+            .rsplit_once('.')?;
+        let (file, pid) = rest.rsplit_once('.')?;
+        let digits =
+            |text: &str, radix: u32| !text.is_empty() && text.chars().all(|c| c.is_digit(radix));
+        (digits(pid, 10) && digits(unique, 16)).then_some(file)
     }
 
     fn temp_name(&self, name: &str) -> OsString {

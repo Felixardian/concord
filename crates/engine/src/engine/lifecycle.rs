@@ -1,22 +1,23 @@
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
-use concord_common::sync::lock;
 use concord_platform::HomeDir;
 use concord_tunnel::TunnelStatus;
+use tokio::sync::watch;
 
-use super::commit::{Claim, Teardown};
-use super::{Engine, SHUTDOWN_GRACE};
+use super::life::{Claim, Teardown};
+use super::{Engine, SHUTDOWN_GRACE, Standing};
 use crate::error::Failure;
 
 impl Engine {
     fn home_for(&self, home_dir: &str) -> HomeDir {
         #[cfg(windows)]
-        if self.profile_controller.load(Ordering::Relaxed) {
+        if self.config.is_standalone() {
             return HomeDir::unprivileged(home_dir);
         }
         HomeDir::new(home_dir)
     }
+
     /// Initializes (or switches) the engine's home directory, once the config commit in
     /// progress, if any, has finished. A caller that goes away before then leaves the home as it
     /// was.
@@ -39,39 +40,84 @@ impl Engine {
         home: HomeDir,
         sdk_version: i32,
     ) -> Result<(), Failure> {
-        self.lifetime.reopen_once_ended().await?;
-        let state = self.state.clone().lock_owned().await;
-        self.lifetime.reopen_queued()?;
+        self.life.reopen_once_ended().await?;
+        let state = self.config.turn.clone().lock_owned().await;
+        self.life.reopen_queued()?;
         let engine = Arc::clone(self);
         self.own
-            .spawn_independent(engine.run_init_switch(state, home, sdk_version))
+            .spawn_independent(async move {
+                let switched = engine.run_init_switch(home, sdk_version).await;
+                engine.publish_standing();
+                drop(state);
+                switched
+            })
             .await
             .map_err(|_| Failure::core("init switch task aborted"))?
     }
 
+    async fn run_init_switch(&self, mut home: HomeDir, sdk: i32) -> Result<(), Failure> {
+        home.validate_root()?;
+        let home = match self.home() {
+            Some(current) if same_directory(current.root(), home.root()) => {
+                if !current.same_access(&home) {
+                    return Err(Failure::core(
+                        "cannot re-initialize same home directory with a different access policy",
+                    ));
+                }
+                current
+            }
+            _ => {
+                let home = Arc::new(home);
+                self.mitm
+                    .start(
+                        &home,
+                        &self.env.tunnel,
+                        self.env.proxy_tasks.tasks(),
+                        self.memory.pressure(),
+                        &self.env.host.resources,
+                        self.is_running(),
+                    )
+                    .await;
+                if let Some(hooks) = self.mitm.script_hooks() {
+                    self.env.scripts.set(hooks);
+                }
+                self.config.selected_file.close().await;
+                home
+            }
+        };
+        // Before the first init this engine has no TUN, and later ones remove their own rules.
+        if !self.is_initialized() {
+            concord_tun::remove_stale_redirect().await;
+        }
+        self.resources.open(&home);
+        home.reclaim();
+        self.life.initialized(home, sdk);
+        Ok(())
+    }
+
     pub(super) fn set_running(&self, running: bool) {
-        self.running.store(running, Ordering::SeqCst);
+        self.life.set_running(running);
         self.mitm.set_running(running);
     }
 
-    /// Called by the work that applies a config, starts, stops or tears the engine down, once it
-    /// has, so a host hears of it even when the request that asked for it has gone.
-    pub fn observe_lifecycle(&self, observer: impl Fn() + Send + Sync + 'static) {
-        *lock(&self.lifecycle_observer) = Some(Arc::new(observer));
+    /// Changes when what [`Engine::read_standing`] reads may have.
+    pub fn standing(&self) -> watch::Receiver<()> {
+        self.status.subscribe()
     }
 
-    pub(super) fn lifecycle_changed(&self) {
-        let observer = lock(&self.lifecycle_observer).clone();
-        if let Some(observer) = observer {
-            observer();
-        }
+    pub fn read_standing(&self) -> Standing {
+        self.status.read()
+    }
+
+    pub(super) fn publish_standing(&self) {
+        self.status.publish();
     }
 
     /// Ends the lifetime from the first poll: its tickets are refused and its pressure is
     /// cleared there. The teardown runs on a task of its own, so a caller that stops waiting,
     /// such as one bounded by a timeout at exit, leaves it to finish.
     pub async fn shutdown(self: &Arc<Self>) {
-        match self.pressure.seal() {
+        match self.memory.pressure().seal() {
             None => {}
             Some(Claim::Ours(teardown)) => {
                 let engine = Arc::clone(self);
@@ -83,46 +129,43 @@ impl Engine {
                 }
             }
             Some(Claim::Theirs) => {
-                let owed = self.lifetime.left_owed().await;
+                let owed = self.life.left_owed().await;
                 if owed {
                     tracing::error!("[Engine] the teardown this shutdown joined is still owed");
                 }
             }
         }
+        self.publish_standing();
     }
 
     pub(super) async fn teardown(&self, teardown: Teardown) {
-        let mut state = self.state.lock().await;
+        let mut state = self.config.turn.lock().await;
         // Rebound to drop before the lock does: an unfinished teardown is owed before an init
         // can take the config.
         let teardown = teardown;
-        self.watchdog.stop();
-        self.shared.mesh.halt();
+        self.memory.stop();
+        self.env.mesh.halt();
         self.set_running(false);
         self.mitm.shutdown().await;
         self.route.watch(false);
-        self.listeners.stop_all(&self.own).await;
-        self.tun.lock().await.close().await;
-        if let Some(stopped) = self.dns_server.lock().await.take() {
-            stopped.stop().await;
-        }
-        self.shared.mesh.drained().await;
-        self.shared.geo.close();
-        self.shared.rule_providers.store(None);
-        if let Some(applied) = state.as_ref() {
+        state.listeners.stop().await;
+        state.tun.close().await;
+        state.dns.stop().await;
+        self.env.mesh.drained().await;
+        self.resources.close();
+        if let Some(applied) = &state.applied {
             applied.stop.cancel();
         }
-        self.set_applied(&mut state, None);
-        *self.accepted.lock().await = None;
-        self.warnings.store(Arc::default());
-        self.shared.proxy_tasks.stop();
+        self.set_applied(&mut state.applied, None);
+        self.config.clear().await;
+        self.env.proxy_tasks.stop();
         self.table.close_all();
-        self.shared.tunnel.set_status(TunnelStatus::Suspended);
+        self.env.tunnel.set_status(TunnelStatus::Suspended);
         {
-            let _seq = self.intent.lock().await;
-            self.shared.tunnel.clear();
+            let _changes = self.config.changes.lock().await;
+            self.env.tunnel.clear();
         }
-        self.selected_file.close().await;
+        self.config.selected_file.close().await;
         self.tasks.close();
         if tokio::time::timeout(SHUTDOWN_GRACE, self.tasks.wait())
             .await
@@ -134,8 +177,41 @@ impl Engine {
             );
         }
         self.tasks.reopen();
-        self.initialized.store(false, Ordering::SeqCst);
-        self.lifecycle_changed();
         teardown.finish();
+        self.publish_standing();
+    }
+}
+
+pub(crate) fn same_home(a: &HomeDir, b: &HomeDir) -> bool {
+    same_directory(a.root(), b.root()) && a.same_access(b)
+}
+
+/// However each is spelled: a second store on a directory would sweep the files of the first.
+fn same_directory(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    let identity = |dir: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir).map(|meta| (meta.dev(), meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let identity = |dir: &Path| std::fs::canonicalize(dir);
+    a == b || matches!((identity(a), identity(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::same_directory;
+
+    #[test]
+    fn a_directory_is_known_by_its_identity_whatever_its_path() {
+        // Not under `TMPDIR`, which may already be spelled through the firmlink.
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let mut firmlink = std::ffi::OsString::from("/System/Volumes/Data");
+        firmlink.push(&canonical);
+        let firmlink = std::path::PathBuf::from(firmlink);
+        assert_ne!(std::fs::canonicalize(&firmlink).unwrap(), canonical);
+        assert!(same_directory(&canonical, &firmlink));
+        assert!(!same_directory(&canonical, &canonical.join("new")));
     }
 }

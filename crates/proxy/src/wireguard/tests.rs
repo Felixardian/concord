@@ -856,6 +856,57 @@ async fn a_refreshed_address_of_a_family_the_tunnel_has_no_socket_for_is_not_tak
     echo_in(&env, &*outbound, target(), 64).await;
 }
 
+/// Resolves `wg.test` to loopback until it is told to fail, and counts the lookups.
+#[derive(Default)]
+struct Failing {
+    fails: std::sync::atomic::AtomicBool,
+    lookups: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl HostResolver for Failing {
+    async fn lookup(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+    ) -> std::io::Result<LookupIps> {
+        use std::sync::atomic::Ordering;
+
+        if host != "wg.test" {
+            return IpOnly.lookup(host, version, initiator).await;
+        }
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        if self.fails.load(Ordering::SeqCst) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        IpOnly.lookup("127.0.0.1", version, initiator).await
+    }
+}
+
+#[tokio::test]
+async fn a_failed_refresh_is_tried_again_by_the_next_dial() {
+    use std::sync::atomic::Ordering;
+
+    let server = server(PublicKey::from(&secret(2))).await;
+    let refresh = json!({"refresh-server-ip-interval": 1});
+    let outbound = client_at("wg.test", server.port, &server.public, refresh);
+    let resolver = Arc::new(Failing::default());
+    let env = DialEnv {
+        resolver: resolver.clone(),
+        ..test_env()
+    };
+    let target = || Address::Socket((SERVER_TUNNEL_IP, 7).into());
+    echo_in(&env, &*outbound, target(), 64).await;
+    assert_eq!(resolver.lookups.load(Ordering::SeqCst), 1);
+
+    resolver.fails.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    echo_in(&env, &*outbound, target(), 64).await;
+    echo_in(&env, &*outbound, target(), 64).await;
+    assert_eq!(resolver.lookups.load(Ordering::SeqCst), 3);
+}
+
 #[tokio::test]
 async fn a_refreshed_address_that_needs_another_carrier_is_not_taken() {
     let server = server(PublicKey::from(&secret(2))).await;

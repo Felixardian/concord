@@ -8,20 +8,16 @@ use concord_common::serve::InboundCx;
 use concord_common::{Address, BoxStream};
 use concord_platform::HomeDir;
 use concord_tls::{TlsConnector, TlsOptions, TrustStore};
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST};
-use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
+use http::header::ACCEPT;
+use http::{Method, StatusCode};
 use hyper::body::Incoming;
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use super::{
-    CONNECT_RESP_TIMEOUT, CONTROL_TIMEOUT, DEFAULT_TTL_SECS, DEREGISTER_TIMEOUT, MAX_CONTROL_BODY,
-    RealmConfig,
+    CONNECT_RESP_TIMEOUT, CONTROL_TIMEOUT, DEFAULT_TTL_SECS, DEREGISTER_TIMEOUT, RealmConfig,
 };
-use crate::hysteria2::realm::control::{path_escape, status_error};
+use crate::hysteria2::realm::control::{path_escape, read, send, status_error};
 use crate::server::{ServerError, inner};
 
 #[derive(Debug)]
@@ -94,38 +90,8 @@ impl ControlClient {
         bearer: &str,
         body: Bytes,
     ) -> io::Result<(StatusCode, Bytes)> {
-        let io = self.dial().await?;
-        let (mut sender, conn) = http1::handshake(TokioIo::new(io))
-            .await
-            .map_err(|err| io::Error::other(format!("realm http1 handshake: {err}")))?;
-        self.cx.tasks.spawn(async move {
-            let _ = conn.await;
-        });
-        let uri = format!("{}{path}", self.cfg.target.prefix);
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(&uri)
-            .header(HOST, &self.cfg.target.authority);
-        if !bearer.is_empty() {
-            builder = builder.header(AUTHORIZATION, format!("Bearer {bearer}"));
-        }
-        if !body.is_empty() {
-            builder = builder.header(CONTENT_TYPE, "application/json");
-        }
-        let req = builder
-            .body(Full::new(body))
-            .map_err(|err| io::Error::other(format!("realm build request: {err}")))?;
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|err| io::Error::other(format!("realm send request: {err}")))?;
-        let status = resp.status();
-        let bytes = Limited::new(resp.into_body(), MAX_CONTROL_BODY)
-            .collect()
-            .await
-            .map_err(|err| io::Error::other(format!("realm read body: {err}")))?
-            .to_bytes();
-        Ok((status, bytes))
+        let request = self.cfg.target.request(method, path, bearer);
+        read(send(self.dial().await?, request, body, &self.cx.tasks).await?).await
     }
 
     pub(super) async fn register(
@@ -235,40 +201,15 @@ impl ControlClient {
     }
 
     pub(super) async fn open_sse(&self, session_id: &str) -> io::Result<Incoming> {
-        let io = self.dial().await?;
-        let (mut sender, conn) = http1::handshake(TokioIo::new(io))
-            .await
-            .map_err(|err| io::Error::other(format!("realm sse handshake: {err}")))?;
-        self.cx.tasks.spawn(async move {
-            let _ = conn.await;
-        });
-        let uri = format!(
-            "{}/v1/{}/events",
-            self.cfg.target.prefix,
-            path_escape(&self.cfg.realm_id)
-        );
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(&uri)
-            .header(HOST, &self.cfg.target.authority)
-            .header(AUTHORIZATION, format!("Bearer {session_id}"))
-            .header(ACCEPT, "text/event-stream")
-            .body(Full::new(Bytes::new()))
-            .map_err(|err| io::Error::other(format!("realm build sse request: {err}")))?;
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|err| io::Error::other(format!("realm send sse request: {err}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = Limited::new(resp.into_body(), MAX_CONTROL_BODY)
-                .collect()
-                .await
-                .map(|c| c.to_bytes())
-                .unwrap_or_default();
-            return Err(status_error(status, &body));
+        let path = format!("/v1/{}/events", path_escape(&self.cfg.realm_id));
+        let request = (self.cfg.target.request(Method::GET, &path, session_id))
+            .header(ACCEPT, "text/event-stream");
+        let response = send(self.dial().await?, request, Bytes::new(), &self.cx.tasks).await?;
+        if !response.status().is_success() {
+            let (status, body) = read(response).await?;
+            return Err(status_error(status.as_u16(), &body));
         }
-        Ok(resp.into_body())
+        Ok(response.into_body())
     }
 }
 

@@ -410,7 +410,7 @@ impl Task {
             tokio::select! {
                 () = stop.cancelled() => {}
                 () = handoff.tasks.stopped() => {}
-                () = listener::serve(&listener, &handoff) => {}
+                never = listener::serve(&listener, &handoff) => match never {},
                 () = maintaining => {}
             }
         }

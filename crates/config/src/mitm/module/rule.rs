@@ -1,9 +1,11 @@
 //! A module's rules, in Concord's rule syntax with the policy kept apart, so the host's
 //! mapping of a module's policy names to its own outbounds applies.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 
+use indexmap::IndexMap;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -11,7 +13,7 @@ use super::IgnoreReason;
 use super::resource::is_url;
 use super::source::{split_commas, unquote};
 use crate::builtin::Reject;
-use crate::rule::REQUIRES_RESOLVE;
+use crate::rule::{MAX_RULE_NESTING, REQUIRES_RESOLVE};
 
 /// A built-in policy in its Surge name, or one the host maps to an outbound.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,17 +174,16 @@ fn refuse(reason: IgnoreReason) -> Refusal {
 /// What a module's rule lines need besides themselves: the inline sets it declares, its
 /// attachments, and the sets its rules name so far.
 pub(super) struct RuleReader<'a> {
-    pub(super) sets: Vec<RuleSetDef>,
-    inline: Vec<String>,
+    pub(super) sets: IndexMap<String, RuleSetDef>,
+    inline: HashSet<&'a str>,
     attachments: &'a BTreeMap<String, String>,
-    /// Stash's `rule-providers` by name: the set's key, where it comes from and its kind.
     providers: BTreeMap<String, (String, RuleSetSource, ProviderKind)>,
 }
 
 impl<'a> RuleReader<'a> {
-    pub(super) fn new(inline: Vec<String>, attachments: &'a BTreeMap<String, String>) -> Self {
+    pub(super) fn new(inline: HashSet<&'a str>, attachments: &'a BTreeMap<String, String>) -> Self {
         RuleReader {
-            sets: Vec::new(),
+            sets: IndexMap::new(),
             inline,
             attachments,
             providers: BTreeMap::new(),
@@ -228,7 +229,7 @@ impl<'a> RuleReader<'a> {
             }
             _ => {}
         }
-        let (rule, resolves) = translate(&kind, payload, false)?;
+        let (rule, resolves) = translate(&kind, payload, 0)?;
         Ok(ModuleRule {
             rule,
             policy: policy_of(policy)?,
@@ -247,7 +248,7 @@ impl<'a> RuleReader<'a> {
     ) -> Result<ModuleRule, Refusal> {
         let policy = policy_of(policy)?;
         let mut provider = None;
-        let (key, source) = if is_url(value) {
+        let (name, source) = if is_url(value) {
             let interval = options.iter().find_map(|option| {
                 let (key, value) = option.split_once('=')?;
                 (key.trim() == "update-interval").then(|| value.trim().parse::<i64>().ok())?
@@ -257,19 +258,19 @@ impl<'a> RuleReader<'a> {
                 url: value.to_string(),
                 interval: interval.map(|seconds| u64::try_from(seconds).unwrap_or(0)),
             };
-            (format!("{kind}{value}"), source)
+            (set_name(&format!("{kind}{value}")), Cow::Owned(source))
         } else if let Some(rules) = builtin(value) {
             (
-                format!("surge:{}", value.to_ascii_uppercase()),
-                RuleSetSource::Builtin { rules },
+                set_name(&format!("surge:{}", value.to_ascii_uppercase())),
+                Cow::Owned(RuleSetSource::Builtin { rules }),
             )
-        } else if let Some((key, source, kind)) = self.providers.get(value) {
-            provider = Some(kind.clone());
-            (key.clone(), source.clone())
-        } else if self.inline.iter().any(|name| name == value) {
+        } else if let Some((name, source, kind)) = self.providers.get(value) {
+            provider = Some(kind);
+            (name.clone(), Cow::Borrowed(source))
+        } else if self.inline.contains(value) {
             (
-                inline_key(value),
-                RuleSetSource::Inline { rules: Vec::new() },
+                inline_set(value),
+                Cow::Owned(RuleSetSource::Inline { rules: Vec::new() }),
             )
         } else {
             let file = self
@@ -278,13 +279,19 @@ impl<'a> RuleReader<'a> {
                 .ok_or_else(|| refuse(IgnoreReason::NoAttachment))?;
             let kind = if domain { "domain-set:" } else { "" };
             (
-                format!("file:{kind}{file}"),
-                RuleSetSource::File { file: file.clone() },
+                set_name(&format!("file:{kind}{file}")),
+                Cow::Owned(RuleSetSource::File { file: file.clone() }),
             )
         };
-        let name = self.add_set(&key, domain, source, provider);
+        let rule = format!("RULE-SET,{name}");
+        self.sets.entry(name.clone()).or_insert_with(|| RuleSetDef {
+            name,
+            domain,
+            source: source.into_owned(),
+            provider: provider.cloned(),
+        });
         Ok(ModuleRule {
-            rule: format!("RULE-SET,{name}"),
+            rule,
             policy,
             no_resolve: has(options, "no-resolve"),
             extended_matching: false,
@@ -328,7 +335,8 @@ impl<'a> RuleReader<'a> {
             RuleSetSource::Url { url, .. } => format!("{}/{}:{url}", kind.behavior, kind.format),
             _ => format!("stash:{name}"),
         };
-        self.providers.insert(name.to_string(), (key, source, kind));
+        self.providers
+            .insert(name.to_string(), (set_name(&key), source, kind));
     }
 
     /// A rule of an inline provider's payload, as a `[Ruleset]` line is read.
@@ -342,55 +350,27 @@ impl<'a> RuleReader<'a> {
         if kind == "RULE-SET" || kind == "DOMAIN-SET" {
             return Err(refuse(IgnoreReason::NestedRuleSet));
         }
-        if DEVICE_TYPES.contains(&kind.as_str()) {
-            return Err(refuse(IgnoreReason::DeviceRule));
-        }
-        let (mut rule, resolves) =
-            translate(&kind, parts.get(1).copied().unwrap_or_default(), false)?;
-        if resolves && has(parts.get(2..).unwrap_or_default(), "no-resolve") {
-            rule.push_str(",no-resolve");
-        }
-        Ok(rule)
+        operand(&parts, 0)
     }
 
-    fn add_set(
-        &mut self,
-        key: &str,
-        domain: bool,
-        source: RuleSetSource,
-        provider: Option<ProviderKind>,
-    ) -> String {
-        let name = set_name(key);
-        if !self.sets.iter().any(|set| set.name == name) {
-            self.sets.push(RuleSetDef {
-                name: name.clone(),
-                domain,
-                source,
-                provider,
-            });
-        }
-        name
-    }
-
-    /// A line of `[Ruleset <set>]`: a rule without a policy.
+    /// A line of the `[Ruleset]` section whose [inline_set] is `name`: a rule without a policy.
     pub(super) fn read_inline(
         &mut self,
-        set: &str,
+        name: &str,
         line: &str,
         number: u32,
     ) -> Result<(), Refusal> {
         let rule = Self::inline_rule(line)?;
-        let name = self.add_set(
-            &inline_key(set),
-            false,
-            RuleSetSource::Inline { rules: Vec::new() },
-            None,
-        );
-        if let Some(RuleSetDef {
-            source: RuleSetSource::Inline { rules },
-            ..
-        }) = self.sets.iter_mut().find(|each| each.name == name)
-        {
+        let set = self
+            .sets
+            .entry(name.to_string())
+            .or_insert_with_key(|name| RuleSetDef {
+                name: name.clone(),
+                domain: false,
+                source: RuleSetSource::Inline { rules: Vec::new() },
+                provider: None,
+            });
+        if let RuleSetSource::Inline { rules } = &mut set.source {
             rules.push(InlineRule { line: number, rule });
         }
         Ok(())
@@ -440,8 +420,8 @@ fn builtin(name: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-fn inline_key(name: &str) -> String {
-    format!("ruleset:{name}")
+pub(super) fn inline_set(name: &str) -> String {
+    set_name(&format!("ruleset:{name}"))
 }
 
 fn set_name(key: &str) -> String {
@@ -514,15 +494,15 @@ fn split_rule(text: &str, nested: bool) -> Vec<&str> {
     parts
 }
 
-/// A condition in Concord's syntax, and whether `no-resolve` means anything to it.
-fn translate(kind: &str, payload: &str, nested: bool) -> Result<(String, bool), Refusal> {
+/// Also whether `no-resolve` means anything to the condition.
+fn translate(kind: &str, payload: &str, depth: usize) -> Result<(String, bool), Refusal> {
     match kind {
-        "AND" | "OR" | "NOT" => return logical(kind, payload),
+        "AND" | "OR" | "NOT" => return logical(kind, payload, depth + 1),
         "PROTOCOL" => {
             let network = match payload.trim().to_ascii_uppercase().as_str() {
                 "TCP" => "TCP",
                 "UDP" => "UDP",
-                "QUIC" if nested => "UDP",
+                "QUIC" if depth > 0 => "UDP",
                 _ => return Err((IgnoreReason::RuleType, Some(format!("PROTOCOL,{payload}")))),
             };
             return Ok((format!("NETWORK,{network}"), false));
@@ -578,9 +558,30 @@ fn translate(kind: &str, payload: &str, nested: bool) -> Result<(String, bool), 
     Ok((rule, resolves))
 }
 
+/// A condition that carries its own `no-resolve`.
+fn operand(parts: &[&str], depth: usize) -> Result<String, Refusal> {
+    let kind = parts
+        .first()
+        .copied()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if DEVICE_TYPES.contains(&kind.as_str()) {
+        return Err(refuse(IgnoreReason::DeviceRule));
+    }
+    let payload = parts.get(1).copied().unwrap_or_default();
+    let (mut rule, resolves) = translate(&kind, payload, depth)?;
+    if resolves && has(parts.get(2..).unwrap_or_default(), "no-resolve") {
+        rule.push_str(",no-resolve");
+    }
+    Ok(rule)
+}
+
 /// `AND,((A,a),(B,b))`; `NOT` takes one operand.
-fn logical(kind: &str, payload: &str) -> Result<(String, bool), Refusal> {
+fn logical(kind: &str, payload: &str, depth: usize) -> Result<(String, bool), Refusal> {
     let unreadable = || (IgnoreReason::Unreadable, Some(format!("{kind},{payload}")));
+    if depth >= MAX_RULE_NESTING {
+        return Err(unreadable());
+    }
     let inner = payload
         .trim()
         .strip_prefix('(')
@@ -588,24 +589,11 @@ fn logical(kind: &str, payload: &str) -> Result<(String, bool), Refusal> {
         .ok_or_else(unreadable)?;
     let mut operands = Vec::new();
     for part in split_rule(inner, true) {
-        let operand = part
+        let text = part
             .strip_prefix('(')
             .and_then(|text| text.strip_suffix(')'))
             .ok_or_else(unreadable)?;
-        let parts = rule_parts(operand);
-        let kind = parts
-            .first()
-            .copied()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        if DEVICE_TYPES.contains(&kind.as_str()) {
-            return Err(refuse(IgnoreReason::DeviceRule));
-        }
-        let payload = match kind.as_str() {
-            "AND" | "OR" | "NOT" => operand.get(kind.len() + 1..).unwrap_or_default(),
-            _ => parts.get(1).copied().unwrap_or_default(),
-        };
-        operands.push(translate(&kind, payload, true)?.0);
+        operands.push(operand(&rule_parts(text), depth)?);
     }
     if operands.is_empty() || (kind == "NOT" && operands.len() != 1) {
         return Err(unreadable());
@@ -671,7 +659,7 @@ mod tests {
 
     fn read(line: &str) -> Result<ModuleRule, Refusal> {
         let attachments = BTreeMap::from([("set.list".to_string(), "abc.list".to_string())]);
-        RuleReader::new(vec!["Mine".to_string()], &attachments).read(line)
+        RuleReader::new(HashSet::from(["Mine"]), &attachments).read(line)
     }
 
     fn rule(line: &str) -> (String, Policy, bool) {
@@ -773,7 +761,7 @@ mod tests {
     #[test]
     fn rule_sets_get_a_name_of_their_source() {
         let attachments = BTreeMap::new();
-        let mut reader = RuleReader::new(vec!["Mine".to_string()], &attachments);
+        let mut reader = RuleReader::new(HashSet::from(["Mine"]), &attachments);
         let url = reader
             .read("RULE-SET,https://a.test/r.list,REJECT,update-interval=-1")
             .unwrap();
@@ -781,7 +769,9 @@ mod tests {
             .read("DOMAIN-SET,https://a.test/r.list,DIRECT")
             .unwrap();
         let lan = reader.read("RULE-SET,LAN,DIRECT").unwrap();
-        reader.read_inline("Mine", "DEST-PORT,53", 9).unwrap();
+        reader
+            .read_inline(&inline_set("Mine"), "DEST-PORT,53", 9)
+            .unwrap();
         let mine = reader.read("RULE-SET,Mine,Proxy").unwrap();
         assert_ne!(url.rule, again.rule);
         assert!(lan.rule.starts_with("RULE-SET,mitm-"));
@@ -796,7 +786,7 @@ mod tests {
         assert!(reader.sets[1].domain);
         let inline = reader
             .sets
-            .iter()
+            .values()
             .find(|set| mine.rule.ends_with(&set.name))
             .unwrap();
         assert_eq!(

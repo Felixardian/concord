@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{BoxStream, FlowKey, UdpReply};
-use concord_tun::testing::fake_device;
-use concord_tun::{FlowSink, IpStack, NetStack, StackOptions};
+use concord_tun::testing::{fake_device, run_stack};
+use concord_tun::{FlowSink, StackOptions};
 use support::udp_packet;
 use tokio_util::sync::CancellationToken;
 
@@ -55,13 +55,15 @@ async fn every_datagram_of_a_receive_round_is_handed_over_inside_one_batch() {
     }
     let sink = Arc::new(Recording::default());
     let stop = CancellationToken::new();
-    let task = tokio::spawn(
-        NetStack::new(StackOptions::new(concord_common::Tasks::current(
+    let task = tokio::spawn(run_stack(
+        StackOptions::new(concord_common::Tasks::current(
             Default::default(),
             Default::default(),
-        )))
-        .run(device, Arc::clone(&sink) as Arc<dyn FlowSink>, stop.clone()),
-    );
+        )),
+        device,
+        Arc::clone(&sink) as Arc<dyn FlowSink>,
+        stop.clone(),
+    ));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let done = {

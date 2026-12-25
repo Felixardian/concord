@@ -107,11 +107,7 @@ impl Outbounds {
         let mut probing = None;
         target.cancel_pending_pick();
         if proxy.is_empty() {
-            if matches!(target.policy(), Policy::Select { .. }) {
-                store.set(group, "");
-            } else {
-                store.remove(group);
-            }
+            store.remove(group);
         } else {
             if matches!(target.policy(), Policy::Fallback)
                 && target

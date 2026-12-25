@@ -12,7 +12,8 @@ use std::time::Duration;
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, CoreOptions, EventSink, ResourcePhase, ResourceUpdate};
 use concord_engine::{
-    Engine, EngineConfig, Failure, GeneralPatch, ProxyView, SetupRequest, UpdateRequest,
+    Engine, EngineConfig, Failure, GeneralPatch, ProviderHolds, ProxyView, SetupRequest,
+    UpdateRequest, VehicleType,
 };
 use concord_platform::{NativePlatform, Platform};
 use concord_test_support::{eventually, notified_until, port_to_bind_later, tcp_echo, udp_echo};
@@ -31,6 +32,12 @@ mod modules;
 
 #[path = "e2e/scripts.rs"]
 mod scripts;
+
+#[path = "e2e/on_ios.rs"]
+mod on_ios;
+
+#[path = "e2e/on_ohos.rs"]
+mod on_ohos;
 
 #[path = "e2e/download_peak.rs"]
 mod download_peak;
@@ -334,6 +341,11 @@ struct Rig {
     home: tempfile::TempDir,
 }
 
+/// The host the MITM, script and module tests run under; `on_ios` and `on_ohos` have their own.
+fn rig() -> Rig {
+    Rig::new()
+}
+
 impl Rig {
     fn proxy(&self, name: &str) -> ProxyView {
         self.engine
@@ -353,7 +365,7 @@ impl Rig {
 
     fn kind(&self, name: &str) -> &'static str {
         match self.proxy(name) {
-            ProxyView::Group(group) => group.kind,
+            ProxyView::Group(group) => group.kind.display_name(),
             ProxyView::Node(node) => node.kind,
         }
     }
@@ -375,10 +387,19 @@ impl Rig {
         build: impl FnOnce(EngineConfig) -> Arc<Engine>,
         platform: Arc<dyn Platform>,
     ) -> Rig {
+        Rig::hosted(home, build, platform, concord_engine::HostProfile::native())
+    }
+
+    fn hosted(
+        home: tempfile::TempDir,
+        build: impl FnOnce(EngineConfig) -> Arc<Engine>,
+        platform: Arc<dyn Platform>,
+        host: concord_engine::HostProfile,
+    ) -> Rig {
         let events = Arc::new(Events::default());
         let engine = build(EngineConfig {
             sink: events.clone(),
-            host: concord_engine::HostProfile::native(),
+            host,
             platform,
         });
         let init = engine.init_async(home.path().to_str().unwrap(), 0);
@@ -412,7 +433,7 @@ impl Rig {
         let text = format!("mixed-port: {}\n{config}", self.mixed);
         std::fs::write(self.home.path().join("config.yaml"), text).unwrap();
         self.engine
-            .setup(SetupRequest {
+            .host_setup(SetupRequest {
                 source: concord_engine::ProfileSource::Working,
                 selected,
                 options,
@@ -716,8 +737,8 @@ async fn providers_load_over_the_tunnel_and_update_on_request() {
         .collect();
     assert_eq!(names, ["local", "sub"]);
     let rule = rig.engine.providers().get("local").unwrap();
-    assert_eq!(rule.kind, "Rule");
-    assert_eq!(rule.vehicle_type, "HTTP");
+    assert!(matches!(rule.holds, ProviderHolds::Rules { .. }));
+    assert_eq!(rule.vehicle, VehicleType::Http);
     assert_eq!(rule.count, 1);
     assert!(rig.home.path().join("rules/r.txt").is_file());
     assert_eq!(rig.selected("G").as_deref(), Some("fetched"));
@@ -1653,6 +1674,57 @@ async fn a_sniffed_name_is_what_rules_see() {
         server.to_string(),
         "without override-destination the node dials the original address"
     );
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_with_capitals_meets_the_rules_in_lower_case() {
+    let (port, seen) = upstream_socks_to(Some(tcp_echo().await.port())).await;
+    let rig = Rig::new();
+    rig.apply(&format!(
+        "proxies:\n  - {{name: up, type: socks5, server: 127.0.0.1, port: {port}}}\n\
+         sniffer:\n  enable: true\n  parse-pure-ip: true\n  sniff:\n    TLS:\n      ports: [443]\n      override-destination: false\n\
+         rule-providers:\n  set: {{type: inline, behavior: domain, payload: ['+.set.test']}}\n\
+         rules:\n  - DOMAIN,exact.test,up\n  - DOMAIN-SUFFIX,suffix.test,up\n  - DOMAIN-KEYWORD,keyword,up\n  - DOMAIN-WILDCARD,wild*.test,up\n  - DOMAIN-REGEX,^Regex\\.Test$,up\n  - RULE-SET,set,up\n  - MATCH,REJECT\n",
+    ))
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+
+    let names = [
+        "Exact.Test",
+        "a.SUFFIX.test",
+        "KeyWord.test",
+        "WildCard.test",
+        "REGEX.test",
+        "a.Set.test",
+    ];
+    let mut wanted: Vec<String> = names.iter().map(|name| format!("{name}:80")).collect();
+    let mut open = Vec::new();
+    for target in &wanted {
+        let mut stream = TcpStream::connect(("127.0.0.1", rig.mixed)).await.unwrap();
+        stream
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        open.push(stream);
+    }
+    // By its sniffed SNI alone.
+    let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    let mut stream = socks_connect(rig.mixed, target).await.unwrap();
+    stream
+        .write_all(&inbounds::client_hello("Exact.Test"))
+        .await
+        .unwrap();
+    wanted.push(target.to_string());
+
+    let missed = || {
+        let seen = lock(&seen);
+        let missed = wanted.iter().filter(|target| !seen.contains(target));
+        missed.cloned().collect::<Vec<_>>()
+    };
+    eventually(|| missed().is_empty()).await;
+    assert_eq!(missed(), Vec::<String>::new());
     rig.engine.shutdown().await;
 }
 

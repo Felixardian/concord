@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use concord_common::budget::{BudgetExceeded, DEFAULT_RESOURCE_LIMIT, read_to_vec_bounded};
-use concord_config::mitm::text::quote;
+use concord_config::mitm::text::{decode_base64, quote};
 use concord_config::mitm::{BodyActionDef, LineError, MapLocalBody, MitmDef, Read};
 use concord_platform::HomeDir;
 use sha2::{Digest, Sha256};
 
 use super::LOCAL_PIECE;
+use crate::jq::Jq;
 
 /// The MITM resources directory paired with its owning [`HomeDir`], so all reads and opens stay
 /// handle-relative and refuse symlinks, junctions, and hard links when elevated.
@@ -129,6 +130,47 @@ impl PreparedResources {
         Self {
             files: HashMap::from([(file, found)]),
         }
+    }
+}
+
+/// The files a compile read, and what it made of each one's content, once for all its lines.
+#[derive(Default)]
+pub(crate) struct UsedFiles {
+    pub(crate) records: Vec<FileRecord>,
+    /// `None` for a file that is not UTF-8.
+    filters: HashMap<[u8; 32], Option<Result<Arc<Jq>, LineError>>>,
+    decoded: HashMap<[u8; 32], Result<Bytes, LineError>>,
+}
+
+impl UsedFiles {
+    pub(crate) fn filter(
+        &mut self,
+        prepared: &PreparedResources,
+        name: &str,
+    ) -> Result<Arc<Jq>, LineError> {
+        let (code, digest) = prepared.consult_whole("jq file", name, &mut self.records)?;
+        let made = self.filters.entry(digest).or_insert_with(|| {
+            let code = std::str::from_utf8(&code).ok()?;
+            Some(Jq::compile(code).map(Arc::new).map_err(LineError::from))
+        });
+        made.clone().unwrap_or_else(|| {
+            let message = format!("jq file {} is not UTF-8", quote(name));
+            Err(LineError::resource(message))
+        })
+    }
+
+    pub(crate) fn base64(
+        &mut self,
+        prepared: &PreparedResources,
+        name: &str,
+    ) -> Result<Bytes, LineError> {
+        let (text, digest) = prepared.consult_whole("data", name, &mut self.records)?;
+        let made = self.decoded.entry(digest).or_insert_with(|| {
+            decode_base64(String::from_utf8_lossy(&text).trim())
+                .map(Bytes::from)
+                .map_err(|err| err.within("data"))
+        });
+        made.clone()
     }
 }
 

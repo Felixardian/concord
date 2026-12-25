@@ -391,8 +391,8 @@ fn expired_ticket_noise_matches_size_range_and_fails_record_header_check() {
     for _ in 0..32 {
         let noise = expired_ticket_noise();
         assert!((EXPIRED_NOISE_MIN..EXPIRED_NOISE_MAX).contains(&noise.len()));
-        assert!(!valid_record_header(&noise));
-        assert!(!valid_record_header(&noise[IV_LEN..]));
+        assert!(!starts_a_record(&noise));
+        assert!(!starts_a_record(&noise[IV_LEN..]));
     }
 }
 

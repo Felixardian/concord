@@ -7,20 +7,20 @@ use concord_common::{BoxRead, BoxWrite, Stream};
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::{H3Reader, H3Writer, Keep, RecvStream, h3_io_error};
+use super::{H3Reader, H3Writer, Keep, Receive, RecvStream, SendStream, Transmit, h3_io_error};
 use crate::ended::Ended;
 use crate::h2io::ResponseCheck;
 
-enum Incoming {
-    Response(BoxFuture<'static, io::Result<RecvStream>>),
-    Body(Box<H3Reader>),
+enum Incoming<R> {
+    Response(BoxFuture<'static, io::Result<R>>),
+    Body(Box<H3Reader<R>>),
     Failed,
     Ended,
 }
 
-/// The response side of a request stream, its reads held until the answer passes the check.
-pub struct H3Response {
-    incoming: Incoming,
+/// The receiving side of a request stream, a client's reads held until the answer passes the check.
+pub struct H3Response<R = RecvStream> {
+    incoming: Incoming<R>,
     ended: Option<Arc<Ended>>,
     _keep: Keep,
 }
@@ -40,9 +40,8 @@ impl H3Response {
     }
 }
 
-impl H3Response {
-    /// A response whose head has already been read and judged.
-    pub fn answered(recv: RecvStream, keep: Keep) -> Self {
+impl<R: Receive> H3Response<R> {
+    pub fn answered(recv: R, keep: Keep) -> Self {
         H3Response {
             incoming: Incoming::Body(Box::new(H3Reader::new(recv))),
             ended: None,
@@ -51,7 +50,7 @@ impl H3Response {
     }
 }
 
-impl AsyncRead for H3Response {
+impl<R: Receive> AsyncRead for H3Response<R> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -84,16 +83,18 @@ impl AsyncRead for H3Response {
     }
 }
 
-pub struct H3Body {
-    read: H3Response,
-    write: H3Writer,
+pub struct H3Body<R = RecvStream, S: Transmit = SendStream> {
+    read: H3Response<R>,
+    write: H3Writer<S>,
+}
+
+impl<R: Receive, S: Transmit> H3Body<R, S> {
+    pub fn new(read: H3Response<R>, write: H3Writer<S>) -> Self {
+        H3Body { read, write }
+    }
 }
 
 impl H3Body {
-    pub fn new(read: H3Response, write: H3Writer) -> Self {
-        H3Body { read, write }
-    }
-
     /// Shutdown ends the whole stream rather than half of it, as Chromium cancels a stream:
     /// once every byte written is acknowledged, or after `crate::RESET_DRAIN`, RESET_STREAM
     /// H3_REQUEST_CANCELLED without a FIN, STOP_SENDING asks the server to drop its side, and
@@ -109,7 +110,7 @@ impl H3Body {
     }
 }
 
-impl AsyncRead for H3Body {
+impl<R: Receive, S: Transmit> AsyncRead for H3Body<R, S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -119,7 +120,7 @@ impl AsyncRead for H3Body {
     }
 }
 
-impl AsyncWrite for H3Body {
+impl<R: Receive, S: Transmit> AsyncWrite for H3Body<R, S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -137,7 +138,7 @@ impl AsyncWrite for H3Body {
     }
 }
 
-impl Stream for H3Body {
+impl<R: Receive, S: Transmit> Stream for H3Body<R, S> {
     concord_common::stream_policy!(own: into_split;
         default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer,
             tcp, peer_addr, needs_handshake, direct, into_tcp);

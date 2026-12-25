@@ -7,16 +7,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use concord_common::{
-    Address, BoxStream, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
-};
-use concord_config::proxy::{GostRelayOpts, ProxyDef};
+use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
+use concord_config::proxy::{GostRelayOpts, ProxyDef, Transport};
 use concord_transport::{Layer, TransportStack};
 use tokio::io::AsyncWriteExt;
 
 use crate::ctx::{BuildCtx, BuildError};
 use crate::dgram::StreamSession;
-use crate::link::simple_link;
+use crate::link::{Flavor, LinkSpec, build_link, simple_link};
 use crate::node::Link;
 
 struct GostRelay {
@@ -32,8 +30,7 @@ impl GostRelay {
         let request = wire::request(target, udp, &self.opts.username, &self.opts.password)?;
         stream.write_all(&request).await?;
         stream.flush().await?;
-        wire::response(&mut stream).await?;
-        Ok(stream)
+        Ok(wire::response_first(stream))
     }
 }
 
@@ -92,13 +89,28 @@ pub(crate) fn build(
             "gost relay username or password too long",
         ));
     }
-    let mut link = simple_link(def, &opts.server, opts.port, &opts.tls, ctx)?;
+    let mut link = match &opts.ws {
+        Some(ws) => {
+            let spec = LinkSpec {
+                def,
+                server: &opts.server,
+                port: opts.port,
+                tls: &opts.tls,
+                transport: &Transport::Ws(ws.clone()),
+                flavor: Flavor::Vmess,
+            };
+            build_link(spec, ctx)?
+        }
+        None => simple_link(def, &opts.server, opts.port, &opts.tls, ctx)?,
+    };
     if opts.mux {
-        link.stack = TransportStack::new(vec![Layer::Smux], ctx.tasks.clone());
+        let layers = link.stack.layers().iter().cloned();
+        let layers = layers.chain([Layer::Smux]).collect();
+        link.stack = TransportStack::new(layers, ctx.tasks.clone());
     }
     Ok(Arc::new(GostRelay {
         info: link.egress.info(
-            OutboundKind::GostRelay,
+            def.kind.outbound_kind(),
             &opts.server,
             opts.port,
             def.common.udp,

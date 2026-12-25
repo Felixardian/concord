@@ -20,7 +20,7 @@ mod host;
 mod sampler;
 mod watchdog;
 pub(crate) use arbiter::PressureArbiter;
-pub(crate) use watchdog::MemoryWatchdog;
+pub(crate) use watchdog::{Memory, WatchdogPlan};
 
 // Adaptive timer and threshold constants from `sing-box v1.15.0-alpha.13`
 // `service/oomkiller/timer.go:22-30` (each registered in `.agents/reference-choices.md`).

@@ -1,13 +1,4 @@
-/// What `strict-route` asks of the Windows firewall, as sing-tun builds it: the tunnel's own
-/// traffic and the core's are let through, IPv6 is shut when the tunnel has no IPv6 address,
-/// and port-53 traffic that is not the tunnel's is blocked so no other adapter leaks a query.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StrictRoute {
-    pub if_index: u32,
-    pub inet4: bool,
-    pub inet6: bool,
-    pub block_dns: bool,
-}
+use super::StrictRoute;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
@@ -140,16 +131,14 @@ impl StrictRoute {
                 vec![Cond::Interface(self.if_index)],
             ));
         }
-        if self.block_dns {
-            for (name, layer) in [("block ipv4 dns", Layer::V4), ("block ipv6 dns", Layer::V6)] {
-                specs.push(filter(
-                    name,
-                    layer,
-                    BLOCK_DNS_WEIGHT,
-                    Verdict::Block,
-                    vec![Cond::RemotePort(53)],
-                ));
-            }
+        for (name, layer) in [("block ipv4 dns", Layer::V4), ("block ipv6 dns", Layer::V6)] {
+            specs.push(filter(
+                name,
+                layer,
+                BLOCK_DNS_WEIGHT,
+                Verdict::Block,
+                vec![Cond::RemotePort(53)],
+            ));
         }
         specs
     }
@@ -169,7 +158,6 @@ mod tests {
             if_index: 7,
             inet4: true,
             inet6: false,
-            block_dns: false,
         };
         assert_eq!(
             names(&strict),
@@ -181,6 +169,8 @@ mod tests {
                 "allow ipv6 neighbor advertisement",
                 "block ipv6",
                 "allow ipv4",
+                "block ipv4 dns",
+                "block ipv6 dns",
             ]
         );
         let filters = strict.filters();
@@ -200,7 +190,6 @@ mod tests {
             if_index: 7,
             inet4: true,
             inet6: true,
-            block_dns: true,
         };
         let filters = strict.filters();
         assert!(filters.iter().all(|spec| spec.name != "block ipv6"));
@@ -227,7 +216,6 @@ mod tests {
             if_index: 1,
             inet4: true,
             inet6: true,
-            block_dns: true,
         };
         for spec in strict.filters() {
             assert_eq!(spec.clear_action_right, spec.conds == [Cond::SelfProcess]);
@@ -240,7 +228,6 @@ mod tests {
             if_index: 1,
             inet4: true,
             inet6: false,
-            block_dns: false,
         };
         let to_routers: Vec<_> = strict
             .filters()

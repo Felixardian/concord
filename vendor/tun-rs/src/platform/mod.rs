@@ -46,7 +46,9 @@ pub use self::netbsd::DeviceImpl;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
 #[cfg(target_os = "windows")]
-pub use self::windows::DeviceImpl;
+pub(crate) use self::windows::in_step;
+#[cfg(target_os = "windows")]
+pub use self::windows::{DeviceImpl, WintunLogger};
 
 #[cfg(target_vendor = "apple")]
 pub mod apple;

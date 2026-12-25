@@ -30,7 +30,7 @@ use kernel::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 const STEP: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_secs(15);
@@ -146,7 +146,7 @@ impl Fixture {
     async fn stop(self) {
         self.driver.stop();
         assert!(
-            self.driver.wait_finished(STEP).await,
+            self.driver.wait_finished(Instant::now() + STEP).await,
             "the stack did not stop"
         );
         for task in self.bridge {

@@ -1,30 +1,53 @@
 use std::task::{Context, Poll};
 
 use bytes::{Buf, Bytes};
-use h3::error::StreamError;
+use h3::error::{Code, StreamError};
 use tokio::io::ReadBuf;
 
 mod body;
+mod conn;
 mod errors;
+mod server;
 mod write;
 
 pub use body::{H3Body, H3Response};
+pub use conn::{BidiStream, H3_NO_ERROR, H3Conn};
 pub use errors::h3_io_error;
-pub use write::{H3Upload, H3Writer, Keep, SendFlight, SendStream};
+pub(crate) use server::{ServerRecv, ServerSend};
+pub use write::{H3Upload, H3Writer, Keep, SendFlight, SendStream, Transmit};
 
 pub type RecvStream = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
 
-/// The response body of a request stream as a byte stream. A read copies every DATA chunk already
+pub trait Receive: Send + Unpin + 'static {
+    fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, StreamError>>;
+    fn stop_sending(&mut self, code: Code);
+}
+
+impl Receive for RecvStream {
+    fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, StreamError>> {
+        self.poll_recv_data(cx).map_ok(whole)
+    }
+
+    fn stop_sending(&mut self, code: Code) {
+        self.stop_sending(code);
+    }
+}
+
+fn whole(data: Option<impl Buf>) -> Option<Bytes> {
+    data.map(|mut data| data.copy_to_bytes(data.remaining()))
+}
+
+/// The body received on a request stream as a byte stream. A read copies every DATA chunk already
 /// received until the buffer is full, as quic-go's `ReceiveStream.Read` copies all queued STREAM
 /// frames (`receive_stream.go:173-226` at `2548683b`); h3-quinn yields a chunk per QUIC packet.
-pub struct H3Reader {
-    recv: RecvStream,
+pub struct H3Reader<R = RecvStream> {
+    recv: R,
     pending: Bytes,
     end: Option<Result<(), StreamError>>,
 }
 
-impl H3Reader {
-    pub fn new(recv: RecvStream) -> Self {
+impl<R: Receive> H3Reader<R> {
+    pub fn new(recv: R) -> Self {
         Self {
             recv,
             pending: Bytes::new(),
@@ -33,8 +56,7 @@ impl H3Reader {
     }
 
     pub(crate) fn stop_sending(&mut self) {
-        self.recv
-            .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        self.recv.stop_sending(Code::H3_REQUEST_CANCELLED);
     }
 
     /// `Ready(Ok(()))` with nothing read is the end of the body. An error that follows bytes
@@ -46,8 +68,7 @@ impl H3Reader {
     ) -> Poll<Result<(), StreamError>> {
         let recv = &mut self.recv;
         poll_fill(cx, out, &mut self.pending, &mut self.end, |cx| {
-            recv.poll_recv_data(cx)
-                .map_ok(|data| data.map(|mut data| data.copy_to_bytes(data.remaining())))
+            recv.poll_data(cx)
         })
     }
 }

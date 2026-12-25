@@ -1,3 +1,4 @@
+use concord_common::xhttp::{DataPlacement, IdPlacement, PaddingPlacement};
 use serde_json::{Value, json};
 
 use super::*;
@@ -5,8 +6,10 @@ use crate::Map;
 use crate::report::LoadReport;
 
 mod jls;
+mod naive;
 mod reality;
 mod shadowquic;
+mod trusttunnel;
 
 fn maps(items: Value) -> Vec<Map> {
     items
@@ -1510,13 +1513,13 @@ fn vless_xhttp_config_reads_all_fields_and_validates_mode_and_ranges() {
     assert!(xh.x_padding_obfs_mode);
     assert_eq!(xh.x_padding_key, "pad");
     assert_eq!(xh.x_padding_header, "X-Pad");
-    assert_eq!(xh.x_padding_placement, "header");
+    assert_eq!(xh.x_padding_placement, PaddingPlacement::Header);
     assert_eq!(xh.x_padding_method, "tokenish");
-    assert_eq!(xh.session_placement, "header");
+    assert_eq!(xh.session_placement, IdPlacement::Header);
     assert_eq!(xh.session_key, "X-Sid");
-    assert_eq!(xh.seq_placement, "cookie");
+    assert_eq!(xh.seq_placement, IdPlacement::Cookie);
     assert_eq!(xh.seq_key, "seq_k");
-    assert_eq!(xh.uplink_data_placement, "cookie");
+    assert_eq!(xh.uplink_data_placement, DataPlacement::Cookie);
     assert_eq!(xh.uplink_data_key, "data");
     assert!(xh.no_sse_header);
     assert_eq!(xh.sc_stream_up_server_secs, Range::new(10, 30));
@@ -1548,6 +1551,10 @@ fn vless_xhttp_config_reads_all_fields_and_validates_mode_and_ranges() {
         ("sc-max-buffered-posts", "0"),
         ("sc-max-each-post-bytes", "0"),
         ("sc-stream-up-server-secs", "bad"),
+        ("x-padding-placement", "bad"),
+        ("session-placement", "bad"),
+        ("seq-placement", "bad"),
+        ("uplink-data-placement", "bad"),
     ] {
         assert!(
             skipped(json!({

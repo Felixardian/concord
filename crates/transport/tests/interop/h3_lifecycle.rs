@@ -39,7 +39,7 @@ fn manual_peer() -> (
 
 fn client(dial: QuicDialFn, mode: &str) -> Arc<XhttpClient> {
     let mut opts = xhttp_opts(mode);
-    opts.reuse = Some(XhttpReuse {
+    opts.side.reuse = Some(XhttpReuse {
         max_connections: "1".into(),
         ..Default::default()
     });
@@ -250,4 +250,28 @@ async fn xhttp_h3_truncated_data_is_an_error_without_a_panic() {
     client.reset_sessions();
     serve.await.unwrap();
     peer.abort();
+}
+
+#[tokio::test]
+async fn xhttp_h3_reset_ends_a_dial_in_progress() {
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let dial: QuicDialFn = Arc::new(move || {
+        let first = started.send(()).is_ok();
+        Box::pin(async move {
+            if first {
+                std::future::pending::<()>().await;
+            }
+            Err(std::io::ErrorKind::ConnectionRefused.into())
+        })
+    });
+    let client = client(dial, "stream-one");
+    let dialing = tokio::spawn({
+        let client = client.clone();
+        async move { client.dial(&Default::default()).await.is_err() }
+    });
+    starts.recv().await.unwrap();
+    drop(starts);
+    client.reset_sessions();
+    let failed = tokio::time::timeout(Duration::from_secs(5), dialing).await;
+    assert!(failed.expect("the dial outlived the reset").unwrap());
 }

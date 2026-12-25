@@ -11,13 +11,18 @@ use concord_common::sync::lock;
 use concord_config::mitm::ScriptBodyMode;
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
+use futures_util::FutureExt;
 
 use super::QuickJs;
+use crate::body_pool::BodyPool;
+use crate::limits::ScriptPool;
 use crate::script::{
-    HeaderList, ScriptDial, ScriptError, ScriptEvent, ScriptInvocation, ScriptRequest,
+    Grant, HeaderList, ScriptDial, ScriptError, ScriptEvent, ScriptInvocation, ScriptRequest,
     ScriptResponse, ScriptResult, ScriptRuntime,
 };
 use crate::testing::{Reply, start_server};
+
+mod engine;
 
 pub(crate) struct Loopback(pub(crate) Option<SocketAddr>);
 
@@ -48,10 +53,7 @@ struct Rig {
 fn rig() -> Rig {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().to_path_buf();
-    let runtime = QuickJs::new(
-        Arc::new(HomeDir::new(&dir)),
-        Arc::new(arc_swap::ArcSwap::new(TrustStore::new(&[], Vec::new()))),
-    );
+    let runtime = QuickJs::new(Arc::new(HomeDir::new(&dir)), super::MAX_STORE);
     Rig {
         runtime,
         _home: home,
@@ -76,7 +78,6 @@ fn request_invocation() -> ScriptInvocation {
     invocation.name = "test".into();
     invocation.kind = "http-request".into();
     invocation.max_body_size = 1 << 20;
-    invocation.input_pool = Some(crate::body_pool::BodyPool::new(1 << 20));
     invocation.request = Some(ScriptRequest {
         id: "id-1".into(),
         url: "https://example.test/a?b=1".into(),
@@ -112,16 +113,43 @@ fn response_invocation() -> ScriptInvocation {
     invocation
 }
 
+fn grant() -> Grant {
+    let pool = ScriptPool::new(120 << 20, 1);
+    let slot = pool.enter(Duration::ZERO).now_or_never().flatten().unwrap();
+    Grant {
+        memory: slot.memory_limit(),
+        slot: Arc::new(slot),
+        bodies: BodyPool::new(1 << 20),
+        trust: TrustStore::new(&[], Vec::new()),
+    }
+}
+
+fn with_bodies(pool: &Arc<BodyPool>) -> Grant {
+    Grant {
+        bodies: pool.clone(),
+        ..grant()
+    }
+}
+
 async fn run(
     rig: &Rig,
     source: &str,
     invocation: ScriptInvocation,
 ) -> Result<ScriptResult, ScriptError> {
+    run_granted(rig, source, invocation, grant()).await
+}
+
+async fn run_granted(
+    rig: &Rig,
+    source: &str,
+    invocation: ScriptInvocation,
+    grant: Grant,
+) -> Result<ScriptResult, ScriptError> {
     let program = rig
         .runtime
         .compile("test.js", source.as_bytes(), 0)
         .map_err(|err| ScriptError(err.to_string()))?;
-    tokio::time::timeout(Duration::from_secs(10), program.run(invocation))
+    tokio::time::timeout(Duration::from_secs(10), program.run(invocation, grant))
         .await
         .expect("the script did not finish")
 }
@@ -129,18 +157,17 @@ async fn run(
 #[tokio::test]
 async fn a_text_body_that_is_not_utf_8_is_repaired_within_the_pool_its_run_brings() {
     let rig = rig();
-    let with = |byte: u8, pool: &Arc<crate::body_pool::BodyPool>| {
+    let with = |byte: u8, pool: &Arc<BodyPool>| {
         let mut invocation = response_invocation();
         invocation.response.as_mut().unwrap().body = Some(vec![byte; 1000].into());
-        invocation.input_pool = Some(pool.clone());
-        invocation
+        run_granted(&rig, "$done({})", invocation, with_bodies(pool))
     };
-    let small = crate::body_pool::BodyPool::new(2000);
-    let err = run(&rig, "$done({})", with(0xff, &small)).await;
+    let small = BodyPool::new(2000);
+    let err = with(0xff, &small).await;
     assert_eq!(err.unwrap_err().0, "the MITM memory budget is full");
-    run(&rig, "$done({})", with(b'a', &small)).await.unwrap();
-    let pool = crate::body_pool::BodyPool::new(1 << 16);
-    run(&rig, "$done({})", with(0xff, &pool)).await.unwrap();
+    with(b'a', &small).await.unwrap();
+    let pool = BodyPool::new(1 << 16);
+    with(0xff, &pool).await.unwrap();
     assert_eq!((small.used(), pool.used()), (0, 0));
 }
 
@@ -151,9 +178,12 @@ async fn a_body_over_the_runs_memory_limit_fails_the_script() {
         for (size, fits) in [(1000, true), (8 << 20, false)] {
             let mut invocation = response_invocation();
             invocation.body_mode = mode;
-            invocation.memory_limit = 4 << 20;
             invocation.response.as_mut().unwrap().body = Some(vec![b'a'; size].into());
-            let outcome = run(&rig, "$done({})", invocation).await;
+            let small = Grant {
+                memory: 4 << 20,
+                ..grant()
+            };
+            let outcome = run_granted(&rig, "$done({})", invocation, small).await;
             assert_eq!(outcome.is_ok(), fits, "{mode:?} {size}");
         }
     }
@@ -562,6 +592,10 @@ async fn failures_name_what_went_wrong() {
             "Error: late",
         ),
         (
+            "queueMicrotask(() => { throw new Error('queued') }); setTimeout($done, 1)",
+            "Error: queued",
+        ),
+        (
             "for (let i = 0; i < 65; i++) setTimeout(() => {}, 1000);",
             "more than 64 timers",
         ),
@@ -583,15 +617,12 @@ async fn failures_name_what_went_wrong() {
             .await
             .is_err()
     );
-    assert!(
-        run(
-            &rig,
-            "$done({}); throw new Error('after')",
-            request_invocation()
-        )
-        .await
-        .is_ok()
-    );
+    for source in [
+        "$done({}); throw new Error('after')",
+        "$done({}); queueMicrotask(() => { throw new Error('after') })",
+    ] {
+        assert!(run(&rig, source, request_invocation()).await.is_ok());
+    }
 }
 
 #[tokio::test]
@@ -603,7 +634,7 @@ async fn a_runaway_script_is_stopped_when_its_future_is_dropped() {
         .unwrap();
     let outcome = tokio::time::timeout(
         Duration::from_millis(300),
-        program.run(request_invocation()),
+        program.run(request_invocation(), grant()),
     )
     .await;
     assert!(outcome.is_err());
@@ -615,12 +646,17 @@ async fn a_runaway_script_is_stopped_when_its_future_is_dropped() {
             0,
         )
         .unwrap();
-    let mut invocation = request_invocation();
-    invocation.memory_limit = 32 << 20;
-    let err = tokio::time::timeout(Duration::from_secs(20), busy.run(invocation))
-        .await
-        .unwrap()
-        .expect_err("memory");
+    let small = Grant {
+        memory: 32 << 20,
+        ..grant()
+    };
+    let err = tokio::time::timeout(
+        Duration::from_secs(20),
+        busy.run(request_invocation(), small),
+    )
+    .await
+    .unwrap()
+    .expect_err("memory");
     assert!(!err.0.is_empty());
 }
 
@@ -702,6 +738,7 @@ async fn http_client_requests_go_through_the_dial() {
                 String::from_utf8_lossy(&seen.body)
             ))
             .with("X-Seen", "1")
+            .with("x-seen", "2")
         }),
     )
     .await;
@@ -726,7 +763,7 @@ async fn http_client_requests_go_through_the_dial() {
     .unwrap();
     assert_eq!(
         String::from_utf8(result.value).unwrap(),
-        r#"{"status":200,"body":"POST /p?q=1 {\"a\":1}","seen":"1","binary":true,"length":7,"receiver":true}"#
+        r#"{"status":200,"body":"POST /p?q=1 {\"a\":1}","seen":"1, 2","binary":true,"length":7,"receiver":true}"#
     );
     let seen = server.requests();
     assert_eq!(seen[0].headers.get("x-mine").unwrap(), "yes");
@@ -768,11 +805,11 @@ async fn http_client_refuses_a_response_the_shared_pool_cannot_collect_or_repair
         (5000, r#"{"error":"the MITM memory budget is full"}"#),
         (1 << 16, r#"{"length":3000}"#),
     ] {
-        let pool = crate::body_pool::BodyPool::new(limit);
+        let pool = BodyPool::new(limit);
         let mut invocation = ScriptInvocation::base(Arc::new(Loopback(Some(server.addr))));
         invocation.max_body_size = 1 << 20;
-        invocation.input_pool = Some(pool.clone());
-        let result = run(&rig, script, invocation).await.unwrap();
+        let grant = with_bodies(&pool);
+        let result = run_granted(&rig, script, invocation, grant).await.unwrap();
         assert_eq!(
             String::from_utf8(result.value).unwrap(),
             expected,
@@ -824,11 +861,11 @@ async fn http_client_only_decodes_implicit_gzip_within_the_pool_budget() {
         });
     "#;
     for limit in [512, 1 << 16] {
-        let pool = crate::body_pool::BodyPool::new(limit);
+        let pool = BodyPool::new(limit);
         let mut invocation = ScriptInvocation::base(Arc::new(Loopback(Some(server.addr))));
         invocation.max_body_size = 1 << 20;
-        invocation.input_pool = Some(pool.clone());
-        let result = run(&rig, script, invocation).await.unwrap();
+        let grant = with_bodies(&pool);
+        let result = run_granted(&rig, script, invocation, grant).await.unwrap();
         let values: serde_json::Value = serde_json::from_slice(&result.value).unwrap();
         let auto = if limit == 512 {
             serde_json::json!({
@@ -1335,10 +1372,11 @@ async fn one_program_runs_concurrently() {
         async move {
             let mut invocation = request_invocation();
             invocation.request.as_mut().unwrap().id.clone_from(&id);
-            let result = tokio::time::timeout(Duration::from_secs(5), program.run(invocation))
-                .await
-                .unwrap()
-                .unwrap();
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), program.run(invocation, grant()))
+                    .await
+                    .unwrap()
+                    .unwrap();
             let doubled = id.parse::<u32>().unwrap() * 2;
             assert_eq!(result.url, format!("https://example.test/{doubled}"));
         }
@@ -1427,7 +1465,7 @@ async fn a_run_sees_nothing_an_earlier_run_of_the_same_script_left() {
     "#;
     let program = rig.runtime.compile("t", source, 0).unwrap();
     for _ in 0..3 {
-        let result = program.run(request_invocation()).await.unwrap();
+        let result = program.run(request_invocation(), grant()).await.unwrap();
         assert_eq!(
             result.body.as_deref(),
             Some(&b"undefined,undefined,undefined"[..])
@@ -1522,7 +1560,7 @@ async fn run_phases() {
     let mut whole = Vec::new();
     for _ in 0..rounds {
         let started = Instant::now();
-        program.run(request_invocation()).await.unwrap();
+        program.run(request_invocation(), grant()).await.unwrap();
         whole.push(started.elapsed().as_secs_f64() * 1e6);
     }
     for (name, us) in phases {
@@ -1576,8 +1614,8 @@ async fn a_script_that_cannot_run_is_refused_at_load_and_programs_share_no_globa
     }
     let first = compile("globalThis.leaked = 42; const X = 1; $done({});").unwrap();
     let second = compile("const X = 99; $done({body: typeof globalThis.leaked});").unwrap();
-    first.run(request_invocation()).await.unwrap();
-    let result = second.run(request_invocation()).await.unwrap();
+    first.run(request_invocation(), grant()).await.unwrap();
+    let result = second.run(request_invocation(), grant()).await.unwrap();
     assert_eq!(result.body.as_deref(), Some(&b"undefined"[..]));
 }
 
@@ -1789,12 +1827,9 @@ async fn http_client_cross_origin_redirect_strips_credentials_and_custom_headers
 
 #[tokio::test]
 async fn a_compile_waits_its_turn_outside_the_pool_and_stays_within_its_limit() {
-    use crate::limits::ScriptPool;
-
     let dir = tempfile::tempdir().unwrap();
     let home = Arc::new(HomeDir::new(dir.path()));
-    let trust = Arc::new(arc_swap::ArcSwap::new(TrustStore::new(&[], Vec::new())));
-    let js = QuickJs::new(home, trust);
+    let js = QuickJs::new(home, super::MAX_STORE);
 
     let big_src = format!("const s = \"{}\"; $done({{}});", "a".repeat(256 * 1024));
     assert!(js.compile("big.js", big_src.as_bytes(), 32 * 1024).is_err());
@@ -1823,35 +1858,11 @@ async fn a_compile_waits_its_turn_outside_the_pool_and_stays_within_its_limit() 
     assert_eq!(pool.in_flight_bytes(), 0);
 }
 
-#[test]
-fn a_compile_given_no_limit_takes_the_default_script_slot() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = Arc::new(HomeDir::new(dir.path()));
-    let trust = Arc::new(arc_swap::ArcSwap::new(TrustStore::new(&[], Vec::new())));
-    let mut js = QuickJs::new(home, trust);
-    Arc::get_mut(&mut js).unwrap().default_memory_limit = 1 << 20;
-
-    let source = format!("const s = \"{}\"; $done({{}});", "a".repeat(4 << 20));
-    let refusal = |limit| {
-        js.compile("big.js", source.as_bytes(), limit)
-            .err()
-            .map(|e| e.0)
-    };
-    assert!(js.compile("ok.js", b"$done({});", 0).is_ok());
-    assert!(refusal(1 << 20).is_some());
-    assert_eq!(refusal(0), refusal(1 << 20));
-}
-
 #[tokio::test]
 async fn quickjs_cancel_holds_script_permit_until_runtime_thread_exits() {
-    use crate::limits::ScriptPool;
-
     let dir = tempfile::tempdir().unwrap();
     let pool = ScriptPool::new(16 << 20, 1);
-    let js = QuickJs::new(
-        Arc::new(HomeDir::new(dir.path())),
-        Arc::new(arc_swap::ArcSwap::new(TrustStore::new(&[], Vec::new()))),
-    );
+    let js = QuickJs::new(Arc::new(HomeDir::new(dir.path())), super::MAX_STORE);
     let program = js
         .compile("hold.js", b"console.log('hold'); $done({});", 0)
         .unwrap();
@@ -1861,8 +1872,11 @@ async fn quickjs_cancel_holds_script_permit_until_runtime_thread_exits() {
     let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
     let permit = pool.enter(Duration::from_secs(1)).await.unwrap();
     let mut inv = request_invocation();
-    inv.memory_limit = permit.memory_limit();
-    inv.permit = Some(Arc::new(permit));
+    let grant = Grant {
+        memory: permit.memory_limit(),
+        slot: Arc::new(permit),
+        ..grant()
+    };
     inv.console = Some(Arc::new({
         let entered = entered.clone();
         let release_rx = release_rx.clone();
@@ -1876,7 +1890,7 @@ async fn quickjs_cancel_holds_script_permit_until_runtime_thread_exits() {
 
     // Run real `quickjs::run::execute` and abort the caller future while the OS thread is inside
     // `console.log(...)`.
-    let handle = tokio::spawn(async move { program.run(inv).await });
+    let handle = tokio::spawn(async move { program.run(inv, grant).await });
     entered.notified().await;
     handle.abort();
     let _ = handle.await;

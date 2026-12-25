@@ -23,6 +23,8 @@ use crate::plan::Plan;
 use crate::report::{Cell, Results};
 use crate::socks::Entry;
 
+pub mod servers;
+
 /// The cores of one case started together, and the rounds they run before they stop.
 struct Phase<'a> {
     case: &'a Case,
@@ -130,7 +132,7 @@ impl Rig {
             .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |n| n.far_ip)
     }
 
-    fn build_cases(&self, ip: IpAddr, certs: &Path) -> Vec<Case> {
+    fn build_cases(&self, ip: IpAddr, certs: &Path, https: u16) -> Vec<Case> {
         let mut port = 21_000 + (std::process::id() % 2000) as u16 * 10;
         let host = if ip.is_loopback() {
             "127.0.0.1".to_string()
@@ -143,7 +145,7 @@ impl Rig {
             let decoy = if cases::needs_decoy(*spec) {
                 free_port_from(&mut port, ip)
             } else {
-                0
+                https
             };
             built.push(cases::build(*spec, &host, main, decoy, certs));
         }
@@ -159,28 +161,20 @@ impl Rig {
         let certs = self.dir.join("server/certs");
         std::fs::create_dir_all(&certs).map_err(|e| e.to_string())?;
         cases::write_certs(&certs, ip).map_err(|e| e.to_string())?;
-        let mut built = self.build_cases(ip, &certs);
+        let mut built = self.build_cases(ip, &certs, ports.https);
+        if self.compares_servers()
+            && let Some(case) = built.iter().find(|c| c.listener.is_none())
+        {
+            return Err(format!("--server: {} has no listener", case.name()));
+        }
         let server = if built.iter().any(|c| c.listener.is_some()) {
             let home = self.dir.join("server");
-            std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
             let config = home.join("config.yaml");
             std::fs::write(&config, cases::server_config(&built)).map_err(|e| e.to_string())?;
-            let log = std::fs::File::create(self.dir.join("logs/server.log"))
-                .map_err(|e| e.to_string())?;
-            let mut command = isolate::command(&self.mihomo, &self.placement(Role::Server));
-            command
-                .arg("-d")
-                .arg(&home)
-                .arg("-f")
-                .arg(&config)
-                .env("DISABLE_LOOPBACK_DETECTOR", "true")
-                .stdin(Stdio::null())
-                .stdout(log.try_clone().map_err(|e| e.to_string())?)
-                .stderr(log);
-            Some(
-                isolate::spawn(&mut command, &self.placement(Role::Server))
-                    .map_err(|e| format!("spawn mihomo server: {e}"))?,
-            )
+            (!self.compares_servers())
+                .then(|| self.spawn_server(Kind::Mihomo, &self.mihomo, "server"))
+                .transpose()
+                .map_err(|e| e.to_string())?
         } else {
             None
         };
@@ -190,7 +184,7 @@ impl Rig {
                 .as_ref()
                 .ok_or("a case served by sing-box needs --sing-box")?;
             let config = self.dir.join("server/singbox.json");
-            std::fs::write(&config, cases::singbox_config(&built).to_string())
+            std::fs::write(&config, cases::singbox::config(&built).to_string())
                 .map_err(|e| e.to_string())?;
             let log = std::fs::File::create(self.dir.join("logs/singbox.log"))
                 .map_err(|e| e.to_string())?;
@@ -413,7 +407,7 @@ impl Rig {
                 .copied()
                 .filter(|w| w.fresh_core())
                 .collect();
-            let groups: Vec<Vec<usize>> = if tun.is_some() {
+            let groups: Vec<Vec<usize>> = if tun.is_some() || self.compares_servers() {
                 (0..self.cores.len()).map(|core| vec![core]).collect()
             } else {
                 vec![(0..self.cores.len()).collect()]
@@ -424,10 +418,11 @@ impl Rig {
                 self.plan.rounds.max(1)
             };
             for start in (0..self.plan.rounds).step_by(per_process) {
-                for group in &groups {
+                let turn = if self.compares_servers() { start } else { 0 };
+                for group in rotation(groups.len(), turn) {
                     let phase = Phase {
                         case,
-                        cores: group,
+                        cores: &groups[group],
                         workloads: &shared,
                         rounds: start..(start + per_process).min(self.plan.rounds),
                     };
@@ -479,10 +474,12 @@ impl Rig {
         tun
     }
 
-    fn ctx(&self, far: &Far, case: &Case, entry: Entry, core: u32) -> Ctx {
+    fn ctx(&self, far: &Far, case: &Case, running: &Running) -> Ctx {
         let pids = Pids {
-            core,
-            server: if case.xray_listener.is_some() {
+            core: running.pid,
+            server: if let Some(server) = &running.server {
+                server.id()
+            } else if case.xray_listener.is_some() {
                 far.xray.as_ref().and_then(Child::id)
             } else if case.has_peer_server() {
                 far.gost
@@ -501,7 +498,7 @@ impl Rig {
             },
             origin: far.origin.id(),
         };
-        let mut ctx = self.load_ctx(entry, far.ip, far.ports, pids);
+        let mut ctx = self.load_ctx(running.entry, far.ip, far.ports, pids);
         ctx.tls = far.clients.clone().filter(|_| cases::is_mitm(case.spec));
         ctx.origin_tls = far.clients.clone();
         ctx
@@ -560,7 +557,9 @@ impl Rig {
         if let Some(authority) = far.authority.as_ref().filter(|_| cases::is_mitm(case.spec)) {
             mitm::provision(&home, authority).map_err(|e| format!("mitm CA: {e}"))?;
         }
-        Running::start(Launch {
+        let server = self.arm_server(spec, case.name(), tag);
+        let server = server.map_err(|e| e.to_string())?;
+        let started = Running::start(Launch {
             spec,
             home,
             profile: profile.replace("mixed-port: 0\n", &format!("mixed-port: {mixed}\n")),
@@ -588,7 +587,8 @@ impl Rig {
             entry,
             log_level: &self.core_log,
         })
-        .await
+        .await;
+        servers::attach(started, server).await
     }
 
     async fn shared_phase(
@@ -631,10 +631,7 @@ impl Rig {
         }
         let subjects: Vec<Option<(String, Ctx)>> = running
             .iter()
-            .map(|r| {
-                r.as_ref()
-                    .map(|r| (r.name.clone(), self.ctx(far, case, r.entry, r.pid)))
-            })
+            .map(|r| r.as_ref().map(|r| (r.name.clone(), self.ctx(far, case, r))))
             .collect();
         for &workload in workloads {
             let alive = |slot: usize| running[slot].as_mut().is_some_and(Running::alive);
@@ -699,11 +696,11 @@ impl Rig {
     /// whose background failed is an error: its figures would be those of an unloaded core.
     async fn loaded(&self, workload: Workload, ctx: &Ctx) -> Result<Metrics, String> {
         let Some(background) = self.plan.background else {
-            return load::run(workload, ctx).await;
+            return self.load(workload, ctx).await;
         };
         let mut bg = ctx.clone();
         bg.first_byte_timeout = Duration::ZERO;
-        let (outcome, beside) = tokio::join!(load::run(workload, ctx), load::run(background, &bg));
+        let (outcome, beside) = tokio::join!(self.load(workload, ctx), load::run(background, &bg));
         let mut metrics = outcome?;
         let beside = beside.map_err(|err| format!("background {}: {err}", background.name()))?;
         metrics.extend(beside.into_iter().map(|(k, v)| (format!("bg_{k}"), v)));
@@ -746,8 +743,8 @@ impl Rig {
         let running = launch.await?;
         let (pid, ready) = (running.pid, running.ready);
         let result = match workload {
-            Workload::Idle => fresh::idle(&self.ctx(far, case, running.entry, pid)).await,
-            Workload::Quiet => fresh::quiet(&self.ctx(far, case, running.entry, pid)).await,
+            Workload::Idle => fresh::idle(&self.ctx(far, case, &running)).await,
+            Workload::Quiet => fresh::quiet(&self.ctx(far, case, &running)).await,
             Workload::Startup => Ok(fresh::settled(pid, ready, Duration::from_secs(2)).await),
             Workload::Large => Ok(fresh::settled(pid, ready, Duration::from_secs(3)).await),
             other => Err(format!("{} is not a fresh-core workload", other.name())),

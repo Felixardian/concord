@@ -45,9 +45,9 @@ type nodeConfig struct {
 	StateDir               string `json:"state_dir"`
 	Ephemeral              bool   `json:"ephemeral"`
 	StateInMemory          bool   `json:"state_in_memory"`
-	AcceptRoutes           *bool  `json:"accept_routes"`
+	AcceptRoutes           bool   `json:"accept_routes"`
 	ExitNode               string `json:"exit_node"`
-	ExitNodeAllowLANAccess *bool  `json:"exit_node_allow_lan_access"`
+	ExitNodeAllowLANAccess bool   `json:"exit_node_allow_lan_access"`
 	// ExtraRootCAs are DER certificates Concord trusts beyond the system's, as mihomo passes
 	// its custom certificates.
 	ExtraRootCAs [][]byte `json:"extra_root_cas"`
@@ -201,29 +201,19 @@ func (hostDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, er
 }
 
 func (n *node) prefs() *ipn.MaskedPrefs {
-	var mp ipn.MaskedPrefs
-	changed := false
-	if n.cfg.AcceptRoutes != nil {
-		mp.RouteAll = *n.cfg.AcceptRoutes
-		mp.RouteAllSet = true
-		changed = true
-	}
+	mp := &ipn.MaskedPrefs{RouteAllSet: true}
+	mp.RouteAll = n.cfg.AcceptRoutes
 	if exit := n.wantedExitNode(); exit != "" {
 		if auto, ok := ipn.ParseAutoExitNodeString(exit); ok {
 			mp.AutoExitNode = auto
 			mp.AutoExitNodeSet = true
-			changed = true
 		}
 	}
-	if n.cfg.ExitNodeAllowLANAccess != nil && !n.exitNodeByIP() {
-		mp.ExitNodeAllowLANAccess = *n.cfg.ExitNodeAllowLANAccess
+	if !n.exitNodeByIP() {
+		mp.ExitNodeAllowLANAccess = n.cfg.ExitNodeAllowLANAccess
 		mp.ExitNodeAllowLANAccessSet = true
-		changed = true
 	}
-	if !changed {
-		return nil
-	}
-	return &mp
+	return mp
 }
 
 // wantedExitNode is the last exit node set on the running node, else the configured one.
@@ -290,11 +280,8 @@ func (b serverBackend) setExitNodeIP(ctx context.Context, exitNode string) error
 	if err != nil {
 		return err
 	}
-	mp := &ipn.MaskedPrefs{ExitNodeIPSet: true}
-	if n.cfg.ExitNodeAllowLANAccess != nil {
-		mp.ExitNodeAllowLANAccess = *n.cfg.ExitNodeAllowLANAccess
-		mp.ExitNodeAllowLANAccessSet = true
-	}
+	mp := &ipn.MaskedPrefs{ExitNodeIPSet: true, ExitNodeAllowLANAccessSet: true}
+	mp.ExitNodeAllowLANAccess = n.cfg.ExitNodeAllowLANAccess
 	if err := mp.SetExitNodeIP(exitNode, status); err != nil {
 		return err
 	}
@@ -345,7 +332,7 @@ func rootCAs(ders [][]byte) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-// dnsTimeout is Concord's for a query through the node (proxy::tailscale::tunnel::DNS_TIMEOUT).
+// dnsTimeout is Concord's for a query through the node (mesh::tunnel::DNS_TIMEOUT).
 const dnsTimeout = 5 * time.Second
 
 type addrsEvent struct {
@@ -436,21 +423,16 @@ func (n *node) run() {
 		n.emit(C.CTS_EVENT_FAILED, "start: "+err.Error())
 		return
 	}
-	if mp := n.prefs(); mp != nil {
-		lc, err := n.server.LocalClient()
-		if err == nil {
-			ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
-			_, err = lc.EditPrefs(ctx, mp)
-			cancel()
-		}
-		if err != nil {
-			n.emit(C.CTS_EVENT_FAILED, "prefs: "+err.Error())
-			return
-		}
-	}
 	lc, err := n.server.LocalClient()
 	if err != nil {
 		n.emit(C.CTS_EVENT_FAILED, "local client: "+err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
+	_, err = lc.EditPrefs(ctx, n.prefs())
+	cancel()
+	if err != nil {
+		n.emit(C.CTS_EVENT_FAILED, "prefs: "+err.Error())
 		return
 	}
 	watcher, err := lc.WatchIPNBus(n.ctx, ipn.NotifyInitialState|ipn.NotifyPeerChanges)

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use arc_swap::ArcSwap;
 use concord_common::PRODUCT_NAME;
 use concord_common::sync::lock;
+use concord_config::mitm::modules::{MITM_DIR, RESOURCES_DIR};
 use concord_platform::HomeDir;
 use rand::Rng;
 use rcgen::{
@@ -31,7 +32,6 @@ use resumption::Sessions;
 
 pub const CERT_FILE_NAME: &str = "ca.crt";
 pub const KEY_FILE_NAME: &str = "ca.key";
-pub const AUTHORITY_DIR: &str = "mitm";
 
 const CA_VALIDITY: Duration = Duration::days(10 * 365);
 const LEAF_VALIDITY: Duration = Duration::days(45);
@@ -271,10 +271,6 @@ impl Ca {
         Ok(Arc::new(config))
     }
 
-    pub fn leaf_der(&self, host: &str) -> Result<CertificateDer<'static>, CaError> {
-        Ok(self.leaf(host)?.der.clone())
-    }
-
     fn cache_leaf(&self, host: String, leaf: Arc<Leaf>) {
         let size = match self.cache_size.load(Ordering::Relaxed) {
             0 => crate::limits::DEFAULT_CERTIFICATE_CACHE as usize,
@@ -476,7 +472,7 @@ fn parse_ca(cert_pem: &str, key_pem: &str) -> Result<Ca, CaError> {
 }
 
 fn authority_path(name: &str) -> String {
-    format!("{AUTHORITY_DIR}/{name}")
+    format!("{MITM_DIR}/{name}")
 }
 
 pub fn load_ca(home: &HomeDir) -> Result<Ca, CaError> {
@@ -528,7 +524,7 @@ pub fn generate_ca(home: &HomeDir) -> Result<Ca, CaError> {
         .map_err(|err| CaError::invalid(err.to_string()))?;
     let cert_pem = certificate.pem();
     let key_pem = key.serialize_pem();
-    home.create_dir_all(AUTHORITY_DIR)?;
+    home.create_dir_all(MITM_DIR)?;
     home.write_private(authority_path(KEY_FILE_NAME), key_pem.as_bytes())?;
     home.write_atomic(authority_path(CERT_FILE_NAME), cert_pem.as_bytes())?;
     parse_ca(&cert_pem, &key_pem)
@@ -581,12 +577,8 @@ impl Authority {
         }
     }
 
-    pub fn dir(&self) -> std::path::PathBuf {
-        self.home.join(AUTHORITY_DIR)
-    }
-
     pub fn resources_dir(&self) -> std::path::PathBuf {
-        self.dir().join("resources")
+        self.home.join(RESOURCES_DIR)
     }
 
     pub fn home(&self) -> &Arc<HomeDir> {
@@ -782,6 +774,12 @@ mod tests {
 
     use super::*;
     use rustls::server::StoresServerSessions;
+
+    impl Ca {
+        fn leaf_der(&self, host: &str) -> Result<CertificateDer<'static>, CaError> {
+            Ok(self.leaf(host)?.der.clone())
+        }
+    }
 
     fn home() -> (tempfile::TempDir, Arc<HomeDir>) {
         let dir = tempfile::tempdir().unwrap();
@@ -996,9 +994,12 @@ mod tests {
     #[test]
     fn the_authority_keeps_the_ca_it_reads_again_and_retires_a_replaced_one() {
         let (_dir, home) = home();
-        let authority = Authority::new(home);
+        let authority = Authority::new(home.clone());
         assert!(matches!(authority.current(), Err(CaError::Missing)));
-        let first = authority.renew().unwrap();
+        let written = generate_ca(&home).unwrap();
+        assert!(matches!(authority.current(), Err(CaError::Missing)));
+        let first = authority.reload().unwrap();
+        assert_eq!(first.fingerprint(), written.fingerprint());
         let again = authority.reload().unwrap();
         assert!(Arc::ptr_eq(&first, &again));
         assert!(!first.retired().is_cancelled());

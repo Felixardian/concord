@@ -69,12 +69,31 @@ pub trait FlowHandler: Send + Sync + 'static {
 /// Dedicated UDP association handle bound to one inbound association (such as SOCKS5 UDP
 /// ASSOCIATE). Every flow handed to it carries a `conn` that is this association's alone.
 ///
-/// Closing or dropping it refuses further packets and starts no further send or reply write. It
+/// Closing it refuses further packets and starts no further send or reply write. It
 /// waits for nothing, so it is safe from any callback; work another thread is already running
-/// may finish, and the sessions, their connection events included, end shortly after.
+/// may finish, and the sessions, their connection events included, end shortly after. When
+/// the handler tracks associations, dropping one unclosed ends it the same way, once the
+/// datagrams it was handed have been given to the outbound or have failed.
 pub trait UdpAssoc: Send + Sync + 'static {
     fn handle(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>);
     fn close(&self);
+}
+
+/// Stands in for the association of a handler that tracks none, so its `close` does nothing.
+struct Untracked(Arc<dyn FlowHandler>);
+
+impl UdpAssoc for Untracked {
+    fn handle(&self, flow: UdpFlow<'_>, payload: UdpPayload<'_>, reply: &Arc<dyn UdpReply>) {
+        self.0.handle_udp(flow, payload, reply);
+    }
+
+    fn close(&self) {}
+}
+
+pub fn open_udp_assoc(handler: Arc<dyn FlowHandler>) -> Arc<dyn UdpAssoc> {
+    handler
+        .open_udp_assoc()
+        .unwrap_or_else(|| Arc::new(Untracked(handler)))
 }
 
 /// Puts the echo reply for one request on the device.
@@ -158,7 +177,8 @@ pub trait ReplyOut {
     /// How many datagrams it takes without asking their lengths.
     fn room(&mut self) -> usize;
 
-    /// Whether it holds room for one more datagram of `len` bytes.
+    /// Whether it takes one more datagram of `len` bytes now. False for every length ends the
+    /// source's turn.
     fn fits(&mut self, len: usize) -> bool;
 
     /// `from` is the address the application sent to. An error of kind `BrokenPipe` means

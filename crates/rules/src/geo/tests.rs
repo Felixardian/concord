@@ -28,8 +28,8 @@ fn absent_files_are_reported_not_downloaded() {
         store.site_slot("cn"),
         Err(GeoError::Missing { .. })
     ));
-    assert!(!store.has_country(addr("1.1.1.1"), "cn"));
-    assert!(!store.asn_is(addr("1.1.1.1"), "0"));
+    assert!(store.country_codes(addr("1.1.1.1")).is_empty());
+    assert!(store.asn(addr("1.1.1.1")).is_none());
     assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
 }
 
@@ -62,10 +62,7 @@ fn maxmind_country_layout_lowercases_the_code() {
     );
     std::fs::write(dir.path().join("geoip.metadb"), bytes).unwrap();
     store.ensure(GeoFile::Mmdb).unwrap();
-    assert!(store.has_country(addr("1.2.3.4"), "cn"));
-    assert!(!store.has_country(addr("1.2.3.4"), "us"));
-    assert!(store.has_country(addr("8.8.4.4"), "us"));
-    assert!(!store.has_country(addr("9.9.9.9"), "cn"));
+    assert_eq!(store.country_codes(addr("8.8.4.4")), ["us"]);
     assert_eq!(store.country_codes(addr("1.2.3.4")), ["cn"]);
     assert_eq!(store.country_codes(addr("::ffff:1.2.3.4")), ["cn"]);
     assert!(store.country_codes(addr("9.9.9.9")).is_empty());
@@ -77,7 +74,7 @@ fn sing_and_meta_layouts() {
     let sing = build("sing-geoip", &[("1.0.0.0", 8, Value::s("cn"))]);
     std::fs::write(dir.path().join("geoip.metadb"), sing).unwrap();
     store.ensure(GeoFile::Mmdb).unwrap();
-    assert!(store.has_country(addr("1.9.9.9"), "cn"));
+    assert_eq!(store.country_codes(addr("1.9.9.9")), ["cn"]);
 
     let meta = build(
         "Meta-geoip0",
@@ -92,9 +89,7 @@ fn sing_and_meta_layouts() {
     );
     std::fs::write(dir.path().join("geoip.metadb"), meta).unwrap();
     store.reload(GeoFile::Mmdb).unwrap();
-    assert!(store.has_country(addr("1.9.9.9"), "cn"));
-    assert!(store.has_country(addr("2.9.9.9"), "ca") && store.has_country(addr("2.9.9.9"), "us"));
-    assert!(!store.has_country(addr("2.9.9.9"), "cn"));
+    assert_eq!(store.country_codes(addr("1.9.9.9")), ["cn"]);
     assert_eq!(store.country_codes(addr("2.9.9.9")), ["us", "ca"]);
 }
 
@@ -113,9 +108,7 @@ fn asn_layouts() {
     );
     std::fs::write(dir.path().join("ASN.mmdb"), bytes).unwrap();
     store.ensure(GeoFile::Asn).unwrap();
-    assert!(store.asn_is(addr("1.1.1.1"), "13335"));
-    assert!(!store.asn_is(addr("1.1.1.1"), "13336"));
-    assert!(store.asn_is(addr("9.9.9.9"), "0"));
+    assert_eq!(store.asn(addr("9.9.9.9")).unwrap().asn, "0");
     let found = store.asn(addr("1.1.1.1")).unwrap();
     assert_eq!(
         (found.asn.as_str(), found.org.as_str()),
@@ -135,8 +128,8 @@ fn asn_layouts() {
     );
     std::fs::write(dir.path().join("ASN.mmdb"), ipinfo).unwrap();
     store.reload(GeoFile::Asn).unwrap();
-    assert!(store.asn_is(addr("5.5.5.5"), "4134"));
-    assert!(!store.asn_is(addr("6.6.6.6"), "4134"));
+    assert_eq!(store.asn(addr("5.5.5.5")).unwrap().asn, "4134");
+    assert!(store.asn(addr("6.6.6.6")).is_none());
 }
 
 #[test]
@@ -319,7 +312,7 @@ fn a_database_is_read_through_a_file_mapping() {
     let store = GeoStore::new(dir.path()).with_opener(CountingMmapOpener);
     std::fs::write(dir.path().join("geoip.metadb"), country_db("CN")).unwrap();
     store.reload(GeoFile::Mmdb).unwrap();
-    assert!(store.has_country(addr("1.2.3.4"), "cn"));
+    assert_eq!(store.country_codes(addr("1.2.3.4")), ["cn"]);
     assert_eq!(
         MAPPED_OPENS.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -339,14 +332,14 @@ fn a_reload_answers_from_the_replaced_file_and_stores_stay_independent() {
     sibling.reload(GeoFile::Mmdb).unwrap();
 
     replace_atomically(dir.path(), "geoip.metadb", &country_db("US"));
-    assert!(
-        store.has_country(addr("1.2.3.4"), "cn"),
+    assert_eq!(
+        store.country_codes(addr("1.2.3.4")),
+        ["cn"],
         "before the reload"
     );
     store.reload(GeoFile::Mmdb).unwrap();
-    assert!(store.has_country(addr("1.2.3.4"), "us"));
-    assert!(!store.has_country(addr("1.2.3.4"), "cn"));
-    assert!(sibling.has_country(addr("1.2.3.4"), "jp"));
+    assert_eq!(store.country_codes(addr("1.2.3.4")), ["us"]);
+    assert_eq!(sibling.country_codes(addr("1.2.3.4")), ["jp"]);
 }
 
 const PROBES: [&str; 12] = [
@@ -364,7 +357,7 @@ const PROBES: [&str; 12] = [
     "::",
 ];
 
-type Answer = (Vec<String>, Option<(String, String)>, bool);
+type Answer = (Vec<String>, Option<(String, String)>);
 
 fn write_probe_databases(dir: &Path) {
     let meta = build(
@@ -406,7 +399,6 @@ fn probe_answers(store: &GeoStore) -> Vec<Answer> {
             (
                 store.country_codes(ip),
                 store.asn(ip).map(|found| (found.asn, found.org)),
-                store.asn_is(ip, "13335"),
             )
         })
         .collect()
@@ -424,15 +416,12 @@ fn the_probe_addresses_get_the_answers_the_databases_hold() {
             .collect::<Vec<_>>()
     };
     let asn = |n: &str, org: &str| Some((n.to_string(), org.to_string()));
-    assert_eq!(answers[0], (codes(&["cn"]), asn("0", ""), false));
-    assert_eq!(
-        answers[1],
-        (codes(&["cn"]), asn("13335", "Cloudflare"), true)
-    );
-    assert_eq!(answers[2], (codes(&["us", "ca"]), asn("0", ""), false));
-    assert_eq!(answers[3], (codes(&["us"]), asn("0", ""), false));
-    assert_eq!(answers[4], (codes(&["us"]), asn("15169", "Google"), false));
-    assert_eq!(answers[5], (codes(&[]), asn("0", ""), false));
+    assert_eq!(answers[0], (codes(&["cn"]), asn("0", "")));
+    assert_eq!(answers[1], (codes(&["cn"]), asn("13335", "Cloudflare")));
+    assert_eq!(answers[2], (codes(&["us", "ca"]), asn("0", "")));
+    assert_eq!(answers[3], (codes(&["us"]), asn("0", "")));
+    assert_eq!(answers[4], (codes(&["us"]), asn("15169", "Google")));
+    assert_eq!(answers[5], (codes(&[]), asn("0", "")));
 }
 
 #[test]

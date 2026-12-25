@@ -112,26 +112,6 @@ impl TailscaleSpec {
     }
 }
 
-/// Target state submitted to `Mesh::reconcile`.
-pub enum ReconcileGoal {
-    /// Remove the tailscale node, clear in-memory suffixes, and publish an empty stopped slot.
-    Clear,
-    /// Install a staged candidate in stopped state without starting a node.
-    ConfigureStopped(TailscaleSpec),
-    /// Install (or keep alive) a staged candidate and ensure its node is running.
-    EnsureRunning(TailscaleSpec),
-    /// Start the already-installed current spec (used by `Engine::start_listeners`).
-    StartCurrent,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReconcileOutcome {
-    Applied,
-    /// The candidate is current but its slot refused the transition; `StartCurrent` retries it.
-    AppliedWithFault(&'static str),
-    StaleCandidate,
-}
-
 /// What an admitted plan did. The plan holds the commit right, so its goal is never stale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Committed {
@@ -139,15 +119,6 @@ pub enum Committed {
     /// The goal is in force but its slot refused the transition; `Mesh::error` reports why
     /// until a later start clears it.
     AppliedWithFault(&'static str),
-}
-
-impl From<Committed> for ReconcileOutcome {
-    fn from(committed: Committed) -> Self {
-        match committed {
-            Committed::Applied => ReconcileOutcome::Applied,
-            Committed::AppliedWithFault(reason) => ReconcileOutcome::AppliedWithFault(reason),
-        }
-    }
 }
 
 pub(crate) struct StartTask {

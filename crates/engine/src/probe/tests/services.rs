@@ -397,18 +397,16 @@ fn status_follows_the_http_code() {
 fn transport_errors_map_to_a_status() {
     let timed_out = ProbeResult {
         error: Some(ProbeError::Timeout),
-        delay: 900,
         ..ProbeResult::default()
     };
-    let timed_out = item_from(Some(&timed_out));
+    let timed_out = item_from(&timed_out);
     assert_eq!((timed_out.status, timed_out.delay), (TIMEOUT, 0));
-    assert_eq!(item_from(None).status, FAILED);
     let ok = ProbeResult {
         status: 200,
         delay: 120,
         ..ProbeResult::default()
     };
-    let judged = item_from(Some(&ok));
+    let judged = item_from(&ok);
     assert_eq!((judged.status, judged.delay), ("", 120));
 }
 

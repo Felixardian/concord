@@ -516,7 +516,7 @@ pub const EXTENDED_MATCHING: &str = "extended-matching";
 pub const REQUIRES_RESOLVE: &str = "requires-resolve";
 // Two rule trees can share the worker stack across a provider lookup. Half of the
 // default 2 MiB stack, at 16 KiB of headroom per level, leaves 32 levels per tree.
-const MAX_RULE_NESTING: usize = 32;
+pub(crate) const MAX_RULE_NESTING: usize = 32;
 
 fn descend(remaining: usize) -> Result<usize> {
     remaining
@@ -595,6 +595,7 @@ const IN_TYPES: &[&str] = &[
     "SUDOKU",
     "TRUSTTUNNEL",
     "SHADOWQUIC",
+    "NAIVE",
     "INNER",
     "SOCKS",
 ];
@@ -735,8 +736,8 @@ fn parse_logic(payload: &str, remaining: usize) -> Result<Vec<Cond>> {
         if start == 0 && end == last {
             continue;
         }
-        let covered = top.iter().any(|(s, e)| *s < start && *e > end);
-        if !covered {
+        // Sorted by start and nested whole, so only the last can hold this one.
+        if top.last().is_none_or(|(_, last)| *last < start) {
             top.push((start, end));
         }
     }

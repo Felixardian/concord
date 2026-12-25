@@ -4,13 +4,15 @@ use indexmap::IndexMap;
 use serde_json::Value;
 
 use crate::Map;
-use crate::builtin::{self, is_builtin};
+use crate::builtin::{self, Builtin, GLOBAL, is_builtin, is_node};
 use crate::dns::DnsConfig;
 use crate::error::{ConfigError, Result};
 use crate::general::General;
 use crate::geox::GeoConfig;
 use crate::group::{GroupDef, GroupKind, find_group_cycle, parse_with_filter};
+use crate::host_settings;
 use crate::hosts::{HostsConfig, parse_hosts};
+use crate::lenient::Fields;
 use crate::mesh::MeshConfig;
 use crate::mitm::ScriptKind;
 use crate::mitm::modules::{AppliedModule, hosts_with_scripts, script_names};
@@ -37,10 +39,10 @@ const DEFAULT_GROUP_INTERVAL: u32 = 300;
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
     pub capabilities: Capabilities,
-    pub platform: Platform,
     pub age_secret_key: Option<String>,
     /// By name, each module the `mitm` section names by `path`, or why it could not be read.
     pub modules: crate::mitm::modules::ModuleTexts,
+    pub module_limit: crate::mitm::module::ModuleLimit,
 }
 
 #[derive(Clone, Debug)]
@@ -80,54 +82,14 @@ pub struct Profile {
 
 impl Profile {
     pub fn rejected_empty() -> Profile {
-        let raw = RawConfig::default();
-        let mut profile =
-            load_raw(raw, &LoadOptions::default()).unwrap_or_else(|_| Profile::bare());
+        let loaded = load_raw(RawConfig::default(), &LoadOptions::default());
+        #[expect(
+            clippy::expect_used,
+            reason = "it reads no input, so the tests settle it"
+        )]
+        let mut profile = loaded.expect("a config that sets nothing loads");
         profile.refuse_all = true;
         profile
-    }
-
-    fn bare() -> Profile {
-        Profile {
-            general: General::default(),
-            dns: DnsConfig::default(),
-            tun: TunConfig::default(),
-            sniffer: SnifferConfig::default(),
-            hosts: HostsConfig::default(),
-            geo: GeoConfig::from_map(&Map::new()).unwrap_or(GeoConfig {
-                mmdb_url: String::new(),
-                asn_url: String::new(),
-                geosite_url: String::new(),
-            }),
-            ntp: NtpConfig {
-                enable: false,
-                server: String::new(),
-                port: 0,
-                interval: 0,
-                dialer_proxy: String::new(),
-                write_to_system: false,
-            },
-            mesh: MeshConfig::default(),
-            proxies: Vec::new(),
-            quarantined: Vec::new(),
-            quarantined_names: HashSet::new(),
-            groups: Vec::new(),
-            refused_groups: Vec::new(),
-            proxy_providers: Vec::new(),
-            rule_providers: Vec::new(),
-            rules: RuleLines::default(),
-            sub_rules: IndexMap::new(),
-            store_selected: false,
-            store_fake_ip: false,
-            dialer_ip4p_convert: false,
-            refuse_all: true,
-            mitm: crate::mitm::MitmDef::default(),
-            modules: Vec::new(),
-            tls: TlsConfig::default(),
-            inbounds: crate::listener::InboundDefs::default(),
-            platform: Platform::TARGET,
-            report: LoadReport::default(),
-        }
     }
 
     pub fn warnings(&self) -> Vec<Warning> {
@@ -153,11 +115,8 @@ struct Names {
 
 /// The outbounds a profile names without defining them: the built-in ones, and TAILSCALE while
 /// the profile joins the tailnet.
-pub(crate) fn undefined_outbounds(tailnet: bool) -> HashSet<String> {
-    let mut known: HashSet<String> = builtin::names()
-        .filter(|name| *name != "GLOBAL")
-        .map(str::to_string)
-        .collect();
+pub fn undefined_outbounds(tailnet: bool) -> HashSet<String> {
+    let mut known: HashSet<String> = builtin::nodes().map(str::to_string).collect();
     if tailnet {
         known.insert(concord_common::mesh::TAILSCALE.to_string());
     }
@@ -210,14 +169,11 @@ fn parse_provider_proxies(
     report: &mut LoadReport,
 ) -> Result<()> {
     for provider in providers {
-        let payload = match &provider.source {
-            ProxySource::Inline { payload } => payload,
-            _ => &provider.fallback,
-        };
-        if provider.override_.expr || payload.is_empty() {
+        let payload = provider.initial_payload();
+        if payload.is_empty() {
             continue;
         }
-        let selected = provider.select_proxies(payload.clone()).map_err(|err| {
+        let selected = provider.select_proxies(payload.to_vec()).map_err(|err| {
             err.prefixed(&format!("parse proxy provider {} error: ", provider.name))
         })?;
         for (index, mapping) in selected.iter().enumerate() {
@@ -421,11 +377,11 @@ fn resolve_groups(
             ConfigError::new(format!("proxy group[{index}]: {message}")).with_line(line)
         };
         if group.empty_fallback.is_empty() {
-            group.empty_fallback = "COMPATIBLE".to_string();
+            group.empty_fallback = Builtin::Compatible.name().to_string();
         }
         let fallback = group.empty_fallback.clone();
-        let fallback_ok = (is_builtin(&fallback) && fallback != "GLOBAL")
-            || (names.resolves(&fallback) && !names.groups.contains(&fallback));
+        let fallback_ok =
+            is_node(&fallback) || (names.resolves(&fallback) && !names.groups.contains(&fallback));
         if !fallback_ok {
             return Err(fail(format!(
                 "{}: empty fallback proxy '{fallback}' not found",
@@ -451,8 +407,7 @@ fn resolve_groups(
         let had_proxies = !group.proxies.is_empty();
         let mut kept = Vec::with_capacity(group.proxies.len());
         for proxy in std::mem::take(&mut group.proxies) {
-            let builtin = is_builtin(&proxy) && proxy != "GLOBAL";
-            if names.known.contains(&proxy) || builtin {
+            if names.known.contains(&proxy) || is_node(&proxy) {
                 kept.push(proxy);
             } else if names.quarantined.contains(&proxy) {
                 quarantined_refs.insert(proxy.clone());
@@ -520,21 +475,7 @@ fn note_ignored_sections(raw: &RawConfig, report: &mut LoadReport) {
     }
 }
 
-pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
-    let mut report = std::mem::take(&mut raw.report);
-    let mut modules = crate::mitm::modules::read(&mut raw, &options.modules);
-    let shapes = raw.take_shapes()?;
-    let (general, general_notes) = shapes.general;
-    let (dns, dns_notes) = shapes.dns.build(general.ipv6)?;
-    let tun = crate::tun::load(&raw, shapes.tun, options.platform, &mut report)?;
-    let sniffer = shapes.sniffer.build()?;
-    let (ntp, ntp_notes) = shapes.ntp.build()?;
-    let notes = [general_notes, dns_notes, ntp_notes].concat();
-    report.report_ignored("", &notes);
-    let geo = GeoConfig::from_map(&raw.geox_url)?;
-    let hosts = parse_hosts(&raw.hosts, &mut report)?;
-
-    note_ignored_sections(&raw, &mut report);
+fn note_dhcp_upstreams(dns: &DnsConfig, report: &mut LoadReport) {
     if dns.enable {
         for key in dns.dhcp_keys() {
             report.warn(
@@ -545,6 +486,30 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
             );
         }
     }
+}
+
+fn has_expressions(provider: &Map) -> Result<bool> {
+    let over = Fields::tracked(provider, false).sub("override")?;
+    Ok(over.is_some_and(|over| over.has("override-expr")))
+}
+
+pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
+    let platform = options.capabilities.platform;
+    let mut report = std::mem::take(&mut raw.report);
+    let mut modules = crate::mitm::modules::read(&mut raw, &options.modules, options.module_limit);
+    let shapes = raw.take_shapes()?;
+    let (general, general_notes) = shapes.general;
+    let (dns, dns_notes) = shapes.dns.build(general.ipv6)?;
+    let tun = crate::tun::load(&raw, shapes.tun, platform, &mut report)?;
+    let sniffer = shapes.sniffer.build()?;
+    let (ntp, ntp_notes) = shapes.ntp.build()?;
+    let notes = [general_notes, dns_notes, ntp_notes].concat();
+    report.report_ignored("", &notes);
+    let geo = GeoConfig::from_map(&raw.geox_url)?;
+    let hosts = parse_hosts(&raw.hosts, &mut report)?;
+
+    note_ignored_sections(&raw, &mut report);
+    note_dhcp_upstreams(&dns, &mut report);
 
     let mesh = MeshConfig::read(&raw.mesh)?;
     let mut names = Names::initial(&mesh);
@@ -595,7 +560,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
             .map_err(|err| err.prefixed(&format!("parse proxy provider {name} error: ")))?;
         // The expressions can set `dialer-proxy` or `skip-cert-verify`, so its nodes must not run
         // without them.
-        if provider.override_.expr {
+        if has_expressions(&provider.raw)? {
             report.warn(
                 Cause::ProviderEmptied,
                 format!("proxy-providers.{name}"),
@@ -622,7 +587,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     )?;
     validate_dialers(&proxies, &names)?;
     validate_mesh_dialer(&mesh, &names)?;
-    if !names.groups.contains("GLOBAL") {
+    if !names.groups.contains(GLOBAL) {
         let extra: &[&str] = if mesh.tailscale.is_some() {
             &[concord_common::mesh::TAILSCALE]
         } else {
@@ -632,7 +597,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     }
 
     let provider_names: HashSet<&str> = rule_providers.iter().map(|p| p.name.as_str()).collect();
-    let mitm = crate::mitm::load(&raw.mitm, &raw.lines.mitm, &mut report);
+    let mitm = crate::mitm::load(&raw.mitm, raw.lines.keys.get("mitm"), &mut report);
     let rule_scripts = script_names(&mitm, &modules.list, ScriptKind::Rule);
     let rules = std::mem::take(&mut raw.rules);
     let ctx = RuleContext {
@@ -646,10 +611,10 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     let (rules, sub_rules) =
         checked_rules(rules, &raw.lines.rules, &mut modules, &ctx, &mut report)?;
     check_fake_ip_filter(&dns, &provider_names)?;
-    let inbounds = crate::listener::from_general(raw.general(), options.platform, &mut report)?;
+    let inbounds = crate::listener::from_general(raw.general(), platform, &mut report)?;
     crate::listener::check_refs(&inbounds, &names.known, &names.quarantined, &sub_rules)?;
 
-    Ok(privileged_port::close_in(Profile {
+    let profile = privileged_port::close_in(Profile {
         general,
         dns,
         tun,
@@ -675,9 +640,10 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         modules: modules.list,
         tls: TlsConfig::from_map(&raw.tls),
         inbounds,
-        platform: options.platform,
+        platform,
         report,
-    }))
+    });
+    Ok(host_settings::empty_in(profile))
 }
 
 fn flag(map: &Map, key: &str) -> bool {
@@ -1116,7 +1082,7 @@ proxy-groups:
                     dns: {fake-ip-ttl: -1, cache-max-size: 3000000000, listen-routing-mark: -1, ipv6-timeout: 5000000000}\n";
         let profile = load_text(text).unwrap();
         let general = &profile.general;
-        assert_eq!((general.mixed_port, general.port), (0, 0));
+        assert_eq!((general.listen.mixed_port, general.listen.port), (0, 0));
         assert_eq!(
             (general.keep_alive_idle, general.geo_update_interval),
             (0, 24)
@@ -1308,6 +1274,34 @@ proxy-groups:
     }
 
     #[test]
+    fn rules_after_match_are_noted_only_when_neither_tcp_nor_udp_gets_to_them() {
+        let nodes = "proxies: [{name: a, type: http, server: h.test, port: 80}]\n\
+                     proxy-groups: [{name: g, type: select, proxies: [a, PASS]}]\n";
+        let noted = |list: &str| warned_paths(&format!("{nodes}{list}\n"));
+        for reached in [
+            "rules: ['MATCH,a', 'NETWORK,UDP,REJECT']",
+            "rules: ['MATCH,g', 'DOMAIN,b.test,DIRECT']",
+            "rules: ['MATCH,PASS', 'DOMAIN,b.test,DIRECT']",
+            "sub-rules: {s: ['MATCH,PASS-RULE', 'DOMAIN,b.test,DIRECT']}",
+        ] {
+            assert!(noted(reached).is_empty(), "{reached}");
+        }
+        for (path, dead) in [
+            ("rules", "rules: ['MATCH,a', 'NETWORK,TCP,DIRECT']"),
+            (
+                "rules",
+                "rules: ['MATCH,a', 'NETWORK,UDP,REJECT', 'DOMAIN,b.test,DIRECT']",
+            ),
+            (
+                "sub-rules[s]",
+                "sub-rules: {s: ['MATCH,a', 'NETWORK,UDP,REJECT']}",
+            ),
+        ] {
+            assert_eq!(noted(dead), [path], "{dead}");
+        }
+    }
+
+    #[test]
     fn a_node_option_the_core_reads_differently_is_noted_under_its_node() {
         let text = "proxies:\n  - {name: a, type: trojan, server: h.test, port: 443, password: p, client-fingerprint: chrome_pq}\n";
         let profile = load_text(text).unwrap();
@@ -1408,7 +1402,15 @@ proxy-groups:
     fn a_restricted_lan_loads_without_a_warning() {
         let text = "allow-lan: true\nbind-address: 192.168.1.2\nlan-allowed-ips: [192.168.0.0/16]\nlan-disallowed-ips: [192.168.1.1/32]\n";
         assert!(warned_paths(text).is_empty());
-        assert_eq!(load_text(text).unwrap().general.lan_allowed_ips.len(), 1);
+        assert_eq!(
+            load_text(text)
+                .unwrap()
+                .general
+                .listen
+                .lan_allowed_ips
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -9,13 +9,13 @@ use concord_common::backoff::{Attempt, keep_fresh, retry_until_loaded};
 use concord_common::budget::{ByteBudget, DEFAULT_MRS_INFLATE_LIMIT, DEFAULT_RESOURCE_LIMIT};
 use concord_common::sync::lock;
 use concord_common::{
-    CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate,
+    CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate, first_load,
 };
 use concord_config::provider::{HttpSource, RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
 use concord_download::{FetchRequest, Fetcher, download_spilled};
 use concord_group::{
-    CacheGate, CacheGuard, Claim, Payload, Response, Revalidation, commit_cache, confine_source,
-    is_stale, warn_unusable_cache,
+    CacheGate, CacheGuard, Claim, Payload, Response, Revalidation, VehicleType, commit_cache,
+    confine_source, is_stale, warn_unusable_cache,
 };
 use concord_platform::HomeDir;
 use concord_rules::{
@@ -48,12 +48,8 @@ fn md5_of(bytes: &[u8]) -> Hash {
     Md5::digest(bytes).into()
 }
 
-fn hex(hash: &Hash) -> String {
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn default_cache_path(url: &str) -> String {
-    format!("rules/{}", hex(&md5_of(url.as_bytes())))
+    format!("rules/{}", hex::encode(md5_of(url.as_bytes())))
 }
 
 pub(crate) struct RuleProvider {
@@ -78,11 +74,11 @@ pub(crate) fn behavior_of(behavior: RuleBehavior) -> Behavior {
 }
 
 impl RuleProvider {
-    pub fn vehicle(&self) -> &'static str {
+    pub fn vehicle(&self) -> VehicleType {
         match self.def.source {
-            RuleSource::File { .. } => "File",
-            RuleSource::Http(_) => "HTTP",
-            RuleSource::Inline { .. } => "Inline",
+            RuleSource::File { .. } => VehicleType::File,
+            RuleSource::Http(_) => VehicleType::Http,
+            RuleSource::Inline { .. } => VehicleType::Inline,
         }
     }
 
@@ -150,10 +146,6 @@ pub(crate) struct RuleProviders {
 }
 
 impl RuleProviders {
-    pub fn home(&self) -> &HomeDir {
-        &self.home
-    }
-
     pub fn new(
         defs: Vec<RuleProviderDef>,
         store: &Arc<RuleSetStore>,
@@ -650,29 +642,10 @@ impl RuleProviders {
             _ => None,
         };
         let report = |phase| self.report(provider, phase);
-        let (fetch, initial) = {
-            let load = self.initial(provider);
-            tokio::pin!(load);
-            tokio::select! {
-                initial = &mut load => (None, initial),
-                () = answered.cancelled() => (Some(Fetch::start(report)), load.await),
-            }
-        };
-        let fetch = match fetch {
-            Some(fetch) => fetch,
-            None => {
-                answered.cancelled().await;
-                Fetch::start(report)
-            }
-        };
-        let (stale, retry) = match initial {
-            Ok(stale) => {
-                fetch.finish(ResourcePhase::Updated);
-                (stale, false)
-            }
+        let (stale, retry) = match first_load(self.initial(provider), answered, report).await {
+            Ok(stale) => (stale, false),
             Err(err) => {
                 tracing::error!("initial rule provider {} error: {err}", provider.def.name);
-                fetch.finish(ResourcePhase::Failed(err.to_string()));
                 let remote = matches!(provider.def.source, RuleSource::Http(_));
                 (false, remote && provider.def.interval > 0)
             }
@@ -753,7 +726,9 @@ mod tests {
 
     use super::{GEO_REPARSES, RuleProvider, RuleProviders, default_cache_path};
     use crate::engine::tests::minimal_mmdb_bytes;
-    use crate::resources::geo::{GeoUpdater, GeoUrls};
+    use concord_config::geox::GeoConfig;
+
+    use crate::resources::geo::GeoUpdater;
     use crate::route::RouteCounters;
 
     fn sha256_of(bytes: &[u8]) -> [u8; 32] {
@@ -819,7 +794,7 @@ mod tests {
             body: "10.0.0.0/8\n",
             phases: Mutex::new(Vec::new()),
         });
-        let route = Arc::new(RouteCounters::new(events.clone()));
+        let route = Arc::new(RouteCounters::new(events.clone(), Default::default()));
         let geo_store = Arc::new(GeoStore::new(dir.path()));
         let geo = GeoUpdater::new(
             geo_store.clone(),
@@ -879,7 +854,7 @@ mod tests {
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::write(&target, b"kept").unwrap();
         let sink: Arc<dyn EventSink> = Arc::new(concord_common::NullSink);
-        let route = Arc::new(RouteCounters::new(sink.clone()));
+        let route = Arc::new(RouteCounters::new(sink.clone(), Default::default()));
         let geo_store = Arc::new(GeoStore::new(dir.path()));
         let geo = GeoUpdater::new(
             geo_store,
@@ -944,7 +919,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = Arc::new(HomeDir::new(dir.path()));
         let sink: Arc<dyn EventSink> = Arc::new(NullSink);
-        let route = Arc::new(RouteCounters::new(sink.clone()));
+        let route = Arc::new(RouteCounters::new(sink.clone(), Default::default()));
         let geo_store = Arc::new(GeoStore::new(dir.path()));
         let geo = GeoUpdater::new(
             geo_store.clone(),
@@ -1159,7 +1134,7 @@ mod tests {
             let home = Arc::new(HomeDir::new(dir.path()));
             let events = Arc::new(RemoveSiteOnUpdate::default());
             let sink: Arc<dyn EventSink> = events.clone();
-            let route = Arc::new(RouteCounters::new(sink.clone()));
+            let route = Arc::new(RouteCounters::new(sink.clone(), Default::default()));
             let geo = Arc::new(GeoStore::new(dir.path()));
             let updater = GeoUpdater::new(
                 geo.clone(),
@@ -1168,9 +1143,9 @@ mod tests {
                 tokio_util::task::TaskTracker::new(),
             );
             updater.set_home(home.clone());
-            updater.urls.store(Arc::new(GeoUrls {
-                geosite: SITE_URL.into(),
-                mmdb: MMDB_URL.into(),
+            updater.urls.store(Arc::new(GeoConfig {
+                geosite_url: SITE_URL.into(),
+                mmdb_url: MMDB_URL.into(),
                 ..Default::default()
             }));
             let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
@@ -1387,7 +1362,7 @@ mod tests {
         use concord_config::provider::HttpSource;
 
         let sink: Arc<dyn EventSink> = Arc::new(NullSink);
-        let route = Arc::new(RouteCounters::new(sink.clone()));
+        let route = Arc::new(RouteCounters::new(sink.clone(), Default::default()));
         let geo = GeoUpdater::new(
             Arc::new(GeoStore::new(home)),
             sink.clone(),
@@ -1515,7 +1490,7 @@ mod tests {
                 let path = dir.path().join(rel);
                 let home = Arc::new(HomeDir::new(dir.path()));
                 let sink: Arc<dyn EventSink> = Arc::new(NullSink);
-                let route = Arc::new(RouteCounters::new(sink.clone()));
+                let route = Arc::new(RouteCounters::new(sink.clone(), Default::default()));
                 let geo_store = Arc::new(GeoStore::new(dir.path()));
                 let geo = GeoUpdater::new(
                     geo_store.clone(),
@@ -1580,7 +1555,7 @@ mod tests {
         let real_body = b"DOMAIN,real.example\n";
         let home = Arc::new(HomeDir::new(dir.path()));
         let sink: Arc<dyn EventSink> = Arc::new(NullSink);
-        let route = Arc::new(RouteCounters::new(sink.clone()));
+        let route = Arc::new(RouteCounters::new(sink.clone(), Default::default()));
         let geo_store = Arc::new(GeoStore::new(dir.path()));
         let geo = GeoUpdater::new(
             geo_store.clone(),
@@ -1687,7 +1662,7 @@ mod tests {
 
                 let home = Arc::new(HomeDir::new(dir.path()));
                 let sink: Arc<dyn EventSink> = Arc::new(NullSink);
-                let route = Arc::new(RouteCounters::new(sink.clone()));
+                let route = Arc::new(RouteCounters::new(sink.clone(), Default::default()));
                 let geo_store = Arc::new(GeoStore::new(dir.path()));
                 let geo = GeoUpdater::new(
                     geo_store.clone(),
@@ -1831,7 +1806,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let home = Arc::new(HomeDir::new(dir.path()));
             let sink: Arc<dyn EventSink> = Arc::new(NullSink);
-            let route = Arc::new(RouteCounters::new(sink.clone()));
+            let route = Arc::new(RouteCounters::new(sink.clone(), Default::default()));
             let geo_store = Arc::new(GeoStore::new(dir.path()));
             let geo = GeoUpdater::new(
                 geo_store.clone(),
@@ -1892,7 +1867,7 @@ mod tests {
 
         let home = Arc::new(HomeDir::new(dir.path()));
         let sink: Arc<dyn EventSink> = Arc::new(NullSink);
-        let route = Arc::new(RouteCounters::new(sink.clone()));
+        let route = Arc::new(RouteCounters::new(sink.clone(), Default::default()));
         let geo_store = Arc::new(GeoStore::new(dir.path()));
         let geo = GeoUpdater::new(
             geo_store.clone(),

@@ -15,7 +15,7 @@ use crate::faults::ServiceFault;
 
 pub(crate) type Carried = concord_proxy::server::Carried;
 
-pub(crate) struct BuildEnv<'a> {
+pub(crate) struct InboundEnv<'a> {
     pub home: &'a Arc<concord_platform::HomeDir>,
     pub installed: &'a Carried,
     pub carried: &'a mut Carried,
@@ -31,7 +31,7 @@ pub(crate) struct Inbounds {
     pub unbuilt: Vec<ServiceFault>,
 }
 
-pub(crate) fn build(defs: &InboundDefs, env: &mut BuildEnv<'_>) -> Inbounds {
+pub(crate) fn build(defs: &InboundDefs, env: &mut InboundEnv<'_>) -> Inbounds {
     let mut built = Inbounds::default();
     for skipped in &defs.skipped {
         let id = match skipped {
@@ -54,6 +54,7 @@ pub(crate) fn build(defs: &InboundDefs, env: &mut BuildEnv<'_>) -> Inbounds {
                 binds: def.binds.addrs(),
                 routing_mark: def.routing_mark,
                 special: special(def.proxy.as_deref(), def.rule.as_deref()),
+                shown: None,
                 service,
             }),
             Err(reason) => {
@@ -78,6 +79,7 @@ pub(crate) fn build(defs: &InboundDefs, env: &mut BuildEnv<'_>) -> Inbounds {
             binds: vec![tunnel.address],
             routing_mark: 0,
             special: special(tunnel.proxy.as_deref(), None),
+            shown: None,
             service: Service::Tunnel {
                 tcp: tunnel.networks.tcp,
                 udp: tunnel.networks.udp,
@@ -89,7 +91,7 @@ pub(crate) fn build(defs: &InboundDefs, env: &mut BuildEnv<'_>) -> Inbounds {
 }
 
 /// Keeps what the listener of `id` has seen, whether or not a server is built for it.
-fn declare(id: &ListenerId, env: &mut BuildEnv<'_>) {
+fn declare(id: &ListenerId, env: &mut InboundEnv<'_>) {
     if let Some(keep) = keep_of(id) {
         env.carried.declare(env.installed, &keep);
     }
@@ -131,7 +133,7 @@ enum ListenerBuildError {
 fn service(
     def: &ListenerDef,
     id: &ListenerId,
-    env: &mut BuildEnv<'_>,
+    env: &mut InboundEnv<'_>,
 ) -> Result<Service, ListenerBuildError> {
     Ok(match &def.kind {
         Def::Http(server) => Service::Http(plain(server)),
@@ -172,7 +174,7 @@ pub(crate) fn keep_of(id: &ListenerId) -> Option<concord_proxy::server::Keep> {
 fn protocol(
     def: &Def,
     id: &ListenerId,
-    env: &mut BuildEnv<'_>,
+    env: &mut InboundEnv<'_>,
 ) -> Result<Option<concord_inbound::Protocol>, ListenerBuildError> {
     let Some(keep) = keep_of(id) else {
         return Ok(None);

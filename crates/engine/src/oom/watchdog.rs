@@ -1,15 +1,18 @@
 use std::sync::{Arc, Mutex};
 
-use concord_common::Tasks;
+use arc_swap::ArcSwap;
 use concord_common::sync::lock;
+use concord_common::{CoreOptions, Tasks};
+use concord_config::general::General;
 use concord_tunnel::{ConnTable, Tunnel};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::arbiter::PressureArbiter;
-use super::host::EngineWatchdogHost;
+use super::host::{EngineWatchdogHost, release_shared_pools};
 use super::sampler::{RunArgs, run_loop};
 use super::{ActivePolicy, MemorySource, PlatformMemory, PolicyResolution, WatchdogConfig};
+use crate::engine::{Lifecycle, MitmService};
 
 struct Running {
     config: WatchdogConfig,
@@ -24,37 +27,65 @@ pub(crate) enum WatchdogPlan {
     Start(WatchdogConfig, ActivePolicy),
 }
 
-/// Changed only under the engine's config lock, and as the engine drops.
-pub(crate) struct MemoryWatchdog {
+/// The watchdog changes only under the engine's config lock, and as the engine drops.
+pub(crate) struct Memory {
     host: Arc<EngineWatchdogHost>,
     source: Arc<dyn MemorySource>,
+    /// The host profile's budget, or the command line's once that is set.
+    startup: ArcSwap<CoreOptions>,
     slot: Mutex<Option<Running>>,
 }
 
-impl MemoryWatchdog {
+impl Memory {
     pub(crate) fn for_engine(
         table: Arc<ConnTable>,
         tunnel: Tunnel,
-        pressure: Arc<PressureArbiter>,
+        mitm: Arc<MitmService>,
         tasks: Tasks,
+        life: Arc<Lifecycle>,
+        startup: CoreOptions,
     ) -> Self {
-        Self::new(
-            EngineWatchdogHost {
-                table,
-                tunnel,
-                pressure,
-                tasks,
-            },
-            Arc::new(PlatformMemory),
-        )
+        let host = EngineWatchdogHost {
+            table,
+            tunnel,
+            pressure: Arc::new(PressureArbiter::new(mitm, tasks.clone(), life)),
+            tasks,
+        };
+        let memory = Self::new(host, Arc::new(PlatformMemory));
+        memory.startup.store(Arc::new(startup));
+        memory
     }
 
     pub(super) fn new(host: EngineWatchdogHost, source: Arc<dyn MemorySource>) -> Self {
         Self {
             host: Arc::new(host),
             source,
+            startup: ArcSwap::default(),
             slot: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn pressure(&self) -> &Arc<PressureArbiter> {
+        &self.host.pressure
+    }
+
+    pub(crate) fn set_startup(&self, options: &CoreOptions) {
+        self.startup.store(Arc::new(CoreOptions {
+            memory_watchdog: options.memory_watchdog,
+            memory_limit: options.memory_limit,
+            memory_safety_margin: options.memory_safety_margin,
+            memory_report_only: options.memory_report_only,
+            ..Default::default()
+        }));
+    }
+
+    pub(crate) fn wanted(
+        &self,
+        running: bool,
+        options: &CoreOptions,
+        general: &General,
+    ) -> Option<WatchdogConfig> {
+        running.then(|| WatchdogConfig::from_sources(options, &self.startup.load(), general))
     }
 
     pub(crate) fn active_config(&self) -> Option<WatchdogConfig> {
@@ -123,7 +154,17 @@ impl MemoryWatchdog {
         Running { config, stop, wake }
     }
 
-    pub(crate) fn notify_external_pressure(&self) {
+    pub(super) fn set_host_level(&self, level: i32) {
+        self.host.pressure.set_host_with_actions(level, || {
+            release_shared_pools();
+            self.host
+                .tasks
+                .spawn_blocking(concord_platform::release_free_memory);
+            self.notify_external_pressure();
+        });
+    }
+
+    pub(super) fn notify_external_pressure(&self) {
         if let Some(live) = lock(&self.slot).as_ref() {
             live.wake.notify_one();
         }

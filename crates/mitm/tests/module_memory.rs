@@ -92,11 +92,12 @@ fn live() -> isize {
 async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() {
     let home = tempfile::tempdir().unwrap();
     let mitm = Mitm::new(MitmEnv {
+        ceilings: None,
+        memory: None,
         home: Arc::new(HomeDir::new(home.path())),
         trust: TrustStore::new(&[], Vec::new()),
         dialer: Arc::new(NoDial),
         clock: Arc::new(UtcClock),
-        runtime: None,
         events: Arc::new(concord_common::NullSink),
         tasks: concord_common::Tasks::current(Default::default(), Default::default()),
     });
@@ -110,7 +111,7 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
         let tasks = tasks.clone();
         async move {
             let def = concord_config::mitm::MitmDef::read(&raw);
-            let limits = concord_mitm::resolve_limits(def.limits).unwrap();
+            let limits = concord_mitm::resolve_limits(def.limits, None).unwrap().0;
             let prepared = mitm
                 .prepare(
                     concord_mitm::PrepareTarget::from_def(

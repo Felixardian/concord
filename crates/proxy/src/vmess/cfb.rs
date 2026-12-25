@@ -97,13 +97,6 @@ impl CfbDecryptor {
 mod tests {
     use super::*;
 
-    fn hex(text: &str) -> Vec<u8> {
-        (0..text.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
     // NIST SP 800-38A F.3.13, CFB128-AES128.Encrypt.
     const KEY: &str = "2b7e151628aed2a6abf7158809cf4f3c";
     const IV: &str = "000102030405060708090a0b0c0d0e0f";
@@ -113,13 +106,16 @@ mod tests {
                           26751f67a3cbb140b1808cf187a4f4dfc04b05357c5d1c0eeac4c66f9ff7f2e6";
 
     fn secrets() -> ([u8; 16], [u8; 16]) {
-        (hex(KEY).try_into().unwrap(), hex(IV).try_into().unwrap())
+        (
+            hex::decode(KEY).unwrap().try_into().unwrap(),
+            hex::decode(IV).unwrap().try_into().unwrap(),
+        )
     }
 
     #[test]
     fn the_stream_matches_the_nist_vector_across_unaligned_calls() {
         let (key, iv) = secrets();
-        let plain = hex(PLAIN);
+        let plain = hex::decode(PLAIN).unwrap();
         for split in [[1, 15, 17, 31], [7, 9, 3, 45], [64, 0, 0, 0]] {
             let mut encryptor = CfbEncryptor::new(&key, &iv).unwrap();
             let mut out = Vec::new();
@@ -134,7 +130,7 @@ mod tests {
                     .unwrap();
                 at += take;
             }
-            assert_eq!(out, hex(CIPHER), "{split:?}");
+            assert_eq!(out, hex::decode(CIPHER).unwrap(), "{split:?}");
 
             let mut decryptor = CfbDecryptor::new(&key, &iv).unwrap();
             let mut at = 0;

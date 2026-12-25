@@ -26,15 +26,11 @@ fn list(names: &[&str]) -> String {
     text
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn record(rig: &Rig) -> PathBuf {
     rig._dir
         .path()
         .join("etag-cache")
-        .join(hex(&Sha256::digest(URL)))
+        .join(hex::encode(Sha256::digest(URL)))
 }
 
 fn conditions(rig: &Rig) -> Vec<Option<String>> {
@@ -94,7 +90,7 @@ async fn the_etag_is_kept_privately_with_the_digest_of_its_body() {
     rig.out.provider("p").unwrap().update().await.unwrap();
     let kept: Value = serde_json::from_slice(&std::fs::read(record(&rig)).unwrap()).unwrap();
     assert_eq!(kept["etag"], "W/\"v1\"");
-    assert_eq!(kept["sha256"], hex(&Sha256::digest(list(&["n1"]))));
+    assert_eq!(kept["sha256"], hex::encode(Sha256::digest(list(&["n1"]))));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

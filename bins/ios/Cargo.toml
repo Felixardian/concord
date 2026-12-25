@@ -15,7 +15,7 @@ doctest = false
 [dependencies]
 concord-common = { workspace = true, features = ["io"] }
 concord-embed = { workspace = true }
-concord-engine = { workspace = true }
+concord-engine = { workspace = true, features = ["script"] }
 concord-ffi = { workspace = true }
 concord-platform = { workspace = true }
 async-trait = { workspace = true }
@@ -31,9 +31,13 @@ libc = { workspace = true }
 [target.'cfg(target_os = "ios")'.dependencies]
 concord-ffi = { workspace = true, features = ["listen"] }
 
+[target.'cfg(all(target_os = "ios", not(target_abi = "sim")))'.dependencies]
+tikv-jemallocator = { workspace = true }
+
 [dev-dependencies]
 concord-common = { workspace = true, features = ["io", "testing"] }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

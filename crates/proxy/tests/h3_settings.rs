@@ -287,3 +287,31 @@ async fn peer_datagram_support_is_answered_from_the_peers_settings_once_they_arr
 async fn a_peer_with_only_warps_draft_00_datagram_setting_supports_datagrams() {
     assert!(peer_datagram_support(&[0x00, 0x04, 0x03, 0x42, 0x76, 0x01]).await);
 }
+
+#[tokio::test]
+async fn a_goaway_shows_before_the_next_request_is_asked_for() {
+    let (server, client, addr) = endpoints();
+    let (peer, conn) = tokio::join!(
+        async { server.accept().await.unwrap().await.unwrap() },
+        async { client.connect(addr, "localhost").unwrap().await.unwrap() },
+    );
+    let (mut driver, requests) = h3::client::builder()
+        .build::<_, _, bytes::Bytes>(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    assert!(!requests.peer_going_away());
+    let mut control = peer.open_uni().await.unwrap();
+    // The control stream, empty SETTINGS, then GOAWAY for stream 0.
+    let frames = [0x00, 0x04, 0x00, 0x07, 0x01, 0x00];
+    control.write_all(&frames).await.unwrap();
+    let seen = std::future::poll_fn(|cx| {
+        let ended = driver.poll_close(cx).is_ready();
+        if ended || requests.peer_going_away() {
+            std::task::Poll::Ready(requests.peer_going_away())
+        } else {
+            std::task::Poll::Pending
+        }
+    });
+    let seen = tokio::time::timeout(std::time::Duration::from_secs(5), seen);
+    assert!(seen.await.unwrap());
+}

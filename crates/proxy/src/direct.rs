@@ -93,10 +93,10 @@ impl Outbound for Direct {
 }
 
 /// A `direct` node of the profile, which dials the addresses its `ip-version` names.
-pub(crate) fn info_of(egress: &Egress) -> OutboundInfo {
+pub(crate) fn info_of(egress: &Egress, kind: OutboundKind) -> OutboundInfo {
     OutboundInfo {
         ip_version: egress.version(),
-        ..info(egress.name().clone(), OutboundKind::Direct)
+        ..info(egress.name().clone(), kind)
     }
 }
 

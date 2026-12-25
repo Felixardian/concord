@@ -17,6 +17,18 @@ const ONE_VERSION: &[&str] = &[
     "x25519-dalek",
 ];
 
+/// What easytier-core pins; its older generation meets nothing of Concord's or gotatun's.
+const EASYTIER: &[(&str, &str)] = &[
+    ("curve25519-dalek", "4."),
+    ("digest", "0.10."),
+    ("hmac", "0.12."),
+    ("rand", "0.8."),
+    ("rand", "0.9."),
+    ("rand_core", "0.6."),
+    ("rand_core", "0.9."),
+    ("x25519-dalek", "2."),
+];
+
 fn check(lockfile: &str, allowed_besides: &[(&str, &str)]) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let text = std::fs::read_to_string(root.join(lockfile)).unwrap();
@@ -49,12 +61,12 @@ fn check(lockfile: &str, allowed_besides: &[(&str, &str)]) {
 
 #[test]
 fn the_workspace_lockfile_has_one_generation() {
-    check("Cargo.lock", &[]);
+    check("Cargo.lock", EASYTIER);
 }
 
 #[test]
 fn the_fuzz_lockfile_has_one_generation() {
-    check("fuzz/Cargo.lock", &[]);
+    check("fuzz/Cargo.lock", EASYTIER);
 }
 
 #[test]

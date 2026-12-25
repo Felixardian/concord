@@ -115,11 +115,11 @@ async fn a_rejected_target_revokes_nothing() {
 #[tokio::test]
 async fn declaring_teardown_revokes_before_it_returns() {
     let rig = Rig::ready_with(&[53]);
-    let attempt = rig.slot.declare_teardown(TeardownEvent::Admin {
+    let teardown = rig.slot.declare_teardown(TeardownEvent::Admin {
         target: ClosingTarget::Stopped,
         reason: Some(ExitReason::Halted),
     });
-    assert!(attempt.is_some());
+    assert!(teardown.into_stop().is_some());
     assert_eq!(rig.probe.open(), 0);
 }
 

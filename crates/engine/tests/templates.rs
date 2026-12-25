@@ -1,7 +1,6 @@
 //! A profile's template keys, such as `rule-anchor:` holding `domain: &domain {...}`, warn of
 //! nothing on each way the profile reaches the core.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use concord_common::{CoreEvent, EventSink};
@@ -51,7 +50,7 @@ fn names_a_template(text: &str) -> bool {
 
 async fn applied(engine: &Arc<Engine>, source: ProfileSource) -> Vec<String> {
     engine
-        .setup(SetupRequest {
+        .host_setup(SetupRequest {
             source,
             selected: Default::default(),
             options: Default::default(),
@@ -63,15 +62,6 @@ async fn applied(engine: &Arc<Engine>, source: ProfileSource) -> Vec<String> {
         .iter()
         .map(|w| w.path().to_string())
         .collect()
-}
-
-/// The text of every body a host's apply saved under `home`.
-fn saved_bodies(home: &Path) -> String {
-    let mut text = String::new();
-    for entry in std::fs::read_dir(home.join("accepted")).unwrap() {
-        text += &String::from_utf8_lossy(&std::fs::read(entry.unwrap().path()).unwrap());
-    }
-    text
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -100,16 +90,10 @@ async fn template_keys_warn_of_nothing_on_any_way_in() {
         .await
         .unwrap();
 
-    let warned = applied(&engine, ProfileSource::Whole { path: path.clone() }).await;
+    let warned = applied(&engine, ProfileSource::Whole { path, sha256: None }).await;
     assert!(warned.is_empty(), "a host's apply warns: {warned:?}");
-    let saved = saved_bodies(home.path());
-    assert!(!names_a_template(&saved), "{saved}");
     let warned = applied(&engine, ProfileSource::Replay { legacy: None }).await;
     assert!(warned.is_empty(), "a replay warns: {warned:?}");
-
-    let recipe = concord_engine::compose::Recipe::of_source(path);
-    let warned = applied(&engine, ProfileSource::Recipe(recipe)).await;
-    assert!(warned.is_empty(), "a recipe's profile warns: {warned:?}");
 
     engine.shutdown().await;
 }

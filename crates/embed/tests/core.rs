@@ -43,6 +43,7 @@ fn hello_reports_the_host_profile_and_the_hosts_capabilities() {
         reply["result"]["platform"]["capabilities"],
         json!(["tun.inherited", "host.protect"])
     );
+    assert_eq!(reply["result"]["features"]["checksProfileSha256"], true);
 }
 
 #[test]

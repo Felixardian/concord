@@ -83,9 +83,7 @@ pub(super) fn signed_by(frame: &[u8], password: &str) -> bool {
     mac.update(before);
     mac.update(&[0; HMAC_SIZE]);
     mac.update(after);
-    let sum = mac.sum();
-    sum.get(..HMAC_SIZE)
-        .is_some_and(|expected| verify_slices_are_equal(expected, tag).is_ok())
+    verify_slices_are_equal(&mac.tag(), tag).is_ok()
 }
 
 #[cfg(test)]
@@ -142,8 +140,7 @@ mod tests {
         frame[TAG_AT..SIGNED_MIN].fill(0);
         let mut mac = new_hmac(password.as_bytes());
         mac.update(&frame[HEADER..]);
-        let sum = mac.sum();
-        frame[TAG_AT..SIGNED_MIN].copy_from_slice(&sum[..HMAC_SIZE]);
+        frame[TAG_AT..SIGNED_MIN].copy_from_slice(&mac.tag());
     }
 
     #[test]

@@ -50,6 +50,17 @@ impl fmt::Display for InvalidDomain {
 
 impl std::error::Error for InvalidDomain {}
 
+/// What follows `prefix`, in any case, in an entry such as `geosite:cn,private`.
+pub fn after_prefix<'a>(entry: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, rest) = entry.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
+/// The names of a `geosite:`, `geoip:` or `rule-set:` list. mihomo drops what follows a colon.
+pub fn listed_names(rest: &str) -> impl Iterator<Item = &str> {
+    rest.split(':').next().unwrap_or_default().split(',')
+}
+
 /// Checks a pattern, or a name a pattern is matched against, without allocating. Lower-casing
 /// changes no dot, `+`, `*` or whitespace, so a name may be checked before or after it.
 pub fn check(domain: &str) -> Result<(), Fault> {
@@ -91,67 +102,39 @@ pub fn check(domain: &str) -> Result<(), Fault> {
 /// `*` matches any run of bytes, `?` exactly one byte. With `fold` the text is
 /// compared ASCII-lowercased against a pattern that is already lowercase.
 pub fn wildcard_match(pattern: &[u8], text: &[u8], fold: bool) -> bool {
-    if pattern.is_empty() {
-        return text.is_empty();
-    }
-    if pattern == b"*" {
-        return true;
-    }
-    let at = |s: usize| {
-        let byte = text.get(s).copied().unwrap_or(0);
-        if fold {
+    let (mut p, mut t) = (0usize, 0usize);
+    // What follows the last `*`, and where in the text it is being tried.
+    let mut retry: Option<(usize, usize)> = None;
+    while let Some(&byte) = text.get(t) {
+        let byte = if fold {
             byte.to_ascii_lowercase()
         } else {
             byte
-        }
-    };
-    let mut p = 0usize;
-    let mut s = 0usize;
-    let mut last_star = 0usize;
-    let mut star: Option<usize> = None;
-    loop {
-        if s >= text.len() {
-            while pattern.get(p) == Some(&b'*') {
-                p += 1;
-            }
-            return p == pattern.len();
-        }
-        let Some(&pc) = pattern.get(p) else {
-            match star {
-                Some(at_star) => {
-                    p = at_star + 1;
-                    last_star += 1;
-                    s = last_star;
-                    continue;
-                }
-                None => return false,
-            }
         };
-        match pc {
-            b'?' => {}
-            b'*' => {
-                star = Some(p);
-                last_star = s;
+        match pattern.get(p) {
+            Some(b'*') => {
                 p += 1;
-                continue;
+                if p == pattern.len() {
+                    return true;
+                }
+                retry = Some((p, t));
+            }
+            Some(&c) if c == b'?' || c == byte => {
+                p += 1;
+                t += 1;
             }
             _ => {
-                if pc != at(s) {
-                    match star {
-                        Some(at_star) => {
-                            p = at_star + 1;
-                            last_star += 1;
-                            s = last_star;
-                            continue;
-                        }
-                        None => return false,
-                    }
-                }
+                let Some((after, from)) = retry else {
+                    return false;
+                };
+                (p, t) = (after, from + 1);
+                retry = Some((p, t));
             }
         }
-        p += 1;
-        s += 1;
     }
+    pattern
+        .get(p..)
+        .is_some_and(|rest| rest.iter().all(|c| *c == b'*'))
 }
 
 #[cfg(test)]

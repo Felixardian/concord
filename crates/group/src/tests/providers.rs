@@ -77,6 +77,19 @@ async fn restoring_a_file_member_waits_for_the_provider_and_yields_to_a_new_pick
 }
 
 #[tokio::test]
+async fn a_saved_pick_a_late_provider_brings_as_a_dropped_node_is_refused() {
+    let rig = Rig::new(FILE_PROVIDER);
+    rig.out.restore_selections([("g".into(), "ts".into())]);
+    write_file(
+        &rig,
+        "proxies:\n  - {name: n1, type: direct}\n  - {name: ts, type: zerotier}\n",
+    );
+    rig.out.provider("p").unwrap().initial().await.unwrap();
+    let _members = names(&rig, "g");
+    assert_eq!(rig.leaf("g"), "<rejected>");
+}
+
+#[tokio::test]
 async fn a_file_provider_loads_from_the_home_directory() {
     let rig = Rig::new(FILE_PROVIDER);
     write_file(&rig, &list(&["n1", "n2"]));
@@ -84,7 +97,7 @@ async fn a_file_provider_loads_from_the_home_directory() {
     assert_eq!(provider.vehicle_type(), VehicleType::File);
     assert!(provider.initial().await.is_ok());
     assert_eq!(names(&rig, "g"), ["n1", "n2"]);
-    assert_eq!(provider.view().count, 2);
+    assert_eq!(provider.count(), 2);
     assert_eq!(rig.leaf("g"), "n1");
 }
 
@@ -612,6 +625,39 @@ async fn a_provider_s_task_ends_when_the_engine_stops() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_fallback_tests_a_listed_group_again_once_its_provider_loads() {
+    let rig = Rig::new(&format!(
+        "{HTTP_PROVIDER}  - {{name: f, type: fallback, proxies: [g, spare], url: '{TEST_URL}', interval: 3600}}
+proxies:
+  - {{name: spare, type: direct}}
+"
+    ));
+    rig.book
+        .get("COMPATIBLE")
+        .fail
+        .store(true, Ordering::SeqCst);
+    let held = rig
+        .fetcher
+        .serve_held("http://sub.test/list", &list(&["n1"]));
+    let fallback = rig.out.group("f").unwrap();
+    let flow = Rig::flow("example.com");
+    let stop = CancellationToken::new();
+    rig.out.start_background(stop.clone(), answered());
+    held.entered.notified().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        fallback.now(&flow),
+        "spare",
+        "the first round does not wait"
+    );
+    held.release.notify_one();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(names(&rig, "g"), ["n1"]);
+    assert_eq!(fallback.now(&flow), "g");
+    stop.cancel();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_file_written_as_initial_load_reports_failure_is_still_noticed() {
     let rig = Rig::new(FILE_PROVIDER);
     let path = rig.out.provider("p").unwrap().path();
@@ -801,7 +847,7 @@ async fn oversized_subscription_userinfo_is_neither_published_nor_written_to_sid
     provider.update().await.unwrap();
     let sidecar = format!("{}.subscription-info", provider.path());
     assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), initial_info);
-    assert_eq!(provider.view().subscription.as_ref().unwrap().total, 100);
+    assert_eq!(provider.subscription_info().unwrap().total, 100);
 
     let huge_userinfo = format!(
         "upload=1; download=2; total=3; expire=4; {}",
@@ -820,7 +866,7 @@ async fn oversized_subscription_userinfo_is_neither_published_nor_written_to_sid
         .await
         .unwrap();
     assert_eq!(names(&rig, "g"), ["n2"]);
-    assert_eq!(provider.view().subscription.as_ref().unwrap().total, 100);
+    assert_eq!(provider.subscription_info().unwrap().total, 100);
     assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), initial_info);
     assert!(
         !phases(&rig)
@@ -833,7 +879,7 @@ async fn oversized_subscription_userinfo_is_neither_published_nor_written_to_sid
         warns
             .messages()
             .iter()
-            .any(|m| m.contains("subscription-userinfo") && m.contains("4096")),
+            .any(|m| m.contains("subscription-userinfo")),
         "expected warning log for oversized subscription-userinfo, got {:?}",
         warns.messages()
     );

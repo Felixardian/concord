@@ -22,19 +22,22 @@ pub fn build_outbound(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound
 }
 
 fn build_kind(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound>, BuildError> {
+    let kind = def.kind.outbound_kind();
     match &def.kind {
         ProxyKind::Direct(_) => {
             let egress = Egress::new(&def.name, &def.common);
             Ok(Arc::new(Direct::new(
-                direct::info_of(&egress),
+                direct::info_of(&egress, kind),
                 Some(egress),
                 ctx.loopback.clone(),
                 ctx.tasks.clone(),
             )))
         }
-        ProxyKind::Reject(_) => Ok(Arc::new(Reject::new(&def.name, OutboundKind::Reject))),
-        ProxyKind::Dns(_) => Ok(Arc::new(Dns::new(&def.name, ctx.tasks.clone()))),
-        ProxyKind::Rematch(opts) => Ok(Arc::new(crate::rematch::Rematch::new(&def.name, opts))),
+        ProxyKind::Reject(_) => Ok(Arc::new(Reject::new(&def.name, kind))),
+        ProxyKind::Dns(_) => Ok(Arc::new(Dns::new(&def.name, kind, ctx.tasks.clone()))),
+        ProxyKind::Rematch(opts) => Ok(Arc::new(crate::rematch::Rematch::new(
+            &def.name, kind, opts,
+        ))),
         ProxyKind::Socks5(opts) => crate::socks5::build(def, opts, ctx),
         ProxyKind::GostRelay(opts) => crate::gost_relay::build(def, opts, ctx),
         ProxyKind::Http(opts) => crate::http::build(def, opts, ctx),
@@ -49,6 +52,7 @@ fn build_kind(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound>, Build
         ProxyKind::WireGuard(opts) => crate::wireguard::build(def, opts, ctx),
         ProxyKind::Masque(opts) => crate::masque::build(def, opts, ctx),
         ProxyKind::Naive(opts) => crate::naive::build(def, opts, ctx),
+        ProxyKind::TrustTunnel(opts) => crate::trusttunnel::build(def, opts, ctx),
         ProxyKind::OpenVpn(opts) => crate::openvpn::build(def, opts, ctx),
         ProxyKind::Ssr(opts) => crate::ssr::build(def, opts, ctx),
         ProxyKind::Snell(opts) => crate::snell::build(def, opts, ctx),
