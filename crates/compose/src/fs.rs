@@ -173,8 +173,10 @@ pub fn compose_json(request: &Value) -> Value {
             (name.clone(), section)
         }).collect::<serde_json::Map<String, Value>>(),
     });
-    if request.get("document").and_then(Value::as_bool) == Some(true) {
-        answer["document"] = Value::String(text);
+    if request.get("document").and_then(Value::as_bool) == Some(true)
+        && let Some(answer) = answer.as_object_mut()
+    {
+        answer.insert("document".into(), Value::String(text));
     }
     answer
 }
