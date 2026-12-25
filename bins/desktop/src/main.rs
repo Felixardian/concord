@@ -66,6 +66,27 @@ fn main() -> ExitCode {
             }
         };
     }
+    if first == "compose" {
+        // The host makes its profile itself: one JSON request on stdin, as
+        // `concord_compose::compose_json` describes, one JSON answer out.
+        use std::io::Read as _;
+        let mut request = String::new();
+        let read = std::io::stdin().read_to_string(&mut request);
+        let answer = read
+            .ok()
+            .and_then(|_| serde_json::from_str::<serde_json::Value>(&request).ok())
+            .map(|request| concord_compose::compose_json(&request));
+        return match answer {
+            Some(answer) => {
+                println!("{answer}");
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("[ERROR] compose: the request is not JSON");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if first == "run" {
         return match standalone::parse(args) {
             Ok(standalone::Command::Run(options)) => block_on(|| async {

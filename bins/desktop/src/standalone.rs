@@ -8,8 +8,7 @@ use std::sync::Arc;
 
 use concord_api::{Control, ControlService, Delivery, EventStream};
 use concord_proto::types::{
-    CoreInitParams, LogEntry, LogLevel, LogWatchParams, NetworkIdentityParams,
-    NetworkUpdateParams,
+    CoreInitParams, LogEntry, LogLevel, LogWatchParams, NetworkIdentityParams, NetworkUpdateParams,
 };
 use concord_proto::{ApiError, ErrorData};
 use futures_util::StreamExt;

@@ -52,6 +52,7 @@ repository = "https://github.com/concord-net/concord"
 [workspace.dependencies]
 concord-common = { path = "crates/common", default-features = false }
 concord-config = { path = "crates/config" }
+concord-compose = { path = "crates/compose" }
 concord-rules = { path = "crates/rules" }
 concord-tsnet = { path = "crates/tsnet" }
 concord-platform = { path = "crates/platform" }

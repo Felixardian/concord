@@ -980,6 +980,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "concord-common",
+ "concord-compose",
  "concord-embed",
  "concord-engine",
  "concord-ffi",
@@ -1107,6 +1108,7 @@ name = "concord-desktop"
 version = "0.1.1"
 dependencies = [
  "concord-api",
+ "concord-compose",
  "concord-controller",
  "concord-engine",
  "concord-ipc",

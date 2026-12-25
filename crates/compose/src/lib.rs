@@ -2,6 +2,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+mod fs;
 mod recipe;
 mod script;
 
@@ -17,6 +18,7 @@ use concord_config::{ConfigError, Map, read_document};
 use recipe::{apply_patch, restrict_source, script_input, script_output, withhold_host_effects};
 use script::run_profile_script;
 
+pub use fs::compose_json;
 pub use recipe::{Projection, Recipe, project};
 
 const CACHE_DIR: &str = "cache/compose";

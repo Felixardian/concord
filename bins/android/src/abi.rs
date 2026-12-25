@@ -155,6 +155,44 @@ pub unsafe extern "C" fn concord_set_platform_host(host: *const ConcordPlatformH
     if set.unwrap_or(false) { 0 } else { -1 }
 }
 
+/// Makes a profile from a recipe the host holds, as `concord_compose::compose_json`
+/// describes: `request` is its JSON, NUL-terminated, and the answer is a
+/// NUL-terminated JSON string the caller frees with `concord_compose_free`.
+/// Null when the request is not UTF-8 JSON. The core need not be running.
+///
+/// # Safety
+/// `request` is null or points to a NUL-terminated string that lives for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn concord_compose(request: *const c_char) -> *mut c_char {
+    // SAFETY: forwarded from this function's contract.
+    let Some(request) = (unsafe { request.as_ref() })
+        .map(|_| unsafe { std::ffi::CStr::from_ptr(request) })
+        .and_then(|request| request.to_str().ok())
+    else {
+        return std::ptr::null_mut();
+    };
+    let Ok(request) = serde_json::from_str::<serde_json::Value>(request) else {
+        return std::ptr::null_mut();
+    };
+    let answer = catch_unwind(AssertUnwindSafe(|| concord_compose::compose_json(&request)));
+    let Ok(answer) = answer else {
+        return std::ptr::null_mut();
+    };
+    CString::new(answer.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// Frees an answer `concord_compose` returned.
+///
+/// # Safety
+/// `answer` is null or one `concord_compose` returned and not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn concord_compose_free(answer: *mut c_char) {
+    if !answer.is_null() {
+        // SAFETY: forwarded from this function's contract.
+        drop(unsafe { CString::from_raw(answer) });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
