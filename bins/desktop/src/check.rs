@@ -98,12 +98,10 @@ pub async fn run(options: Options) -> ExitCode {
         mitm: None,
     };
     let checked = match options.document {
-        true => check_document(scope, config, context)
-            .await
-            .map(|checked| {
-                let (warnings, document) = (checked.warnings, checked.document);
-                json!({ "warnings": warnings, "document": document, "digest": checked.digest })
-            }),
+        true => check_document(scope, config, context).await.map(|checked| {
+            let (warnings, document) = (checked.warnings, checked.document);
+            json!({ "warnings": warnings, "document": document, "digest": checked.digest })
+        }),
         false => (check_config(scope, config, context).await)
             .map(|warnings| json!({ "warnings": warnings })),
     };
