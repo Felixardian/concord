@@ -423,7 +423,6 @@ async fn shadow_tls_listeners_serve_concord_clients_past_a_real_handshake() {
     let tcp = tcp_echo().await;
     let udp = udp_echo().await;
     let (decoy, _, _) = tls13_echo().await;
-    let port = port_to_bind_later();
     let handshake = format!("handshake: {{dest: '{decoy}', proxy: DIRECT}}");
     let v3 = format!(
         "shadow-tls: {{enable: true, version: 3, users: [{{name: sam, password: one}}], {handshake}}}"
@@ -432,34 +431,39 @@ async fn shadow_tls_listeners_serve_concord_clients_past_a_real_handshake() {
     let cases = [
         (
             format!(
-                "{{name: in, type: trojan, listen: 127.0.0.1, port: {port}, users: [{{username: tina, password: secret}}], {v3}}}"
+                "{{name: in, type: trojan, listen: 127.0.0.1, port: PORT, users: [{{username: tina, password: secret}}], {v3}}}"
             ),
             format!(
-                "{{name: out, type: trojan, server: 127.0.0.1, port: {port}, password: secret, {decoy_tls}, udp: true, shadow-tls-opts: {{password: one, version: 3}}}}"
+                "{{name: out, type: trojan, server: 127.0.0.1, port: PORT, password: secret, {decoy_tls}, udp: true, shadow-tls-opts: {{password: one, version: 3}}}}"
             ),
             [Some("tina"); 2],
         ),
         (
             format!(
-                "{{name: in, type: shadowsocks, listen: 127.0.0.1, port: {port}, cipher: aes-128-gcm, password: secret, {v3}}}"
+                "{{name: in, type: shadowsocks, listen: 127.0.0.1, port: PORT, cipher: aes-128-gcm, password: secret, {v3}}}"
             ),
             format!(
-                "{{name: out, type: ss, server: 127.0.0.1, port: {port}, cipher: aes-128-gcm, password: secret, udp: true, plugin: shadow-tls, plugin-opts: {{host: inner.test, password: one, version: 3, skip-cert-verify: true}}}}"
+                "{{name: out, type: ss, server: 127.0.0.1, port: PORT, cipher: aes-128-gcm, password: secret, udp: true, plugin: shadow-tls, plugin-opts: {{host: inner.test, password: one, version: 3, skip-cert-verify: true}}}}"
             ),
             // The listener's UDP socket has no ShadowTLS in front, so no user signs it.
             [Some("sam"), None],
         ),
         (
             format!(
-                "{{name: in, type: vmess, listen: 127.0.0.1, port: {port}, ws-path: /ws, users: [{{uuid: {UUID}, alterId: 0}}], shadow-tls: {{enable: true, version: 2, password: pw, {handshake}}}}}"
+                "{{name: in, type: vmess, listen: 127.0.0.1, port: PORT, ws-path: /ws, users: [{{uuid: {UUID}, alterId: 0}}], shadow-tls: {{enable: true, version: 2, password: pw, {handshake}}}}}"
             ),
             format!(
-                "{{name: out, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: true, {decoy_tls}, network: ws, ws-opts: {{path: /ws}}, shadow-tls-opts: {{password: pw, version: 2}}}}"
+                "{{name: out, type: vmess, server: 127.0.0.1, port: PORT, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: true, {decoy_tls}, network: ws, ws-opts: {{path: /ws}}, shadow-tls-opts: {{password: pw, version: 2}}}}"
             ),
             [None; 2],
         ),
     ];
     for (listener, client, users) in cases {
+        // A fresh port per case: the previous listener may not have released
+        // its socket yet when the next case binds.
+        let port = port_to_bind_later().to_string();
+        let listener = listener.replace("PORT", &port);
+        let client = client.replace("PORT", &port);
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
             serves_a_concord_client(&listener, &client, users, tcp, udp),
