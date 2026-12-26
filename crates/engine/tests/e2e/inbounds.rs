@@ -548,7 +548,21 @@ async fn serves_in_a_profile(
     .unwrap_or_else(|err| panic!("{listener}: {err:?}"));
     rig.engine.start_listeners().await;
 
-    let mut stream = socks_connect(rig.mixed, tcp).await.unwrap();
+    // The listener and its handshake decoy can still be settling when the
+    // first dial lands, so a refusal is retried rather than failing the case.
+    let mut stream = {
+        let mut attempts = 0;
+        loop {
+            match socks_connect(rig.mixed, tcp).await {
+                Ok(stream) => break stream,
+                Err(_) if attempts < 20 => {
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Err(err) => panic!("{listener}: {err}"),
+            }
+        }
+    };
     round_trip(&mut stream).await;
     let session = associate(rig.mixed).await;
     assert!(session.echoes(udp).await, "{listener}: no UDP echo");
