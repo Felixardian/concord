@@ -47,9 +47,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, &'static
 /// A recipe file is composed the way a host composes it, and the profile it
 /// makes is checked; an ordinary profile is checked as it stands. Returns the
 /// path to check and a temporary file to remove afterwards, if any.
-fn composed(options: &Options) -> Result<(String, Option<std::path::PathBuf>), String> {
-    let bytes = std::fs::read(&options.config).map_err(|err| err.to_string())?;
-    let document = concord_config::read_document(&bytes).map_err(|err| err.to_string())?;
+fn composed(options: &Options) -> std::io::Result<(String, Option<std::path::PathBuf>)> {
+    let bytes = std::fs::read(&options.config)?;
+    let document =
+        concord_config::read_document(&bytes).map_err(std::io::Error::other)?;
     let Some(recipe) = document.root.get("compose") else {
         return Ok((options.config.clone(), None));
     };
@@ -67,14 +68,14 @@ fn composed(options: &Options) -> Result<(String, Option<std::path::PathBuf>), S
             .get("message")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("the recipe does not compose");
-        return Err(message.to_string());
+        return Err(std::io::Error::other(message.to_string()));
     }
     let text = answer
         .get("document")
         .and_then(serde_json::Value::as_str)
-        .ok_or("the recipe made no profile")?;
+        .ok_or_else(|| std::io::Error::other("the recipe made no profile"))?;
     let path = std::env::temp_dir().join(format!("concord-check-{}.yaml", std::process::id()));
-    std::fs::write(&path, text).map_err(|err| err.to_string())?;
+    std::fs::write(&path, text)?;
     Ok((path.to_string_lossy().into_owned(), Some(path)))
 }
 
