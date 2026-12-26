@@ -49,8 +49,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, &'static
 /// path to check and a temporary file to remove afterwards, if any.
 fn composed(options: &Options) -> std::io::Result<(String, Option<std::path::PathBuf>)> {
     let bytes = std::fs::read(&options.config)?;
-    let document =
-        concord_config::read_document(&bytes).map_err(std::io::Error::other)?;
+    let document = concord_config::read_document(&bytes).map_err(std::io::Error::other)?;
     let Some(recipe) = document.root.get("compose") else {
         return Ok((options.config.clone(), None));
     };
@@ -84,7 +83,7 @@ pub async fn run(options: Options) -> ExitCode {
     let (config, temporary) = match composed(&options) {
         Ok(composed) => composed,
         Err(message) => {
-            println!("{}", json!({ "error": message }));
+            println!("{}", json!({ "error": message.to_string() }));
             return ExitCode::FAILURE;
         }
     };
