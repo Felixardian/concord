@@ -19,6 +19,7 @@ jemalloc = ["concord-platform/jemalloc", "dep:tikv-jemallocator"]
 
 [dependencies]
 concord-api = { workspace = true }
+concord-config = { workspace = true }
 concord-compose = { workspace = true }
 concord-controller = { workspace = true }
 concord-engine = { workspace = true, features = ["script"] }
