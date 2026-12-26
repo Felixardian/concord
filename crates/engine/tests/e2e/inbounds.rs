@@ -442,9 +442,8 @@ async fn shadow_tls_listeners_serve_concord_clients_past_a_real_handshake() {
             format!(
                 "{{name: in, type: shadowsocks, listen: 127.0.0.1, port: PORT, cipher: aes-128-gcm, password: secret, {v3}}}"
             ),
-            format!(
-                "{{name: out, type: ss, server: 127.0.0.1, port: PORT, cipher: aes-128-gcm, password: secret, udp: true, plugin: shadow-tls, plugin-opts: {{host: inner.test, password: one, version: 3, skip-cert-verify: true}}}}"
-            ),
+            "{name: out, type: ss, server: 127.0.0.1, port: PORT, cipher: aes-128-gcm, password: secret, udp: true, plugin: shadow-tls, plugin-opts: {host: inner.test, password: one, version: 3, skip-cert-verify: true}}"
+                .to_string(),
             // The listener's UDP socket has no ShadowTLS in front, so no user signs it.
             [Some("sam"), None],
         ),
