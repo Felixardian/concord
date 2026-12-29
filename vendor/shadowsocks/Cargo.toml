@@ -39,10 +39,12 @@ status = "passively-maintained"
 
 [features]
 aead-cipher = [
+    "aws-lc-rs",
     "shadowsocks-crypto/v1-aead",
     "shadowsocks-crypto/aws-lc",
 ]
 aead-cipher-2022 = [
+    "aws-lc-rs",
     "shadowsocks-crypto/v2",
     "shadowsocks-crypto/aws-lc",
     "rand",
@@ -82,6 +84,12 @@ optional = true
 
 [dependencies.arc-swap]
 version = "1.7"
+
+[dependencies.aws-lc-rs]
+version = "1.16"
+optional = true
+default-features = false
+features = ["aws-lc-sys"]
 
 [dependencies.base64]
 version = "0.23"

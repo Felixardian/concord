@@ -2,14 +2,15 @@ use std::io;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::aead::{CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::pbkdf2;
 use chacha20::R20;
 use rand::Rng;
 use sha2::{Digest, Sha256};
 
-use super::meta::{NONCE_LEN, invalid};
+use super::meta::{NONCE_LEN, TAG_LEN, invalid};
 use super::pattern::{NonceKind, NoncePattern};
+use crate::util::{open_into, seal_append};
 
 const KEY_ITERATIONS: NonZeroU32 = match NonZeroU32::new(64) {
     Some(n) => n,
@@ -214,23 +215,13 @@ impl XChaCha {
         out: &mut Vec<u8>,
         plain: &[u8],
     ) -> io::Result<()> {
-        let start = out.len();
-        out.extend_from_slice(plain);
-        let body = out.get_mut(start..).unwrap_or_default();
-        let tag = key
-            .seal_in_place_separate_tag(nonce, Aad::empty(), body)
-            .map_err(|_| invalid("encryption failed"))?;
-        out.extend_from_slice(tag.as_ref());
-        Ok(())
+        seal_append(key, nonce, &[], plain, out).map_err(|_| invalid("encryption failed"))
     }
 
     fn open_with(key: &LessSafeKey, nonce: Nonce, sealed: &[u8]) -> io::Result<Vec<u8>> {
-        let mut plain = sealed.to_vec();
-        let len = key
-            .open_in_place(nonce, Aad::empty(), &mut plain)
-            .map_err(|_| invalid("authentication failed"))?
-            .len();
-        plain.truncate(len);
+        let mut plain = vec![0; sealed.len().saturating_sub(TAG_LEN)];
+        open_into(key, nonce, &[], sealed, &mut plain)
+            .map_err(|_| invalid("authentication failed"))?;
         Ok(plain)
     }
 

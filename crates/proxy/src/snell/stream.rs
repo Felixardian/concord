@@ -2,13 +2,14 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use concord_common::stream_buffer::BufferRequirements;
 use concord_common::{BoxRead, BoxWrite, CoreError, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_util::io::poll_read_buf;
 
 use super::codec::{Decode, Encode};
-use super::frame::{Chunk, MAX_CHUNK, Opener, Scheme, Sealer};
+use super::frame::{MAX_CHUNK, Opener, Scheme, Sealer};
 
 pub(crate) const READ_CHUNK: usize = 17 * 1024;
 pub(crate) const REPLY_TUNNEL: u8 = 0;
@@ -50,6 +51,33 @@ impl Reply {
             };
         }
         Ok(matches!(self, Reply::Done))
+    }
+}
+
+/// The payload length of the next frame, now whole in `input`; 0 at the end of the stream.
+pub(super) fn poll_frame<D: Decode, R: AsyncRead + Unpin + ?Sized>(
+    opener: &mut D,
+    input: &mut BytesMut,
+    cx: &mut Context<'_>,
+    io: &mut R,
+) -> Poll<io::Result<usize>> {
+    loop {
+        if let Some(len) = opener.frame(input)? {
+            return Poll::Ready(Ok(len));
+        }
+        input.reserve(READ_CHUNK);
+        let mut space = (&mut *input).limit(READ_CHUNK);
+        let read = poll_read_buf(Pin::new(&mut *io), cx, &mut space);
+        if read.is_pending() && input.is_empty() {
+            *input = BytesMut::new();
+        }
+        if ready!(read)? == 0 {
+            // mihomo's server closes without a zero chunk when the target does.
+            if input.is_empty() && opener.at_chunk_boundary() {
+                return Poll::Ready(Ok(0));
+            }
+            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+        }
     }
 }
 
@@ -174,36 +202,17 @@ impl<E: Encode> Outgoing<E> {
 }
 
 impl<D: Decode> Incoming<D> {
-    fn poll_fill<R: AsyncRead + Unpin>(
+    fn poll_frame<R: AsyncRead + Unpin>(
         &mut self,
         cx: &mut Context<'_>,
         io: &mut R,
-    ) -> Poll<io::Result<bool>> {
-        loop {
-            if !self.plain.is_empty() {
-                return Poll::Ready(Ok(true));
-            }
-            match self.opener.open(&mut self.input, &mut self.plain)? {
-                Some(Chunk::Data) => continue,
-                Some(Chunk::Zero) => {
-                    self.peer_zero = true;
-                    return Poll::Ready(Ok(false));
-                }
-                None => {}
-            }
-            let mut chunk = [0u8; READ_CHUNK];
-            let mut read = ReadBuf::new(&mut chunk);
-            ready!(Pin::new(&mut *io).poll_read(cx, &mut read))?;
-            if read.filled().is_empty() {
-                // mihomo's server closes without a zero chunk when the target does.
-                if self.input.is_empty() && self.opener.at_chunk_boundary() {
-                    self.peer_zero = true;
-                    return Poll::Ready(Ok(false));
-                }
-                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-            }
-            self.input.extend_from_slice(read.filled());
+    ) -> Poll<io::Result<usize>> {
+        let len = ready!(poll_frame(&mut self.opener, &mut self.input, cx, io))?;
+        if len == 0 {
+            self.peer_zero = true;
+            self.input = BytesMut::new();
         }
+        Poll::Ready(Ok(len))
     }
 
     fn poll_reply<R: AsyncRead + Unpin>(
@@ -215,9 +224,10 @@ impl<D: Decode> Incoming<D> {
             if self.reply.feed(&mut self.plain)? {
                 return Poll::Ready(Ok(()));
             }
-            if !ready!(self.poll_fill(cx, io))? {
+            if ready!(self.poll_frame(cx, io))? == 0 {
                 return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
             }
+            self.opener.open(&mut self.input, &mut self.plain)?;
         }
     }
 
@@ -234,8 +244,18 @@ impl<D: Decode> Incoming<D> {
         if self.peer_zero {
             return Poll::Ready(Ok(()));
         }
-        if !ready!(self.poll_fill(cx, io))? {
-            return Poll::Ready(Ok(()));
+        if self.plain.is_empty() {
+            let len = ready!(self.poll_frame(cx, io))?;
+            if len == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            if len <= buf.remaining() {
+                self.opener
+                    .open_body(&mut self.input, buf.initialize_unfilled_to(len))?;
+                buf.advance(len);
+                return Poll::Ready(Ok(()));
+            }
+            self.opener.open(&mut self.input, &mut self.plain)?;
         }
         let take = self.plain.len().min(buf.remaining());
         buf.put_slice(self.plain.get(..take).unwrap_or_default());
@@ -359,3 +379,7 @@ impl<S: Stream, E: Encode, D: Decode> Stream for SnellStream<S, E, D> {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "stream_tests.rs"]
+mod tests;

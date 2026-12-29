@@ -3,6 +3,9 @@ pub(crate) use concord_common::sync::lock;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce};
+use aws_lc_rs::error::Unspecified;
+
 use crate::ctx::BuildError;
 
 pub(crate) fn unix_secs(time: SystemTime) -> u64 {
@@ -12,6 +15,28 @@ pub(crate) fn unix_secs(time: SystemTime) -> u64 {
 
 pub(crate) fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+}
+
+pub(crate) fn seal_append(
+    key: &LessSafeKey,
+    nonce: Nonce,
+    aad: &[u8],
+    plain: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), Unspecified> {
+    key.seal_out_of_place_append(nonce, Aad::from(aad), plain, &[], out)
+}
+
+/// `plain` is shorter than `sealed` by the tag, and holds nothing to use on failure.
+pub(crate) fn open_into(
+    key: &LessSafeKey,
+    nonce: Nonce,
+    aad: &[u8],
+    sealed: &[u8],
+    plain: &mut [u8],
+) -> Result<(), Unspecified> {
+    let (body, tag) = sealed.split_at_checked(plain.len()).ok_or(Unspecified)?;
+    key.open_separate_gather(nonce, Aad::from(aad), body, tag, plain)
 }
 
 /// Bytes per second from `100`, `100 Mbps` or `10 MBps`: a bare number is Mbps,

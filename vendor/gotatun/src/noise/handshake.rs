@@ -14,6 +14,7 @@ use crate::crypto::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey
 use crate::noise::errors::WireGuardError;
 use crate::noise::index_table::{Index, IndexTable};
 use crate::noise::session::Session;
+use crate::noise::timers::COOKIE_EXPIRATION_TIME;
 use crate::packet::{Packet, WgCookieReply, WgHandshakeBase, WgHandshakeInit, WgHandshakeResp};
 #[cfg(not(feature = "mock_instant"))]
 use crate::sleepyinstant::Instant;
@@ -331,7 +332,9 @@ pub struct Handshake {
 struct Cookies {
     last_mac1: Option<[u8; 16]>,
     index: u32,
-    write_cookie: Option<[u8; 16]>,
+    // Concord: with the time it was received, which upstream keeps among the tunnel's timers, where
+    // giving a handshake up restarts it.
+    write_cookie: Option<([u8; 16], Instant)>,
 }
 
 #[derive(Debug)]
@@ -493,14 +496,6 @@ impl Handshake {
 
     pub(crate) fn is_expired(&self) -> bool {
         matches!(self.state, HandshakeState::Expired)
-    }
-
-    pub(crate) fn has_cookie(&self) -> bool {
-        self.cookies.write_cookie.is_some()
-    }
-
-    pub(crate) fn clear_cookie(&mut self) {
-        self.cookies.write_cookie = None;
     }
 
     pub(crate) fn set_static_private(
@@ -740,7 +735,7 @@ impl Handshake {
         let cookie = plaintext
             .try_into()
             .map_err(|_| WireGuardError::InvalidPacket)?;
-        self.cookies.write_cookie = Some(cookie);
+        self.cookies.write_cookie = Some((cookie, Instant::now()));
         Ok(())
     }
 
@@ -750,7 +745,9 @@ impl Handshake {
         *packet.mac1_mut() = b2s_keyed_mac_16(&self.params.sending_mac1_key, packet.until_mac1());
 
         //msg.mac2 = MAC(initiator.last_received_cookie, msg[0:offsetof(msg.mac2)])
-        *packet.mac2_mut() = if let Some(cookie) = &self.cookies.write_cookie {
+        *packet.mac2_mut() = if let Some((cookie, received)) = &self.cookies.write_cookie
+            && received.elapsed() < COOKIE_EXPIRATION_TIME
+        {
             b2s_keyed_mac_16(cookie, packet.until_mac2())
         } else {
             [0u8; 16]

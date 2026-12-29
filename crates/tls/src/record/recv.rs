@@ -6,10 +6,10 @@ use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, ready};
 
 use concord_common::stream_buffer::{COPY_BUFFER_SIZE, ReadBufferOptions, StreamBuffer};
-use rustls::crypto::cipher::{InboundOpaqueMessage, MessageDecrypter};
 use rustls::{ContentType, HandshakeType, ProtocolVersion};
 use tokio::io::{AsyncRead, ReadBuf};
 
+use crate::ciphers::RecordOpener;
 use crate::record_io::{RECORD_HEADER_LEN, RecordIo, Socket, record_body_len};
 
 use super::keys::{Shared, invalid, tls_error};
@@ -89,7 +89,7 @@ impl<S: Socket + AsyncRead + Unpin> RecordReader for RecordIo<S> {
 
 pub(super) struct Recv {
     pub(super) shared: Arc<Shared>,
-    pub(super) decrypter: Box<dyn MessageDecrypter>,
+    pub(super) opener: RecordOpener,
     pub(super) seq: u64,
     pub(super) tls13: bool,
     /// Plaintext rustls decrypted during the handshake.
@@ -149,8 +149,11 @@ impl Recv {
             // One read takes every record the transport has ready, so a
             // relay hands its peer large writes instead of one per record. An aligned
             // reader stops after a record: what follows may not be TLS (XTLS Vision).
-            let step = match self.open_record() {
-                Ok(true) => continue,
+            let step = match self.open_record(out) {
+                Ok(true) => {
+                    self.release_empty_buffer();
+                    continue;
+                }
                 Ok(false) if copied && io.record_aligned() => return Poll::Ready(Ok(())),
                 Ok(false) => self.poll_fill(io, cx),
                 Err(err) => Poll::Ready(Err(err)),
@@ -176,8 +179,8 @@ impl Recv {
         Ok(Some(RECORD_HEADER_LEN + record_body_len(*header)?))
     }
 
-    /// Decrypts one whole record if the buffer holds one.
-    fn open_record(&mut self) -> io::Result<bool> {
+    /// Decrypts one whole record if the buffer holds one, in place if it does not fit in `out`.
+    fn open_record(&mut self, out: &mut ReadBuf<'_>) -> io::Result<bool> {
         if self.end - self.start < RECORD_HEADER_LEN {
             return Ok(false);
         }
@@ -202,17 +205,18 @@ impl Recv {
         if typ != ContentType::ApplicationData && self.tls13 {
             return Err(invalid("tls: unencrypted record after the handshake"));
         }
-        let message = InboundOpaqueMessage::new(typ, version, body);
+        let opened = self.opener.opened_len(body.len()).map_err(tls_error)?;
+        let direct = opened <= out.remaining();
+        let space = direct.then(|| out.initialize_unfilled_to(opened));
         let plain = self
-            .decrypter
-            .decrypt(message, self.seq)
+            .opener
+            .open(typ, version, body, self.seq, space)
             .map_err(tls_error)?;
         self.seq += 1;
         if plain.payload.len() > MAX_PLAINTEXT {
             return Err(invalid("tls: record overflow"));
         }
-        let offset = (plain.payload.as_ptr() as usize).saturating_sub(base);
-        let range = offset..offset + plain.payload.len();
+        let len = plain.payload.len();
         if !self.handshake.is_empty() && plain.typ != ContentType::Handshake {
             return Err(invalid(
                 "tls: record interleaved with incomplete handshake message",
@@ -220,13 +224,18 @@ impl Recv {
         }
         match plain.typ {
             ContentType::ApplicationData => {
-                if range.is_empty() {
+                let offset = (plain.payload.as_ptr() as usize).saturating_sub(base);
+                if len == 0 {
                     self.ignore()?;
                 } else {
                     self.useless = 0;
                     self.key_updates = 0;
                 }
-                self.plain = range;
+                if direct {
+                    out.advance(len);
+                } else {
+                    self.plain = offset..offset + len;
+                }
             }
             ContentType::Alert => match plain.payload {
                 [_, ALERT_CLOSE_NOTIFY] => self.closed = true,
@@ -287,7 +296,7 @@ impl Recv {
                     } else if request != KEY_UPDATE_NOT_REQUESTED {
                         return Err(invalid("tls: bad KeyUpdate"));
                     }
-                    self.decrypter = self.shared.schedule().next_rx()?;
+                    self.opener = self.shared.schedule().next_rx()?;
                     self.seq = 0;
                 }
                 _ => return Err(invalid("tls: unexpected handshake message")),

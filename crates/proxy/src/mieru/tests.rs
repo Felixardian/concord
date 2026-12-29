@@ -770,3 +770,27 @@ fn the_pool_picks_only_usable_underlays_or_a_new_dial() {
         }
     }
 }
+
+#[test]
+fn a_payload_is_sealed_after_what_is_there_and_refused_once_altered() {
+    let data = crate::testing::pattern(32 * 1024);
+    let pattern = Pattern::parse("").unwrap();
+    let mut sealer = Sealer::new(&key(), USER, pattern.nonce.clone());
+    let mut wire = b"prefix".to_vec();
+    sealer.seal(&mut wire, &data).unwrap();
+    let (nonce, sealed) = wire
+        .strip_prefix(b"prefix")
+        .unwrap()
+        .split_at(meta::NONCE_LEN);
+    assert_eq!(sealed.len(), data.len() + meta::TAG_LEN);
+    let open = |sealed: &[u8]| {
+        let mut opener = super::cipher::Opener::new(&key());
+        opener.start(nonce).unwrap();
+        opener.open(sealed)
+    };
+    assert!(open(sealed).unwrap() == data);
+    let mut altered = sealed.to_vec();
+    altered[9] ^= 1;
+    assert!(open(&altered).is_err());
+    assert!(open(&sealed[..5]).is_err());
+}

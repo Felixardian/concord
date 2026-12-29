@@ -23,10 +23,12 @@ use futures_util::task::AtomicWaker;
 
 mod idle;
 mod link;
+mod open;
 mod relay;
 
 pub(crate) use idle::{echo_once, lets_go_when_idle};
 pub(crate) use link::link;
+pub(crate) use open::{pattern, read_with, refused, trickle};
 pub(crate) use relay::{outbound, send_round};
 
 pub(crate) struct IpOnly;

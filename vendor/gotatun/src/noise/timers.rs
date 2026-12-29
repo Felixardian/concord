@@ -35,7 +35,7 @@ const REJECT_AFTER_TIME: Duration = Duration::from_secs(180);
 const REKEY_ATTEMPT_TIME: Duration = Duration::from_secs(90);
 pub(crate) const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-const COOKIE_EXPIRATION_TIME: Duration = Duration::from_secs(120);
+pub(super) const COOKIE_EXPIRATION_TIME: Duration = Duration::from_secs(120);
 pub(crate) const MAX_JITTER: Duration = Duration::from_millis(333);
 
 #[derive(Debug)]
@@ -55,8 +55,6 @@ pub enum TimerName {
     TimeLastDataPacketReceived,
     /// Time we last sent a [`crate::packet::WgData`] packet, except keepalives
     TimeLastDataPacketSent,
-    /// Time we last received a cookie
-    TimeCookieReceived,
     /// Time we last sent persistent keepalive
     TimePersistentKeepalive,
     Top,
@@ -280,7 +278,7 @@ impl<R: rand::Rng + Send> Tunn<R> {
         let arm = match timer_name {
             TimeLastDataPacketReceived => self.timers.want_keepalive.is_none(),
             TimeLastDataPacketSent => self.timers.want_handshake.is_none(),
-            _ => matches!(timer_name, TimeCookieReceived),
+            _ => false,
         };
         let read_clock = match timer_name {
             TimeLastPacketReceived => persistent,
@@ -370,8 +368,6 @@ impl<R: rand::Rng + Send> Tunn<R> {
             .map(|(_, since)| since + REJECT_AFTER_TIME);
         let others = [
             live.then(|| established + REJECT_AFTER_TIME * 3),
-            (live && self.handshake.has_cookie())
-                .then(|| timers[TimeCookieReceived] + COOKIE_EXPIRATION_TIME),
             sent.map(|_| timers[TimeLastHandshakeStarted] + REKEY_ATTEMPT_TIME),
             sent.map(|at| at.duration_since(timers.wake.epoch) + timers.rekey_timeout),
             (initiator && established < timers[TimeLastDataPacketSent])
@@ -394,14 +390,18 @@ impl<R: rand::Rng + Send> Tunn<R> {
         self.timers[TimeCurrent].saturating_sub(since) >= REJECT_AFTER_TIME
     }
 
+    /// Whether our last handshake initiation has gone unanswered for the retry timeout.
+    pub(super) fn handshake_retry_due(&self) -> bool {
+        let sent = self.handshake.timer();
+        sent.is_some_and(|sent| sent.elapsed() >= self.timers.rekey_timeout)
+    }
+
     /// Start the time frame of a new handshake: over again if the last one has run out, which the
     /// timer task may not have got to, and which would otherwise end this handshake.
     pub(super) fn start_handshake_clock(&mut self) {
         self.read_clock();
         let age = self.timers[TimeCurrent] - self.timers[TimeSessionEstablished];
-        if !self.handshake.is_in_progress() && age >= REJECT_AFTER_TIME * 3
-            || self.handshake.is_expired()
-        {
+        if age >= REJECT_AFTER_TIME * 3 || self.handshake.is_expired() {
             self.timers.clear();
         }
     }
@@ -490,13 +490,6 @@ impl<R: rand::Rng + Send> Tunn<R> {
                 return Err(WireGuardError::ConnectionExpired);
             }
 
-            // Clear cookie after COOKIE_EXPIRATION_TIME
-            if self.handshake.has_cookie()
-                && now - self.timers[TimeCookieReceived] >= COOKIE_EXPIRATION_TIME
-            {
-                self.handshake.clear_cookie();
-            }
-
             // All ephemeral private keys and symmetric session keys are zeroed out after
             // (REJECT_AFTER_TIME * 3) ms if no new keys have been exchanged.
             if now - session_established >= REJECT_AFTER_TIME * 3 {
@@ -506,20 +499,20 @@ impl<R: rand::Rng + Send> Tunn<R> {
                 return Err(WireGuardError::ConnectionExpired);
             }
 
-            if let Some(time_init_sent) = self.handshake.timer() {
+            if self.handshake.timer().is_some() {
                 // Handshake Initiation Retransmission
                 if now - handshake_started >= REKEY_ATTEMPT_TIME {
                     // After REKEY_ATTEMPT_TIME ms of trying to initiate a new handshake,
                     // the retries give up and cease, and clear all existing packets queued
-                    // up to be sent. If a packet is explicitly queued up to be sent, then
-                    // this timer is reset.
+                    // up to be sent. A packet that is queued when a retry is due starts the
+                    // handshake anew, and this timer with it.
                     tracing::debug!("CONNECTION_EXPIRED(REKEY_ATTEMPT_TIME)");
                     self.handshake.set_expired();
                     self.clear_all();
                     return Err(WireGuardError::ConnectionExpired);
                 }
 
-                if time_init_sent.elapsed() >= self.timers.rekey_timeout {
+                if self.handshake_retry_due() {
                     // We avoid using `time` here, because it can be earlier than `time_init_sent`.
                     // Once `checked_duration_since` is stable we can use that.
                     // A handshake initiation is retried after the sampled rekey timeout,

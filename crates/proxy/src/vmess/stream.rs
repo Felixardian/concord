@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use concord_common::stream_buffer::{self, BufferRequirements, OwnedDrain, StreamBuffer};
-use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
+use concord_common::{BoxRead, BoxStream, BoxWrite, PacketBuf, Stream};
 use concord_transport::Outgoing;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -271,11 +271,13 @@ impl Reader {
     }
 
     /// The next chunk's plaintext as a range of `self.io_buf.buf`, or `None` at the end.
+    /// The range is empty when `out` had room for the whole chunk, which is then in `out`.
     fn poll_chunk<S: AsyncRead + Unpin>(
         &mut self,
         cx: &mut Context<'_>,
         io: &mut S,
         request: &Request,
+        out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<Option<Range<usize>>>> {
         self.io_buf.release();
         loop {
@@ -303,7 +305,11 @@ impl Reader {
                         ready!(self.io_buf.poll_fill_exact(cx, io, total))?;
                         let begin = self.io_buf.start + head;
                         let region = self.io_buf.slice_mut(begin..begin + sealed)?;
-                        let chunk = decoder.open(region)?;
+                        let chunk = if decoder.open_to(region, out)? {
+                            Chunk::Data(0..0)
+                        } else {
+                            decoder.open(region)?
+                        };
                         self.io_buf.pending = total;
                         match chunk {
                             Chunk::Data(range) => {
@@ -351,7 +357,8 @@ impl Reader {
                 }
                 return Pin::new(io).poll_read(cx, out);
             }
-            match ready!(self.poll_chunk(cx, io, request))? {
+            match ready!(self.poll_chunk(cx, io, request, out))? {
+                Some(range) if range.is_empty() => return Poll::Ready(Ok(())),
                 Some(range) => self.io_buf.serve = Some(range),
                 None if matches!(self.stage, ReadStage::Raw) => continue,
                 None => return Poll::Ready(Ok(())),
@@ -626,10 +633,25 @@ pub(crate) struct ReadHalf {
 }
 
 impl ReadHalf {
-    pub(crate) fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<&[u8]>>> {
-        let range = ready!(self.reader.poll_chunk(cx, &mut self.io, &self.request))?;
-        let slice = range.map(|r| self.reader.io_buf.buf.get(r).unwrap_or_default());
-        Poll::Ready(Ok(slice))
+    pub(crate) fn poll_datagram(
+        &mut self,
+        cx: &mut Context<'_>,
+        packet: &mut PacketBuf,
+    ) -> Poll<io::Result<bool>> {
+        let mut out = ReadBuf::new(packet.spare_mut());
+        let chunk = self
+            .reader
+            .poll_chunk(cx, &mut self.io, &self.request, &mut out);
+        let Some(range) = ready!(chunk)? else {
+            return Poll::Ready(Ok(false));
+        };
+        copy_out(
+            self.reader.io_buf.buf.get(range).unwrap_or_default(),
+            &mut out,
+        );
+        let len = out.filled().len();
+        packet.advance(len);
+        Poll::Ready(Ok(true))
     }
 }
 
@@ -737,6 +759,10 @@ impl<S: Stream> Stream for VmessStream<S> {
 }
 
 pub(crate) type BoxedVmess = VmessStream<BoxStream>;
+
+#[cfg(test)]
+#[path = "open_tests.rs"]
+mod open_tests;
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -954,11 +980,15 @@ pub(super) mod tests {
                 let mut cx = Context::from_waker(std::task::Waker::noop());
                 for part in [&head[..17], &head[17..18], &head[18..19]] {
                     far.write_all(part).await.unwrap();
-                    assert!(reader.poll_chunk(&mut cx, &mut near, &request).is_pending());
+                    assert!(
+                        reader
+                            .poll_chunk(&mut cx, &mut near, &request, &mut ReadBuf::new(&mut []))
+                            .is_pending()
+                    );
                 }
                 far.write_all(&head[19..]).await.unwrap();
                 far.write_all(&body).await.unwrap();
-                match reader.poll_chunk(&mut cx, &mut near, &request) {
+                match reader.poll_chunk(&mut cx, &mut near, &request, &mut ReadBuf::new(&mut [])) {
                     Poll::Ready(Ok(Some(range))) => assert_eq!(&reader.io_buf.buf[range], b"hello"),
                     Poll::Ready(Ok(None)) if matches!(reader.stage, ReadStage::Raw) => {
                         assert_eq!(
@@ -970,7 +1000,7 @@ pub(super) mod tests {
                     other => panic!("response body lost its saved header state: {other:?}"),
                 }
                 assert!(matches!(
-                    reader.poll_chunk(&mut cx, &mut near, &request),
+                    reader.poll_chunk(&mut cx, &mut near, &request, &mut ReadBuf::new(&mut [])),
                     Poll::Ready(Ok(None))
                 ));
             }

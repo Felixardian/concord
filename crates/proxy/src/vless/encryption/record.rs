@@ -13,6 +13,7 @@ use super::wire::{IV_LEN, RECORD_HEADER_LEN, record_body_len};
 use super::{Client, invalid};
 
 const MAX_PLAINTEXT: usize = 8192;
+const TAG_LEN: usize = 16;
 
 pub(super) struct Session {
     pub(super) united: Arc<[u8]>,
@@ -161,7 +162,8 @@ impl EncryptedRead {
         self.have = 0;
     }
 
-    fn finish_block(&mut self) -> io::Result<()> {
+    /// Opens a record into `out` when all of it fits there, and in `wire` otherwise.
+    fn finish_block(&mut self, out: &mut ReadBuf<'_>) -> io::Result<()> {
         let wire = self
             .wire
             .get_mut(..self.needed)
@@ -198,11 +200,22 @@ impl EncryptedRead {
             } else {
                 None
             };
-            self.plain_len = aead.open_slice(wire, &self.header)?;
+            let len = wire.len().saturating_sub(TAG_LEN);
+            let direct = len > 0 && len <= out.remaining();
+            if direct {
+                aead.open_into(wire, out.initialize_unfilled_to(len), &self.header)?;
+                out.advance(len);
+            } else {
+                self.plain_len = aead.open_slice(wire, &self.header)?;
+            }
             if let Some(key) = rekey {
                 *aead = key;
             }
             self.resume = None;
+            if direct {
+                self.next_state(ReadState::Header, RECORD_HEADER_LEN);
+                return Ok(());
+            }
             self.state = ReadState::Plain;
             self.position = 0;
             return Ok(());
@@ -261,9 +274,13 @@ impl AsyncRead for EncryptedRead {
                 }
                 this.have += n;
             }
-            if let Err(error) = this.finish_block() {
+            let before = out.filled().len();
+            if let Err(error) = this.finish_block(out) {
                 this.failed = true;
                 return Poll::Ready(Err(error));
+            }
+            if out.filled().len() > before {
+                return Poll::Ready(Ok(()));
             }
         }
     }
@@ -282,17 +299,14 @@ fn seal_record(
     out: &mut Vec<u8>,
     chunk: &[u8],
 ) -> io::Result<()> {
-    let length = u16::try_from(chunk.len() + 16)
+    let length = u16::try_from(chunk.len() + TAG_LEN)
         .map_err(invalid)?
         .to_be_bytes();
     let header = [23, 3, 3, length[0], length[1]];
     out.append(prewrite);
     let record_start = out.len();
     out.extend_from_slice(&header);
-    let body_start = out.len();
-    out.extend_from_slice(chunk);
-    let tag = aead.seal_slice(out.split_at_mut(body_start).1, &header)?;
-    out.extend_from_slice(tag.as_ref());
+    aead.seal_append(chunk, out, &header)?;
     if aead.nonce_wrapped() {
         *aead = Aead::new(out.split_at(record_start).1, united, aead.uses_aes())?;
     }

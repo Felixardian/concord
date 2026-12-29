@@ -1,32 +1,86 @@
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Context;
 use std::time::Duration;
 
 use concord_common::stream_buffer::COPY_BUFFER_SIZE;
+use concord_common::sync::lock;
 use concord_test_support::tcp_pair;
 use rustls::crypto::cipher::{MessageEncrypter, OutboundChunks, OutboundPlainMessage};
+use rustls::{ContentType, KeyLog, ServerConfig, ServerConnection, SupportedCipherSuite};
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex,
 };
 use tokio::net::TcpStream;
 
-use crate::tests::support::{Ca, ServerSpec, connect_whole, server_config};
+use crate::ciphers::tls13_keys;
+use crate::tests::support::{Ca, Leaf, ServerSpec, connect_whole, server_config};
+use crate::tls13::schedule::Suite;
 use crate::{TlsConn, TlsConnector, TlsOptions};
 
 const MAX_WRITE: usize = 7 * 16 * 1024;
 
+#[derive(Debug, Default)]
+struct ServerSecret(Mutex<Vec<u8>>);
+
+impl KeyLog for ServerSecret {
+    fn log(&self, label: &str, _client_random: &[u8], secret: &[u8]) {
+        if label == "SERVER_TRAFFIC_SECRET_0" {
+            *lock(&self.0) = secret.to_vec();
+        }
+    }
+}
+
+fn raw_server(leaf: &Leaf) -> (Arc<ServerConfig>, Arc<ServerSecret>) {
+    let spec = ServerSpec {
+        tls13_only: true,
+        ..ServerSpec::default()
+    };
+    let secret = Arc::new(ServerSecret::default());
+    let mut config = (*server_config(leaf, &spec)).clone();
+    config.enable_secret_extraction = true;
+    config.send_tls13_tickets = 0;
+    config.key_log = secret.clone();
+    (Arc::new(config), secret)
+}
+
 struct Sealer {
     encrypter: Box<dyn MessageEncrypter>,
     seq: u64,
+    suite: SupportedCipherSuite,
+    secret: Arc<ServerSecret>,
 }
 
 impl Sealer {
+    fn new(conn: ServerConnection, secret: Arc<ServerSecret>) -> Self {
+        let suite = conn.negotiated_cipher_suite().unwrap();
+        let (seq, secrets) = conn.dangerous_extract_secrets().unwrap().tx;
+        Sealer {
+            encrypter: crate::record::keys::encrypter(suite, secrets, seq).unwrap(),
+            seq,
+            suite,
+            secret,
+        }
+    }
+
+    /// The keys after the first KeyUpdate.
+    fn rekey(&mut self) {
+        let suite = Suite::from_id(u16::from(self.suite.suite())).unwrap();
+        let secret = lock(&self.secret.0).clone();
+        let mut keys = tls13_keys(suite, secret.clone(), secret, 0, 0).unwrap();
+        self.encrypter = keys.schedule.next_tx().unwrap();
+        self.seq = 0;
+    }
+
     fn seal(&mut self, payload: &[u8]) -> Vec<u8> {
+        self.seal_as(ContentType::ApplicationData, payload)
+    }
+
+    fn seal_as(&mut self, typ: ContentType, payload: &[u8]) -> Vec<u8> {
         let message = OutboundPlainMessage {
-            typ: rustls::ContentType::ApplicationData,
+            typ,
             version: rustls::ProtocolVersion::TLSv1_2,
             payload: OutboundChunks::Single(payload),
         };
@@ -69,27 +123,15 @@ async fn connect_raw_server() -> (crate::record::TlsRead, TcpStream, Sealer) {
     };
     let connector = TlsConnector::new(options, ca.trust()).unwrap();
     let (client, server) = tcp_pair().await;
-    let mut cfg = (*server_config(
-        &leaf,
-        &ServerSpec {
-            tls13_only: true,
-            ..ServerSpec::default()
-        },
-    ))
-    .clone();
-    cfg.enable_secret_extraction = true;
-    cfg.send_tls13_tickets = 0;
+    let (config, secret) = raw_server(&leaf);
     let (client, server) = tokio::join!(
         connect_whole(&connector, Box::new(client), "node.test"),
-        tokio_rustls::TlsAcceptor::from(Arc::new(cfg)).accept(server)
+        tokio_rustls::TlsAcceptor::from(config).accept(server)
     );
     let (read, _write) = client.unwrap().into_halves().ok().expect("native halves");
     let server = server.unwrap();
-    let suite = server.get_ref().1.negotiated_cipher_suite().unwrap();
     let (tcp, conn) = server.into_inner();
-    let (seq, secrets) = conn.dangerous_extract_secrets().unwrap().tx;
-    let encrypter = crate::record::keys::encrypter(suite, secrets, seq).unwrap();
-    (read, tcp, Sealer { encrypter, seq })
+    (read, tcp, Sealer::new(conn, secret))
 }
 
 async fn connect_raw_duplex_server() -> (crate::record::TlsRead, DuplexStream, Sealer) {
@@ -101,27 +143,15 @@ async fn connect_raw_duplex_server() -> (crate::record::TlsRead, DuplexStream, S
     };
     let connector = TlsConnector::new(options, ca.trust()).unwrap();
     let (client, server) = duplex(1 << 20);
-    let mut cfg = (*server_config(
-        &leaf,
-        &ServerSpec {
-            tls13_only: true,
-            ..ServerSpec::default()
-        },
-    ))
-    .clone();
-    cfg.enable_secret_extraction = true;
-    cfg.send_tls13_tickets = 0;
+    let (config, secret) = raw_server(&leaf);
     let (client, server) = tokio::join!(
         connect_whole(&connector, Box::new(client), "node.test"),
-        tokio_rustls::TlsAcceptor::from(Arc::new(cfg)).accept(server)
+        tokio_rustls::TlsAcceptor::from(config).accept(server)
     );
     let (read, _write) = client.unwrap().into_halves().ok().expect("native halves");
     let server = server.unwrap();
-    let suite = server.get_ref().1.negotiated_cipher_suite().unwrap();
     let (stream, conn) = server.into_inner();
-    let (seq, secrets) = conn.dangerous_extract_secrets().unwrap().tx;
-    let encrypter = crate::record::keys::encrypter(suite, secrets, seq).unwrap();
-    (read, stream, Sealer { encrypter, seq })
+    (read, stream, Sealer::new(conn, secret))
 }
 
 async fn write_vectored_once<W: AsyncWrite + Unpin>(
@@ -406,4 +436,101 @@ async fn partial_record_within_copy_buffer_does_not_take_a_second_buffer() {
     let mut got = vec![0u8; plain.len()];
     read.read_exact(&mut got).await.unwrap();
     assert_eq!(got, plain);
+}
+
+#[tokio::test]
+async fn a_record_the_reader_has_room_for_is_opened_into_its_memory() {
+    let plain: Vec<u8> = (0..16 * 1024).map(|i| ((i * 3) % 251) as u8).collect();
+    // TLS 1.3 opens the content and its type byte.
+    for (room, direct) in [(plain.len() + 1, true), (plain.len(), false)] {
+        let (mut read, mut stream, mut sealer) = connect_raw_duplex_server().await;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let first = sealer.seal(&plain);
+        let second = sealer.seal(b"after");
+        // The start of the next record keeps the receive buffer for the check.
+        stream.write_all(&first).await.unwrap();
+        stream.write_all(&second[..3]).await.unwrap();
+        let mut memory = vec![0u8; room];
+        let mut buf = ReadBuf::new(&mut memory);
+        assert!(Pin::new(&mut read).poll_read(&mut cx, &mut buf).is_ready());
+        assert!(buf.filled() == plain, "room for {room}");
+        let untouched = read.recv.buf.get(..first.len()) == Some(&first[..]);
+        assert_eq!(untouched, direct, "room for {room}");
+
+        stream.write_all(&second[3..]).await.unwrap();
+        let mut after = [0u8; 5];
+        read.read_exact(&mut after).await.unwrap();
+        assert_eq!(&after, b"after");
+        assert!(read.recv.buf.is_empty(), "an idle reader keeps a buffer");
+    }
+}
+
+#[tokio::test]
+async fn a_forged_record_delivers_nothing() {
+    let (mut read, mut stream, mut sealer) = connect_raw_duplex_server().await;
+    let mut wire = sealer.seal(b"genuine");
+    wire.extend(sealer.seal(&[7u8; 4096]));
+    *wire.last_mut().unwrap() ^= 1;
+    stream.write_all(&wire).await.unwrap();
+    let mut memory = vec![0xaau8; 16 * 1024];
+    assert_eq!(read.read(&mut memory).await.unwrap(), 7);
+    assert_eq!(&memory[..7], b"genuine");
+    assert!(
+        memory[7..].iter().all(|&byte| byte == 0 || byte == 0xaa),
+        "unauthenticated plaintext is left in the reader's memory"
+    );
+    let err = read.read(&mut memory).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+/// Everything a reader with buffers of `size` bytes gets, and how its stream ends.
+async fn read_with(size: usize, ending: (ContentType, &[u8])) -> (Vec<u8>, Option<io::ErrorKind>) {
+    let (mut read, mut stream, mut sealer) = connect_raw_duplex_server().await;
+    let mut wire = sealer.seal(b"plain,");
+    // RFC 8446 5.2: content, its type, zero padding. The sealer adds the last zero.
+    wire.extend(sealer.seal_as(ContentType::Unknown(0), b"padded,\x17\0\0\0"));
+    wire.extend(sealer.seal(b""));
+    wire.extend(sealer.seal_as(ContentType::Alert, &[1, 90]));
+    wire.extend(sealer.seal_as(ContentType::Handshake, &[4, 0, 0, 1]));
+    wire.extend(sealer.seal_as(ContentType::Handshake, &[9]));
+    wire.extend(sealer.seal_as(ContentType::Handshake, &[24, 0, 0, 1, 0]));
+    sealer.rekey();
+    wire.extend(sealer.seal(b"rekeyed"));
+    wire.extend(sealer.seal_as(ending.0, ending.1));
+    stream.write_all(&wire).await.unwrap();
+    let mut got = Vec::new();
+    let mut memory = vec![0u8; size];
+    loop {
+        match read.read(&mut memory).await {
+            Ok(0) => return (got, None),
+            Ok(n) => got.extend_from_slice(&memory[..n]),
+            Err(err) => return (got, Some(err.kind())),
+        }
+    }
+}
+
+#[tokio::test]
+async fn control_records_and_padding_read_the_same_opened_out_of_place() {
+    for (ending, kind) in [
+        ((ContentType::Alert, &[1u8, 0][..]), None),
+        (
+            (ContentType::Alert, &[2, 40]),
+            Some(io::ErrorKind::ConnectionAborted),
+        ),
+        (
+            (ContentType::Unknown(0), &[0, 0]),
+            Some(io::ErrorKind::InvalidData),
+        ),
+        (
+            (ContentType::ChangeCipherSpec, &[1]),
+            Some(io::ErrorKind::InvalidData),
+        ),
+    ] {
+        // No record of these fits one byte, and every one fits 4096.
+        for size in [1, 4096] {
+            let (got, end) = read_with(size, ending).await;
+            assert_eq!(got, b"plain,padded,rekeyed", "{size} {ending:?}");
+            assert_eq!(end, kind, "{size} {ending:?}");
+        }
+    }
 }

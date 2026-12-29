@@ -13,7 +13,26 @@ pub(crate) trait Encode: Send + Unpin + 'static {
 }
 
 pub(crate) trait Decode: Send + Unpin + 'static {
-    fn open(&mut self, input: &mut BytesMut, plain: &mut BytesMut) -> io::Result<Option<Chunk>>;
+    /// The payload length once `input` holds a whole frame, for `open_body`; 0 at the zero chunk.
+    fn frame(&mut self, input: &mut BytesMut) -> io::Result<Option<usize>>;
+    fn open_body(&mut self, input: &mut BytesMut, plain: &mut [u8]) -> io::Result<()>;
+
+    fn open(&mut self, input: &mut BytesMut, plain: &mut BytesMut) -> io::Result<Option<Chunk>> {
+        let Some(len) = self.frame(input)? else {
+            return Ok(None);
+        };
+        if len == 0 {
+            return Ok(Some(Chunk::Zero));
+        }
+        let start = plain.len();
+        plain.resize(start + len, 0);
+        let opened = self.open_body(input, plain.get_mut(start..).unwrap_or_default());
+        if opened.is_err() {
+            plain.truncate(start);
+        }
+        opened.map(|()| Some(Chunk::Data))
+    }
+
     fn at_chunk_boundary(&self) -> bool;
     #[cfg(feature = "server")]
     fn salt(&self) -> Option<[u8; 16]>;
@@ -39,8 +58,11 @@ impl Encode for Sealer {
 }
 
 impl Decode for Opener {
-    fn open(&mut self, input: &mut BytesMut, plain: &mut BytesMut) -> io::Result<Option<Chunk>> {
-        self.open(input, plain)
+    fn frame(&mut self, input: &mut BytesMut) -> io::Result<Option<usize>> {
+        self.frame(input)
+    }
+    fn open_body(&mut self, input: &mut BytesMut, plain: &mut [u8]) -> io::Result<()> {
+        self.open_body(input, plain)
     }
     fn at_chunk_boundary(&self) -> bool {
         self.at_chunk_boundary()

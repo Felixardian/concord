@@ -1,6 +1,5 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
@@ -8,16 +7,15 @@ use std::task::{Context, Poll, ready};
 use bytes::BytesMut;
 use concord_common::waiters::Ticket;
 use concord_common::{Address, BoxRead, BoxStream, PacketBuf, PacketSession, Tasks};
-use tokio::io::{AsyncRead, ReadBuf};
 
 use super::codec::{Decode, Encode};
-use super::frame::{Chunk, MAX_CHUNK, Opener, Scheme, Sealer};
-use super::stream::Reply;
+use super::frame::{MAX_CHUNK, Opener, Scheme, Sealer};
+use super::stream::{Reply, poll_frame};
+use crate::addr_codec::MAX_ADDR_LEN;
 use crate::dgram::StreamOutbox;
 use crate::util::{invalid_data, lock};
 
 const FORWARD: u8 = 1;
-const READ_CHUNK: usize = 17 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -28,7 +26,7 @@ enum Role {
 
 struct SnellWriter<E> {
     sealer: E,
-    scratch: Vec<u8>,
+    head: Vec<u8>,
 }
 
 struct Reader<D> {
@@ -102,7 +100,7 @@ impl<E: Encode, D: Decode> SnellPackets<E, D> {
                 write,
                 SnellWriter {
                     sealer,
-                    scratch: Vec::new(),
+                    head: Vec::new(),
                 },
                 tasks,
             ),
@@ -131,28 +129,26 @@ impl<E: Encode, D: Decode> SnellPackets<E, D> {
                 if reader.reply.feed(&mut reader.plain)? {
                     return Poll::Ready(Ok(()));
                 }
-                ready!(fill(reader, cx))?;
+                ready!(poll_packet(reader, cx))?;
+                reader.opener.open(&mut reader.input, &mut reader.plain)?;
             }
         })
         .await
     }
 }
 
-fn fill<D: Decode>(reader: &mut Reader<D>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    loop {
-        match reader.opener.open(&mut reader.input, &mut reader.plain)? {
-            Some(Chunk::Data) => return Poll::Ready(Ok(())),
-            Some(Chunk::Zero) => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
-            None => {}
-        }
-        let mut chunk = [0u8; READ_CHUNK];
-        let mut read = ReadBuf::new(&mut chunk);
-        ready!(Pin::new(&mut reader.io).poll_read(cx, &mut read))?;
-        if read.filled().is_empty() {
-            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-        }
-        reader.input.extend_from_slice(read.filled());
+/// The payload length of the next packet's frame; the end of the stream is an error.
+fn poll_packet<D: Decode>(reader: &mut Reader<D>, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+    let len = ready!(poll_frame(
+        &mut reader.opener,
+        &mut reader.input,
+        cx,
+        &mut reader.io
+    ))?;
+    if len == 0 {
+        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
     }
+    Poll::Ready(Ok(len))
 }
 
 fn put_destination(out: &mut Vec<u8>, dst: &Address) -> io::Result<()> {
@@ -221,12 +217,11 @@ fn parse_source(packet: &[u8]) -> io::Result<(SocketAddr, &[u8])> {
 }
 
 #[cfg(any(test, feature = "server"))]
-fn put_udp_response(out: &mut Vec<u8>, from: &Address, payload: &[u8]) -> io::Result<()> {
+fn put_udp_source(out: &mut Vec<u8>, from: &Address) -> io::Result<()> {
     let Address::Socket(addr) = from else {
         return Err(invalid_data("snell UDP response address invalid"));
     };
     put_ip(out, addr.ip().to_canonical(), addr.port());
-    out.extend_from_slice(payload);
     Ok(())
 }
 
@@ -269,19 +264,20 @@ impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         self.outbox.poll_enqueue(cx, ticket, |writer, frames| {
-            writer.scratch.clear();
+            let head = &mut writer.head;
+            head.clear();
             match self.role {
                 #[cfg(feature = "server")]
-                Role::Server => put_udp_response(&mut writer.scratch, dst, pkt.as_slice())?,
+                Role::Server => put_udp_source(head, dst)?,
                 Role::Client => {
-                    put_destination(&mut writer.scratch, dst)?;
-                    if writer.scratch.len() + pkt.len() > MAX_CHUNK {
+                    put_destination(head, dst)?;
+                    if head.len() + pkt.len() > MAX_CHUNK {
                         return Err(invalid_data("snell UDP payload too large"));
                     }
-                    writer.scratch.extend_from_slice(pkt.as_slice());
                 }
             }
-            writer.sealer.seal_chunk(frames, &writer.scratch)
+            pkt.prepend(head.len()).copy_from_slice(head);
+            writer.sealer.seal_chunk(frames, pkt.as_slice())
         })
     }
 
@@ -293,32 +289,39 @@ impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
         let reader = &mut *guard;
         loop {
             if !reader.reply.feed(&mut reader.plain)? {
-                ready!(fill(reader, cx))?;
+                ready!(poll_packet(reader, cx))?;
+                reader.opener.open(&mut reader.input, &mut reader.plain)?;
                 continue;
             }
             if reader.plain.is_empty() {
-                ready!(fill(reader, cx))?;
+                let len = ready!(poll_packet(reader, cx))?;
+                let space = out
+                    .spare_mut()
+                    .get_mut(..len)
+                    .ok_or_else(|| invalid_data("snell UDP packet too large"))?;
+                reader.opener.open_body(&mut reader.input, space)?;
+                out.advance(len);
+            } else {
+                out.extend_from_slice(&reader.plain);
+                reader.plain.clear();
             }
-            let addr = match self.role {
+            let packet = out.as_slice();
+            let (addr, payload) = match self.role {
                 #[cfg(feature = "server")]
-                Role::Server => {
-                    let (dst, payload) = parse_udp_request(&reader.plain)?;
-                    out.extend_from_slice(payload);
-                    dst
-                }
+                Role::Server => parse_udp_request(packet)?,
                 Role::Client => {
-                    let (from, payload) = parse_source(&reader.plain)?;
-                    out.extend_from_slice(payload);
-                    Address::from(from)
+                    let (from, payload) = parse_source(packet)?;
+                    (Address::from(from), payload)
                 }
             };
-            reader.plain.clear();
+            let head = packet.len() - payload.len();
+            out.consume(head);
             return Poll::Ready(Ok(addr));
         }
     }
 
     fn headroom(&self) -> usize {
-        0
+        MAX_ADDR_LEN + 1
     }
 
     fn close(&self) {
@@ -330,13 +333,15 @@ impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
 #[cfg(test)]
 mod tests {
     use std::future::poll_fn;
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::task::Waker;
     use std::time::Duration;
 
     use concord_common::Stream;
-    use tokio::io::AsyncWrite;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+    use super::super::frame::Chunk;
     use super::*;
     use crate::testing::{gun_window4_client, read_gun_message, send_gun_message};
 
@@ -642,7 +647,8 @@ mod tests {
                     assert_eq!(payload, b"dns-query");
 
                     let mut reply_plain = vec![0x00]; // Reply::Tunnel
-                    put_udp_response(&mut reply_plain, &dst, b"dns-answer").unwrap();
+                    put_udp_source(&mut reply_plain, &dst).unwrap();
+                    reply_plain.extend_from_slice(b"dns-answer");
                     let mut sealer = Sealer::new(Scheme::V4, b"psk");
                     let mut wire = Vec::new();
                     sealer.seal_chunk(&mut wire, &reply_plain).unwrap();

@@ -313,12 +313,27 @@ impl MessageEncrypter for GcmMessageEncrypter {
         let nonce = aead::Nonce::assume_unique_for_key(Nonce::new(&self.iv, seq).0);
         let aad = aead::Aad::from(make_tls12_aad(seq, msg.typ, msg.version, msg.payload.len()));
         payload.extend_from_slice(&nonce.as_ref()[4..]);
-        payload.extend_from_chunks(&msg.payload);
-
-        self.enc_key
-            .seal_in_place_separate_tag(nonce, aad, &mut payload.as_mut()[GCM_EXPLICIT_NONCE_LEN..])
-            .map(|tag| payload.extend_from_slice(tag.as_ref()))
-            .map_err(|_| Error::EncryptError)?;
+        // Concord: as in the TLS 1.3 encrypters, no copy of a payload in one chunk.
+        match msg.payload.contiguous() {
+            Some(plain) => self.enc_key.seal_out_of_place_append(
+                nonce,
+                aad,
+                plain,
+                &[],
+                payload.as_mut_vec(),
+            ),
+            None => {
+                payload.extend_from_chunks(&msg.payload);
+                self.enc_key
+                    .seal_in_place_separate_tag(
+                        nonce,
+                        aad,
+                        &mut payload.as_mut()[GCM_EXPLICIT_NONCE_LEN..],
+                    )
+                    .map(|tag| payload.extend_from_slice(tag.as_ref()))
+            }
+        }
+        .map_err(|_| Error::EncryptError)?;
 
         Ok(OutboundOpaqueMessage::new(msg.typ, msg.version, payload))
     }
@@ -393,11 +408,22 @@ impl MessageEncrypter for ChaCha20Poly1305MessageEncrypter {
 
         let nonce = aead::Nonce::assume_unique_for_key(Nonce::new(&self.enc_offset, seq).0);
         let aad = aead::Aad::from(make_tls12_aad(seq, msg.typ, msg.version, msg.payload.len()));
-        payload.extend_from_chunks(&msg.payload);
-
-        self.enc_key
-            .seal_in_place_append_tag(nonce, aad, &mut payload)
-            .map_err(|_| Error::EncryptError)?;
+        // Concord: as in the TLS 1.3 encrypters, no copy of a payload in one chunk.
+        match msg.payload.contiguous() {
+            Some(plain) => self.enc_key.seal_out_of_place_append(
+                nonce,
+                aad,
+                plain,
+                &[],
+                payload.as_mut_vec(),
+            ),
+            None => {
+                payload.extend_from_chunks(&msg.payload);
+                self.enc_key
+                    .seal_in_place_append_tag(nonce, aad, &mut payload)
+            }
+        }
+        .map_err(|_| Error::EncryptError)?;
 
         Ok(OutboundOpaqueMessage::new(msg.typ, msg.version, payload))
     }

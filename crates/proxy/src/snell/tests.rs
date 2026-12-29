@@ -10,6 +10,7 @@ use concord_config::{Capabilities, ProxyParse, parse_proxy};
 use concord_tls::TrustStore;
 use serde_json::{Value, json};
 
+use super::codec::Decode;
 use super::frame::{Chunk, Opener, Scheme, Sealer};
 use crate::ctx::BuildCtx;
 

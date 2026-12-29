@@ -549,6 +549,10 @@ impl AsyncWrite for ClientWrite {
 }
 
 #[cfg(test)]
+#[path = "crypto_open_tests.rs"]
+mod open_tests;
+
+#[cfg(test)]
 #[path = "crypto_owned_tests.rs"]
 mod owned_buffer_tests;
 

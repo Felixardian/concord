@@ -164,7 +164,7 @@ confirming it with a run.
 | Area | Concord | What to read |
 |---|---|---|
 | VMess UDP size | Rejects a datagram above 15000 bytes (`crates/proxy/src/vmess/mod.rs:159`) | how sing-vmess packet writes treat a datagram larger than one chunk |
-| TLS record sizing | The native record engine seals full 16 KiB records from the first write (`tls::record::MAX_PLAINTEXT`), up to seven per writev (`tls::record::MAX_WRITE`) | Go `crypto/tls` caps records at 16384 with dynamic record sizing (`metacubex/tls/conn.go`, `maxPayloadSizeForWrite`) |
+| TLS record sizing | The native record engine seals full 16 KiB records from the first write (`tls::record::MAX_PLAINTEXT`), up to seven per writev (`tls::record::MAX_WRITE`); a record whose payload is one slice is sealed straight from the caller's memory (`tls::ciphers::seal_record`) | Go `crypto/tls` caps records at 16384 with dynamic record sizing (`metacubex/tls/conn.go`, `maxPayloadSizeForWrite`), and for TLS 1.3 copies the payload into the record before sealing it in place (`halfConn.encrypt`) |
 | TLS split ownership | rustls runs on the native record engine from the end of the handshake, so a split only hands each half its direction. BoringSSL keeps its own object; a quiescent split exports keys and the post-handshake schedule into owned directions, and late or buffered splits retain the upstream object. | Tokio TCP owned halves and rustls 0.23.46 kernel export; the buffered-client vendor hook checks pending input/output, fragmented handshake and close state. Native record high-state debt stays Open. |
 | XHTTP message size | 32 KiB scalar chunks | mihomo `transport/xhttp` |
 | SSH | no window or packet constants of its own | `metacubex/ssh` channel window and maximum packet |

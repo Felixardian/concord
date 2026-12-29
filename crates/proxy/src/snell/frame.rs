@@ -8,7 +8,7 @@ use aws_lc_rs::aead::{
 use bytes::BytesMut;
 use concord_common::stream_buffer::BufferRequirements;
 
-use crate::util::invalid_data;
+use crate::util::{invalid_data, open_into, seal_append};
 
 pub(crate) const MAX_CHUNK: usize = 0x3FFF;
 const SALT: usize = 16;
@@ -72,26 +72,21 @@ impl Aead {
         current
     }
 
-    /// Seals `data` in place; its last [`TAG`] bytes are room for the tag.
-    pub(super) fn seal(&mut self, data: &mut [u8], aad: &[u8]) -> io::Result<()> {
-        let (plain, room) = data
-            .split_last_chunk_mut::<TAG>()
-            .ok_or_else(|| invalid_data("snell tag space"))?;
+    pub(super) fn append(&mut self, out: &mut Vec<u8>, plain: &[u8], aad: &[u8]) -> io::Result<()> {
         let nonce = self.step();
-        let tag = self
-            .key
-            .seal_in_place_separate_tag(nonce, Aad::from(aad), plain)
-            .map_err(|_| io::Error::other("snell seal"))?;
-        room.copy_from_slice(tag.as_ref());
-        Ok(())
+        seal_append(&self.key, nonce, aad, plain, out).map_err(|_| io::Error::other("snell seal"))
     }
 
-    fn append(&mut self, out: &mut Vec<u8>, plain: &[u8]) -> io::Result<()> {
-        let start = out.len();
-        out.reserve(plain.len() + TAG);
-        out.extend_from_slice(plain);
-        out.extend_from_slice(&[0; TAG]);
-        self.seal(out.get_mut(start..).unwrap_or_default(), &[])
+    /// Opens `sealed` into `plain`, which is [`TAG`] bytes shorter.
+    pub(super) fn open_to(
+        &mut self,
+        sealed: &[u8],
+        plain: &mut [u8],
+        aad: &[u8],
+    ) -> io::Result<()> {
+        let nonce = self.step();
+        open_into(&self.key, nonce, aad, sealed, plain)
+            .map_err(|_| invalid_data("snell authentication failed"))
     }
 
     pub(super) fn open<'a>(
@@ -227,8 +222,8 @@ impl Sealer {
         self.put_salt(out);
         let len = u16::try_from(payload.len()).unwrap_or(0).to_be_bytes();
         let aead = self.aead()?;
-        aead.append(out, &len)?;
-        aead.append(out, payload)
+        aead.append(out, &len, &[])?;
+        aead.append(out, payload, &[])
     }
 
     pub(super) fn seal_zero(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
@@ -236,7 +231,7 @@ impl Sealer {
             return self.v4_frame(out, &[], 0);
         }
         self.put_salt(out);
-        self.aead()?.append(out, &[0, 0])
+        self.aead()?.append(out, &[0, 0], &[])
     }
 
     fn v4_frame(&mut self, out: &mut Vec<u8>, payload: &[u8], padding: usize) -> io::Result<()> {
@@ -249,18 +244,18 @@ impl Sealer {
         header[5..7].copy_from_slice(&u16::try_from(payload.len()).unwrap_or(0).to_be_bytes());
         self.put_salt(out);
         let aead = self.aead()?;
-        aead.append(out, &header)?;
+        aead.append(out, &header, &[])?;
         if payload.is_empty() {
             return Ok(());
         }
-        let mut sealed = Vec::with_capacity(payload.len() + TAG);
-        aead.append(&mut sealed, payload)?;
+        let start = out.len();
+        out.resize(start + padding, 0);
+        aead.append(out, payload, &[])?;
         if padding > 0 {
-            let mut pad = v4_padding(&sealed, padding);
-            swap_padding(&mut pad, &mut sealed);
-            out.extend_from_slice(&pad);
+            let (pad, sealed) = out.split_at_mut(start).1.split_at_mut(padding);
+            pad.copy_from_slice(&v4_padding(sealed, padding));
+            swap_padding(pad, sealed);
         }
-        out.extend_from_slice(&sealed);
         Ok(())
     }
 }
@@ -380,11 +375,7 @@ impl Opener {
         self.pending.is_none()
     }
 
-    pub(crate) fn open(
-        &mut self,
-        input: &mut BytesMut,
-        plain: &mut BytesMut,
-    ) -> io::Result<Option<Chunk>> {
+    pub(super) fn frame(&mut self, input: &mut BytesMut) -> io::Result<Option<usize>> {
         if self.state.is_none() {
             if input.len() < SALT {
                 return Ok(None);
@@ -401,7 +392,10 @@ impl Opener {
             return Ok(None);
         };
         if self.scheme == Scheme::V4 {
-            return Self::open_v4(aead, header_len, &mut self.pending, input, plain);
+            return match Self::v4_header(aead, header_len, &mut self.pending, input)? {
+                Some(0) => Ok(Some(0)),
+                _ => Ok(self.buffered(input)),
+            };
         }
         if self.pending.is_none() {
             if input.len() < header_len {
@@ -413,32 +407,39 @@ impl Opener {
                 | usize::from(*opened.get(1).unwrap_or(&0)))
                 & MAX_CHUNK;
             if len == 0 {
-                return Ok(Some(Chunk::Zero));
+                return Ok(Some(0));
             }
             self.pending = Some(V4Header {
                 padding: 0,
                 payload: len,
             });
         }
-        let Some(wanted) = self.pending.as_ref().map(V4Header::body_len) else {
-            return Ok(None);
-        };
-        if input.len() < wanted {
-            return Ok(None);
-        }
-        let mut body = input.split_to(wanted);
-        plain.extend_from_slice(aead.open(&mut body, &[])?);
-        self.pending = None;
-        Ok(Some(Chunk::Data))
+        Ok(self.buffered(input))
     }
 
-    fn open_v4(
+    fn buffered(&self, input: &BytesMut) -> Option<usize> {
+        self.pending
+            .as_ref()
+            .filter(|head| input.len() >= head.body_len())
+            .map(|head| head.payload)
+    }
+
+    pub(super) fn open_body(&mut self, input: &mut BytesMut, plain: &mut [u8]) -> io::Result<()> {
+        let (Some(aead), Some(head)) = (self.state.as_mut(), self.pending.take()) else {
+            return Err(invalid_data("snell frame body before its header"));
+        };
+        let mut frame = input.split_to(head.body_len());
+        let (pad, sealed) = frame.split_at_mut(head.padding);
+        swap_padding(pad, sealed);
+        aead.open_to(sealed, plain, &[])
+    }
+
+    fn v4_header(
         aead: &mut Aead,
         header_len: usize,
         pending: &mut Option<V4Header>,
         input: &mut BytesMut,
-        plain: &mut BytesMut,
-    ) -> io::Result<Option<Chunk>> {
+    ) -> io::Result<Option<usize>> {
         if pending.is_none() {
             if input.len() < header_len {
                 return Ok(None);
@@ -459,25 +460,13 @@ impl Opener {
                 if padding != 0 {
                     return Err(invalid_data("snell v4 zero chunk with padding"));
                 }
-                return Ok(Some(Chunk::Zero));
+                return Ok(Some(0));
             }
             if payload > MAX_CHUNK || padding > MAX_CHUNK {
                 return Err(invalid_data("snell v4 frame too large"));
             }
             *pending = Some(V4Header { padding, payload });
         }
-        let Some((padding, wanted)) = pending.as_ref().map(|head| (head.padding, head.body_len()))
-        else {
-            return Ok(None);
-        };
-        if input.len() < wanted {
-            return Ok(None);
-        }
-        let mut frame = input.split_to(wanted);
-        let (pad, sealed) = frame.split_at_mut(padding);
-        swap_padding(pad, sealed);
-        plain.extend_from_slice(aead.open(sealed, &[])?);
-        *pending = None;
-        Ok(Some(Chunk::Data))
+        Ok(pending.as_ref().map(|head| head.payload))
     }
 }

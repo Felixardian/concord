@@ -102,6 +102,23 @@ impl<'a> OutboundChunks<'a> {
         }
     }
 
+    /// Concord: the whole payload as one slice, if a single chunk holds it.
+    pub fn contiguous(&self) -> Option<&'a [u8]> {
+        match *self {
+            Self::Single(chunk) => Some(chunk),
+            Self::Multiple { chunks, start, end } => {
+                let mut offset = 0;
+                for chunk in chunks {
+                    if start < offset + chunk.len() {
+                        return chunk.get(start - offset..end - offset);
+                    }
+                    offset += chunk.len();
+                }
+                None
+            }
+        }
+    }
+
     /// Split self in two, around an index
     /// Works similarly to `split_at` in the core library, except it doesn't panic if out of bound
     pub fn split_at(&self, mid: usize) -> (Self, Self) {
@@ -227,6 +244,12 @@ impl PrefixedPayload {
 
     pub fn extend_from_chunks(&mut self, chunks: &OutboundChunks<'_>) {
         chunks.copy_to_vec(&mut self.0)
+    }
+
+    /// Concord: for an AEAD that appends what it seals to a `Vec`. The record header's
+    /// space comes first and must stay.
+    pub fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        &mut self.0
     }
 
     pub fn truncate(&mut self, len: usize) {

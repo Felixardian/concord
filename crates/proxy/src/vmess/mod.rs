@@ -7,7 +7,7 @@ pub(crate) mod stream;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use async_trait::async_trait;
 use concord_common::waiters::Ticket;
@@ -211,23 +211,16 @@ impl PacketSession for VmessPackets {
         if self.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let mut reader = lock(&self.reader);
-        let data = match reader.poll_chunk(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            Poll::Ready(Ok(None)) => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
-            Poll::Ready(Ok(Some(data))) => data,
-        };
+        if !ready!(lock(&self.reader).poll_datagram(cx, out))? {
+            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+        }
         match &self.mode {
-            VmessPacketMode::Fixed(remote) => {
-                out.extend_from_slice(data);
-                Poll::Ready(Ok(remote.clone()))
-            }
+            VmessPacketMode::Fixed(remote) => Poll::Ready(Ok(remote.clone())),
             VmessPacketMode::PacketAddr => {
-                let Some((addr, used)) = PACKET_ADDR.parse(data)? else {
+                let Some((addr, used)) = PACKET_ADDR.parse(out.as_slice())? else {
                     return Poll::Ready(Err(invalid_data("short packet-addr packet")));
                 };
-                out.extend_from_slice(data.get(used..).unwrap_or_default());
+                out.consume(used);
                 Poll::Ready(Ok(addr))
             }
         }

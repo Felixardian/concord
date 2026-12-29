@@ -367,8 +367,8 @@ impl<T: DeviceTransports> Device<T> {
     /// rekeying.
     ///
     /// Returns immediately if such a session exists. Otherwise, a handshake initiation is sent
-    /// unless one is already in progress, and this waits until a handshake initiated by us
-    /// completes. Note that this function never times out.
+    /// unless one is already in progress and not due for a retry, and this waits until a handshake
+    /// initiated by us completes. Note that this function never times out.
     ///
     /// Returns [`Error::PeerNotFound`] if the peer does not exist or is removed while waiting.
     pub async fn force_handshake(&self, public_key: &x25519::PublicKey) -> Result<(), Error> {

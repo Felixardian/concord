@@ -63,7 +63,7 @@ use futures::ready;
 use log::{error, trace};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::{crypto_io::StreamType, proxy_stream::protocol::v2::SERVER_STREAM_TIMESTAMP_MAX_DIFF};
+use super::{crypto_io::StreamType, opener::Opener, proxy_stream::protocol::v2::SERVER_STREAM_TIMESTAMP_MAX_DIFF};
 use crate::{
     config::{ServerUserManager, method_support_eih},
     context::Context,
@@ -142,7 +142,7 @@ enum DecryptReadState {
 pub struct DecryptedReader {
     stream_ty: StreamType,
     state: DecryptReadState,
-    cipher: Option<TcpCipher>,
+    cipher: Option<Opener<TcpCipher>>,
     buffer: BytesMut,
     method: CipherKind,
     salt: Option<Bytes>,
@@ -186,7 +186,7 @@ impl DecryptedReader {
                 state: DecryptReadState::ReadHeader {
                     key: Bytes::new(), // EMPTY SALT, no allocation
                 },
-                cipher: Some(TcpCipher::new(method, key, &[])),
+                cipher: Some(Opener::<TcpCipher>::new(method, key, &[])),
                 buffer: BytesMut::new(),
                 method,
                 salt: None,
@@ -245,10 +245,14 @@ impl DecryptedReader {
                     }
                 },
                 DecryptReadState::ReadData { length } => {
-                    ready!(self.poll_read_data(cx, stream, length))?;
+                    let before = buf.filled().len();
+                    ready!(self.poll_read_data(cx, stream, length, buf))?;
 
                     self.state = DecryptReadState::BufferedData { pos: 0 };
                     self.data_chunk_count = self.data_chunk_count.wrapping_add(1);
+                    if buf.filled().len() > before {
+                        return Ok(()).into();
+                    }
                 }
                 DecryptReadState::BufferedData { ref mut pos } => {
                     if *pos < self.buffer.len() {
@@ -357,7 +361,7 @@ impl DecryptedReader {
                         Some(user) => {
                             trace!("{:?} chosen by EIH", user);
                             self.user_key = Some(Bytes::copy_from_slice(user.key()));
-                            TcpCipher::new(self.method, user.key(), salt)
+                            Opener::<TcpCipher>::new(self.method, user.key(), salt)
                         }
                     }
                 }
@@ -366,7 +370,7 @@ impl DecryptedReader {
                 }
             }
         } else {
-            TcpCipher::new(self.method, key, salt)
+            Opener::<TcpCipher>::new(self.method, key, salt)
         };
 
         // Decrypt the header chunk
@@ -443,7 +447,13 @@ impl DecryptedReader {
         Ok(Some(length)).into()
     }
 
-    fn poll_read_data<S>(&mut self, cx: &mut task::Context<'_>, stream: &mut S, size: usize) -> Poll<ProtocolResult<()>>
+    fn poll_read_data<S>(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        stream: &mut S,
+        size: usize,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<ProtocolResult<()>>
     where
         S: AsyncRead + Unpin + ?Sized,
     {
@@ -456,13 +466,21 @@ impl DecryptedReader {
 
         let cipher = self.cipher.as_mut().expect("cipher is None");
 
+        // Concord: a chunk the reader has room for is opened into its memory.
+        let direct = cipher.direct().filter(|_| size > 0 && size <= buf.remaining());
+        let delivered = if direct.is_some() { size } else { 0 };
         let m = &mut self.buffer[..data_len];
-        if !cipher.decrypt_packet(m) {
+        let opened = match direct {
+            Some(direct) => direct.open_into(m, buf.initialize_unfilled_to(size)),
+            None => cipher.decrypt_packet(m),
+        };
+        if !opened {
             return Err(ProtocolError::DecryptDataError).into();
         }
 
         // Remote TAG
-        self.buffer.truncate(size);
+        self.buffer.truncate(size - delivered);
+        buf.advance(delivered);
 
         Ok(()).into()
     }
@@ -498,7 +516,7 @@ impl DecryptedReader {
         Ok(size).into()
     }
 
-    fn decrypt_length(cipher: &mut TcpCipher, m: &mut [u8]) -> ProtocolResult<usize> {
+    fn decrypt_length(cipher: &mut Opener<TcpCipher>, m: &mut [u8]) -> ProtocolResult<usize> {
         let plen = {
             if !cipher.decrypt_packet(m) {
                 return Err(ProtocolError::DecryptLengthError);

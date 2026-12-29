@@ -65,7 +65,7 @@ impl RecordStream {
             tls13,
             limit,
             tx: (tx_seq, encrypter),
-            rx: (rx_seq, decrypter),
+            rx: (rx_seq, opener),
             schedule,
         } = keys;
         let shared = Arc::new(Shared {
@@ -75,7 +75,7 @@ impl RecordStream {
         let end = leftover.len();
         let recv = Recv {
             shared: shared.clone(),
-            decrypter,
+            opener,
             seq: rx_seq,
             tls13,
             early,

@@ -50,6 +50,8 @@ use crate::{
     crypto::{CipherKind, v1::Cipher},
 };
 
+use super::opener::Opener;
+
 /// AEAD packet payload must be smaller than 0x3FFF
 pub const MAX_PACKET_SIZE: usize = 0x3FFF;
 
@@ -93,7 +95,7 @@ enum DecryptReadState {
 /// Reader wrapper that will decrypt data automatically
 pub struct DecryptedReader {
     state: DecryptReadState,
-    cipher: Option<Cipher>,
+    cipher: Option<Opener<Cipher>>,
     buffer: BytesMut,
     method: CipherKind,
     salt: Option<Bytes>,
@@ -116,7 +118,7 @@ impl DecryptedReader {
         } else {
             Self {
                 state: DecryptReadState::ReadLength,
-                cipher: Some(Cipher::new(method, key, &[])),
+                cipher: Some(Opener::<Cipher>::new(method, key, &[])),
                 buffer: BytesMut::with_capacity(2 + method.tag_len()),
                 method,
                 salt: None,
@@ -162,9 +164,13 @@ impl DecryptedReader {
                     }
                 },
                 DecryptReadState::ReadData { length } => {
-                    ready!(self.poll_read_data(cx, context, stream, length))?;
+                    let before = buf.filled().len();
+                    ready!(self.poll_read_data(cx, context, stream, length, buf))?;
 
                     self.state = DecryptReadState::BufferedData { pos: 0 };
+                    if buf.filled().len() > before {
+                        return Ok(()).into();
+                    }
                 }
                 DecryptReadState::BufferedData { ref mut pos } => {
                     if *pos < self.buffer.len() {
@@ -205,7 +211,7 @@ impl DecryptedReader {
 
         trace!("got AEAD salt {:?}", ByteStr::new(salt));
 
-        let cipher = Cipher::new(self.method, key, salt);
+        let cipher = Opener::<Cipher>::new(self.method, key, salt);
 
         self.cipher = Some(cipher);
 
@@ -237,6 +243,7 @@ impl DecryptedReader {
         context: &Context,
         stream: &mut S,
         size: usize,
+        buf: &mut ReadBuf<'_>,
     ) -> Poll<ProtocolResult<()>>
     where
         S: AsyncRead + Unpin + ?Sized,
@@ -250,8 +257,15 @@ impl DecryptedReader {
 
         let cipher = self.cipher.as_mut().expect("cipher is None");
 
+        // Concord: a chunk the reader has room for is opened into its memory.
+        let direct = cipher.direct().filter(|_| size > 0 && size <= buf.remaining());
+        let delivered = if direct.is_some() { size } else { 0 };
         let m = &mut self.buffer[..data_len];
-        if !cipher.decrypt_packet(m) {
+        let opened = match direct {
+            Some(direct) => direct.open_into(m, buf.initialize_unfilled_to(size)),
+            None => cipher.decrypt_packet(m),
+        };
+        if !opened {
             return Err(ProtocolError::DecryptDataError).into();
         }
 
@@ -262,7 +276,8 @@ impl DecryptedReader {
         }
 
         // Remote TAG
-        self.buffer.truncate(size);
+        self.buffer.truncate(size - delivered);
+        buf.advance(delivered);
 
         Ok(()).into()
     }
@@ -298,7 +313,7 @@ impl DecryptedReader {
         Ok(size).into()
     }
 
-    fn decrypt_length(cipher: &mut Cipher, m: &mut [u8]) -> ProtocolResult<usize> {
+    fn decrypt_length(cipher: &mut Opener<Cipher>, m: &mut [u8]) -> ProtocolResult<usize> {
         let plen = {
             if !cipher.decrypt_packet(m) {
                 return Err(ProtocolError::DecryptLengthError);

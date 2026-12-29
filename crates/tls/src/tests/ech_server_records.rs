@@ -5,7 +5,6 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use concord_test_support::tcp_pair;
-use rustls::crypto::cipher::{InboundOpaqueMessage, MessageDecrypter};
 use rustls::pki_types::ServerName;
 use rustls::{
     ClientConfig, ContentType, HandshakeKind, HandshakeType, ProtocolVersion, RootCertStore,
@@ -16,8 +15,9 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use super::support::{Ca, Sealer, key_pem_of, pem_of};
+use crate::ciphers::RecordOpener;
 use crate::policy::provider;
-use crate::record::keys::{decrypter, encrypter};
+use crate::record::keys::{self, encrypter};
 use crate::server::{
     Certs, ClientAuth, EchCerts, EchKeys, ServerOptions, ServerTls, TcpCerts, TlsServer,
 };
@@ -71,7 +71,7 @@ async fn accept_kind(
 }
 
 struct Opener {
-    decrypter: Box<dyn MessageDecrypter>,
+    opener: RecordOpener,
     seq: u64,
 }
 
@@ -91,8 +91,8 @@ impl Opener {
             .unwrap()
             .unwrap();
         let plain = self
-            .decrypter
-            .decrypt(InboundOpaqueMessage::new(typ, version, &mut body), self.seq)
+            .opener
+            .open(typ, version, &mut body, self.seq, None)
             .unwrap();
         self.seq += 1;
         (plain.typ, plain.payload.to_vec())
@@ -150,7 +150,7 @@ async fn open_raw_ech_session(
         seq: secrets.tx.0,
     };
     let opener = Opener {
-        decrypter: decrypter(suite, secrets.rx.1).unwrap(),
+        opener: keys::opener(suite, secrets.rx.1).unwrap(),
         seq: secrets.rx.0,
     };
     (tcp, sealer, opener, kernel, suite, served)
@@ -198,7 +198,7 @@ async fn ordinary_ech_accept_replies_to_key_update_before_rekeying() {
     assert_eq!(typ, ContentType::Handshake);
     assert_eq!(payload, [u8::from(HandshakeType::KeyUpdate), 0, 0, 1, 0]);
     let (_, next_rx) = kernel.update_rx_secret().unwrap();
-    opener.decrypter = decrypter(suite, next_rx).unwrap();
+    opener.opener = keys::opener(suite, next_rx).unwrap();
     opener.seq = 0;
     let (typ, payload) = opener.read_record(&mut tcp).await;
     assert_eq!(typ, ContentType::ApplicationData);
@@ -596,7 +596,7 @@ async fn ech_server_disables_session_resumption_while_rustls_resumes() {
     let (secrets, kernel) = conn.dangerous_into_kernel_connection().unwrap();
     let suite = kernel.negotiated_cipher_suite();
     let mut opener = Opener {
-        decrypter: decrypter(suite, secrets.rx.1).unwrap(),
+        opener: keys::opener(suite, secrets.rx.1).unwrap(),
         seq: secrets.rx.0,
     };
     s.write_all(b"ok").await.unwrap();
@@ -670,7 +670,7 @@ async fn ech_server_disables_session_resumption_while_rustls_resumes() {
         let (secrets, kernel) = conn.dangerous_into_kernel_connection().unwrap();
         let suite = kernel.negotiated_cipher_suite();
         let mut opener = Opener {
-            decrypter: decrypter(suite, secrets.rx.1).unwrap(),
+            opener: keys::opener(suite, secrets.rx.1).unwrap(),
             seq: secrets.rx.0,
         };
         s.write_all(b"ok").await.unwrap();

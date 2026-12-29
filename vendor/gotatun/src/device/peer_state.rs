@@ -143,7 +143,8 @@ impl PeerState {
         self.tunnel.reset();
     }
 
-    /// Start a handshake unless there is an active session or our own initiation is in flight.
+    /// Start a handshake unless there is an active session or our own initiation is in flight and
+    /// not due for a retry.
     ///
     /// Returns `None` if there is an active session.
     pub fn force_handshake(&mut self) -> Result<Option<PendingHandshake>, super::Error> {
@@ -155,7 +156,7 @@ impl PeerState {
         // Subscribe before creating the initiation so that a fast response cannot be missed
         let completed = self.subscribe_handshake_completed();
 
-        // `None` means that our own initiation is already in flight
+        // `None` means that our own initiation is already in flight and not due for a retry
         let initiation = self
             .tunnel
             .format_handshake_initiation(false)

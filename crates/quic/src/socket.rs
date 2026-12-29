@@ -415,13 +415,9 @@ impl WrappedSocket {
                 let (mut read, mut write) = (0, 0);
                 while read < len {
                     let end = (read + stride).min(len);
-                    let Some(opened) = data
-                        .get_mut(read..end)
-                        .and_then(|segment| seal.open(segment))
-                    else {
+                    let Some(opened) = seal.open(data, read..end, write) else {
                         break;
                     };
-                    data.copy_within(read..read + opened, write);
                     write += opened;
                     read = end;
                 }
@@ -441,15 +437,8 @@ impl WrappedSocket {
                 let (mut read, mut write) = (0, 0);
                 while read < len {
                     let end = (read + stride).min(len);
-                    let opened = match data.get_mut(read..end) {
-                        Some(segment) => gecko.open(segment, from),
-                        None => Opened::Dropped,
-                    };
-                    match opened {
-                        Opened::Whole(opened) => {
-                            data.copy_within(read..read + opened, write);
-                            write += opened;
-                        }
+                    match gecko.open(data, read..end, write, from) {
+                        Opened::Whole(opened) => write += opened,
                         Opened::Joined(joined) if len == stride => {
                             drop(gecko);
                             let Some(target) = buf.get_mut(..joined.len()) else {
@@ -618,7 +607,7 @@ mod tests {
     use tokio::sync::oneshot::{self, error::TryRecvError};
 
     use super::*;
-    use crate::obfs::Salamander;
+    use crate::obfs::{Salamander, WeChat, XPlus};
 
     const PAUSED_RECV_LIMIT: Duration = Duration::from_secs(1);
     const REAL_RECV_LIMIT: Duration = Duration::from_secs(5);
@@ -1306,7 +1295,7 @@ mod tests {
         assert_eq!(len, b"hello salamander".len() + 8);
         assert_ne!(buf.get(8..len), Some(&b"hello salamander"[..]));
         let mut sealed = buf.get(..len).unwrap_or_default().to_vec();
-        let opened = Salamander::new(b"pw").open(&mut sealed).unwrap();
+        let opened = Salamander::new(b"pw").open(&mut sealed, 0..len, 0).unwrap();
         assert_eq!(sealed.get(..opened), Some(&b"hello salamander"[..]));
 
         let mut sealed = Vec::new();
@@ -1314,5 +1303,50 @@ mod tests {
         far.send_to(&sealed, from).await.unwrap();
         let (data, _) = receive_within(&socket, REAL_RECV_LIMIT).await;
         assert_eq!(data, b"reply");
+    }
+
+    #[tokio::test]
+    async fn coalesced_datagrams_open_side_by_side_with_a_short_last_one() {
+        let data: Vec<u8> = (0..4300).map(|i| (i % 251) as u8 & 0x7f).collect();
+        let gecko = || Gecko::new(b"pw", 0, 0).unwrap();
+        let seal = |index| -> Option<Box<dyn Seal>> {
+            match index {
+                0 => Some(Box::new(Salamander::new(b"pw"))),
+                1 => Some(Box::new(XPlus::new(b"pw"))),
+                2 => Some(Box::new(WeChat::new(None))),
+                3 => Some(Box::new(WeChat::new(Some(b"pw")))),
+                _ => None,
+            }
+        };
+        for index in 0..5 {
+            for len in [1200, 1700, 3600, 4300] {
+                let mut wire = Vec::new();
+                let mut stride = 0;
+                for payload in data[..len].chunks(1200) {
+                    let mut sealed = Vec::new();
+                    match seal(index) {
+                        Some(seal) => seal.seal(payload, &mut sealed),
+                        None => {
+                            let mut datagrams = Vec::new();
+                            gecko().seal(payload, &mut datagrams);
+                            sealed = datagrams.concat();
+                        }
+                    }
+                    stride = stride.max(sealed.len());
+                    wire.extend(sealed);
+                }
+                let near = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let obfs = seal(index).map_or_else(|| Obfs::Gecko(Mutex::new(gecko())), Obfs::Seal);
+                let socket = wrap(near, obfs, None);
+                let mut meta = RecvMeta {
+                    len: wire.len(),
+                    stride,
+                    ..RecvMeta::default()
+                };
+                assert!(socket.open_received(&mut wire, &mut meta));
+                assert_eq!((meta.len, meta.stride), (len, 1200), "{index}");
+                assert!(wire[..len] == data[..len], "{index} {len}");
+            }
+        }
     }
 }

@@ -313,25 +313,23 @@ impl Encode for ChainEncoder {
 
 impl Half {
     fn pack_data(&mut self, out: &mut Vec<u8>, data: &[u8]) {
-        let mut sealed = data.to_vec();
-        self.rc4.apply(&mut sealed);
         let mac_key = self.mac_key();
         self.id = self.id.wrapping_add(1);
-        let masked = u16::try_from(sealed.len()).unwrap_or(u16::MAX)
+        let masked = u16::try_from(data.len()).unwrap_or(u16::MAX)
             ^ u16::from_le_bytes([self.hash[14], self.hash[15]]);
         let start = out.len();
         out.extend_from_slice(&masked.to_le_bytes());
-        let rand_len = self.rand_len(sealed.len());
-        if sealed.is_empty() {
-            rand_bytes(out, rand_len);
-        } else if rand_len > 0 {
-            let before = start_pos(rand_len, &mut self.rng);
-            rand_bytes(out, before);
-            out.extend_from_slice(&sealed);
-            rand_bytes(out, rand_len - before);
+        let rand_len = self.rand_len(data.len());
+        let before = if data.is_empty() {
+            0
         } else {
-            out.extend_from_slice(&sealed);
-        }
+            start_pos(rand_len, &mut self.rng)
+        };
+        rand_bytes(out, before);
+        let payload = out.len();
+        out.extend_from_slice(data);
+        self.rc4.apply(out.split_at_mut(payload).1);
+        rand_bytes(out, rand_len - before);
         self.hash = hmac_md5(&mac_key, out.get(start..).unwrap_or_default());
         out.extend_from_slice(self.hash.get(..2).unwrap_or_default());
     }
