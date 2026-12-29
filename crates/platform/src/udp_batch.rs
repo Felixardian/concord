@@ -103,7 +103,7 @@ fn plan<const PARTS: usize>(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-fn source(name: &libc::sockaddr_storage) -> Option<SocketAddr> {
+pub(crate) fn source(name: &libc::sockaddr_storage) -> Option<SocketAddr> {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 
     match i32::from(name.ss_family) {
@@ -1042,6 +1042,16 @@ mod tests {
     use std::net::SocketAddr;
 
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn a_link_local_sender_keeps_the_interface_it_is_on() {
+        let sender = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 53, 0, 7);
+        let name = socket2::SockAddr::from(sender);
+        // SAFETY: socket2 keeps every address in a `sockaddr_storage`.
+        let name = unsafe { &*name.as_ptr().cast::<libc::sockaddr_storage>() };
+        assert_eq!(source(name), Some(sender.into()));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     #[tokio::test]

@@ -15,11 +15,13 @@ use gotatun::packet::Packet;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
+use super::wire::{is_control, is_data, opcode};
 use crate::node::{Egress, resolve_server};
 
 const FRAME_LIMIT: usize = u16::MAX as usize;
 pub(super) const LENGTH_PREFIX: usize = 2;
 const TCP_BUFFER: usize = 2 * (2 + FRAME_LIMIT);
+const EARLY_DATA: usize = 256;
 
 /// The connection to the OpenVPN server, the sending side. UDP send errors drop the
 /// datagram, as mihomo's datagram writer does; the reliable layer and ping-restart cover
@@ -37,7 +39,14 @@ pub(super) enum Link {
     Tcp(tokio::sync::Mutex<BoxWrite>),
 }
 
-pub(super) enum Reader {
+/// The receiving side, held by the handshake and then by the data path.
+pub(super) struct Reader {
+    source: Source,
+    /// Data the server sent before the handshake was over.
+    early: Vec<Vec<u8>>,
+}
+
+enum Source {
     Udp {
         socket: Arc<UdpSocket>,
         peer: SocketAddr,
@@ -63,15 +72,7 @@ pub(super) async fn open(
 ) -> io::Result<(Link, Reader)> {
     if tcp {
         let (read, write) = egress.dial(cx, server).await?.into_split();
-        return Ok((
-            Link::Tcp(tokio::sync::Mutex::new(write)),
-            Reader::Tcp {
-                read,
-                buf: vec![0; TCP_BUFFER],
-                start: 0,
-                end: 0,
-            },
-        ));
+        return Ok((Link::Tcp(tokio::sync::Mutex::new(write)), Reader::tcp(read)));
     }
     let peer = resolve_server(cx, server, egress.version()).await?;
     if let Some(session) = egress.carrier(cx, peer).await? {
@@ -80,7 +81,7 @@ pub(super) async fn open(
                 session: session.clone(),
                 peer: Address::from(peer),
             },
-            Reader::Session { session },
+            Reader::new(Source::Session { session }),
         ));
     }
     let opts = SockOpts {
@@ -94,12 +95,12 @@ pub(super) async fn open(
             peer,
             batch: UdpBatch::default(),
         },
-        Reader::Udp {
+        Reader::new(Source::Udp {
             socket,
             peer,
             batch: Box::default(),
             one: Vec::new(),
-        },
+        }),
     ))
 }
 
@@ -206,11 +207,49 @@ async fn send_batch(socket: &UdpSocket, peer: SocketAddr, batch: &UdpBatch, pack
 }
 
 impl Reader {
+    fn new(source: Source) -> Reader {
+        let early = Vec::new();
+        Reader { source, early }
+    }
+
+    pub(super) fn tcp(read: BoxRead) -> Reader {
+        Reader::new(Source::Tcp {
+            read,
+            buf: vec![0; TCP_BUFFER],
+            start: 0,
+            end: 0,
+        })
+    }
+
+    /// Waits for packets, adds the control ones to `out` and keeps data for [`Reader::recv`].
+    pub(super) async fn recv_control(&mut self, out: &mut Vec<Vec<u8>>) -> io::Result<()> {
+        let early = &mut self.early;
+        let each = |raw: &[u8]| match raw.first().map(|first| opcode(*first)) {
+            Some(op) if is_control(op) => out.push(raw.to_vec()),
+            Some(op) if is_data(op) && early.len() < EARLY_DATA => early.push(raw.to_vec()),
+            _ => {}
+        };
+        self.source.recv(each).await
+    }
+
+    /// Hands `each` the data the handshake kept, then what [`Source::recv`] brings.
+    pub(super) async fn recv(&mut self, mut each: impl FnMut(&[u8])) -> io::Result<()> {
+        if self.early.is_empty() {
+            return self.source.recv(each).await;
+        }
+        for raw in std::mem::take(&mut self.early) {
+            each(&raw);
+        }
+        Ok(())
+    }
+}
+
+impl Source {
     /// Waits for at least one packet from the server and hands each one now available to
     /// `each`. Datagrams from any other source are not the server's and are skipped.
-    pub(super) async fn recv(&mut self, mut each: impl FnMut(&[u8])) -> io::Result<()> {
+    async fn recv(&mut self, mut each: impl FnMut(&[u8])) -> io::Result<()> {
         match self {
-            Reader::Udp {
+            Source::Udp {
                 socket,
                 peer,
                 batch,
@@ -250,12 +289,12 @@ impl Reader {
                     }
                 }
             }
-            Reader::Session { session } => {
+            Source::Session { session } => {
                 let (data, _) = recv_packet(&**session).await?;
                 each(data.as_slice());
                 Ok(())
             }
-            Reader::Tcp {
+            Source::Tcp {
                 read,
                 buf,
                 start,

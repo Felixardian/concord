@@ -10,7 +10,7 @@ use concord_common::{DialCx, Tasks};
 use concord_platform::UDP_BATCH;
 use gotatun::packet::{Packet, PacketBufPool};
 use gotatun::tun::IpSend;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
@@ -271,6 +271,7 @@ async fn receive(
     loop {
         let mut now = None;
         let mut heard = false;
+        let mut full = false;
         reader
             .recv(|raw| {
                 let Some(&first) = raw.first() else {
@@ -288,7 +289,8 @@ async fn receive(
                         None => {}
                     }
                 } else if is_control(opcode(first)) {
-                    let _ = control.try_send(raw.to_vec());
+                    let sent = control.try_send(raw.to_vec());
+                    full |= matches!(sent, Err(TrySendError::Full(_)));
                 }
             })
             .await?;
@@ -299,6 +301,13 @@ async fn receive(
             if let Ok(packet) = packet.try_into_ip() {
                 incoming.send(packet).await?;
             }
+        }
+        if full {
+            // Waiting for room would hold up the data behind it.
+            if wiring.link.is_tcp() {
+                return Err(io::Error::other("too many control packets at once"));
+            }
+            tracing::debug!("openvpn dropped control packets, which the server resends");
         }
     }
 }

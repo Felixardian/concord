@@ -468,7 +468,13 @@ fn an_integer_written_as_a_float_is_read_and_text_keeps_its_spelling() {
         );
         load_str(&text, &options)
     };
-    for (written, expected) in [("30.0", 30), ("30.5", 30), ("1e3", 1000), ("\"30.0\"", 30)] {
+    for (written, expected) in [
+        ("30.0", 30),
+        ("30.5", 30),
+        ("1e3", 1000),
+        ("\"30.0\"", 30),
+        ("-1", -1),
+    ] {
         let profile = load(written).unwrap_or_else(|err| panic!("{written}: {err}"));
         let [ss, vless] = profile.proxies.as_slice() else {
             panic!("{written}: {:?}", profile.proxies);

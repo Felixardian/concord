@@ -17,7 +17,7 @@ use super::push::{AUTH_PENDING_MAX, Inbox, Message, PUSH_REQUEST, PushReply};
 use super::reliable::Reliable;
 use super::wire::{
     CONTROL, ControlPacket, HARD_RESET_CLIENT_V2, HARD_RESET_CLIENT_V3, HARD_RESET_SERVER_V1,
-    HARD_RESET_SERVER_V2, HEADER_LEN, SOFT_RESET, SessionId, is_control, next_key_id, opcode,
+    HARD_RESET_SERVER_V2, HEADER_LEN, SOFT_RESET, SessionId, next_key_id,
 };
 use super::wrap::Replay;
 use crate::util::unix_secs;
@@ -38,13 +38,7 @@ impl Input<'_> {
         match self {
             Input::Reader(reader) => {
                 while out.is_empty() {
-                    reader
-                        .recv(|raw| {
-                            if raw.first().is_some_and(|first| is_control(opcode(*first))) {
-                                out.push(raw.to_vec());
-                            }
-                        })
-                        .await?;
+                    reader.recv_control(out).await?;
                 }
             }
             Input::Queue(rx) => {

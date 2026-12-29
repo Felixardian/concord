@@ -12,6 +12,7 @@ use concord_common::session_slot::SessionSlot;
 use concord_common::{
     Address, BoxStream, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession, Tasks,
 };
+use concord_config::net::parse_unsigned_ranges;
 use concord_config::proxy::{Hysteria2Opts, ProxyDef};
 use concord_quic::{
     Brutal, Hop, MAX_IDLE, ObfsSpec, QuicStream, SharedConn, Transport, bbr_window, io_error,
@@ -26,7 +27,7 @@ use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
 use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, bbr_profile, node_crypto};
-use crate::util::{parse_bps, parse_ports};
+use crate::util::parse_bps;
 
 /// quic-go's MaxDatagramSize, the `max_datagram_frame_size` a Hysteria2 server sees from
 /// sing-box and mihomo; quinn would advertise its receive buffer instead.
@@ -345,7 +346,11 @@ fn build_hy2(
     opts: &Hysteria2Opts,
     ctx: &BuildCtx,
 ) -> Result<Arc<Hysteria2>, BuildError> {
-    let ports = parse_ports(&opts.ports)?;
+    let ports: Vec<u16> = parse_unsigned_ranges(&opts.ports)
+        .map_err(|err| BuildError::invalid(format!("invalid ports: {err}")))?
+        .into_iter()
+        .flat_map(|(low, high)| low..=high)
+        .collect();
     if opts.port == 0 && ports.is_empty() {
         return Err(BuildError::invalid("invalid port"));
     }
@@ -468,6 +473,19 @@ mod tests {
                 crate::testing::test_tasks(),
             ),
         )
+    }
+
+    #[test]
+    fn hopping_ports_are_written_as_mihomo_reads_them() {
+        let built = |ports: &str| {
+            build_node(serde_json::json!({"ports": ports, "realm-opts": {"enable": false}})).is_ok()
+        };
+        let many = |count: usize| vec!["1000"; count].join(",");
+        assert!(built("*"));
+        assert!(built("[80]"));
+        assert!(built(&many(28)));
+        assert!(!built("+5"));
+        assert!(!built(&many(29)));
     }
 
     #[test]

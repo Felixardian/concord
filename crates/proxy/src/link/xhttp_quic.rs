@@ -17,7 +17,7 @@ pub(super) fn dial(
     tls: &TlsOpts,
     (server, port): (&str, u16),
     ctx: &BuildCtx,
-    period: u32,
+    period: i32,
 ) -> Result<QuicDialFn, BuildError> {
     if !tls.enabled {
         return Err(BuildError::invalid("xhttp HTTP/3 requires TLS"));
@@ -79,18 +79,20 @@ const KEEP_ALIVE: Duration = Duration::from_secs(10);
 #[derive(Debug, PartialEq, Eq)]
 struct H3Settings {
     idle: Duration,
-    keep_alive: Duration,
+    keep_alive: Option<Duration>,
     server_bidi: u32,
     datagram_buffer: Option<usize>,
 }
 
 impl H3Settings {
-    fn new(period: u32) -> Self {
+    fn new(period: i32) -> Self {
         Self {
             idle: IDLE_TIMEOUT,
             keep_alive: match period {
-                0 => KEEP_ALIVE,
-                value => Duration::from_secs(value.into()).min(IDLE_TIMEOUT / 2),
+                0 => Some(KEEP_ALIVE),
+                period => u64::try_from(period)
+                    .ok()
+                    .map(|secs| Duration::from_secs(secs).min(IDLE_TIMEOUT / 2)),
             },
             server_bidi: 0,
             datagram_buffer: None,
@@ -106,13 +108,13 @@ impl H3Settings {
         transport
             .max_concurrent_bidi_streams(self.server_bidi.into())
             .max_idle_timeout(Some(idle))
-            .keep_alive_interval(Some(self.keep_alive))
+            .keep_alive_interval(self.keep_alive)
             .datagram_receive_buffer_size(self.datagram_buffer);
         Ok(transport)
     }
 }
 
-fn h3_transport(period: u32) -> Result<quinn::TransportConfig, BuildError> {
+fn h3_transport(period: i32) -> Result<quinn::TransportConfig, BuildError> {
     H3Settings::new(period).transport()
 }
 
@@ -174,12 +176,12 @@ mod tests {
 
     #[test]
     fn xhttp_h3_quic_settings_match_reference() {
-        for (period, seconds) in [(0, 10), (37, 37), (400, 150)] {
+        for (period, seconds) in [(0, Some(10)), (37, Some(37)), (400, Some(150)), (-1, None)] {
             assert_eq!(
                 H3Settings::new(period),
                 H3Settings {
                     idle: Duration::from_secs(300),
-                    keep_alive: Duration::from_secs(seconds),
+                    keep_alive: seconds.map(Duration::from_secs),
                     server_bidi: 0,
                     datagram_buffer: None,
                 }

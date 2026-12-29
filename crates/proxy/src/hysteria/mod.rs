@@ -191,7 +191,7 @@ impl Outbound for Hysteria {
             stream,
             conn,
             &self.link.tasks,
-        )))
+        )?))
     }
 
     fn reset_sessions(&self) {

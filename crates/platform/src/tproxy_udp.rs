@@ -8,7 +8,7 @@ use tokio::net::UdpSocket;
 mod linux {
     use std::io;
     use std::mem::{size_of, zeroed};
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::net::SocketAddr;
     use std::os::fd::AsRawFd;
 
     use socket2::{Domain, Socket, Type};
@@ -17,6 +17,7 @@ mod linux {
 
     use super::TproxyDatagram;
     use crate::sockopt::setsockopt_int;
+    use crate::udp_batch::source;
 
     fn set_flag(socket: &Socket, level: libc::c_int, option: libc::c_int) -> io::Result<()> {
         setsockopt_int(socket.as_raw_fd(), level, option, 1)
@@ -54,30 +55,6 @@ mod linux {
         Ok(socket.into())
     }
 
-    fn socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
-        match i32::from(storage.ss_family) {
-            libc::AF_INET => {
-                // SAFETY: the family says the storage holds a `sockaddr_in`.
-                let sin = unsafe { &*std::ptr::from_ref(storage).cast::<libc::sockaddr_in>() };
-                Some(SocketAddr::V4(SocketAddrV4::new(
-                    Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
-                    u16::from_be(sin.sin_port),
-                )))
-            }
-            libc::AF_INET6 => {
-                // SAFETY: as above, for `sockaddr_in6`.
-                let sin6 = unsafe { &*std::ptr::from_ref(storage).cast::<libc::sockaddr_in6>() };
-                Some(SocketAddr::V6(SocketAddrV6::new(
-                    Ipv6Addr::from(sin6.sin6_addr.s6_addr),
-                    u16::from_be(sin6.sin6_port),
-                    0,
-                    0,
-                )))
-            }
-            _ => None,
-        }
-    }
-
     fn receive(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<TproxyDatagram> {
         // SAFETY: both are plain data that `recvmsg` fills in.
         let (mut name, mut msg): (libc::sockaddr_storage, libc::msghdr) =
@@ -98,7 +75,7 @@ mod linux {
         if read < 0 {
             return Err(io::Error::last_os_error());
         }
-        let src = socket_addr(&name).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        let src = source(&name).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
         let (mut dst, mut tos) = (None, None);
         // SAFETY: the CMSG macros walk what the kernel wrote within `msg_controllen`.
         unsafe {
@@ -106,21 +83,15 @@ mod linux {
             while !header.is_null() {
                 let data = libc::CMSG_DATA(header);
                 match ((*header).cmsg_level, (*header).cmsg_type) {
-                    (libc::SOL_IP, libc::IP_ORIGDSTADDR) => {
-                        let sin = std::ptr::read_unaligned(data.cast::<libc::sockaddr_in>());
-                        dst = Some(SocketAddr::V4(SocketAddrV4::new(
-                            Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
-                            u16::from_be(sin.sin_port),
-                        )));
-                    }
-                    (libc::SOL_IPV6, libc::IPV6_ORIGDSTADDR) => {
-                        let sin6 = std::ptr::read_unaligned(data.cast::<libc::sockaddr_in6>());
-                        dst = Some(SocketAddr::V6(SocketAddrV6::new(
-                            Ipv6Addr::from(sin6.sin6_addr.s6_addr),
-                            u16::from_be(sin6.sin6_port),
-                            0,
-                            0,
-                        )));
+                    (level @ libc::SOL_IP, libc::IP_ORIGDSTADDR)
+                    | (level @ libc::SOL_IPV6, libc::IPV6_ORIGDSTADDR) => {
+                        let len = match level {
+                            libc::SOL_IP => size_of::<libc::sockaddr_in>(),
+                            _ => size_of::<libc::sockaddr_in6>(),
+                        };
+                        let mut name: libc::sockaddr_storage = zeroed();
+                        std::ptr::copy_nonoverlapping(data, (&raw mut name).cast(), len);
+                        dst = source(&name);
                     }
                     (libc::SOL_IP, libc::IP_TOS) => {
                         tos = tos.or(Some(std::ptr::read_unaligned(data.cast::<u8>())));

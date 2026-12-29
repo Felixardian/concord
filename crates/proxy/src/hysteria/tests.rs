@@ -23,7 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
-use super::wire::{Defrag, UdpHeader, parse_udp, put_udp_header, udp_header_len};
+use super::wire::{UdpHeader, parse_udp, put_udp_header, udp_header_len};
 use crate::ctx::BuildCtx;
 use crate::testing::{
     HeldLookup, echo_once, lets_go_when_idle, quic_server, recv_in_place, test_env,
@@ -205,14 +205,16 @@ async fn relay_datagrams(
     conn: quinn::Connection,
     sessions: Arc<tokio::sync::Mutex<std::collections::HashMap<u32, Arc<UdpSocket>>>>,
 ) {
-    let mut defrag = Defrag::default();
+    let mut data = Vec::new();
     while let Ok(datagram) = conn.read_datagram().await {
         let Ok(message) = parse_udp(&datagram) else {
             continue;
         };
-        let Some(data) = defrag.feed(&message) else {
+        data.extend_from_slice(message.data);
+        if message.fragment + 1 < message.fragments {
             continue;
-        };
+        }
+        let data = std::mem::take(&mut data);
         let socket = sessions.lock().await.get(&message.session).cloned();
         if let Some(socket) = socket {
             let target = format!("{}:{}", message.host, message.port);

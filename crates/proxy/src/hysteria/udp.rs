@@ -1,62 +1,54 @@
-use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use concord_common::packet::{Take, poll_recv_lent};
 use concord_common::waiters::Ticket;
 use concord_common::{Address, PacketBuf, PacketSession, Tasks};
-use concord_quic::{DatagramHub, QuicStream};
+use concord_quic::{DatagramHub, Fragment, Inbox, QuicStream, Sessions};
 use rand::RngExt;
 use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::wire::{Defrag, UdpHeader, parse_udp, put_udp_header, udp_header_len};
+use super::wire::{UdpHeader, parse_udp, put_udp_header, udp_header_len};
 use crate::quic::{InboxSlot, datagram_error};
-use crate::util::lock;
-
-const QUEUE: usize = 64;
-
-type Inbox = mpsc::Sender<(Address, Vec<u8>)>;
 
 /// Hands the datagrams of one connection to the session they belong to.
 #[derive(Default)]
 pub(super) struct Hub {
-    sessions: Mutex<HashMap<u32, Inbox>>,
-    defrag: Mutex<Defrag>,
+    sessions: Sessions<Address>,
 }
 
 impl Hub {
-    pub(super) fn register(&self, id: u32) -> mpsc::Receiver<(Address, Vec<u8>)> {
-        let (inbox, rx) = mpsc::channel(QUEUE);
-        lock(&self.sessions).insert(id, inbox);
-        rx
+    fn register(&self, id: u32) -> Option<Inbox> {
+        let (_, inbox) = self.sessions.register(|_| Some(id))?;
+        Some(inbox)
     }
 
-    pub(super) fn remove(&self, id: u32) {
-        lock(&self.sessions).remove(&id);
+    fn remove(&self, id: u32) {
+        self.sessions.remove(id);
     }
 }
 
 impl DatagramHub for Hub {
     fn close_all(&self) {
-        lock(&self.sessions).clear();
+        self.sessions.close();
     }
 
     fn dispatch(&self, datagram: &Bytes) {
         let Ok(message) = parse_udp(datagram) else {
             return;
         };
-        let Some(data) = lock(&self.defrag).feed(&message) else {
-            return;
+        let part = Fragment {
+            packet: message.message,
+            index: message.fragment,
+            total: message.fragments,
+            addr: Some(Address::new(message.host, message.port)),
+            data: datagram.slice_ref(message.data),
         };
-        let Some(inbox) = lock(&self.sessions).get(&message.session).cloned() else {
-            return;
-        };
-        let _ = inbox.try_send((Address::new(message.host, message.port), data));
+        self.sessions.deliver(message.session, part, Some);
     }
 }
 
@@ -65,7 +57,7 @@ pub(super) struct Hy1Packets {
     id: u32,
     conn: quinn::Connection,
     hub: Arc<Hub>,
-    incoming: InboxSlot<mpsc::Receiver<(Address, Vec<u8>)>, Vec<u8>>,
+    incoming: InboxSlot,
     closed: Arc<AtomicBool>,
     hold: JoinHandle<()>,
     _conn_hold: Arc<dyn Send + Sync>,
@@ -81,8 +73,10 @@ impl Hy1Packets {
         control: QuicStream,
         conn_hold: Arc<dyn Send + Sync>,
         tasks: &Tasks,
-    ) -> Self {
-        let incoming = hub.register(id);
+    ) -> io::Result<Self> {
+        let incoming = hub
+            .register(id)
+            .ok_or_else(|| io::Error::other("hysteria: the UDP session cannot be opened"))?;
         let closed = Arc::new(AtomicBool::new(false));
         let hold = {
             let (hub, closed) = (hub.clone(), closed.clone());
@@ -94,7 +88,7 @@ impl Hy1Packets {
                 hub.remove(id);
             })
         };
-        Hy1Packets {
+        Ok(Hy1Packets {
             id,
             conn,
             hub,
@@ -102,7 +96,7 @@ impl Hy1Packets {
             closed,
             hold,
             _conn_hold: conn_hold,
-        }
+        })
     }
 
     fn send_datagram(&self, datagram: Vec<u8>) -> io::Result<()> {
@@ -191,7 +185,7 @@ impl PacketSession for Hy1Packets {
     }
 
     fn poll_lend(&self, cx: &mut Context<'_>, take: &mut Take<'_>) -> Poll<io::Result<()>> {
-        self.incoming.poll_lend(cx, mpsc::Receiver::poll_recv, take)
+        self.incoming.poll_lend(cx, Inbox::poll_recv, take)
     }
 
     fn close(&self) {
@@ -203,6 +197,40 @@ impl PacketSession for Hy1Packets {
 impl Drop for Hy1Packets {
     fn drop(&mut self) {
         self.hold.abort();
-        self.hub.remove(self.id);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unit tests")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datagrams_whose_pieces_interleave_all_arrive() {
+        let hub = Hub::default();
+        let mut inbox = hub.register(7).unwrap();
+        for (message, fragment, data) in [(1, 0, "a"), (2, 0, "x"), (1, 1, "b"), (2, 1, "y")] {
+            let mut datagram = Vec::new();
+            put_udp_header(
+                &mut datagram,
+                &UdpHeader {
+                    session: 7,
+                    host: "1.1.1.1",
+                    port: 53,
+                    message,
+                    fragment,
+                    fragments: 2,
+                    data_len: 1,
+                },
+            );
+            datagram.extend_from_slice(data.as_bytes());
+            hub.dispatch(&datagram.into());
+        }
+        let mut got = Vec::new();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        while let Poll::Ready(Some((_, data))) = inbox.poll_recv(&mut cx) {
+            got.push(data);
+        }
+        assert_eq!(got, [&b"ab"[..], b"xy"]);
     }
 }
