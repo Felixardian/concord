@@ -8,6 +8,7 @@ pub(super) mod support;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use concord_common::dns_relay::DnsHijack;
@@ -275,6 +276,38 @@ async fn a_tcp_upstream_by_name_gives_an_outbound_that_needs_one_an_address() {
                 Some(&(via.to_string(), target)),
                 "{url}#{via}: {connects:?}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_upstream_by_name_resolves_by_the_ipv6_switch_as_it_is_now() {
+    let server = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+    for on in [false, true] {
+        let asked_v6 = Arc::new(AtomicBool::new(false));
+        let note = asked_v6.clone();
+        let bootstrap: Handler = Arc::new(move |req| {
+            if req.queries.first()?.query_type == RecordType::AAAA {
+                note.store(true, Ordering::SeqCst);
+            }
+            answer_with(Ipv4Addr::LOCALHOST)(req)
+        });
+        let bootstrap = serve_udp(bootstrap, Duration::ZERO).await;
+        let mut cfg = config(&[format!("udp://upstream.test:{}", server.addr.port())]);
+        cfg.default_nameserver = vec![up(&bootstrap.udp_url())];
+        let mut deps = deps(&Arc::new(Sink::default()));
+        deps.ipv6 = !on;
+        let resolver = crate::Resolver::new(&cfg, &HostsConfig::default(), deps).unwrap();
+        resolver.set_ipv6(on);
+        assert_eq!(
+            lookup_v4(&resolver, "one.test").await.unwrap(),
+            vec![ip("10.0.0.1")]
+        );
+        let asked = || asked_v6.load(Ordering::SeqCst);
+        if on {
+            assert!(concord_test_support::eventually(asked).await);
+        } else {
+            assert!(!asked());
         }
     }
 }

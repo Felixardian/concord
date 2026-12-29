@@ -299,12 +299,13 @@ fn mock(item: &Value) -> Result<Option<Out>, Refusal> {
     };
     let (body, data, content_type) = match (item.get("base64"), item.get("text")) {
         (Some(encoded), _) => {
+            let data = text_of(encoded);
             let bytes = STANDARD
-                .decode(text_of(encoded).trim())
+                .decode(data.trim())
                 .map_err(|err| unreadable(format!("invalid base64: {err}")))?;
             (
                 MapLocalBody::Base64(bytes),
-                String::new(),
+                data,
                 "application/octet-stream",
             )
         }

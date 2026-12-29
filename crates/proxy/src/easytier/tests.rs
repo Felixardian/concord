@@ -502,3 +502,48 @@ async fn the_hosts_tcp_buffer_ceilings_reach_the_stack() {
         ceilings
     );
 }
+
+struct ForSession(std::sync::Arc<dyn concord_common::HostResolver>);
+
+#[async_trait::async_trait]
+impl concord_common::HostResolver for ForSession {
+    async fn lookup(
+        &self,
+        _: &str,
+        _: concord_common::IpVersion,
+        _: concord_common::Initiator,
+    ) -> std::io::Result<concord_common::LookupIps> {
+        Err(std::io::Error::other("the dial's resolver was replaced"))
+    }
+
+    fn for_session(&self) -> Option<&std::sync::Arc<dyn concord_common::HostResolver>> {
+        Some(&self.0)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_udp_session_resolves_names_with_the_session_resolver() {
+    use concord_common::{Address, DialCx, DialEnv, Initiator};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let env = DialEnv {
+        resolver: Arc::new(ForSession(Arc::new(crate::testing::IpOnly))),
+        ..crate::testing::test_env()
+    };
+    let home = tempfile::tempdir().unwrap();
+    let tracked = crate::testing::Tracked::new();
+    let ctx = tracked
+        .ctx()
+        .with_home(Arc::new(concord_platform::HomeDir::new(home.path())));
+    ctx.underlay.bind(&env);
+    let node = crate::build_outbound(&node_def(json!({})), &ctx).unwrap();
+    let cx = DialCx::new(&env, Initiator::Proxy, None);
+    let named = Address::new("localhost", 53);
+    let session = tokio::time::timeout(Duration::from_secs(20), node.associate(&cx, &named))
+        .await
+        .expect("the node never came up");
+    assert!(session.is_ok(), "{:?}", session.err());
+    drop((session, node));
+    assert!(tracked.ended_within(Duration::from_secs(20)).await);
+}

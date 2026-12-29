@@ -126,6 +126,39 @@ async fn names_are_answered_from_the_hosts() {
 }
 
 #[tokio::test]
+async fn a_name_below_a_device_is_answered_only_where_the_device_has_subdomains() {
+    let mut plan = plan(vec![("tail.ts.net", Vec::<Resolver>::new())]);
+    let addrs = |list: &[&str]| list.iter().map(|addr| addr.parse().unwrap()).collect();
+    let mut device = |name: &str, list: &[&str]| {
+        plan.subdomains.insert(name.to_owned(), addrs(list));
+    };
+    device("node.tail.ts.net", &["100.64.0.1", "fd7a:115c:a1e0::1"]);
+    device("near.node.tail.ts.net", &["100.64.0.3"]);
+    // An extra record of the device's own name leaves its subdomains to the device.
+    plan.hosts
+        .insert("node.tail.ts.net".into(), addrs(&["192.0.2.9"]));
+    plan.hosts
+        .insert("own.node.tail.ts.net".into(), addrs(&["192.0.2.8"]));
+
+    for (name, answer) in [
+        ("App.Node.tail.ts.net", ok(&["100.64.0.1"])),
+        ("a.b.c.node.tail.ts.net", ok(&["100.64.0.1"])),
+        ("x.near.node.tail.ts.net", ok(&["100.64.0.3"])),
+        ("node.tail.ts.net", ok(&["192.0.2.9"])),
+        ("own.node.tail.ts.net", ok(&["192.0.2.8"])),
+        ("app.four.tail.ts.net", nxdomain()),
+        ("gone.tail.ts.net", nxdomain()),
+    ] {
+        assert_eq!(split(&plan, name, RecordType::A).await, answer, "{name}");
+    }
+    let below = |kind| split(&plan, "app.node.tail.ts.net", kind);
+    assert_eq!(below(RecordType::AAAA).await, ok(&["fd7a:115c:a1e0::1"]));
+    assert_eq!(below(RecordType::TXT).await, ok(&[]));
+    let near = split(&plan, "x.near.node.tail.ts.net", RecordType::AAAA).await;
+    assert_eq!(near, ok(&[]));
+}
+
+#[tokio::test]
 async fn a_route_without_a_resolver_is_authoritative() {
     let plan = plan(vec![
         ("tail.ts.net", Vec::new()),

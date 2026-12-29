@@ -656,6 +656,144 @@ impl ScriptDial for SessionDial {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::body::{ExchangeBody, empty};
+    use crate::body_pool::BodyLease;
+    use crate::exchange::{OutRequest, Target};
+    use crate::target::TargetUrl;
+    use crate::testing::{
+        Rig, Service, TestServer, decrypting, flow, full_body, rig_for, start_service,
+    };
+
+    fn soon(what: &str, check: impl Fn() -> bool) {
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        while !check() {
+            assert!(std::time::Instant::now() < limit, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Answers over HTTP/2, except `/held`, which it counts and never answers.
+    async fn h2_server(held: Arc<AtomicUsize>) -> TestServer {
+        let service: Service = Arc::new(move |request| {
+            let held = held.clone();
+            Box::pin(async move {
+                if request.uri().path() == "/held" {
+                    held.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                }
+                http::Response::new(full_body("ok"))
+            })
+        });
+        start_service(&["h2"], service).await
+    }
+
+    async fn h2_session(server: &TestServer) -> (Rig, Arc<Session>) {
+        let rig = rig_for(server, None);
+        let errors = rig.config(decrypting(serde_json::json!({}))).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        rig.mitm.set_capture(true);
+        let core = rig.mitm.engine().unwrap().core.clone();
+        let host = "example.test".to_owned();
+        let session = Session::new(core, Scheme::Https, host, flow("example.test", 443));
+        (rig, session)
+    }
+
+    async fn send(session: Arc<Session>, path: &str, cap: Cap) -> Result<http::StatusCode, String> {
+        let url = TargetUrl::parse_http(&format!("https://example.test{path}")).unwrap();
+        let lease = BodyLease::empty(session.core.shared.bodies.clone());
+        let out = OutRequest {
+            method: http::Method::POST,
+            headers: http::HeaderMap::new(),
+            host: None,
+            url: url.clone(),
+            body: ExchangeBody::open(empty(), Some(0), lease),
+            streamed: false,
+        };
+        let target = Target {
+            method: http::Method::POST,
+            url,
+            rewritten: false,
+            http1: false,
+            version: "HTTP/2.0",
+            id: String::new(),
+            answer: None,
+            abort: false,
+            over_limit: None,
+            cap,
+        };
+        match session.round_trip(out, &target, false).await {
+            Ok((response, ..)) => Ok(response.status()),
+            Err(crate::exchange::Unsent::Failed(why)) => Err(why),
+            Err(_) => Err("rejected".into()),
+        }
+    }
+
+    fn all_closed(session: &Session) -> bool {
+        lock(&session.pool).values().flatten().all(UpConn::closed)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_request_whose_pooled_h2_connection_closes_before_it_is_sent_takes_a_new_one() {
+        let (rt, origin) = (runtime(), runtime());
+        let held = Arc::new(AtomicUsize::new(0));
+        let first = origin.block_on(h2_server(held.clone()));
+        let second = rt.block_on(h2_server(held));
+        let (rig, session) = rt.block_on(h2_session(&first));
+        let sent = rt.block_on(send(session.clone(), "/", Cap::default()));
+        assert_eq!(sent, Ok(http::StatusCode::OK));
+        rig.dialer.route("example.test", second.addr);
+
+        let captures = session.core.shared.captures.clone();
+        let cap = captures.begin(
+            "POST",
+            "https://example.test/",
+            "HTTP/2.0",
+            Default::default,
+        );
+        let answer = captures.stalled(|| {
+            let answer = rt.spawn(send(session.clone(), "/", cap.clone()));
+            // It has the pooled connection, and waits to be filed under it.
+            soon("no connection was taken", || cap.connection().is_some());
+            drop(origin);
+            soon("the connection stayed open", || {
+                // The blocked worker may be the one that polled for I/O: this wakes another.
+                rt.spawn(std::future::ready(()));
+                all_closed(&session)
+            });
+            answer
+        });
+        let answer = rt.block_on(answer).unwrap();
+        assert_eq!(answer, Ok(http::StatusCode::OK));
+        assert_eq!(second.connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_request_the_server_has_received_is_not_sent_again() {
+        let (rt, origin) = (runtime(), runtime());
+        let held = Arc::new(AtomicUsize::new(0));
+        let first = origin.block_on(h2_server(held.clone()));
+        let second = rt.block_on(h2_server(held.clone()));
+        let (rig, session) = rt.block_on(h2_session(&first));
+        let sent = rt.block_on(send(session.clone(), "/", Cap::default()));
+        assert_eq!(sent, Ok(http::StatusCode::OK));
+        rig.dialer.route("example.test", second.addr);
+
+        let answer = rt.spawn(send(session, "/held", Cap::default()));
+        soon("the request never arrived", || {
+            held.load(Ordering::SeqCst) == 1
+        });
+        drop(origin);
+        assert!(rt.block_on(answer).unwrap().is_err());
+        assert_eq!(second.connections.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn an_activity_ends_even_after_a_holder_poisoned_its_clock() {

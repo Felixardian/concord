@@ -25,6 +25,15 @@ impl StartArgs {
     pub fn config(&self) -> &NodeConfig {
         &self.1.node
     }
+
+    /// Reads `tcp_concurrent` and `ipv6` as the node's next dial would take them.
+    pub fn dial_flags(&self) -> impl Fn() -> (bool, bool) + Send + Sync + 'static {
+        let env = self.0.gen_env.env.clone();
+        move || {
+            let env = env.load();
+            (env.tcp_concurrent, env.ipv6)
+        }
+    }
 }
 
 /// Handle to a started node returned from a test starter.

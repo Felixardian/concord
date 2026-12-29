@@ -381,4 +381,20 @@ mod tests {
         };
         assert!(session_id_generator(&small).is_err());
     }
+
+    #[test]
+    fn a_session_length_past_the_longest_url_is_refused() {
+        let ids = |length: &str| {
+            session_id_generator(&XhttpOptions {
+                session_table: "number".into(),
+                session_length: length.into(),
+                ..XhttpOptions::default()
+            })
+        };
+        assert_eq!(ids("65534").unwrap().generate().len(), 65534);
+        for length in ["65535", "16-65535", "16-2000000000"] {
+            let refused = ids(length).err().unwrap().to_string();
+            assert!(refused.contains("at most 65534"), "{length}: {refused}");
+        }
+    }
 }

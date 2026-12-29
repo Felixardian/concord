@@ -275,21 +275,17 @@ fn decode_socks_http(
     } else {
         link.fragment.clone()
     };
-    let (mut username, mut password) = (String::new(), String::new());
-    if let Some(user) = &link.user {
-        let encoded = match &link.password {
-            Some(pass) => format!("{user}:{pass}"),
-            None => user.clone(),
-        };
-        let decoded = decode_base64_std(&encoded)
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or(encoded);
-        let parts: Vec<&str> = decoded.split(':').collect();
-        username = parts.first().copied().unwrap_or_default().to_string();
-        if parts.len() == 2 {
-            password = parts.get(1).copied().unwrap_or_default().to_string();
-        }
-    }
+    let encoded = match &link.password {
+        Some(_) => None,
+        None => decode_base64_std(link.username()).and_then(|b| String::from_utf8(b).ok()),
+    };
+    let (username, password) = match &encoded {
+        Some(both) => both.split_once(':').unwrap_or((both, "")),
+        None => (
+            link.username(),
+            link.password.as_deref().unwrap_or_default(),
+        ),
+    };
     let kind = if matches!(scheme, "http" | "https") {
         "http"
     } else {

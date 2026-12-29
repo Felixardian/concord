@@ -3,7 +3,7 @@ use concord_proto::ApiError;
 use concord_proto::types::*;
 use serde_json::{Map, Value};
 
-use super::Control;
+use super::{Control, core_error};
 use crate::convert;
 
 fn mappings(values: Vec<Value>, field: &str) -> Result<Vec<Map<String, Value>>, ApiError> {
@@ -36,7 +36,8 @@ impl Control {
         params: ValidateProxiesParams,
     ) -> Result<IssueList, ApiError> {
         let proxies = mappings(params.proxies, "proxies")?;
-        Ok(issues(ops::validate_proxies(&proxies)))
+        let found = self.engine.validate_proxies(proxies).await;
+        Ok(issues(found.map_err(core_error)?))
     }
 
     pub(super) async fn validate_filters(

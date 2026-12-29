@@ -466,6 +466,15 @@ impl Mesh {
         Committed::Applied
     }
 
+    /// Later dials through the `dialer-proxy` take these, a running node's too.
+    pub fn set_dial_flags(&self, tcp_concurrent: bool, ipv6: bool) {
+        if let Some(spec) = &mut self.lock_current().spec {
+            spec.env.tcp_concurrent = tcp_concurrent;
+            spec.env.ipv6 = ipv6;
+            spec.slot().swap_env(&spec.env, &spec.sock_opts);
+        }
+    }
+
     /// Synchronous stop half: executes the 3-step teardown on the active slot (declare -> off-lock
     /// revoke -> publish Stopped / Sealed and `running = false`) without waiting for the node to stop.
     pub fn halt(&self) {
@@ -777,6 +786,43 @@ mod tests {
             assert_eq!(seen.await.expect("no SYN reached the node"), Some(scale));
             mesh.stop().await;
         }
+    }
+
+    #[tokio::test]
+    async fn the_dial_flags_reach_a_running_node_and_the_one_started_next() {
+        let (started, mut nodes) = tokio::sync::mpsc::unbounded_channel();
+        let starter: NodeStarter = Arc::new(move |start, _, tasks| {
+            let _ = started.send(start.gen_env.env.clone());
+            let launch = Launch::spawn_with(start, &tasks, |_| {
+                TestNode::new(Arc::new(TestState::default())).ready()
+            })?;
+            launch.bridge.runs_on(&["100.64.0.1"]);
+            Some(launch)
+        });
+        let tracked = crate::testing::Tracked::new();
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let spec = sample_spec(&mesh, true).await;
+        let committed = mesh.commit(spec, CommitTarget::Running).await;
+        assert_eq!(committed, Ok(Committed::Applied));
+        let limit = Duration::from_secs(5);
+        let running = tokio::time::timeout(limit, nodes.recv());
+        let running = running.await.expect("no node was started").unwrap();
+        mesh.set_dial_flags(true, false);
+        let env = running.load_full();
+        assert_eq!((env.tcp_concurrent, env.ipv6), (true, false));
+        assert!(nodes.try_recv().is_err(), "the node was restarted");
+
+        mesh.stop().await;
+        mesh.set_dial_flags(false, false);
+        assert_eq!(mesh.start_current().await, Committed::Applied);
+        let next = tokio::time::timeout(limit, nodes.recv());
+        let env = next
+            .await
+            .expect("no node was started")
+            .unwrap()
+            .load_full();
+        assert_eq!((env.tcp_concurrent, env.ipv6), (false, false));
+        mesh.stop().await;
     }
 
     #[tokio::test]

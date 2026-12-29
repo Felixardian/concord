@@ -5286,3 +5286,32 @@ async fn a_node_is_told_once_of_each_link_change() {
     }
     engine.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_patch_of_the_dial_switches_reaches_the_running_node() {
+    use concord_mesh::test_support::{TestNodeStarter, spawn_stub};
+
+    type Flags = Box<dyn Fn() -> (bool, bool) + Send + Sync>;
+    let nodes = Arc::new(StdMutex::new(Vec::<Flags>::new()));
+    let started = nodes.clone();
+    let starter: TestNodeStarter = Arc::new(move |start, tasks| {
+        lock(&started).push(Box::new(start.dial_flags()));
+        spawn_stub(start, &tasks, None, None, Box::new(())).0
+    });
+    let (engine, _, _home) = running_as(
+        engine_with_mesh_starter(quiet_config(), starter),
+        "mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\n    control-url: https://headscale.example\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .await;
+    assert!(concord_test_support::eventually(|| !lock(&nodes).is_empty()).await);
+    let flags = || -> Vec<(bool, bool)> { lock(&nodes).iter().map(|read| read()).collect() };
+    assert_eq!(flags(), [(false, true)]);
+    let patch = GeneralPatch {
+        ipv6: Some(false),
+        tcp_concurrent: Some(true),
+        ..GeneralPatch::default()
+    };
+    engine.update(patch.into()).await.unwrap();
+    assert_eq!(flags(), [(true, false)]);
+    engine.shutdown().await;
+}

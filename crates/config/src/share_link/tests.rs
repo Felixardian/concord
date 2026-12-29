@@ -817,3 +817,138 @@ fn a_bad_query_pair_is_skipped_or_refuses_the_link_as_mihomo_reads_that_query() 
     assert_eq!(ssr("remarks=bm9kZQ")[0]["name"], "node");
     assert!(ssr("remarks=bm9kZQ&bad=%zz").is_empty());
 }
+
+#[test]
+fn a_node_whose_protection_no_link_carries_has_no_link() {
+    let trojan =
+        json!({"name": "t", "type": "trojan", "server": "a.example", "port": 443, "password": "p"});
+    let socks = json!({"name": "s", "type": "socks5", "server": "a.example", "port": 443,
+        "username": "u", "password": "p"});
+    let with = |node: &Value, key: &str, value: Value| {
+        let mut node = object(node.clone());
+        node.insert(key.to_owned(), value);
+        encode_link(&node)
+    };
+    for (node, key, value) in [
+        (&socks, "tls", json!(true)),
+        (&socks, "TLS", json!(true)),
+        (&trojan, "reality-opts", json!({"public-key": "pk"})),
+        (&trojan, "reality_opts", json!({"Public_Key": "pk"})),
+        (&trojan, "ss-opts", json!({"enabled": true})),
+        (&trojan, "ss_opts", json!({"Enabled": true})),
+    ] {
+        assert_eq!(with(node, key, value), "", "{key}");
+    }
+    for (node, key, value) in [
+        (&socks, "tls", json!(false)),
+        (&trojan, "reality-opts", json!({"public-key": ""})),
+        (&trojan, "ss-opts", json!({"enabled": false})),
+    ] {
+        assert_eq!(with(node, key, value), encode_link(&object(node.clone())));
+    }
+    // REALITY is not used over WebSocket.
+    let mut ws = object(trojan);
+    ws.insert("network".into(), json!("ws"));
+    let plain = encode_link(&ws);
+    ws.insert("reality-opts".into(), json!({"public-key": "pk"}));
+    assert_eq!(encode_link(&ws), plain);
+    assert!(plain.starts_with("trojan://"), "{plain}");
+}
+
+#[test]
+fn a_link_reads_the_keys_as_the_core_does() {
+    let link = |node: Value| encode_link(&object(node));
+    let https =
+        link(json!({"name": "h", "type": "http", "server": "a.example", "port": 443, "TLS": true}));
+    assert_eq!(https, "https://a.example:443#h");
+    let as_written = json!({"name": "v", "type": "vless", "server": "a.example", "port": 443, "uuid": "u",
+        "tls": true, "servername": "s.example", "client-fingerprint": "chrome", "packet-addr": true,
+        "reality-opts": {"public-key": "pk", "short-id": "ab"},
+        "network": "ws", "ws-opts": {"path": "/p", "headers": {"Host": "h.example"}, "max-early-data": 2048}});
+    let otherwise = json!({"Name": "v", "type": "vless", "SERVER": "a.example", "Port": 443, "UUID": "u",
+        "TLS": true, "ServerName": "s.example", "client_fingerprint": "chrome", "Packet_Addr": true,
+        "reality_opts": {"Public_Key": "pk", "short_id": "ab"},
+        "Network": "WS", "ws_opts": {"Path": "/p", "Headers": {"host": "h.example"}, "max_early_data": 2048}});
+    assert_eq!(link(otherwise), link(as_written));
+    // HTTP obfuscation sends only a header spelled `Host`.
+    let http = |host: &str| {
+        link(
+            json!({"name": "v", "type": "vless", "server": "a.example", "port": 80, "uuid": "u",
+            "network": "http", "http-opts": {"path": ["/p"], "headers": {host: ["h.example"]}}}),
+        )
+    };
+    assert!(http("Host").contains("host=h.example"));
+    assert!(!http("host").contains("h.example"));
+}
+
+#[test]
+fn the_type_of_a_link_is_the_key_the_core_reads() {
+    let mut node = object(json!({"Type": "http", "name": "s", "server": "a.example", "port": 443}));
+    assert_eq!(encode_link(&node), "");
+    node.insert("type".into(), json!("socks5"));
+    assert_eq!(encode_link(&node), "socks5://a.example:443#s");
+    node.insert("tls".into(), json!(true));
+    assert_eq!(encode_link(&node), "");
+}
+
+#[test]
+fn a_link_reads_back_with_the_udp_wrapping_the_node_dials_with() {
+    use crate::proxy::PacketEncoding;
+
+    let udp = |node: &Map| {
+        let flag = |key: &str| node.get(key) == Some(&json!(true));
+        let encoding = node.get("packet-encoding").and_then(Value::as_str);
+        let (packet_addr, xudp, encoding) = (
+            flag("packet-addr"),
+            flag("xudp"),
+            encoding.unwrap_or_default(),
+        );
+        if node["type"] == "vmess" {
+            PacketEncoding::of_vmess(packet_addr, xudp, encoding)
+        } else {
+            Some(PacketEncoding::of_vless(packet_addr, xudp, encoding))
+        }
+    };
+    for kind in ["vmess", "vless"] {
+        for encoding in ["", "packet", "packetaddr", "xudp", "other"] {
+            for (packet_addr, xudp) in [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let node = object(
+                    json!({"name": "n", "type": kind, "server": "a.example", "port": 443,
+                    "uuid": "u", "cipher": "auto", "packet-addr": packet_addr, "xudp": xudp,
+                    "packet-encoding": encoding}),
+                );
+                let link = encode_link(&node);
+                let read = decode_subscription_text(&link).unwrap();
+                assert_eq!(udp(&read[0]), udp(&node), "{node:?} as {link}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_colon_in_the_credentials_of_a_proxy_link_is_kept() {
+    use base64::Engine as _;
+
+    let encoded = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+    for scheme in ["http", "https", "socks", "socks5"] {
+        for (user, username, password) in [
+            ("a%3Ab:c%3Ad".to_owned(), "a:b", "c:d"),
+            ("me:p:q".to_owned(), "me", "p:q"),
+            (encoded("me:p:q"), "me", "p:q"),
+            (encoded("me:secret"), "me", "secret"),
+            (encoded("me"), "me", ""),
+            ("me".to_owned(), "me", ""),
+        ] {
+            let node = decode_link(&format!("{scheme}://{user}@a.example:1080#n"));
+            assert_eq!(node[0]["username"], username, "{scheme} {user}");
+            assert_eq!(node[0]["password"], password, "{scheme} {user}");
+        }
+    }
+    check(
+        json!({"name": "s", "type": "socks5", "server": "a.example", "port": 1080, "username": "a:b",
+            "password": "c:d"}),
+        "socks5://",
+        &[("username", "a:b"), ("password", "c:d")],
+    );
+}

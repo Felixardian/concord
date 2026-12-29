@@ -675,6 +675,12 @@ impl CaptureStore {
     pub(crate) fn tracked_bytes(&self) -> i64 {
         lock(&self.inner).bytes
     }
+
+    /// Runs `during` while no exchange can be filed under a connection.
+    pub(crate) fn stalled<T>(&self, during: impl FnOnce() -> T) -> T {
+        let _held = lock(&self.inner);
+        during()
+    }
 }
 
 #[cfg(test)]

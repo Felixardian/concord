@@ -9,6 +9,7 @@ use concord_config::{
     Capabilities, Map, Platform, crypt, filter, parse_proxy, parse_raw, share_link,
 };
 use concord_platform::{CallerScope, HomeDir};
+use concord_proxy::{BuildCtx, build_outbound};
 use serde_json::Value;
 
 use crate::apply;
@@ -226,12 +227,17 @@ pub async fn dump_rule_set(scope: CallerScope, path: String) -> Result<String, F
         .map_err(|errors| Failure::core(errors.join("\n")))
 }
 
-pub fn validate_proxies(proxies: &[Map]) -> Vec<ValidationIssue> {
+/// With `ctx`, also builds each node, which reads the certificate and key files it names but
+/// starts nothing.
+pub(crate) fn validate_proxies(proxies: &[Map], ctx: Option<&BuildCtx>) -> Vec<ValidationIssue> {
     let capabilities = Capabilities::of_build(Platform::TARGET);
     let mut issues = Vec::new();
     for (index, proxy) in proxies.iter().enumerate() {
         let message = match parse_proxy(proxy, &capabilities) {
-            Ok(ProxyParse::Ok(_)) => continue,
+            Ok(ProxyParse::Ok(def)) => match ctx.map(|ctx| build_outbound(&def, ctx)) {
+                Some(Err(err)) => err.to_string(),
+                _ => continue,
+            },
             Ok(ProxyParse::Quarantined { reason, .. }) => reason,
             Err(err) => err.to_string(),
         };

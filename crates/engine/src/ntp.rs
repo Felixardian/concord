@@ -435,6 +435,32 @@ mod tests {
         (nanos - want).abs() < 2_000_000_000
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_running_service_asks_through_the_environment_in_force() {
+        let via = |skew| {
+            env(Arc::new(ViaSkewed {
+                skew,
+                asked: Mutex::default(),
+            }))()
+        };
+        let current = Arc::new(Mutex::new(via(HOUR)));
+        let clock = Arc::new(ClockOffset::default());
+        let stop = CancellationToken::new();
+        let read = current.clone();
+        start_with(
+            &tokio::runtime::Handle::current(),
+            settings("ntp.test", 123, "hop", false),
+            Box::new(move || lock(&read).clone()),
+            clock.clone(),
+            recorder().0,
+            stop.clone(),
+        );
+        assert!(settled(&clock, |nanos| near(nanos, HOUR)).await);
+        *lock(&current) = via(-HOUR);
+        assert!(settled(&clock, |nanos| near(nanos, -HOUR)).await);
+        stop.cancel();
+    }
+
     #[test]
     fn the_wire_form_matches_the_rfc() {
         let packet = request(0x0102_0304_0506_0708);

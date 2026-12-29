@@ -16,6 +16,7 @@ use concord_dns::{QueryError, QueryView};
 use concord_group::{Outbounds, SelectionStore};
 use concord_net::{LoopbackGuard, Sockets};
 use concord_platform::{CallerScope, HomeDir, Platform};
+use concord_proxy::BuildCtx;
 use concord_rules::geo::GeoStore;
 use concord_tls::TrustStore;
 use concord_tun::{StackStats, StatsSnapshot};
@@ -389,6 +390,18 @@ impl Engine {
     /// The file a reload that names none reads again; without one it reads the working profile.
     pub fn set_started_from(&self, file: Option<(CallerScope, PathBuf)>) {
         *lock(&self.config.started_from) = file;
+    }
+
+    /// Before the core has a home, nodes are only parsed: the files they name are relative to it.
+    pub async fn validate_proxies(
+        &self,
+        proxies: Vec<concord_config::Map>,
+    ) -> Result<Vec<crate::ValidationIssue>, Failure> {
+        let ctx = self.home().map(|home| {
+            let trust = TrustStore::from_parts(Vec::new(), &[], Vec::new());
+            BuildCtx::new(trust, self.env.proxy_tasks.tasks()).with_home(home)
+        });
+        ops::blocking(move || ops::validate_proxies(&proxies, ctx.as_ref())).await
     }
 
     /// The context a profile this engine applies is loaded in.

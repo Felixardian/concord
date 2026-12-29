@@ -310,6 +310,8 @@ pub(crate) struct RelayNode {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DnsPlan {
     pub(crate) hosts: BTreeMap<String, Vec<IpAddr>>,
+    /// The devices that also answer for every name below their own.
+    pub(crate) subdomains: BTreeMap<String, Vec<IpAddr>>,
     pub(crate) routes: Vec<(String, Vec<Upstream>)>,
     pub(crate) search: Vec<String>,
 }

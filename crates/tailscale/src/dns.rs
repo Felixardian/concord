@@ -180,7 +180,8 @@ fn local<'a>(plan: &'a DnsPlan, name: &str, kind: RecordType) -> Option<Local<'a
     let made = service(name, kind).or_else(|| via(name, kind));
     let known = made
         .as_deref()
-        .or_else(|| plan.hosts.get(name).map(Vec::as_slice));
+        .or_else(|| plan.hosts.get(name).map(Vec::as_slice))
+        .or_else(|| device_above(plan, name));
     let Some(addrs) = known else {
         let zone = zone_of(plan, name)?;
         return Some((ResponseCode::NXDomain, None, Some(zone)));
@@ -197,6 +198,14 @@ fn local<'a>(plan: &'a DnsPlan, name: &str, kind: RecordType) -> Option<Local<'a
     let record = wanted.map(|&ip| address(ip));
     let zone = record.is_none().then(|| zone_of(plan, name)).flatten();
     Some((ResponseCode::NoError, record, zone))
+}
+
+fn device_above<'a>(plan: &'a DnsPlan, name: &str) -> Option<&'a [IpAddr]> {
+    if plan.subdomains.is_empty() {
+        return None;
+    }
+    let mut parents = std::iter::successors(name.split_once('.'), |(_, rest)| rest.split_once('.'));
+    parents.find_map(|(_, parent)| plan.subdomains.get(parent).map(Vec::as_slice))
 }
 
 fn reverse<'a>(plan: &'a DnsPlan, name: &str) -> Option<Local<'a>> {

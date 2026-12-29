@@ -605,3 +605,21 @@ fn a_cron_expression_an_argument_fills_in_keeps_every_field() {
         );
     }
 }
+
+#[test]
+fn a_base64_mock_keeps_the_data_as_written() {
+    let def = read(
+        r#"[Rewrite]
+response if ${url} ~= /api/ then response.body.mock("json", "e30=", 200, true)
+^http://a\.test mock-response-body data-type=json data="e30=" mock-data-is-base64=true
+"#,
+        &[],
+    );
+    assert_eq!(ignored(&def), []);
+    assert_eq!(def.lists.map_local.len(), 2);
+    for line in &def.lists.map_local {
+        let mock = line.def.as_ref().unwrap();
+        assert_eq!(mock.body, MapLocalBody::Base64(b"{}".to_vec()));
+        assert_eq!(mock.data, "e30=");
+    }
+}

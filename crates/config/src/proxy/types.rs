@@ -331,6 +331,32 @@ pub struct SsOpts {
     pub client_fingerprint: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketEncoding {
+    PacketAddr,
+    Xudp,
+}
+
+impl PacketEncoding {
+    /// `None` is the protocol's own UDP. `xudp` in either key wins.
+    pub fn of_vmess(packet_addr: bool, xudp: bool, encoding: &str) -> Option<Self> {
+        match encoding {
+            "xudp" => Some(Self::Xudp),
+            _ if xudp => Some(Self::Xudp),
+            "packetaddr" | "packet" => Some(Self::PacketAddr),
+            _ => packet_addr.then_some(Self::PacketAddr),
+        }
+    }
+
+    pub fn of_vless(packet_addr: bool, xudp: bool, encoding: &str) -> Self {
+        match encoding {
+            "packetaddr" | "packet" => Self::PacketAddr,
+            _ if packet_addr && !xudp => Self::PacketAddr,
+            _ => Self::Xudp,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VmessOpts {
     pub server: String,

@@ -6,47 +6,61 @@ use serde_json::{Value, json};
 
 use super::urlx::{EscapeMode, bracketed, escape, query_pairs, user_text, write_pairs};
 use crate::Map;
-use crate::lenient::{scalar_text, to_bool};
+use crate::lenient::{self, scalar_text, to_bool};
+use crate::proxy::PacketEncoding;
 
-#[derive(Clone, Copy)]
-struct Fields<'a>(Option<&'a Map>);
+/// The keys of a node as the core matches them, in any case and with `_` for `-`.
+struct Fields<'a>(Option<lenient::Fields<'a>>);
 
 impl<'a> Fields<'a> {
-    fn str(self, key: &str) -> String {
-        self.0
-            .and_then(|map| map.get(key))
-            .and_then(scalar_text)
-            .unwrap_or_default()
+    fn new(map: Option<&'a Map>) -> Self {
+        Fields(map.map(|map| lenient::Fields::new(map, "", true)))
     }
 
-    fn flag(self, key: &str) -> bool {
-        self.0
-            .and_then(|map| map.get(key))
-            .and_then(to_bool)
-            .unwrap_or(false)
+    fn raw(&self, key: &str) -> Option<&'a Value> {
+        self.0.as_ref()?.raw(key)
     }
 
-    fn sub(self, key: &str) -> Fields<'a> {
-        match self.0.and_then(|map| map.get(key)) {
-            Some(Value::Object(map)) => Fields(Some(map)),
-            _ => Fields(None),
-        }
+    fn map(&self, key: &str) -> Option<&'a Map> {
+        self.raw(key)?.as_object()
     }
 
-    fn list(self, key: &str) -> Vec<String> {
-        match self.0.and_then(|map| map.get(key)) {
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|item| scalar_text(item).unwrap_or_else(|| item.to_string()))
-                .collect(),
-            Some(Value::String(text)) if !text.is_empty() => vec![text.clone()],
-            _ => Vec::new(),
-        }
+    fn str(&self, key: &str) -> String {
+        self.raw(key).and_then(scalar_text).unwrap_or_default()
     }
 
-    fn first(self, key: &str) -> String {
+    fn flag(&self, key: &str) -> bool {
+        self.raw(key).and_then(to_bool).unwrap_or(false)
+    }
+
+    fn sub(&self, key: &str) -> Fields<'a> {
+        Fields::new(self.map(key))
+    }
+
+    fn list(&self, key: &str) -> Vec<String> {
+        texts(self.raw(key))
+    }
+
+    fn first(&self, key: &str) -> String {
         self.list(key).into_iter().next().unwrap_or_default()
     }
+}
+
+fn texts(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| scalar_text(item).unwrap_or_else(|| item.to_string()))
+            .collect(),
+        Some(Value::String(text)) if !text.is_empty() => vec![text.clone()],
+        _ => Vec::new(),
+    }
+}
+
+/// HTTP obfuscation takes only a header spelled `Host`; WebSocket takes any case.
+fn http_host(opts: &Fields<'_>) -> String {
+    let host = opts.map("headers").and_then(|headers| headers.get("Host"));
+    texts(host).into_iter().next().unwrap_or_default()
 }
 
 type Query = BTreeMap<String, String>;
@@ -83,16 +97,20 @@ fn join_host_port(host: &str, port: &str) -> String {
     format!("{}:{port}", bracketed(host))
 }
 
-fn host_port(f: Fields<'_>) -> String {
+fn host_port(f: &Fields<'_>) -> String {
     join_host_port(&f.str("server"), &f.str("port"))
 }
 
 pub fn encode_share_link(proxy: &Map) -> String {
-    let f = Fields(Some(proxy));
+    let f = &Fields::new(Some(proxy));
     if f.str("server").is_empty() {
         return String::new();
     }
-    match f.str("type").as_str() {
+    match proxy
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
         "ss" => ss(f),
         "ssr" => ssr(f),
         "vmess" => vmess(f),
@@ -101,6 +119,7 @@ pub fn encode_share_link(proxy: &Map) -> String {
         "hysteria" => hysteria(f),
         "hysteria2" => hysteria2(f),
         "tuic" => tuic(f),
+        "socks5" if f.flag("tls") => String::new(),
         "socks5" => socks(f, "socks5"),
         "http" => socks(f, if f.flag("tls") { "https" } else { "http" }),
         "anytls" => anytls(f),
@@ -110,7 +129,7 @@ pub fn encode_share_link(proxy: &Map) -> String {
     }
 }
 
-fn ss(f: Fields<'_>) -> String {
+fn ss(f: &Fields<'_>) -> String {
     let user = user_text(&f.str("cipher"), Some(&f.str("password")));
     let mut query = Query::new();
     if f.flag("udp-over-tcp") {
@@ -144,7 +163,7 @@ fn ss(f: Fields<'_>) -> String {
     share_url("ss", Some(user), &host_port(f), &query, &f.str("name"))
 }
 
-fn ssr(f: Fields<'_>) -> String {
+fn ssr(f: &Fields<'_>) -> String {
     if f.str("server").contains(':') {
         return String::new();
     }
@@ -169,15 +188,15 @@ fn ssr(f: Fields<'_>) -> String {
 
 /// mihomo reads a `type=httpupgrade` link back as HTTPUpgrade; its own configs spell that
 /// `network: ws` with `ws-opts.v2ray-http-upgrade`.
-fn share_network(f: Fields<'_>) -> String {
-    let network = f.str("network");
+fn share_network(f: &Fields<'_>) -> String {
+    let network = f.str("network").to_ascii_lowercase();
     if network == "ws" && f.sub("ws-opts").flag("v2ray-http-upgrade") {
         return "httpupgrade".to_string();
     }
     network
 }
 
-fn ws_early_data_path(network: &str, opts: Fields<'_>) -> String {
+fn ws_early_data_path(network: &str, opts: &Fields<'_>) -> String {
     let path = opts.str("path");
     let early = if network == "httpupgrade" {
         if opts.flag("v2ray-http-upgrade-fast-open") {
@@ -202,10 +221,10 @@ fn ws_early_data_path(network: &str, opts: Fields<'_>) -> String {
     format!("{base}?{}", write_pairs(pairs.iter().map(|(k, v)| (k, v))))
 }
 
-fn vmess(f: Fields<'_>) -> String {
+fn vmess(f: &Fields<'_>) -> String {
     let alter = f.str("alterId");
     if alter.is_empty() || alter == "0" {
-        let mut query = v_share_query(f);
+        let mut query = v_share_query(f, PacketEncoding::of_vmess);
         let cipher = f.str("cipher");
         if !cipher.is_empty() && cipher != "auto" {
             set(&mut query, "encryption", &cipher);
@@ -241,12 +260,12 @@ fn vmess(f: Fields<'_>) -> String {
             let opts = f.sub("ws-opts");
             values.insert("net", json!(network));
             values.insert("host", json!(opts.sub("headers").str("Host")));
-            values.insert("path", json!(ws_early_data_path(&network, opts)));
+            values.insert("path", json!(ws_early_data_path(&network, &opts)));
         }
         "http" => {
             let opts = f.sub("http-opts");
             values.insert("type", json!("http"));
-            values.insert("host", json!(opts.sub("headers").first("Host")));
+            values.insert("host", json!(http_host(&opts)));
             values.insert("path", json!(opts.first("path")));
         }
         "h2" => {
@@ -271,8 +290,10 @@ fn vmess(f: Fields<'_>) -> String {
     format!("vmess://{}", STANDARD.encode(data.as_bytes()))
 }
 
-fn vless(f: Fields<'_>) -> String {
-    let mut query = v_share_query(f);
+fn vless(f: &Fields<'_>) -> String {
+    let mut query = v_share_query(f, |packet_addr, xudp, encoding| {
+        Some(PacketEncoding::of_vless(packet_addr, xudp, encoding))
+    });
     set_if(&mut query, "flow", f.str("flow"));
     set_if(&mut query, "encryption", f.str("encryption"));
     share_url(
@@ -284,7 +305,7 @@ fn vless(f: Fields<'_>) -> String {
     )
 }
 
-fn v_share_query(f: Fields<'_>) -> Query {
+fn v_share_query(f: &Fields<'_>, udp: fn(bool, bool, &str) -> Option<PacketEncoding>) -> Query {
     let mut query = Query::new();
     if f.flag("tls") {
         let reality = f.sub("reality-opts");
@@ -306,10 +327,11 @@ fn v_share_query(f: Fields<'_>) -> Query {
         set_if(&mut query, "pcs", f.str("fingerprint"));
     }
     set_if(&mut query, "sni", f.str("servername"));
-    if f.flag("packet-addr") {
-        set(&mut query, "packetEncoding", "packet");
-    } else if !f.flag("xudp") {
-        set(&mut query, "packetEncoding", "none");
+    let (xudp, encoding) = (f.flag("xudp"), f.str("packet-encoding"));
+    match udp(f.flag("packet-addr"), xudp, &encoding) {
+        Some(PacketEncoding::PacketAddr) => set(&mut query, "packetEncoding", "packet"),
+        Some(PacketEncoding::Xudp) if xudp || encoding == "xudp" => {}
+        _ => set(&mut query, "packetEncoding", "none"),
     }
     let network = share_network(f);
     match network.as_str() {
@@ -319,7 +341,7 @@ fn v_share_query(f: Fields<'_>) -> Query {
             set(&mut query, "type", "tcp");
             set(&mut query, "headerType", "http");
             set_if(&mut query, "path", opts.first("path"));
-            set_if(&mut query, "host", opts.sub("headers").first("Host"));
+            set_if(&mut query, "host", http_host(&opts));
             set_if(&mut query, "method", opts.str("method"));
         }
         "h2" => {
@@ -366,14 +388,20 @@ fn v_share_query(f: Fields<'_>) -> Query {
     query
 }
 
-fn trojan(f: Fields<'_>) -> String {
+fn trojan(f: &Fields<'_>) -> String {
+    let network = share_network(f);
+    // REALITY is not used over WebSocket.
+    let reality = !matches!(network.as_str(), "ws" | "httpupgrade")
+        && !f.sub("reality-opts").str("public-key").is_empty();
+    if reality || f.sub("ss-opts").flag("enabled") {
+        return String::new();
+    }
     let mut query = Query::new();
     if f.flag("skip-cert-verify") {
         set(&mut query, "allowInsecure", "1");
     }
     set_if(&mut query, "sni", f.str("sni"));
     set_if(&mut query, "alpn", f.list("alpn").join(","));
-    let network = share_network(f);
     match network.as_str() {
         "ws" | "httpupgrade" => {
             let opts = f.sub("ws-opts");
@@ -406,16 +434,12 @@ fn trojan(f: Fields<'_>) -> String {
     )
 }
 
-fn hysteria(f: Fields<'_>) -> String {
+fn hysteria(f: &Fields<'_>) -> String {
     let mut query = Query::new();
     set_if(&mut query, "peer", f.str("sni"));
     set_if(&mut query, "obfs", f.str("obfs"));
     set_if(&mut query, "alpn", f.list("alpn").join(","));
-    let mut auth = f.str("auth-str");
-    if auth.is_empty() {
-        auth = f.str("auth_str");
-    }
-    set_if(&mut query, "auth", auth);
+    set_if(&mut query, "auth", f.str("auth-str"));
     set_if(&mut query, "protocol", f.str("protocol"));
     set_if(&mut query, "up", f.str("up"));
     set_if(&mut query, "down", f.str("down"));
@@ -425,7 +449,7 @@ fn hysteria(f: Fields<'_>) -> String {
     share_url("hysteria", None, &host_port(f), &query, &f.str("name"))
 }
 
-fn hysteria2(f: Fields<'_>) -> String {
+fn hysteria2(f: &Fields<'_>) -> String {
     if f.sub("realm-opts").flag("enable") {
         return String::new();
     }
@@ -450,7 +474,7 @@ fn hysteria2(f: Fields<'_>) -> String {
     share_url("hysteria2", user, &host, &query, &f.str("name"))
 }
 
-fn tuic(f: Fields<'_>) -> String {
+fn tuic(f: &Fields<'_>) -> String {
     let user = if f.str("uuid").is_empty() {
         user_text(&f.str("token"), None)
     } else {
@@ -471,14 +495,14 @@ fn tuic(f: Fields<'_>) -> String {
     share_url("tuic", Some(user), &host_port(f), &query, &f.str("name"))
 }
 
-fn socks(f: Fields<'_>, scheme: &str) -> String {
+fn socks(f: &Fields<'_>, scheme: &str) -> String {
     let (username, password) = (f.str("username"), f.str("password"));
     let user = (!username.is_empty() || !password.is_empty())
         .then(|| user_text(&username, Some(&password)));
     share_url(scheme, user, &host_port(f), &Query::new(), &f.str("name"))
 }
 
-fn anytls(f: Fields<'_>) -> String {
+fn anytls(f: &Fields<'_>) -> String {
     let mut query = Query::new();
     set_if(&mut query, "sni", f.str("sni"));
     if f.flag("skip-cert-verify") {
@@ -494,7 +518,7 @@ fn anytls(f: Fields<'_>) -> String {
     )
 }
 
-fn naive(f: Fields<'_>) -> String {
+fn naive(f: &Fields<'_>) -> String {
     let scheme = if f.flag("quic") {
         "naive+quic"
     } else {
@@ -503,8 +527,7 @@ fn naive(f: Fields<'_>) -> String {
     let username = f.str("username");
     let user = (!username.is_empty()).then(|| user_text(&username, Some(&f.str("password"))));
     let lines: Vec<String> = f
-        .sub("headers")
-        .0
+        .map("headers")
         .into_iter()
         .flatten()
         .map(|(name, value)| format!("{name}: {}", scalar_text(value).unwrap_or_default()))
@@ -519,7 +542,7 @@ fn naive(f: Fields<'_>) -> String {
     share_url(scheme, user, &host_port(f), &query, &f.str("name"))
 }
 
-fn mieru(f: Fields<'_>) -> String {
+fn mieru(f: &Fields<'_>) -> String {
     let mut port = f.str("port-range");
     if port.is_empty() {
         port = f.str("port");

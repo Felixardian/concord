@@ -1,10 +1,12 @@
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::scripts::{DnsScriptAnswer, RuleScriptRequest, ScriptHooks};
+use concord_common::sync::lock;
 use concord_common::{HostResolver, Initiator, IpVersion};
 use concord_config::hosts::{HostEntry, HostValue, HostsConfig};
 use hickory_proto::rr::RecordType;
@@ -504,4 +506,56 @@ async fn ordinary_script_selected_listener_still_receives_the_query() {
     assert_eq!(hooks.runs.load(Ordering::SeqCst), 1);
     assert_eq!(listener.hits(), 1);
     assert_eq!(main.hits(), 0);
+}
+
+/// A server that answers A with `ip`, or neither family when `ip` is `None`, and the types asked.
+async fn noting(ip: Option<Ipv4Addr>) -> (Server, Arc<Mutex<BTreeSet<String>>>) {
+    let asked = Arc::new(Mutex::new(BTreeSet::new()));
+    let note = asked.clone();
+    let handler: Handler = Arc::new(move |req| {
+        let kind = req.queries.first()?.query_type.to_string();
+        lock(&note).insert(kind);
+        answer_with(ip?)(req)
+    });
+    (serve_udp(handler, Duration::ZERO).await, asked)
+}
+
+#[tokio::test]
+async fn a_script_s_servers_are_asked_only_for_the_wanted_families() {
+    let upstream = serve_udp(silent(), Duration::ZERO).await;
+    for (version, ipv6, want) in [
+        (IpVersion::Ipv4, true, &["A"][..]),
+        (IpVersion::Ipv6, true, &["AAAA"][..]),
+        (IpVersion::Dual, true, &["A", "AAAA"][..]),
+        (IpVersion::Dual, false, &["A"][..]),
+    ] {
+        let (named, asked) = noting(Some(Ipv4Addr::new(10, 0, 0, 2))).await;
+        let answer = DnsScriptAnswer::Servers(vec![named.addr]);
+        let (resolver, _) = scripted(&upstream.udp_url(), answer);
+        resolver.set_ipv6(ipv6);
+        let _ = resolver
+            .lookup("picked.test", version, Initiator::App)
+            .await;
+        let asked: Vec<String> = lock(&asked).iter().cloned().collect();
+        assert_eq!(asked, want, "{version:?} with ipv6 {ipv6}");
+    }
+}
+
+#[tokio::test]
+async fn a_script_s_servers_are_asked_for_both_families_at_once() {
+    let upstream = serve_udp(silent(), Duration::ZERO).await;
+    let (named, asked) = noting(None).await;
+    let answer = DnsScriptAnswer::Servers(vec![named.addr]);
+    let (resolver, _) = scripted(&upstream.udp_url(), answer);
+    let lookup = resolver.lookup("picked.test", IpVersion::Dual, Initiator::App);
+    // Short of the deadline of the first question, which nothing answers.
+    let both = tokio::time::timeout(Duration::from_secs(2), async {
+        while lock(&asked).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    tokio::select! {
+        _ = lookup => panic!("nothing answers the lookup"),
+        both = both => both.expect("the second family waited for the first"),
+    }
 }

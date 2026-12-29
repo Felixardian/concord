@@ -474,11 +474,6 @@ impl Action<'_> {
             ),
             (false, false) => MapLocalBody::Text,
         };
-        let data = if matches!(body, MapLocalBody::Base64(_)) {
-            String::new()
-        } else {
-            data
-        };
         let def = local(self.matched, body, data, status, content_type, request);
         Ok(if request {
             Out::RequestBodyMock(Ok(def))

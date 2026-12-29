@@ -27,6 +27,7 @@ const BACKUP_DELAY: Duration = Duration::from_millis(200);
 const MAX_NAME: usize = 253;
 const MAX_LABEL: usize = 63;
 const MAGIC_AAAA: &str = "magicdns-aaaa";
+const SUBDOMAIN_RESOLVE: &str = "dns-subdomain-resolve";
 /// Reverse names of Tailscale's IPv6 range.
 const ULA_REVERSE: &str = "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa";
 
@@ -296,8 +297,10 @@ pub(super) fn dns_plan(
     let mut routes: Vec<_> = routes.into_iter().collect();
     routes.sort_by_key(|(name, _)| Reverse(name.split_terminator('.').count()));
     let search = config.domains.iter().filter_map(|domain| fqdn(domain));
+    let (hosts, subdomains) = hosts(own, peers, config);
     DnsPlan {
-        hosts: hosts(own, peers, config),
+        hosts,
+        subdomains,
         routes,
         search: search
             .filter(|domain| !domain.is_empty())
@@ -306,11 +309,14 @@ pub(super) fn dns_plan(
     }
 }
 
-fn hosts(own: &Node, peers: &[&Node], config: &DnsConfig) -> BTreeMap<String, Vec<IpAddr>> {
+type Hosts = BTreeMap<String, Vec<IpAddr>>;
+
+/// The names with an address, and the devices whose subdomains have theirs.
+fn hosts(own: &Node, peers: &[&Node], config: &DnsConfig) -> (Hosts, Hosts) {
     let v6_only = own.addresses.iter().any(|net| net.addr.is_ipv6())
         && !own.addresses.iter().any(|net| net.addr.is_ipv4());
     let want_aaaa = own.cap_map.contains_key(MAGIC_AAAA);
-    let mut hosts = BTreeMap::new();
+    let (mut hosts, mut subdomains) = (Hosts::new(), Hosts::new());
     for node in std::iter::once(own).chain(peers.iter().copied()) {
         let Some(name) = fqdn(&node.name).filter(|name| name.contains('.')) else {
             continue;
@@ -326,10 +332,14 @@ fn hosts(own: &Node, peers: &[&Node], config: &DnsConfig) -> BTreeMap<String, Ve
             })
             .collect();
         if !answer.is_empty() {
-            hosts.insert(name.to_ascii_lowercase(), answer);
+            let name = name.to_ascii_lowercase();
+            if node.cap_map.contains_key(SUBDOMAIN_RESOLVE) {
+                subdomains.insert(name.clone(), answer.clone());
+            }
+            hosts.insert(name, answer);
         }
     }
-    let mut extra: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
+    let mut extra = Hosts::new();
     for (name, addr) in extra_records(config) {
         extra
             .entry(name.to_ascii_lowercase())
@@ -337,7 +347,7 @@ fn hosts(own: &Node, peers: &[&Node], config: &DnsConfig) -> BTreeMap<String, Ve
             .push(addr);
     }
     hosts.extend(extra);
-    hosts
+    (hosts, subdomains)
 }
 
 fn covers(route: &str, name: &str) -> bool {
@@ -565,6 +575,33 @@ mod tests {
                 http("https://dns.google/dns-query", &google),
             ]
         );
+    }
+
+    #[test]
+    fn a_device_with_the_attribute_has_subdomains_at_its_own_addresses() {
+        let own = node(
+            r#"{"Name":"Me.t.ts.net.","Addresses":["100.64.0.1/32"],"CapMap":{"dns-subdomain-resolve":[]}}"#,
+        );
+        let peer = node(
+            r#"{"Name":"Peer.t.ts.net.","Addresses":["100.64.0.2/32"],"CapMap":{"dns-subdomain-resolve":[]}}"#,
+        );
+        let plain = node(r#"{"Name":"plain.t.ts.net.","Addresses":["100.64.0.3/32"]}"#);
+        let single = node(
+            r#"{"Name":"single","Addresses":["100.64.0.4/32"],"CapMap":{"dns-subdomain-resolve":[]}}"#,
+        );
+        let config = dns(r#"{"Proxied":true,"Domains":["t.ts.net"],
+            "ExtraRecords":[{"Name":"peer.t.ts.net","Value":"192.0.2.9"}]}"#);
+        let addrs = |text: &str| vec![text.parse::<IpAddr>().unwrap()];
+
+        let plan = dns_plan(&own, &[&peer, &plain, &single], &config, None);
+        let expected = [
+            ("me.t.ts.net".to_owned(), addrs("100.64.0.1")),
+            ("peer.t.ts.net".to_owned(), addrs("100.64.0.2")),
+        ];
+        assert_eq!(plan.subdomains, expected.into());
+        assert_eq!(plan.hosts["peer.t.ts.net"], addrs("192.0.2.9"));
+        let without = dns_plan(&plain, &[], &config, None);
+        assert!(without.subdomains.is_empty());
     }
 
     #[test]

@@ -208,6 +208,9 @@ impl Engine {
             runtime
                 .outbounds
                 .set_dial_flags(general.tcp_concurrent, general.ipv6);
+            self.env
+                .mesh
+                .set_dial_flags(general.tcp_concurrent, general.ipv6);
         }
         if let Some(line) = &request.host_credential {
             state.listeners.set_credential(line);

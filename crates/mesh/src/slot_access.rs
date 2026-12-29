@@ -231,6 +231,12 @@ impl TailnetSlot {
         teardown
     }
 
+    pub(crate) fn swap_env(&self, env: &DialEnv, opts: &SockOpts) {
+        if let SlotPhase::Active { gen_env, .. } = &self.lock_state().phase {
+            gen_env.swap(env, opts);
+        }
+    }
+
     /// Atomic single-slot-lock decision for `Mesh::start_current`.
     pub(crate) fn prepare_start_current(&self, env: &DialEnv, opts: &SockOpts) -> SameSlotDecision {
         self.lock_state().prepare_start_current(env, opts)

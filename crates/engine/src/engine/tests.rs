@@ -2893,3 +2893,50 @@ async fn a_rule_set_that_never_loaded_tells_why_until_it_loads() {
     engine.providers().update("gone").await.unwrap_err();
     assert_eq!(load_error(&engine, "gone"), None, "it has rules to match");
 }
+
+#[tokio::test]
+async fn validating_nodes_reports_what_only_building_them_refuses() {
+    let nodes = || -> Vec<concord_config::Map> {
+        [
+            serde_json::json!({"type": "vless", "port": 443, "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "tls": true, "reality-opts": {"public-key": "CrrQSjAG_YkHLwvM2M-7XkKJilgL5upBKCp0od0tLhE"}}),
+            serde_json::json!({"type": "hysteria2", "port": 443, "password": "p", "obfs": "salamander"}),
+            serde_json::json!({"type": "wireguard", "port": 51820,
+                "private-key": "eCtXsJZ27+4PbhDkHnB923tkUn2Gj59wZw5wFA75MnU=",
+                "public-key": "Cr8hWlKvtDt7nrvf+f0brNQQzabAqrjfBvas9pmowjo="}),
+            serde_json::json!({"type": "trojan", "port": 443, "password": "p",
+                "certificate": "missing.pem", "private-key": "missing.key"}),
+            serde_json::json!({"type": "trojan", "port": 443, "password": "p",
+                "certificate": "/outside/c.pem", "private-key": "/outside/k.pem"}),
+            serde_json::json!({"type": "trojan", "port": 443, "password": "p"}),
+        ]
+        .into_iter()
+        .map(|mut node| {
+            node["name"] = "n".into();
+            node["server"] = "a.example".into();
+            node.as_object().unwrap().clone()
+        })
+        .collect()
+    };
+    let engine = bare_engine();
+    assert!(engine.validate_proxies(nodes()).await.unwrap().is_empty());
+
+    let home = tempfile::tempdir().unwrap();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    let issues = engine.validate_proxies(nodes()).await.unwrap();
+    let reasons = [
+        "client-fingerprint",
+        "missing obfs password",
+        "missing local address",
+    ];
+    let found: Vec<usize> = issues.iter().map(|issue| issue.index).collect();
+    assert_eq!(found, [0, 1, 2, 3, 4], "{issues:?}");
+    for (issue, reason) in issues.iter().zip(reasons) {
+        assert!(issue.message.contains(reason), "{issue:?}");
+    }
+    assert_ne!(issues[3].message, issues[4].message);
+    engine.shutdown().await;
+}

@@ -381,7 +381,7 @@ fn mock_def(
         (Some(path), base64) => (MapLocalBody::File { base64 }, (*path).to_string()),
         (None, true) => {
             let data = params.get("data").copied().unwrap_or_default();
-            (MapLocalBody::Base64(decode_base64(data)?), String::new())
+            (MapLocalBody::Base64(decode_base64(data)?), data.to_string())
         }
         (None, false) => (
             MapLocalBody::Text,

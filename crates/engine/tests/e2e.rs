@@ -766,6 +766,55 @@ async fn providers_load_over_the_tunnel_and_update_on_request() {
     rig.engine.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proxy_provider_is_found_past_an_inline_rule_set_of_its_name() {
+    let node = |name: &str| {
+        format!("proxies:\n  - {{name: {name}, type: socks5, server: 127.0.0.1, port: 1}}\n")
+    };
+    let (server, hits) = http_server(HashMap::from([
+        ("/p.yaml", node("fetched")),
+        ("/r.txt", "10.0.0.0/8\n".to_string()),
+    ]))
+    .await;
+    let rig = Rig::new();
+    let proxies = format!(
+        "proxy-providers:\n  same:\n    type: http\n    url: http://{server}/p.yaml\n    path: providers/p.yaml\n\
+         proxy-groups:\n  - {{name: G, type: select, use: [same]}}\n"
+    );
+    let inline = "rule-providers:\n  same: {type: inline, behavior: domain, payload: [a.test]}\n\
+                  rules:\n  - RULE-SET,same,REJECT\n  - MATCH,DIRECT\n";
+    rig.apply(&format!("{proxies}{inline}")).await.unwrap();
+    let fetched = || {
+        let found = rig.engine.providers().get("same");
+        found.is_some_and(|view| {
+            view.count == 1 && matches!(view.holds, ProviderHolds::Proxies { .. })
+        })
+    };
+    assert!(eventually(fetched).await);
+    let before = hits.load(Ordering::SeqCst);
+    rig.engine.providers().update("same").await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), before + 1);
+    let loaded = node("loaded");
+    rig.engine
+        .providers()
+        .side_load("same", loaded)
+        .await
+        .unwrap();
+    assert!(eventually(|| rig.selected("G").as_deref() == Some("loaded")).await);
+
+    rig.apply(inline).await.unwrap();
+    assert!(rig.engine.providers().get("same").is_none());
+
+    let listed = format!(
+        "rule-providers:\n  same:\n    type: http\n    behavior: ipcidr\n    format: text\n    url: http://{server}/r.txt\n    path: rules/r.txt\n\
+         rules:\n  - RULE-SET,same,REJECT\n  - MATCH,DIRECT\n"
+    );
+    rig.apply(&format!("{proxies}{listed}")).await.unwrap();
+    let found = rig.engine.providers().get("same").unwrap();
+    assert!(matches!(found.holds, ProviderHolds::Rules { .. }));
+    rig.engine.shutdown().await;
+}
+
 /// Answers the first request with 503 and every later one with `body`.
 async fn flaky_server(body: String) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
