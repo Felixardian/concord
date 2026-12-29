@@ -33,4 +33,4 @@ test-only crates/rules 15
 test-only crates/tls 9
 test-only crates/transport 12
 test-only crates/tun 1
-test-only crates/tunnel 12
+test-only crates/tunnel 11

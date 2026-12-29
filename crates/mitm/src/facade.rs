@@ -168,6 +168,13 @@ impl ConnInterceptor for Router {
             .as_ref()
             .is_some_and(|engine| engine.drop_quic(flow))
     }
+
+    fn reads_quic_name(&self, flow: &InterceptFlow) -> bool {
+        self.current
+            .load()
+            .as_ref()
+            .is_some_and(|engine| engine.reads_quic_name(flow))
+    }
 }
 
 fn lock(mutex: &Mutex<State>) -> MutexGuard<'_, State> {

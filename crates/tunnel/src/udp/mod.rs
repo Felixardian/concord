@@ -124,6 +124,13 @@ impl Queued {
         Queued::Bytes(payload.into())
     }
 
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Queued::Bytes(bytes) => bytes,
+            Queued::Polled(packet) => packet.as_slice(),
+        }
+    }
+
     fn into_packet(self) -> PacketBuf {
         match self {
             Queued::Bytes(bytes) => PacketBuf::from_slice(&bytes),

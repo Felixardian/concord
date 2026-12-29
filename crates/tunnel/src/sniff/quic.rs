@@ -167,8 +167,7 @@ pub(crate) struct SniffOutcome {
 }
 
 impl SniffOutcome {
-    #[cfg(any(test, feature = "fuzzing"))]
-    pub(super) fn host(&self) -> &str {
+    pub(crate) fn host(&self) -> &str {
         self.host.as_str()
     }
 
@@ -188,6 +187,11 @@ impl QuicSniffer {
             policy,
             override_dest,
         }
+    }
+
+    /// For a caller that wants the server name alone, whatever the sniffing policy leaves out.
+    pub(crate) fn for_name() -> Self {
+        QuicSniffer::new(Arc::default(), DestOverride::KeepOriginal)
     }
 
     pub(crate) fn feed(&mut self, packet: &[u8]) {

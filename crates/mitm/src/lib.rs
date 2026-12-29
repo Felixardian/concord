@@ -41,6 +41,8 @@ mod rules;
 mod script;
 #[cfg(test)]
 mod script_tests;
+#[cfg(test)]
+mod server_name_tests;
 mod session;
 mod session_script;
 mod shortage;

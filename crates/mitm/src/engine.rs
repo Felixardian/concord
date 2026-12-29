@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::io;
@@ -7,7 +8,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamDialer};
+use concord_common::intercept::{
+    ConnInterceptor, FlowName, InterceptFlow, Offer, SERVER_NAME_WAIT, UpstreamDialer,
+};
 use concord_common::sync::lock;
 use concord_common::{BoxStream, CoreEvent, EventSink, H2WindowLimit, ScriptNotification};
 use concord_config::mitm::ScriptKind;
@@ -229,7 +232,7 @@ impl Core {
     /// Runs for every TCP connection, so it has to be cheap. Without TLS
     /// decryption only plain HTTP is offered, which never runs on 443.
     pub fn match_tcp(&self, flow: &InterceptFlow) -> bool {
-        if flow.is_own() || !self.config.sources.allows(flow.meta.src.ip()) {
+        if !self.admits(flow) {
             return false;
         }
         if self.shared.pressure.level() >= PRESSURE_RELAY {
@@ -240,20 +243,18 @@ impl Core {
         let port = flow.port;
         let domain = flow.domain();
         if port == HTTP_PORT && (self.config.plain_http || self.shared.dialer.reads_http(flow)) {
-            return match (domain, flow.dst_ip) {
-                ("", Some(ip)) => {
-                    let mut buf = [0u8; 45];
-                    !hosts.excludes(fmt_ip(ip, &mut buf), port)
-                }
-                (domain, _) => !hosts.excludes(domain, port),
-            };
+            return true;
         }
         if port == HTTPS_PORT && !self.has_authority() {
             self.tell_listed(flow, Undecrypted::Untrusted);
             return false;
         }
         if !domain.is_empty() {
-            return self.lists(flow);
+            let listed = self.lists(flow);
+            if !listed && port == HTTPS_PORT && flow.name.is_sniffed() {
+                self.tell_unlisted(flow, domain);
+            }
+            return listed;
         }
         let Some(ip) = flow.dst_ip else {
             return false;
@@ -263,6 +264,84 @@ impl Core {
         }
         let mut buf = [0u8; 45];
         hosts.matches(fmt_ip(ip, &mut buf), port)
+    }
+
+    /// Neither a name of `flow` nor, where no server name is to come, its address is left out.
+    fn admits(&self, flow: &InterceptFlow) -> bool {
+        let excludes = |host: &str| self.config.hosts.excludes(host, flow.port);
+        let excluded = match (&flow.name, flow.dst_ip) {
+            (FlowName::Given(name), _) => excludes(name),
+            (FlowName::Sniffed { name, dialed }, _) => {
+                excludes(name) || dialed.as_deref().is_some_and(excludes)
+            }
+            (FlowName::Unnamed, Some(ip)) if flow.port != HTTPS_PORT => {
+                excludes(fmt_ip(ip, &mut [0u8; 45]))
+            }
+            (FlowName::Unnamed, _) => false,
+        };
+        !excluded && !flow.is_own() && self.config.sources.allows(flow.meta.src.ip())
+    }
+
+    fn may_decrypt(&self) -> bool {
+        self.shared.pressure.level() < PRESSURE_RELAY && self.has_authority()
+    }
+
+    /// Whether the server name its client sends could list a flow its own name does not.
+    fn reads_server_name(&self, flow: &InterceptFlow) -> bool {
+        flow.port == HTTPS_PORT
+            && !flow.name.is_sniffed()
+            && self.config.hosts.includes_port(HTTPS_PORT)
+            && self.may_decrypt()
+            && self.admits(flow)
+    }
+
+    /// By when the rest of the ClientHello is due, `None` for a connection to leave to the tunnel.
+    async fn asks_for_listed(&self, flow: &InterceptFlow, peeker: &mut Peeker) -> Option<Instant> {
+        let read = timeout(SERVER_NAME_WAIT, peeker.read_ahead()).await;
+        if peeker.buf.is_empty() {
+            peeker.buf = Vec::new();
+        }
+        let Ok(Ok(())) = read else {
+            return None;
+        };
+        let listed = match peeker.buffered_hello().ok()? {
+            Some(hello) => self
+                .config
+                .hosts
+                .matches_sniffed(&hello.server_name, flow.port),
+            None => true,
+        };
+        listed.then(|| Instant::now() + HEAD_WAIT)
+    }
+
+    /// `flow` and the server to decrypt it as, `None` when that server is not listed.
+    fn server_of(
+        &self,
+        flow: &InterceptFlow,
+        sent: Cow<'_, str>,
+    ) -> Option<(InterceptFlow, String)> {
+        let named = !sent.is_empty();
+        let server_name = if named {
+            sent.into_owned()
+        } else {
+            host_of(flow)
+        };
+        let hosts = &self.config.hosts;
+        if !hosts.matches_sniffed(&server_name, flow.port) {
+            self.tell_unlisted(flow, &server_name);
+            return None;
+        }
+        let mut flow = flow.clone();
+        if named && !self.lists(&flow) {
+            if !flow.domain().is_empty() {
+                tracing::debug!(
+                    "[MITM] {} is listed as {server_name}, the server name its client sent",
+                    flow.domain()
+                );
+            }
+            flow.name.sniff(&server_name);
+        }
+        Some((flow, server_name))
     }
 
     /// Whether the section decrypts the name `flow` is known by.
@@ -283,16 +362,20 @@ impl Core {
         }
     }
 
+    fn tell_unlisted(&self, flow: &InterceptFlow, sent: &str) {
+        if let Some(dialed) = flow.name.dialed()
+            && self.config.hosts.matches(dialed, flow.port)
+        {
+            self.tell(Undecrypted::Unlisted, dialed, Some(&sent.escape_debug()));
+        }
+    }
+
     fn tell(&self, why: Undecrypted, host: &str, error: Option<&dyn Display>) {
         self.shared.room.tell_undecrypted(why, host, error);
     }
 
     pub fn drop_quic(&self, flow: &InterceptFlow) -> bool {
-        if !self.config.auto_quic_block
-            || self.shared.pressure.level() >= PRESSURE_RELAY
-            || !self.has_authority()
-            || !self.config.sources.allows(flow.meta.src.ip())
-        {
+        if !self.config.auto_quic_block || !self.may_decrypt() || !self.admits(flow) {
             return false;
         }
         let (None, Some(ip)) = (flow.name.rule(), flow.dst_ip) else {
@@ -313,6 +396,10 @@ impl Core {
             );
         }
         drop
+    }
+
+    pub fn reads_quic_name(&self, flow: &InterceptFlow) -> bool {
+        self.config.auto_quic_block && self.reads_server_name(flow)
     }
 
     #[cfg(test)]
@@ -478,16 +565,9 @@ impl MitmEngine {
                 return declined(peeker);
             }
         };
-        let mut flow = flow.clone();
-        let server_name = if hello.server_name.is_empty() {
-            host_of(&flow)
-        } else {
-            flow.name.sniff_unnamed(&hello.server_name);
-            hello.server_name.clone()
-        };
-        if !core.config.hosts.matches_sniffed(&server_name, flow.port) {
+        let Some((flow, server_name)) = core.server_of(flow, hello.server_name) else {
             return declined(peeker);
-        }
+        };
         if hello.alpn == Alpn::Unserved {
             core.tell(Undecrypted::Protocol, &server_name, None);
             return declined(peeker);
@@ -637,7 +717,7 @@ async fn read_hello(
     peeker: &mut Peeker,
     served: &[&str],
     deadline: Instant,
-) -> Result<ClientHello, Undecrypted> {
+) -> Result<ClientHello<'static>, Undecrypted> {
     match timeout_at(deadline, peek_client_hello(peeker, served)).await {
         Ok(Ok(hello)) => Ok(hello),
         Ok(Err(HelloError::OverBudget)) => Err(Undecrypted::Bodies),
@@ -655,12 +735,19 @@ fn declined(peeker: Peeker) -> Offer {
 impl ConnInterceptor for MitmEngine {
     async fn offer(&self, flow: &InterceptFlow, stream: BoxStream, head: Vec<u8>) -> Offer {
         let core = &self.core;
-        if !core.match_tcp(flow) {
+        let matched = core.match_tcp(flow);
+        if !matched && !core.reads_server_name(flow) {
             let head = head.into();
             return Offer::Declined { stream, head };
         }
         let lease = BodyLease::empty(core.shared.bodies.clone());
         let mut peeker = Peeker::new(stream, head, lease);
+        if !matched {
+            return match core.asks_for_listed(flow, &mut peeker).await {
+                Some(deadline) => self.offer_tls(flow, peeker, deadline).await,
+                None => declined(peeker),
+            };
+        }
         match sniff(&mut peeker).await {
             Sniffed::Tls(deadline) => return self.offer_tls(flow, peeker, deadline).await,
             Sniffed::Other(why) => {
@@ -684,6 +771,10 @@ impl ConnInterceptor for MitmEngine {
 
     fn drop_quic(&self, flow: &InterceptFlow) -> bool {
         self.core.drop_quic(flow)
+    }
+
+    fn reads_quic_name(&self, flow: &InterceptFlow) -> bool {
+        self.core.reads_quic_name(flow)
     }
 }
 

@@ -442,6 +442,10 @@ impl HostList {
         self.compiled().includes_any
     }
 
+    pub fn includes_port(&self, port: u16) -> bool {
+        self.compiled().can_include_port(port, false)
+    }
+
     fn find(&self, host: &str, port: u16, sniffed: bool) -> bool {
         let idx = self.compiled();
         if !idx.can_include_port(port, sniffed) {

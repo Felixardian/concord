@@ -884,7 +884,7 @@ async fn serves_plain_http() {
     assert_eq!(client.get("/x").await.text(), "example.test|/x||");
 }
 
-async fn declined(
+pub(crate) async fn declined(
     rig: &Rig,
     flow: concord_common::intercept::InterceptFlow,
     wire: &[u8],
@@ -1305,7 +1305,7 @@ async fn widens_a_bare_entry_to_a_port_it_sniffed_a_name_on() {
         .await;
     let engine = rig.mitm.engine().unwrap();
     let mut sniffed = flow_of(InboundKind::Tun, Address::new("203.0.113.7", 8443));
-    sniffed.name.sniff_unnamed("example.test");
+    sniffed.name.sniff("example.test");
     assert!(engine.core.match_tcp(&sniffed));
     assert!(
         !engine.core.match_tcp(&flow("example.test", 8443)),
@@ -2654,7 +2654,7 @@ impl tokio::io::AsyncWrite for Watched {
 impl concord_common::Stream for Watched {}
 
 /// An offer of `flow`, with the bytes read when its engine last waited for more.
-fn offer_watched(
+pub(crate) fn offer_watched(
     rig: &Rig,
     flow: concord_common::intercept::InterceptFlow,
 ) -> (
@@ -2678,7 +2678,10 @@ fn offer_watched(
 }
 
 /// Returns once the engine has read `read` bytes and waits for more.
-async fn waiting_after(waits: &mut tokio::sync::watch::Receiver<Option<usize>>, read: usize) {
+pub(crate) async fn waiting_after(
+    waits: &mut tokio::sync::watch::Receiver<Option<usize>>,
+    read: usize,
+) {
     tokio::time::timeout(
         Duration::from_secs(10),
         waits.wait_for(|w| *w == Some(read)),

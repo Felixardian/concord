@@ -4,6 +4,7 @@ use tokio::task::coop::consume_budget;
 use super::assoc::AssocScope;
 use super::session::{aborted, dispatch, send};
 use super::*;
+use crate::intercept::{ConnInterceptor, SERVER_NAME_WAIT};
 use crate::sniff::opens_quic;
 use crate::tcp::DIAL_TIMEOUT;
 
@@ -436,7 +437,7 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
         }
         let _ = pre_handle(&mut init.state, &init.runtime.dns);
         if let Some(slot) = inner.interceptor.load_full()
-            && slot.0.drop_quic(&init.state.intercept())
+            && drops_quic(&*slot.0, &init).await
         {
             return Err(io::Error::other("QUIC dropped for MITM"));
         }
@@ -460,21 +461,62 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
     }
 }
 
-pub(super) async fn finish_sniffing(flow: &Flow, state: &mut FlowState) {
-    let notified = flow.sniffed.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    let deadline = match &lock(&flow.pending).sniff {
-        SniffState::Waiting { deadline, .. } => Some(*deadline),
-        _ => None,
+async fn drops_quic(interceptor: &dyn ConnInterceptor, init: &FlowInit) -> bool {
+    let mut known = init.state.intercept();
+    if interceptor.drop_quic(&known) {
+        return true;
+    }
+    if !init.quic || !interceptor.reads_quic_name(&known) {
+        return false;
+    }
+    let Some(sniffed) = server_name(&init.flow).await else {
+        return false;
     };
-    if let Some(deadline) = deadline
-        && Instant::now() < deadline
+    known.name.sniff(sniffed.host());
+    interceptor.drop_quic(&known)
+}
+
+/// Read for the interceptor alone; the flow is not routed by it.
+async fn server_name(flow: &Flow) -> Option<SniffOutcome> {
     {
-        let _ = timeout_at(deadline, notified).await;
+        let mut pending = lock(&flow.pending);
+        let Pending { queue, sniff } = &mut *pending;
+        *sniff = SniffState::Waiting {
+            sniffer: Box::new(QuicSniffer::for_name()),
+            deadline: Instant::now() + SERVER_NAME_WAIT,
+        };
+        for queued in queue.iter() {
+            if sniff.feed(queued.as_slice()).is_some() {
+                break;
+            }
+        }
+    }
+    sniffed(flow).await
+}
+
+async fn sniffed(flow: &Flow) -> Option<SniffOutcome> {
+    loop {
+        let notified = flow.sniffed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let deadline = match &lock(&flow.pending).sniff {
+            SniffState::Waiting { deadline, .. } => *deadline,
+            _ => break,
+        };
+        // A wake may be left from an earlier sniffer.
+        if timeout_at(deadline, notified).await.is_err() {
+            break;
+        }
     }
     let prev = std::mem::replace(&mut lock(&flow.pending).sniff, SniffState::Idle);
-    if let SniffState::Done(outcome) = prev {
+    match prev {
+        SniffState::Done(outcome) => Some(outcome),
+        SniffState::Idle | SniffState::Waiting { .. } => None,
+    }
+}
+
+pub(super) async fn finish_sniffing(flow: &Flow, state: &mut FlowState) {
+    if let Some(outcome) = sniffed(flow).await {
         flow.idle
             .store(idle::seconds(idle::QUIC_IDLE), Ordering::Relaxed);
         outcome.apply(&mut state.sniff_target());
