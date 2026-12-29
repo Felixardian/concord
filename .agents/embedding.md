@@ -41,7 +41,8 @@ Callbacks may run on any core thread; a `release` callback runs once the core le
 on the exported functions are the contract.
 
 A host with a `mesh.tailscale` node, here and on HarmonyOS, names the default network's interface in `network.update`
-(`defaultInterface`): the node opens its UDP sockets again at a network change only when it knows that interface.
+(`defaultInterface`): the node opens its UDP sockets again at a network change only when it knows that interface. It
+also names that network's IPv4 router (`gateway`), which the node asks to map its port (NAT-PMP, PCP, UPnP).
 
 ## In-Process (HarmonyOS)
 

@@ -6,6 +6,7 @@ members = [
     "crates/compose",
     "crates/rules",
     "crates/platform",
+    "crates/tailscale",
     "crates/tsnet",
     "crates/net",
     "crates/tls",
@@ -39,7 +40,7 @@ members = [
     "tools/bench",
     "xtask",
 ]
-exclude = ["vendor/boring", "vendor/cpufeatures", "vendor/easytier-proto", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/tun-rs"]
+exclude = ["vendor/boring", "vendor/cpufeatures", "vendor/easytier-proto", "vendor/gotatun", "vendor/h3", "vendor/h3-quinn", "vendor/h2", "vendor/mio", "vendor/quinn", "vendor/quinn-proto", "vendor/rustls", "vendor/shadowsocks", "vendor/tokio", "vendor/ts_tunnel", "vendor/tun-rs"]
 
 [workspace.package]
 version = "0.1.1"
@@ -53,6 +54,7 @@ repository = "https://github.com/concord-net/concord"
 concord-common = { path = "crates/common", default-features = false }
 concord-config = { path = "crates/config" }
 concord-rules = { path = "crates/rules" }
+concord-tailscale = { path = "crates/tailscale" }
 concord-tsnet = { path = "crates/tsnet" }
 concord-platform = { path = "crates/platform" }
 concord-net = { path = "crates/net" }
@@ -155,6 +157,9 @@ sha2 = "0.11"
 md-5 = "0.11"
 hmac = "0.13"
 blake2 = "0.11"
+crypto_box = "0.9"
+ed25519-dalek = "3.0"
+ed25519-zebra = "5.0.1"
 blake3 = "1"
 aes = "0.9"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
@@ -184,6 +189,7 @@ percent-encoding = "2"
 proc-macro2 = { version = "1", default-features = false }
 # Built from the list revision `crates/group/data/public-suffix/VERSION` pins; they move together.
 psl = "=2.1.232"
+quick-xml = "0.41"
 quote = { version = "1", default-features = false }
 rand = "0.10"
 smallvec = "1"
@@ -197,6 +203,13 @@ url = "2"
 # `aes-gcm` feature would run in software on aarch64.
 easytier-core = { git = "https://github.com/EasyTier/EasyTier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, features = ["dhcp-ipv4", "proxy-smoltcp-stack", "ring-crypto", "tcp-hole-punch"] }
 easytier-proto = { git = "https://github.com/EasyTier/EasyTier", rev = "2abb1676b475947e46c527b57acc5f296cb48482", default-features = false, features = ["core"] }
+# Tailscale's own crates, before 1.0 and with breaking releases: they move together, by hand.
+ts_capabilityversion = "=0.8.1"
+ts_control_noise = "=0.8.1"
+ts_keys = "=0.8.1"
+ts_noise = "=0.8.1"
+ts_packet = "=0.8.1"
+ts_tunnel = "=0.8.1"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
@@ -291,6 +304,9 @@ opt-level = 3
 [profile.release.package.concord-tls]
 opt-level = 3
 
+[profile.release.package.concord-tailscale]
+opt-level = 3
+
 [profile.release.package.concord-inbound]
 opt-level = 3
 
@@ -356,6 +372,7 @@ quinn-proto = { path = "vendor/quinn-proto" }
 shadowsocks = { path = "vendor/shadowsocks" }
 mio = { path = "vendor/mio" }
 tokio = { path = "vendor/tokio" }
+ts_tunnel = { path = "vendor/ts_tunnel" }
 
 rustls = { path = "vendor/rustls" }
 

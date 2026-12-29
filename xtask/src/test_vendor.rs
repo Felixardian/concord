@@ -90,6 +90,14 @@ const SUITES: &[Suite] = &[
         ],
     },
     Suite {
+        name: "ts_tunnel",
+        features: "",
+        patched: &["ts_tunnel"],
+        siblings: &[],
+        skips: &[],
+        gated: &[],
+    },
+    Suite {
         name: "cpufeatures",
         features: "",
         patched: &["cpufeatures"],

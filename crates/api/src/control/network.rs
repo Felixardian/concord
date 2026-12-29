@@ -98,8 +98,19 @@ impl Control {
         &self,
         params: NetworkUpdateParams,
     ) -> Result<Empty, ApiError> {
+        let gateway = match params.gateway.as_deref() {
+            None => None,
+            Some("") => Some(None),
+            Some(gateway) => match gateway.parse() {
+                Ok(gateway) => Some(Some(gateway)),
+                Err(_) => return Err(ApiError::invalid_params("gateway is no IPv4 address")),
+            },
+        };
         if let Some(servers) = params.dns_servers {
             self.engine.update_system_dns(servers.join(","));
+        }
+        if let Some(gateway) = gateway {
+            self.engine.set_gateway(gateway);
         }
         self.engine.network_updated(
             params.interface_changed,

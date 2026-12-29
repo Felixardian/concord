@@ -1,0 +1,60 @@
+[package]
+name = "concord-tailscale"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "A Tailscale node: its control client, its paths to peers and its packet filter"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+concord-common = { workspace = true, features = ["hyper", "io", "zstd"] }
+concord-platform = { workspace = true }
+concord-tls = { workspace = true }
+argon2 = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+blake2 = { workspace = true }
+bytes = { workspace = true }
+crc32fast = { workspace = true }
+crypto_box = { workspace = true }
+ed25519-dalek = { workspace = true }
+ed25519-zebra = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+hickory-proto = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+quick-xml = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+ts_capabilityversion = { workspace = true }
+ts_control_noise = { workspace = true }
+ts_keys = { workspace = true }
+ts_packet = { workspace = true }
+ts_tunnel = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+ruzstd = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
+tokio-util = { workspace = true, features = ["codec", "io"] }
+ts_noise = { workspace = true }
+
+[lints]
+workspace = true

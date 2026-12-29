@@ -1,7 +1,11 @@
 use std::mem::offset_of;
+use std::net::Ipv4Addr;
 
 use super::ifaces;
-use super::select::{Candidate, pick};
+use super::select::Candidate;
+#[cfg(target_os = "macos")]
+use super::select::pick;
+#[cfg(target_os = "macos")]
 use crate::InterfaceInfo;
 
 const RTF_UP: i32 = 0x1;
@@ -39,7 +43,14 @@ fn is_default_destination(sockaddr: &[u8]) -> bool {
         && sockaddr.iter().skip(4).all(|byte| *byte == 0)
 }
 
-pub fn parse_dump(buf: &[u8]) -> Vec<(u32, i32)> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct Route {
+    index: u32,
+    flags: i32,
+    gateway: Option<Ipv4Addr>,
+}
+
+pub fn parse_dump(buf: &[u8]) -> Vec<Route> {
     let header = std::mem::size_of::<libc::rt_msghdr>();
     let mut routes = Vec::new();
     let mut at = 0;
@@ -59,10 +70,15 @@ pub fn parse_dump(buf: &[u8]) -> Vec<(u32, i32)> {
         if flags & RTF_UP == 0 || flags & (RTF_HOST | RTF_REJECT | RTF_BLACKHOLE) != 0 {
             continue;
         }
-        let [destination, _, netmask] = sockaddr_slots(message, header, addrs);
+        let [destination, gateway, netmask] = sockaddr_slots(message, header, addrs);
         let mask_is_zero = netmask.is_none_or(|mask| mask.iter().skip(4).all(|byte| *byte == 0));
         if destination.is_some_and(is_default_destination) && mask_is_zero {
-            routes.push((u32::from(u16::from_ne_bytes(index)), flags));
+            let gateway = gateway.filter(|gateway| gateway.get(1) == Some(&AF_INET));
+            routes.push(Route {
+                index: u32::from(u16::from_ne_bytes(index)),
+                flags,
+                gateway: gateway.and_then(|gateway| Some(read::<4>(gateway, 4)?.into())),
+            });
         }
     }
     routes
@@ -110,18 +126,23 @@ fn dump_routes() -> Option<Vec<u8>> {
     None
 }
 
-pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
-    let candidates: Vec<Candidate> = parse_dump(&dump_routes()?)
+pub fn candidates() -> Vec<Candidate> {
+    parse_dump(&dump_routes().unwrap_or_default())
         .into_iter()
-        .filter_map(|(index, flags)| {
+        .filter_map(|route| {
             Some(Candidate {
-                name: ifaces::name_of(index)?,
+                name: ifaces::name_of(route.index)?,
+                gateway: route.gateway,
                 metric: 0,
-                scoped: flags & RTF_IFSCOPE != 0,
+                scoped: route.flags & RTF_IFSCOPE != 0,
             })
         })
-        .collect();
-    ifaces::by_name(&pick(&candidates, excluded)?.name)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+pub fn default_interface(excluded: &[String]) -> Option<InterfaceInfo> {
+    ifaces::by_name(&pick(&candidates(), excluded)?.name)
 }
 
 #[cfg(test)]
@@ -198,9 +219,14 @@ mod tests {
         ));
         dump.extend(message(10, RTF_UP | RTF_REJECT, &[default, gateway], 0b011));
 
+        let route = |index, flags| Route {
+            index,
+            flags,
+            gateway: Some([192, 168, 1, 1].into()),
+        };
         assert_eq!(
             parse_dump(&dump),
-            vec![(7, RTF_UP | 2), (9, RTF_UP | RTF_IFSCOPE | 2)]
+            [route(7, RTF_UP | 2), route(9, RTF_UP | RTF_IFSCOPE | 2)]
         );
     }
 
@@ -211,6 +237,7 @@ mod tests {
         assert_eq!(parse_dump(&[]), vec![]);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_live_routing_table_parses() {
         let table = dump_routes().unwrap();

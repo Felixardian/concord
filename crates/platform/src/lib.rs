@@ -9,6 +9,7 @@ mod connected_udp;
 mod cpus;
 mod exhaustion;
 mod home;
+mod hostname;
 mod icmp;
 mod identity;
 mod limits;
@@ -44,7 +45,7 @@ mod watch;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) static SPAWN_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -59,6 +60,7 @@ pub use home::{
     CallerScope, HomeDir, HomeEntry, HomeReadDir, ReplaceError, StringMapFile, is_setuid_elevated,
     is_setuid_elevated_for,
 };
+pub use hostname::hostname;
 pub use icmp::{IcmpSocket, icmp_echo_socket};
 pub use identity::{SocketIdentity, with_same_socket};
 pub use limits::{FdPressure, fd_pressure_ceiling, raise_fd_limit};
@@ -70,7 +72,7 @@ pub use mem::{
     process_memory_reach, release_free_memory, resident_memory,
 };
 pub use native::NativePlatform;
-pub use netinfo::{default_interface, interface_addrs, interface_by_name};
+pub use netinfo::{HostGateway, default_interface, interface_addrs, interface_by_name};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use nosplice::SplicePipe;
 pub use observer::SocketObserver;
@@ -136,6 +138,15 @@ pub trait Platform: Send + Sync + 'static {
     fn interface_for(&self, _dest: IpAddr) -> Option<InterfaceInfo> {
         self.default_interface()
     }
+
+    /// The home router and this device's address on its network, as Go's `LikelyHomeRouterIP`
+    /// gives them: both private.
+    fn gateway(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        None
+    }
+
+    /// The default network's router, from a host whose system does not show it to the core.
+    fn set_gateway(&self, _gateway: Option<Ipv4Addr>) {}
 
     /// What a socket that dials the loopback address `dest` is bound to, whatever interface its
     /// options name. `None` leaves it unbound, as mihomo does.

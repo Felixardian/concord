@@ -144,6 +144,11 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | tokio | Fire traditional wheel timers at their nanosecond deadline instead of rounding up to the next millisecond | None | Propose to tokio-rs/tokio |
 | tokio | Use `mio`'s overlapped `ConnectEx` for Windows TCP connects | None | Propose to tokio-rs/tokio alongside the `mio` `ConnectEx` hook, citing Go 1.27.3 `net/fd_windows.go:122-185` |
 | tokio | Wait for a Windows waitable handle on the I/O driver | None | Propose to tokio-rs/tokio with the mio row |
+| ts_tunnel | A session that is lost or never formed comes back by itself | None as of 0.8.1 | Propose to tailscale/tailscale-rs with the tests |
+| ts_tunnel | Refuse a replayed handshake initiation | None as of 0.8.1 | Bug-fix PR to tailscale/tailscale-rs with its test |
+| ts_tunnel | `RecvResult::received` counts the authenticated bytes from each peer | None as of 0.8.1 | Propose to tailscale/tailscale-rs with its test |
+| ts_tunnel | A pending keepalive is dropped once any authenticated packet has been sent | None as of 0.8.1 | Bug-fix PR to tailscale/tailscale-rs with its test |
+| ts_tunnel | Pad data messages to a multiple of 16 bytes | None as of 0.8.1 | Bug-fix PR to tailscale/tailscale-rs with its test |
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | None | PR to tun-rs |
 | tun-rs | `AsyncDevice::poll_read_with` on macOS runs a caller's read under the device's readiness | None | PR to tun-rs |
 | tun-rs | `try_send_vectored` on Windows, and without an allocation on Apple systems | None | PR to tun-rs |
@@ -282,6 +287,11 @@ and a row that holds several fixes says which fix each revert or mutation took a
 | tokio | Fire traditional wheel timers at their nanosecond deadline instead of rounding up to the next millisecond | `deadline_to_tick` added 999,999 ns and the driver parked for whole milliseconds, so every sleep overshot by up to 1 ms | Timers, timeouts and pacing waits end at their deadline instead of up to 1 ms late. Measured only as benchmark `tcp-rr` p50 against Go (Linux and macOS VMs, XHTTP packet-up), jointly with the mio rows | Wheel slots stay 1 ms wide, upstream's granularity (C) | Reverted: `crates/platform/tests/timer_deadline.rs::a_tokio_sleep_reaches_its_nanosecond_deadline_without_millisecond_rounding`, `vendor/tokio/src/runtime/time/tests/mod.rs::a_deadline_inside_a_millisecond_fires_at_its_nanosecond`; the vendor/tokio test calls the changed wheel API and so does not compile reverted |
 | tokio | Use `mio`'s overlapped `ConnectEx` for Windows TCP connects | As the mio `ConnectEx` row: tokio's connect is the call site | As the mio `ConnectEx` row | none | Covered: `crates/platform/tests/windows_connect_ex.rs::connect_success_updates_context_and_leaves_the_port`, `crates/platform/tests/windows_connect_ex.rs::dropping_a_pending_connect_closes_its_socket_at_once`, Windows only. This row, tokio's call site, was not reverted: it did not run on Windows. A mutation of the layer below, the drop of mio's ConnectEx, that leaks the socket turned the second test red; that shows tokio's connect reaches mio's ConnectEx and that the test sees a leaked socket, not what tokio does with this row reverted. No mutation targeted the first test |
 | tokio | Wait for a Windows waitable handle on the I/O driver | As the mio waitable handle row: tokio owns the poller and exposes no other way to register a source on Windows | As the tun-rs wintun row | none | API: `crates/platform/tests/handle_wait.rs::a_wait_whose_runtime_is_gone_fails_and_drops_on_another`; the other tests of the mio row run through it. Reverted on the Windows 11 ARM64 VM: keeping the readiness after reporting it turned `crates/platform/tests/handle_wait.rs::a_wait_whose_signal_was_taken_stays_pending` red |
+| ts_tunnel | A session that is lost or never formed comes back by itself | Crossed initiations, a peer that restarted and a response that was lost each left a peer unreachable until more packets were sent, or for as long as the old session lasted | A tailnet device answers again within seconds of restarting or changing networks | 5 s and 10 s: WireGuard whitepaper section 6.1 (A); jitter below 334 ms: wireguard-go `device/constants.go:21` (B); 15 s: `device/timers.go:178` (B) | Reverted, the whole patch at once: `vendor/ts_tunnel/src/endpoint.rs::simultaneous_initiations_recover`, `vendor/ts_tunnel/src/endpoint.rs::packets_behind_an_unconfirmed_response_get_a_handshake`, `vendor/ts_tunnel/src/endpoint.rs::unanswered_data_starts_a_handshake`, `vendor/ts_tunnel/src/endpoint.rs::restarted_peer_gets_a_new_session`, `vendor/ts_tunnel/src/endpoint.rs::late_keepalive_does_not_stop_later_ones`, `vendor/ts_tunnel/src/endpoint.rs::idle_peers_exchange_no_keepalives`. API: `vendor/ts_tunnel/src/endpoint.rs::retain_queued_drops_rejected_packets` |
+| ts_tunnel | Refuse a replayed handshake initiation | Anyone who recorded an initiation could send it again and wipe out the handshake under way | A recorded packet cannot keep a device from connecting | none | Reverted: `vendor/ts_tunnel/src/endpoint.rs::replayed_initiation_leaves_a_handshake_alone` |
+| ts_tunnel | `RecvResult::received` counts the authenticated bytes from each peer | The plaintext handed over leaves out handshakes, keepalives, padding and overhead, so the host cannot count what a peer sent | The traffic a device list shows is what crossed the wire | none | API: `vendor/ts_tunnel/src/endpoint.rs::received_counts_authenticated_bytes_once` |
+| ts_tunnel | A pending keepalive is dropped once any authenticated packet has been sent | Upstream sends it even right after data that answered the peer already, against section 6.5 of the WireGuard whitepaper | A device that is answering sends no extra packets, so its radio is woken less | none | Reverted: `vendor/ts_tunnel/src/endpoint.rs::a_keepalive_is_not_sent_after_another_answer` |
+| ts_tunnel | Pad data messages to a multiple of 16 bytes | Upstream seals a packet at its own length, against section 5.4.6 of the WireGuard whitepaper, so anyone on the path sees the exact size of each packet | A tailnet packet shows no more of its size than the Go node's does | 16 bytes: wireguard-go `device/constants.go:26` (B) | Reverted: `vendor/ts_tunnel/src/session.rs::data_is_padded_as_wireguard_go_does` |
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | Handing a TUN device to Concord's queue reactor by adopting its raw fd reset VNET and offload state and dropped queued packets | Linux and Android TUN queue owner, which the TUN throughput gain needs; not measured alone | none | none: a type-level accessor; `crates/tun/src/device/queued.rs` does not compile on Linux or Android without it, and no test opens a real TUN device |
 | tun-rs | `AsyncDevice::poll_read_with` on macOS runs a caller's read under the device's readiness | The macOS utun batch read ran without asking whether the device was readable, so each driver pass called `recvmsg_x` on an empty queue and then `readv` only to clear the readiness: 8.25 empty reads per TUN `tcp-rr` transaction | Less CPU on macOS TUN: a diagnostic build of this change on `abad2278f` took 22% off the CPU per `tcp-rr` transaction (macOS VM, five paired rounds) | none | API: `crates/tun/src/device/apple.rs::an_unreadable_utun_is_not_read`, `crates/tun/src/device/apple.rs::a_packet_after_a_drained_utun_wakes_the_reader` |
 | tun-rs | `try_send_vectored` on Windows, and without an allocation on Apple systems | A TCP segment written from its send queue is a header and up to three payload parts. Wintun took one contiguous buffer, and the utun prefix cost each such write a `Vec` | One copy less per byte a proxied TUN download carries on Windows, macOS and iOS; not measured alone | sing-tun `611d83b7` `stack_go_io_darwin.go` (`writeData`) writes a frame's segments from where they lie | API: `crates/tun/src/device/apple.rs::a_packet_in_parts_is_written_as_one`; the wintun side was not run |
@@ -1142,6 +1152,32 @@ A tokio security release is taken in these steps:
 6. Run xtask's `vendor_patches` test, `cargo xtask test-vendor tokio gotatun h3 quinn-proto`, `cargo xtask test-h2`,
    `cargo check --locked --manifest-path fuzz/Cargo.toml`, and the Concord tests the Need and proof table lists for
    tokio.
+
+## ts_tunnel 0.8.1
+
+The package archive checksum is `79a6eb8014b0f844f8cbf701b1f6e2814830f3f13beb43204f2e01ac580705d9`.
+
+- `src/endpoint.rs`, `src/handshake.rs`, `src/queue.rs`: a session that is lost, or never formed, comes back by
+  itself, as in wireguard-go (`device/timers.go` and `device/send.go` in sagernet/wireguard-go `5825d8004736`).
+  - Our own wish for a handshake (`Retry`) is kept apart from its state, so answering the peer's initiation cancels
+    neither the retry nor the deadline of ours. Upstream forgets it, and packets queued behind a response the peer
+    never confirms wait for the next packet.
+  - Retries carry up to 333 ms of jitter, so two peers whose initiations crossed do not cross again.
+  - An initiation follows our last initiation or response by 5 s or more.
+  - Data that has had nothing authenticated back for 15 s starts a handshake. An empty packet, a keepalive, asks for
+    no answer, and two idle peers send each other none.
+  - `Endpoint::retain_queued` drops packets that wait for a session, so the host can check them against new routes.
+- `src/handshake.rs`, `src/endpoint.rs`: an initiation whose timestamp is not later than that of the last one answered
+  is refused, as wireguard-go does (`device/noise-protocol.go:560`). Upstream compares with a field it never sets.
+- `src/endpoint.rs`: `RecvResult::received` gives the bytes of authenticated messages by peer, counted as wireguard-go
+  counts `rx_bytes` (`device/receive.go:392,431,531`). The host counts what it sends itself.
+- `src/endpoint.rs`: a keepalive that is due is cancelled by any data, handshake message or keepalive sent before it, as
+  wireguard-go does (`device/timers.go:194-198`).
+- `src/session.rs`: data is padded with zeros to a multiple of 16 bytes before it is sealed, as wireguard-go does
+  (`device/send.go:854`). The MTU, 1280 bytes, is a multiple too, so no padded packet exceeds it. The upstream tests in
+  `src/session.rs`, `src/handshake.rs` and `src/endpoint.rs` that compare plaintexts use 16-byte ones.
+- `LICENSE`, `PATENTS`: added from the upstream repository; the package carries neither.
+- `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 
 ## tun-rs 2.8.16
 

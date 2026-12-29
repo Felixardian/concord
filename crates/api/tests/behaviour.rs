@@ -2447,6 +2447,7 @@ async fn a_network_update_drops_the_dns_connections_of_the_old_network() {
                 dns_servers: None,
                 interface_changed,
                 default_interface: None,
+                gateway: None,
             })
             .await
             .unwrap();

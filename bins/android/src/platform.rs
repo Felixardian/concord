@@ -1,11 +1,11 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use concord_common::{FlowKey, Network, ProcessInfo, RawSocket};
 use concord_platform::owner::procnet;
-use concord_platform::{FdPressure, Platform, Protection};
+use concord_platform::{FdPressure, HostGateway, Platform, Protection};
 
 const PROCFS_FROM_SDK: i32 = 29;
 const IPPROTO_TCP: i32 = 6;
@@ -26,6 +26,7 @@ pub struct AndroidPlatform<C> {
     host: ArcSwapOption<C>,
     sdk_version: OnceLock<SdkSource>,
     pressure: FdPressure,
+    gateway: HostGateway,
     procfs: ProcfsLookup,
 }
 
@@ -45,6 +46,7 @@ impl<C: PlatformHost> AndroidPlatform<C> {
             host: ArcSwapOption::empty(),
             sdk_version: OnceLock::new(),
             pressure: FdPressure::new(),
+            gateway: HostGateway::default(),
             procfs,
         }
     }
@@ -93,6 +95,14 @@ impl<C: PlatformHost> Platform for AndroidPlatform<C> {
                 None
             }
         }
+    }
+
+    fn gateway(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        self.gateway.get()
+    }
+
+    fn set_gateway(&self, gateway: Option<Ipv4Addr>) {
+        self.gateway.set(gateway);
     }
 
     fn fd_pressure(&self) -> bool {

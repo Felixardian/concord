@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -58,6 +58,10 @@ impl Platform for NativePlatform {
 
     fn default_interface(&self) -> Option<InterfaceInfo> {
         self.tables().default_interface()
+    }
+
+    fn gateway(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        netinfo::gateway(&sync::read(&self.excluded).clone())
     }
 
     fn interface_for(&self, dest: IpAddr) -> Option<InterfaceInfo> {

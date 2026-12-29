@@ -19,6 +19,11 @@ mod service;
 mod service_start;
 mod slot;
 mod slot_view;
+#[expect(
+    dead_code,
+    unused_imports,
+    reason = "the mesh turns to this node once `concord-tsnet` goes"
+)]
 mod tailnet;
 #[cfg(any(test, feature = "test-support"))]
 mod test_node;

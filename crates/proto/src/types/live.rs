@@ -422,6 +422,10 @@ dto! {
         /// HarmonyOS host gives it: Tailscale cannot look it up there.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub default_interface: Option<String>,
+        /// The IPv4 address of the default network's router, empty when there is none. Only an
+        /// Android or HarmonyOS host gives it: a Tailscale node asks that router to map its port.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub gateway: Option<String>,
     }
 }
 

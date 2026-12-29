@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -581,6 +581,11 @@ impl Engine {
         self.reset_resolver_connections();
         self.clear_dns_cache();
         self.mitm.network_changed();
+    }
+
+    /// Takes effect with the network update it comes with.
+    pub fn set_gateway(&self, gateway: Option<Ipv4Addr>) {
+        self.env.platform.set_gateway(gateway);
     }
 
     /// A node reads the interface's name only when told of a link change, so a new name tells it,

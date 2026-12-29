@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use async_trait::async_trait;
 use concord_common::{FlowKey, ProcessInfo, RawSocket};
@@ -31,6 +31,10 @@ impl Platform for IosPlatform {
 
     fn loopback_interface(&self, dest: IpAddr) -> Option<InterfaceInfo> {
         self.native.interface_for(dest)
+    }
+
+    fn gateway(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        self.native.gateway()
     }
 
     fn fd_pressure(&self) -> bool {

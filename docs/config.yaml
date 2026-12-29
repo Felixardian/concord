@@ -611,7 +611,7 @@ mesh:
     accept-routes: false
     # Device whose Internet access to use: its name or address, or `auto:any`. Empty uses none.
     exit-node: ""
-    # Reach your own LAN directly while an exit node is in use.
+    # Does not change where traffic goes. To reach your own LAN directly, send its addresses to DIRECT in the rules.
     exit-node-allow-lan-access: false
     # Node or group to reach Tailscale's servers through. Direct links to devices do not use it.
     dialer-proxy: ""

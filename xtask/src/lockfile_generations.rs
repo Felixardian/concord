@@ -29,6 +29,10 @@ const EASYTIER: &[(&str, &str)] = &[
     ("x25519-dalek", "2."),
 ];
 
+/// What crypto_box 0.9 pins, which Tailscale's own crates take for the disco and relay handshakes; its next release is
+/// a pre-release. Its key type is all that crosses into Concord's code.
+const CRYPTO_BOX: &[(&str, &str)] = &[("aead", "0.5."), ("cipher", "0.4.")];
+
 fn check(lockfile: &str, allowed_besides: &[(&str, &str)]) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let text = std::fs::read_to_string(root.join(lockfile)).unwrap();
@@ -61,7 +65,7 @@ fn check(lockfile: &str, allowed_besides: &[(&str, &str)]) {
 
 #[test]
 fn the_workspace_lockfile_has_one_generation() {
-    check("Cargo.lock", EASYTIER);
+    check("Cargo.lock", &[EASYTIER, CRYPTO_BOX].concat());
 }
 
 #[test]

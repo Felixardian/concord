@@ -198,6 +198,7 @@ for its area or, for a tunable, for its crate; a new file is linked here, which 
   [platform](reference-choices/tunables/platform.md), [proto](reference-choices/tunables/proto.md),
   [proxy](reference-choices/tunables/proxy.md), [quic](reference-choices/tunables/quic.md),
   [rules](reference-choices/tunables/rules.md),
+  [tailscale](reference-choices/tunables/tailscale.md),
   [tls](reference-choices/tunables/tls.md), [transport](reference-choices/tunables/transport.md),
   [tsnet](reference-choices/tunables/tsnet.md), [tun](reference-choices/tunables/tun.md),
   [tunnel](reference-choices/tunables/tunnel.md)

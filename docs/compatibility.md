@@ -547,6 +547,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   MagicDNS names, split-DNS suffixes, tailnet IPs (those of Tailscale Services too, whatever `accept-routes`
   says) and accepted subnet routes (excluding routes that overlap the device's own local interface subnets;
   `accept-routes` defaults to `false`) are claimed ahead of routing mode (`rule`, `global`, `direct`) and rules.
+  `exit-node-allow-lan-access` is saved with the login and does not change where traffic goes: with an exit node in
+  use, a LAN address sent to `TAILSCALE` leaves through it, so a `DIRECT` rule is what keeps the LAN direct.
   A tailnet name decides who resolves it, and the addresses it resolves to decide who carries it: with no exit node
   set, a name whose every address the running tailnet does not hold (a split-DNS name on a network the device is on
   itself, or with a public address) follows the mode and the rules and is dialed at the
@@ -574,7 +576,9 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   without falling back to the tailnet's default resolvers. Tailscale's service addresses `100.100.100.100` and
   `fd7a:115c:a1e0::53` are not served: the `TAILSCALE` outbound refuses them, with or without an exit node, so a DNS
   server written as `100.100.100.100#TAILSCALE` does not answer. A node answers at most 256 of its peers' DNS
-  queries (exit-node and PeerAPI `/dns-query`) at once, across all peers, and fails the rest at once. A node without `hostname` uses the device's system
+  queries (exit-node and PeerAPI `/dns-query`) at once, across all peers, and fails the rest at once. The device's own
+  DNS server answers them; on iOS, and where that server is another Tailscale client's `100.100.100.100` or
+  `fd7a:115c:a1e0::53`, they fail. A node without `hostname` uses the device's system
   hostname (matching the official Tailscale client) rather than the executable name. A node that needs a login (no
   `auth-key` and no saved login, a logout, or an expired key) asks the control server for a login URL; dials wait for
   it and then fail with it, or with the reason none came within 30 seconds, both logged at warning level. A failed

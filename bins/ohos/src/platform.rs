@@ -1,10 +1,11 @@
 use std::ffi::c_void;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use concord_common::{FlowKey, ProcessInfo, RawSocket};
-use concord_platform::{FdPressure, Platform, Protection};
+use concord_platform::{FdPressure, HostGateway, Platform, Protection};
 
 /// The VPN extension's side as C callbacks, called with `context` from any core thread.
 #[repr(C)]
@@ -50,6 +51,7 @@ impl CHost {
 pub struct OhosPlatform {
     host: ArcSwapOption<CHost>,
     pressure: FdPressure,
+    gateway: HostGateway,
 }
 
 impl OhosPlatform {
@@ -57,6 +59,7 @@ impl OhosPlatform {
         OhosPlatform {
             host: ArcSwapOption::empty(),
             pressure: FdPressure::new(),
+            gateway: HostGateway::default(),
         }
     }
 
@@ -81,6 +84,14 @@ impl Platform for OhosPlatform {
 
     async fn find_owner(&self, _flow: &FlowKey) -> Option<ProcessInfo> {
         None
+    }
+
+    fn gateway(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        self.gateway.get()
+    }
+
+    fn set_gateway(&self, gateway: Option<Ipv4Addr>) {
+        self.gateway.set(gateway);
     }
 
     fn fd_pressure(&self) -> bool {
