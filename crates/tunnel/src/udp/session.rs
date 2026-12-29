@@ -193,7 +193,7 @@ fn create(inner: &Arc<Inner>, keyed: Keyed<'_>, mut wire: PendingWire) -> Option
         restore: Restores::default(),
         flows: Mutex::new(Some(HashMap::new())),
         last_active: AtomicU32::new(now),
-        idle: AtomicU32::new(idle::ticks(idle::QUERY_IDLE)),
+        idle: AtomicU32::new(idle::seconds(idle::QUERY_IDLE)),
         overflow: Overflow::default(),
         ended: AtomicBool::new(false),
         replies: Mutex::new(None),
@@ -271,12 +271,11 @@ fn list_failed(inner: &Inner, spec: &SessionSpec<'_>, err: &io::Error) {
 pub(super) fn send(
     inner: &Arc<Inner>,
     session: &Arc<Session>,
+    now: u32,
     payload: UdpPayload<'_>,
     target: UdpTarget,
 ) {
-    session
-        .last_active
-        .store(inner.nat.now(), Ordering::Relaxed);
+    session.last_active.store(now, Ordering::Relaxed);
     if target.exit
         && session.inner.batches()
         && session.overflow.idle()

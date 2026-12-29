@@ -13,7 +13,7 @@ mod aead_2022;
 pub use self::aead_2022::set_clock;
 pub mod crypto_io;
 #[cfg(any(feature = "aead-cipher", feature = "aead-cipher-2022"))]
-mod opener;
+pub mod opener;
 pub mod proxy_listener;
 pub mod proxy_stream;
 #[cfg(feature = "stream-cipher")]

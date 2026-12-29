@@ -4,12 +4,18 @@
     reason = "tests assert on fixed shapes"
 )]
 
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::linger::until_closed;
 use concord_common::resets::Resets;
-use concord_common::{Address, BoxStream, BoxWrite, DialCx, Initiator, Outbound, PacketBuf};
+use concord_common::stream_buffer::{
+    BufferRequirements, ReadBufferOptions, ReadRoom, StreamBuffer,
+};
+use concord_common::{
+    Address, BoxStream, BoxWrite, DialCx, Initiator, Outbound, PacketBuf, Stream,
+};
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, ProxyParse, parse_proxy};
 use concord_tls::TrustStore;
@@ -20,8 +26,9 @@ use super::cipher::{Seal, Sealer, derive_key, hash_password};
 use super::meta::{self, Meta};
 use super::padding::{decode_low, encode_low, encoded_len, new_half_mask};
 use super::pattern::Pattern;
+use super::reader::Reader;
 use super::stream::MieruStream;
-use super::underlay::{Dialed, Handle, Reader, Underlay, Wire};
+use super::underlay::{Dialed, Handle, Underlay, Wire};
 use crate::BuildCtx;
 use crate::build_outbound;
 use crate::dgram::{Decoded, Decoder, Encoder};
@@ -267,6 +274,11 @@ impl Server {
     }
 
     async fn send_data(&mut self, id: u32, payload: &[u8]) {
+        let out = self.sealed_data(id, payload);
+        self.sink.write_all(&out).await.unwrap();
+    }
+
+    fn sealed_data(&mut self, id: u32, payload: &[u8]) -> Vec<u8> {
         let meta = Meta::Data {
             kind: meta::DATA_S2C,
             id,
@@ -284,7 +296,7 @@ impl Server {
         out.extend_from_slice(b"xx");
         self.sealer.seal(&mut out, payload).unwrap();
         out.push(b'z');
-        self.sink.write_all(&out).await.unwrap();
+        out
     }
 }
 
@@ -325,13 +337,21 @@ async fn uploading() -> (Arc<Underlay<Dialed>>, MieruStream, Server) {
     let (underlay, mut server) = client_over(near, far, "", 1);
     let mut stream = session(&underlay, 1, b"request".to_vec());
     stream.write_all(b"upload").await.unwrap();
-    server.reader.segment(&|| {}).await.unwrap();
+    server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     (underlay, stream, server)
 }
 
 /// Reads the session's close and lets the client's writer finish with it.
 async fn closed(server: &mut Server) {
-    let close = server.reader.segment(&|| {}).await.unwrap();
+    let close = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         close.meta,
         Meta::Session {
@@ -345,7 +365,11 @@ async fn closed(server: &mut Server) {
 
 /// The peer reads the end at once, and what it still sends is read.
 async fn ends_and_reads_on(mut server: Server) {
-    let end = tokio::time::timeout(Duration::from_secs(1), server.reader.segment(&|| {})).await;
+    let end = tokio::time::timeout(
+        Duration::from_secs(1),
+        server.reader.segment(&ReadRoom::default(), &|| {}),
+    )
+    .await;
     assert!(end.expect("the connection was kept").is_err());
     let late = server.sink.write_all(&[0; PIPE * 2]);
     let late = tokio::time::timeout(Duration::from_secs(1), late).await;
@@ -400,7 +424,11 @@ async fn the_first_write_carries_the_request_and_the_reply_is_stripped() {
     assert_eq!(stream.write(&[]).await.unwrap(), 0);
     stream.write_all(b"GET /").await.unwrap();
 
-    let opened = server.reader.segment(&|| {}).await.unwrap();
+    let opened = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         opened.meta,
         Meta::Session {
@@ -410,7 +438,7 @@ async fn the_first_write_carries_the_request_and_the_reply_is_stripped() {
         }
     ));
     assert_eq!(
-        opened.payload,
+        opened.payload.as_slice(),
         [
             5, 1, 0, 1, 127, 0, 0, 1, 0, 80, b'G', b'E', b'T', b' ', b'/'
         ]
@@ -425,7 +453,11 @@ async fn the_first_write_carries_the_request_and_the_reply_is_stripped() {
     assert_eq!(&got, b"ok");
 
     stream.write_all(b"more").await.unwrap();
-    let data = server.reader.segment(&|| {}).await.unwrap();
+    let data = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         data.meta,
         Meta::Data {
@@ -434,13 +466,17 @@ async fn the_first_write_carries_the_request_and_the_reply_is_stripped() {
             ..
         }
     ));
-    assert_eq!(data.payload, b"more");
+    assert_eq!(data.payload.as_slice(), b"more");
 
     server.send_session(meta::CLOSE_REQUEST, 9, &[]).await;
     let mut rest = Vec::new();
     stream.read_to_end(&mut rest).await.unwrap();
     assert!(rest.is_empty());
-    let ack = server.reader.segment(&|| {}).await.unwrap();
+    let ack = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         ack.meta,
         Meta::Session {
@@ -469,7 +505,11 @@ async fn sessions_share_one_connection_and_keep_their_own_data() {
     }
     let mut ids = Vec::new();
     for _ in 0..2 {
-        let segment = server.reader.segment(&|| {}).await.unwrap();
+        let segment = server
+            .reader
+            .segment(&ReadRoom::default(), &|| {})
+            .await
+            .unwrap();
         if let Meta::Session { id, .. } = segment.meta {
             ids.push(id);
         }
@@ -491,7 +531,11 @@ async fn sessions_share_one_connection_and_keep_their_own_data() {
     assert_eq!(&got, b"two");
 
     drop(first);
-    let closed = server.reader.segment(&|| {}).await.unwrap();
+    let closed = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         closed.meta,
         Meta::Session {
@@ -510,7 +554,11 @@ async fn a_large_first_write_goes_as_data_after_an_empty_open() {
     let mut stream = session(&underlay, 5, vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 1]);
     let big = vec![7u8; 5000];
     assert_eq!(stream.write(&big).await.unwrap(), 5000);
-    let opened = server.reader.segment(&|| {}).await.unwrap();
+    let opened = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         opened.meta,
         Meta::Session {
@@ -519,9 +567,13 @@ async fn a_large_first_write_goes_as_data_after_an_empty_open() {
             ..
         }
     ));
-    let data = server.reader.segment(&|| {}).await.unwrap();
+    let data = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert_eq!(data.payload.len(), 5010);
-    assert_eq!(&data.payload[..3], [5, 1, 0]);
+    assert_eq!(&data.payload.as_slice()[..3], [5, 1, 0]);
 }
 
 #[tokio::test]
@@ -535,7 +587,11 @@ async fn a_low_entropy_pattern_sends_low_entropy_data() {
     let (underlay, mut server) = client(&encoded, 1);
     let mut stream = session(&underlay, 4, vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 1]);
     stream.write_all(b"hello low entropy").await.unwrap();
-    let opened = server.reader.segment(&|| {}).await.unwrap();
+    let opened = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         opened.meta,
         Meta::Session {
@@ -544,7 +600,11 @@ async fn a_low_entropy_pattern_sends_low_entropy_data() {
             ..
         }
     ));
-    let data = server.reader.segment(&|| {}).await.unwrap();
+    let data = server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     assert!(matches!(
         data.meta,
         Meta::Data {
@@ -552,7 +612,7 @@ async fn a_low_entropy_pattern_sends_low_entropy_data() {
             ..
         }
     ));
-    assert_eq!(&data.payload[10..], b"hello low entropy");
+    assert_eq!(&data.payload.as_slice()[10..], b"hello low entropy");
 }
 
 #[tokio::test]
@@ -560,7 +620,11 @@ async fn a_dead_connection_fails_the_read_but_not_the_shutdown() {
     let (underlay, mut server) = client("", 1);
     let mut stream = session(&underlay, 3, vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 1]);
     stream.write_all(b"x").await.unwrap();
-    server.reader.segment(&|| {}).await.unwrap();
+    server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     server
         .send_data(3, &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0, b'x'])
         .await;
@@ -581,7 +645,11 @@ async fn a_socks_error_reply_fails_the_read() {
     let (underlay, mut server) = client("", 1);
     let mut stream = session(&underlay, 6, vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 1]);
     stream.write_all(b"x").await.unwrap();
-    server.reader.segment(&|| {}).await.unwrap();
+    server
+        .reader
+        .segment(&ReadRoom::default(), &|| {})
+        .await
+        .unwrap();
     server.send_data(6, &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
     let mut buf = [0u8; 4];
     let err = stream.read(&mut buf).await.unwrap_err();
@@ -793,4 +861,48 @@ fn a_payload_is_sealed_after_what_is_there_and_refused_once_altered() {
     altered[9] ^= 1;
     assert!(open(&altered).is_err());
     assert!(open(&sealed[..5]).is_err());
+}
+
+/// Takes what arrives next as a relay does.
+async fn take(stream: &mut MieruStream, options: ReadBufferOptions) -> io::Result<StreamBuffer> {
+    let read = std::future::poll_fn(|cx| stream.poll_read_buffer(cx, options));
+    let read = tokio::time::timeout(Duration::from_secs(600), read).await;
+    read.expect("nothing arrived")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_is_opened_where_the_relay_takes_it_and_a_forged_one_never_reaches_it() {
+    let (underlay, mut server) = client("", 1);
+    let mut stream = session(&underlay, 9, vec![5]);
+    stream.write_all(b"x").await.unwrap();
+    server.send_session(meta::OPEN_RESPONSE, 9, &[]).await;
+    server
+        .send_data(9, &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0, b'o', b'k'])
+        .await;
+    let writer = BufferRequirements {
+        front: 20,
+        rear: 16,
+        ..Default::default()
+    };
+    let options = ReadBufferOptions::for_copy(Default::default(), writer).unwrap();
+    let first = take(&mut stream, options).await.unwrap();
+    assert_eq!(first.as_slice(), b"ok");
+
+    let data: Vec<u8> = (0..meta::MAX_PDU).map(|n| (n % 251) as u8).collect();
+    for len in [data.len(), 1] {
+        let (got, ()) = tokio::join!(
+            take(&mut stream, options),
+            server.send_data(9, &data[..len])
+        );
+        let got = got.unwrap();
+        assert!(got.as_slice() == &data[..len]);
+        assert_eq!((got.headroom(), got.tailroom()), (20, 16), "copied");
+    }
+
+    let mut forged = server.sealed_data(9, b"forged");
+    let tag_end = forged.len() - 2;
+    forged[tag_end] ^= 1;
+    server.sink.write_all(&forged).await.unwrap();
+    let got = take(&mut stream, options).await;
+    assert!(got.is_err() || got.is_ok_and(|b| b.is_empty()), "forged");
 }

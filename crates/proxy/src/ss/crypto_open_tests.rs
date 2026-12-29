@@ -14,9 +14,11 @@ use crate::testing::{
 
 const KEY16: &str = "AAECAwQFBgcICQoLDA0ODw==";
 const KEY32: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
-const NODES: [(&str, &str); 6] = [
+const NODES: [(&str, &str); 8] = [
     ("aes-128-gcm", "pw"),
     ("aes-256-gcm", "pw"),
+    ("aes-128-gcm-siv", "pw"),
+    ("aes-256-gcm-siv", "pw"),
     ("chacha20-ietf-poly1305", "pw"),
     ("2022-blake3-aes-128-gcm", KEY16),
     ("2022-blake3-aes-256-gcm", KEY32),
@@ -98,6 +100,93 @@ async fn chunks_sealed_by_shadowsocks_crypto_open_into_large_and_small_buffers()
             let got = read_with(&mut stream, sizes).await.unwrap();
             assert!(got == expected, "{method} {sizes:?}");
         }
+    }
+}
+
+type OpenChunk = Box<dyn FnMut(&mut [u8]) -> bool>;
+
+/// Opens a client's stream with `shadowsocks-crypto` alone.
+fn opened(key: &SsKey, wire: &[u8]) -> Vec<u8> {
+    let (salt, mut rest) = wire.split_at(key.kind.salt_len());
+    let mut open: OpenChunk = if key.kind.is_aead_2022() {
+        let mut cipher = TcpCipher::new(key.kind, key.key(), salt);
+        Box::new(move |packet| cipher.decrypt_packet(packet))
+    } else {
+        let mut cipher = Cipher::new(key.kind, key.key(), salt);
+        Box::new(move |packet| cipher.decrypt_packet(packet))
+    };
+    let mut take = |len: usize| {
+        let (sealed, left) = rest.split_at(len + 16);
+        rest = left;
+        let mut packet = sealed.to_vec();
+        assert!(open(&mut packet), "{} bytes left", left.len());
+        packet.truncate(len);
+        (packet, left.is_empty())
+    };
+    let mut head = if key.kind.is_aead_2022() { 1 + 8 } else { 0 };
+    let mut plain = Vec::new();
+    loop {
+        let (field, _) = take(head + 2);
+        let len = u16::from_be_bytes([field[head], field[head + 1]]);
+        head = 0;
+        let (chunk, last) = take(len.into());
+        plain.extend(chunk);
+        if last {
+            return plain;
+        }
+    }
+}
+
+#[test]
+fn chunks_from_borrowed_and_owned_writes_open_under_shadowsocks_crypto() {
+    use shadowsocks::relay::tcprelay::crypto_io::EncryptedWriter;
+
+    for (method, password) in NODES {
+        let kind = parse_method(method).unwrap();
+        let key = SsKey::new(kind, password).unwrap();
+        let salt = vec![0x37; kind.salt_len()];
+        let most = chunk_payload(kind);
+        let mut writer = EncryptedWriter::new(StreamType::Client, kind, key.key(), &salt);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut wire = Vec::new();
+        let mut sent = Vec::new();
+        let mut borrowed = |writer: &mut EncryptedWriter, wire: &mut Vec<u8>, data: &[u8]| {
+            let wrote = match writer {
+                EncryptedWriter::Aead(writer) => writer.poll_write_encrypted(&mut cx, wire, data),
+                EncryptedWriter::Aead2022(writer) => {
+                    writer.poll_write_encrypted(&mut cx, wire, data)
+                }
+                _ => panic!("{method}"),
+            };
+            let Poll::Ready(Ok(wrote)) = wrote else {
+                panic!("{method}");
+            };
+            wrote
+        };
+        let data = pattern(most + 1);
+        // Two nonces a chunk: enough to carry out of the nonce's first byte.
+        let sizes = [5, most + 1, 0, 1, most, 700];
+        for size in sizes
+            .into_iter()
+            .chain((0..200).map(|index| index % 40 + 1))
+        {
+            let wrote = borrowed(&mut writer, &mut wire, &data[..size]);
+            assert_eq!(wrote, size.min(most), "{method}");
+            sent.extend_from_slice(&data[..wrote]);
+
+            let mut packet = vec![0; 2 + 16];
+            packet.extend_from_slice(&data[1..9]);
+            packet.extend([0; 16]);
+            let sealed = match &mut writer {
+                EncryptedWriter::Aead(writer) => writer.encrypt_in_place(&mut packet),
+                EncryptedWriter::Aead2022(writer) => writer.encrypt_in_place(&mut packet),
+                _ => false,
+            };
+            assert!(sealed, "{method}");
+            wire.extend(packet);
+            sent.extend_from_slice(&data[1..9]);
+        }
+        assert!(opened(&key, &wire) == sent, "{method}");
     }
 }
 

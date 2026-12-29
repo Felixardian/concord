@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
-use concord_transport::Outgoing;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::crypto::Aead;
@@ -72,7 +71,6 @@ pub(crate) struct EncryptedWrite {
     aead: Aead,
     united: Arc<[u8]>,
     prewrite: Vec<u8>,
-    out: Outgoing,
 }
 
 impl Encrypted {
@@ -122,7 +120,6 @@ impl Encrypted {
                 aead: session.send,
                 united: session.united,
                 prewrite: session.prewrite,
-                out: Outgoing::new(),
             },
         }
     }
@@ -332,21 +329,18 @@ impl AsyncWrite for EncryptedWrite {
         let aead = &mut this.aead;
         let united = &this.united;
         let prewrite = &mut this.prewrite;
-        this.out
-            .poll_write_record_try(&mut this.io, cx, data, MAX_PLAINTEXT, |out, chunk| {
+        this.io
+            .poll_write_sealed(cx, data, MAX_PLAINTEXT, |out, chunk| {
                 seal_record(aead, united, prewrite, out, chunk)
             })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        this.out.poll_flush(&mut this.io, cx)
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        ready!(this.out.poll_drain(&mut this.io, cx))?;
-        Pin::new(&mut this.io).poll_shutdown(cx)
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
     }
 }
 
@@ -439,7 +433,6 @@ mod tests {
             aead: Aead::new(&iv, &united, true).unwrap(),
             united: united.clone(),
             prewrite: Vec::new(),
-            out: Outgoing::new(),
         };
         let mut cx = Context::from_waker(std::task::Waker::noop());
 
@@ -488,7 +481,6 @@ mod tests {
             aead: Aead::new(&iv, &united, true).unwrap(),
             united: united.clone(),
             prewrite: Vec::new(),
-            out: Outgoing::new(),
         };
         let data = pattern(4000);
         let mut sealer = Aead::new(&iv, &united, true).unwrap();

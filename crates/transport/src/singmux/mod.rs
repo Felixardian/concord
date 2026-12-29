@@ -1,3 +1,4 @@
+mod frame;
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) mod fuzzing;
 mod h2mux;

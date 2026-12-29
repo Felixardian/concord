@@ -5,7 +5,7 @@ use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-use crate::stream_buffer::{self, BufferRequirements, StreamBuffer};
+use crate::stream_buffer::{self, BufferRequirements, ReadBufferOptions, StreamBuffer};
 use crate::{BoxRead, BoxStream, BoxWrite, IoSide, OwnedTcp, Stream};
 
 /// What a layer keeps for reading from the stream under it.
@@ -199,8 +199,19 @@ impl<S: Stream, R: ReadLayer, W: WriteLayer> AsyncWrite for Layered<S, R, W> {
 impl<S: Stream, R: ReadLayer, W: WriteLayer> Stream for Layered<S, R, W> {
     crate::stream_policy!(io;
         forward: peer_addr, write_closed;
-        own: into_split, write_requirements, poll_write_buffer;
-        default: read_requirements, poll_read_buffer, tcp, needs_handshake, direct, into_tcp);
+        own: into_split, write_requirements, poll_read_buffer, poll_write_buffer;
+        default: read_requirements, tcp, needs_handshake, direct, into_tcp);
+
+    fn poll_read_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        options: ReadBufferOptions,
+    ) -> Poll<io::Result<StreamBuffer>> {
+        if self.read.finished() {
+            return self.io.poll_read_buffer(cx, options);
+        }
+        stream_buffer::poll_read_buffer(self, cx, options)
+    }
 
     fn write_requirements(&self) -> BufferRequirements {
         if self.write.passes_owned() {

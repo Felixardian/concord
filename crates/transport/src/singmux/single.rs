@@ -39,9 +39,17 @@ impl ReadLayer for Keep {
     ) -> Poll<io::Result<()>> {
         Pin::new(io).poll_read(cx, buf)
     }
+
+    fn finished(&self) -> bool {
+        true
+    }
 }
 
 impl WriteLayer for Keep {
+    fn passes_owned(&self) -> bool {
+        true
+    }
+
     fn poll_write<W: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         io: &mut W,

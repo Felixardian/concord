@@ -227,6 +227,21 @@ impl EncryptedWriter {
         self.iv.as_ref()
     }
 
+    // Concord: the caller may own pending ciphertext after the IV has drained.
+    pub fn can_encrypt_in_place(&self) -> bool {
+        matches!(self.state, EncryptWriteState::AssemblePacket) && self.buffer.is_empty()
+    }
+
+    // Concord: a stream cipher frames nothing, so all of `packet` is payload.
+    pub fn encrypt_in_place(&mut self, packet: &mut [u8]) -> bool {
+        if !self.can_encrypt_in_place() {
+            return false;
+        }
+        self.cipher.encrypt_packet(packet);
+        self.buffer = BytesMut::new();
+        true
+    }
+
     /// Attempt to write encrypted data into the writer
     pub fn poll_write_encrypted<S>(
         &mut self,

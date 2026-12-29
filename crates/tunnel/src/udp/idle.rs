@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 pub(super) const UDP_IDLE: Duration = Duration::from_secs(300);
@@ -23,9 +24,17 @@ fn is_dtls_record(datagram: &[u8]) -> bool {
         && matches!(datagram[2], 0xfd | 0xff)
 }
 
-/// In sweep ticks, which are seconds.
-pub(super) fn ticks(idle: Duration) -> u32 {
-    u32::try_from(idle.as_secs()).unwrap_or(u32::MAX)
+pub(super) fn seconds(time: Duration) -> u32 {
+    u32::try_from(time.as_secs()).unwrap_or(u32::MAX)
+}
+
+/// The second an entry has expired by. `last_active` is rounded down, so a second is added for
+/// the limit to have passed in full.
+pub(super) fn end(last_active: &AtomicU32, idle: &AtomicU32) -> u32 {
+    last_active
+        .load(Ordering::Relaxed)
+        .saturating_add(idle.load(Ordering::Relaxed))
+        .saturating_add(1)
 }
 
 #[cfg(test)]

@@ -358,9 +358,9 @@ impl TcpStack {
             let result = state.error.map_or(Ok(()), Err);
             let unclaimed = state.attach.take();
             if let Some(socket) = conn.socket.as_deref() {
-                socket.close(&mut state, result);
+                socket.finish(result);
             } else if let Some(socket) = unclaimed.as_deref() {
-                socket.close(&mut state, result);
+                socket.finish(result);
             }
             state.passthrough = None;
             state.write_closed = true;
@@ -594,6 +594,7 @@ impl TcpStack {
                     match socket.activate(self.socket_owner.as_deref()) {
                         Ok(socket) => {
                             state.passthrough = Some(socket.socket());
+                            state.link = Some(socket.link());
                             conn.socket = Some(Box::new(socket));
                         }
                         Err(error) => {
@@ -741,9 +742,9 @@ impl TcpStack {
             let mut state = conn.shared.lock();
             let unclaimed = state.attach.take();
             if let Some(socket) = conn.socket.as_deref() {
-                socket.close(&mut state, Err(kind));
+                socket.finish(Err(kind));
             } else if let Some(socket) = unclaimed.as_deref() {
-                socket.close(&mut state, Err(kind));
+                socket.finish(Err(kind));
             }
             state.passthrough = None;
             if conn.tcb.is_time_wait() {

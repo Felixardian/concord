@@ -44,6 +44,10 @@ pub trait Attached: Send {
     /// Bytes moved so far: from the stack to the socket, and from the socket to the stack.
     fn moved(&self) -> (u64, u64);
 
+    /// Bytes that move after this wake the task last given to `poll_done`, once. Bytes that moved
+    /// just before may not, so read `moved` again after it.
+    fn wake_on_move(&self);
+
     /// Ready once both directions closed, or with the error that ended the connection.
     /// Dropping it before then aborts the connection.
     fn poll_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;

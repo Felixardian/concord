@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, ready};
 
+use concord_common::stream_buffer::{BufferRequirements, ReadBufferOptions, StreamBuffer};
 use concord_common::sync::lock;
 use concord_common::{BoxRead, BoxWrite, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -13,9 +14,10 @@ use tokio::time::Instant;
 use tokio_util::sync::PollSemaphore;
 
 use super::{
-    Core, End, Entry, FLAG_FIN, Half, MAX_MESSAGE, Outbound, RECV_WINDOW, STREAM_TIMEOUT,
+    Core, End, Entry, FLAG_FIN, HEADER, Half, MAX_MESSAGE, Outbound, RECV_WINDOW, STREAM_TIMEOUT,
     TYPE_DATA, TYPE_WINDOW_UPDATE, close_expired, header,
 };
+use crate::singmux::frame::{copied, from_buffer};
 
 /// Gives the peer back the window of `n` bytes the stream no longer holds, once enough is free.
 pub(super) fn return_credit(core: &Arc<Core>, entry: &Arc<Entry>, n: usize) {
@@ -104,6 +106,22 @@ impl YamuxStream {
     }
 }
 
+impl YamuxRead {
+    fn poll_take(
+        &mut self,
+        cx: &mut Context<'_>,
+        options: ReadBufferOptions,
+    ) -> Poll<io::Result<StreamBuffer>> {
+        let Shared { core, entry } = &*self.shared;
+        core.reads.note(options);
+        let buffer = ready!(entry.inbox.poll_take(cx, options))?;
+        if !buffer.is_empty() {
+            return_credit(core, entry, buffer.len());
+        }
+        Poll::Ready(Ok(buffer))
+    }
+}
+
 impl AsyncRead for YamuxRead {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -131,6 +149,44 @@ impl Drop for YamuxRead {
 }
 
 impl YamuxWrite {
+    /// Queues the frame `make` builds from its header and how many of `len` bytes it takes.
+    fn poll_send(
+        &mut self,
+        cx: &mut Context<'_>,
+        len: usize,
+        make: impl FnOnce(&[u8], usize) -> io::Result<StreamBuffer>,
+    ) -> Poll<io::Result<usize>> {
+        let entry = &self.shared.entry;
+        if len == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        loop {
+            let refused = lock(&entry.flow).write_error();
+            if let Some(kind) = refused {
+                self.room = PollSemaphore::new(self.shared.core.room.clone());
+                return Poll::Ready(Err(kind.into()));
+            }
+            let window = entry.send_window.load(Ordering::Relaxed);
+            if window > 0 {
+                let want = u32::try_from(len).unwrap_or(u32::MAX);
+                let take = window.min(MAX_MESSAGE).min(want);
+                let n = usize::try_from(take).unwrap_or(0);
+                let place = ready!(self.room.poll_acquire(cx)).ok_or(io::ErrorKind::BrokenPipe)?;
+                let frame = make(&header(TYPE_DATA, 0, entry.sid, take), n)?;
+                self.shared.core.enqueue(place, frame)?;
+                self.unflushed = Some(None);
+                entry.send_window.fetch_sub(take, Ordering::Relaxed);
+                return Poll::Ready(Ok(n));
+            }
+            entry.send_waker.register(cx.waker());
+            if entry.send_window.load(Ordering::Relaxed) == 0
+                && lock(&entry.flow).write_error().is_none()
+            {
+                return Poll::Pending;
+            }
+        }
+    }
+
     fn queue_fin(&self, place: Option<OwnedSemaphorePermit>) -> io::Result<()> {
         let Shared { core, entry } = &*self.shared;
         let mut flow = lock(&entry.flow);
@@ -164,37 +220,9 @@ impl AsyncWrite for YamuxWrite {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let entry = &this.shared.entry;
-        if data.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        loop {
-            let refused = lock(&entry.flow).write_error();
-            if let Some(kind) = refused {
-                this.room = PollSemaphore::new(this.shared.core.room.clone());
-                return Poll::Ready(Err(kind.into()));
-            }
-            let window = entry.send_window.load(Ordering::Relaxed);
-            if window > 0 {
-                let want = u32::try_from(data.len()).unwrap_or(u32::MAX);
-                let take = window.min(MAX_MESSAGE).min(want);
-                let n = usize::try_from(take).unwrap_or(0);
-                let place = ready!(this.room.poll_acquire(cx)).ok_or(io::ErrorKind::BrokenPipe)?;
-                let mut frame = header(TYPE_DATA, 0, entry.sid, take);
-                frame.extend_from_slice(data.get(..n).unwrap_or_default());
-                this.shared.core.enqueue(place, frame)?;
-                this.unflushed = Some(None);
-                entry.send_window.fetch_sub(take, Ordering::Relaxed);
-                return Poll::Ready(Ok(n));
-            }
-            entry.send_waker.register(cx.waker());
-            if entry.send_window.load(Ordering::Relaxed) == 0
-                && lock(&entry.flow).write_error().is_none()
-            {
-                return Poll::Pending;
-            }
-        }
+        self.get_mut().poll_send(cx, data.len(), |head, n| {
+            Ok(copied(head, data.get(..n).unwrap_or_default()))
+        })
     }
 
     /// Waits, as hashicorp/yamux's `Write` does (`stream.go:211`, `session.go:391-452`),
@@ -279,8 +307,30 @@ impl AsyncWrite for YamuxStream {
 }
 
 impl Stream for YamuxStream {
-    concord_common::stream_policy!(own: into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
+    concord_common::stream_policy!(own: into_split, write_requirements, poll_read_buffer, poll_write_buffer;
+        default: read_requirements, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
+
+    fn write_requirements(&self) -> BufferRequirements {
+        BufferRequirements::frame_head(HEADER)
+    }
+
+    fn poll_read_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        options: ReadBufferOptions,
+    ) -> Poll<io::Result<StreamBuffer>> {
+        self.read.poll_take(cx, options)
+    }
+
+    fn poll_write_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut StreamBuffer,
+    ) -> Poll<io::Result<usize>> {
+        let len = buffer.len();
+        self.write
+            .poll_send(cx, len, |head, n| from_buffer(buffer, head, n))
+    }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let YamuxStream { write, read } = *self;

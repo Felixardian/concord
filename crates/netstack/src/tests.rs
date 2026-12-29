@@ -12,6 +12,7 @@ use crate::{Admit, Congestion, Egress, NetStream, StackConfig, TcpInput, TcpStac
 
 mod acceptance;
 mod icmp;
+mod idle;
 mod timers;
 mod zero_window;
 

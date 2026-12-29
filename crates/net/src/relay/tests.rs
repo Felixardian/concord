@@ -7,6 +7,8 @@ use tokio::io::{
 
 use super::*;
 
+mod idle;
+
 impl Fault {
     fn kind(&self) -> io::ErrorKind {
         let (Fault::Source(err) | Fault::Sink(err) | Fault::Unknown(err)) = self;
@@ -517,6 +519,10 @@ struct Session {
     up: AtomicU64,
     down: AtomicU64,
     done: std::sync::atomic::AtomicBool,
+    failed: std::sync::atomic::AtomicBool,
+    parked: std::sync::atomic::AtomicBool,
+    /// Uploaded as the relay parks, before the stack can see that it did.
+    racing: AtomicU64,
     dropped: std::sync::atomic::AtomicBool,
     waker: std::sync::Mutex<Option<std::task::Waker>>,
     received: std::sync::Mutex<Vec<u8>>,
@@ -533,9 +539,17 @@ impl concord_common::Attached for SessionHandle {
         )
     }
 
+    fn wake_on_move(&self) {
+        let racing = self.0.racing.swap(0, Ordering::Relaxed);
+        self.0.up.fetch_add(racing, Ordering::Relaxed);
+        self.0.parked.store(true, Ordering::Relaxed);
+    }
+
     fn poll_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         *lock(&self.0.waker) = Some(cx.waker().clone());
-        if self.0.done.load(Ordering::Acquire) {
+        if self.0.failed.load(Ordering::Acquire) {
+            Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        } else if self.0.done.load(Ordering::Acquire) {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending

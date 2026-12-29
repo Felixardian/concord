@@ -29,9 +29,8 @@ pub(crate) trait Encoder: Send + 'static {
     fn headroom(&self) -> usize;
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()>;
 
-    /// Writes into `head` what goes in front of a payload that leaves unchanged, and returns
-    /// its length. `None` when framing rewrites the payload.
-    fn prefix(&self, _dst: &Address, _head: &mut [u8]) -> Option<io::Result<usize>> {
+    /// `None` when framing rewrites the payload.
+    fn prefix(&self) -> Option<Prefix> {
         None
     }
 
@@ -72,6 +71,9 @@ pub(crate) trait Encoder: Send + 'static {
         Ok(())
     }
 }
+
+/// Writes what goes in front of a payload that leaves unchanged, and returns its length.
+pub(crate) type Prefix = fn(&Address, &mut [u8]) -> io::Result<usize>;
 
 pub(crate) type Unframe<C> = fn(&C, &mut PacketBuf) -> io::Result<()>;
 

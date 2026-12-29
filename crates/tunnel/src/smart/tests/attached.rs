@@ -19,6 +19,8 @@ impl Attached for Stack {
         (0, self.down.load(Ordering::Relaxed))
     }
 
+    fn wake_on_move(&self) {}
+
     fn poll_done(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.done).poll(cx).map(Result::unwrap)
     }

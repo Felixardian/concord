@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::addr_codec::SOCKS;
 use crate::ctx::{BuildCtx, BuildError};
-use crate::dgram::{Encoder, Opener, ReadHeader, UdpRelay, Unframe, Watch};
+use crate::dgram::{Encoder, Opener, Prefix, ReadHeader, UdpRelay, Unframe, Watch};
 use crate::link::simple_link;
 use crate::node::Link;
 
@@ -174,8 +174,8 @@ impl Encoder for Socks5Udp {
         Ok(())
     }
 
-    fn prefix(&self, dst: &Address, head: &mut [u8]) -> Option<io::Result<usize>> {
-        Some(write_udp_header(dst, head))
+    fn prefix(&self) -> Option<Prefix> {
+        Some(write_udp_header)
     }
 
     fn unframe(&self) -> Option<Unframe<Self>> {
@@ -731,7 +731,7 @@ mod tests {
             let mut whole = PacketBuf::from_slice(b"payload");
             Socks5Udp.encode(&mut whole, &dst).unwrap();
             let mut head = [0xff; 64];
-            let len = Socks5Udp.prefix(&dst, &mut head).unwrap().unwrap();
+            let len = Socks5Udp.prefix().unwrap()(&dst, &mut head).unwrap();
             assert_eq!([&head[..len], b"payload"].concat(), whole.as_slice());
         }
     }

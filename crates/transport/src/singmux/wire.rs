@@ -274,6 +274,10 @@ impl ReadLayer for ServerStatus {
             }
         }
     }
+
+    fn finished(&self) -> bool {
+        matches!(self.response, Response::Done)
+    }
 }
 
 impl WriteLayer for HeadFirst {

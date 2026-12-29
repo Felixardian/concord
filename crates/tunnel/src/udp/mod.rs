@@ -6,14 +6,16 @@ use std::io;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::addr::unmap;
-use concord_common::packet::{Datagram, PacketSession, RecvBatch, UdpTarget, is_gone};
+use concord_common::packet::{
+    Datagram, HeldDatagram, PacketSession, RecvBatch, UdpTarget, is_gone,
+};
 use concord_common::sync::{lock, read, write};
 use concord_common::task::until_cancelled;
 use concord_common::{
@@ -39,7 +41,7 @@ pub(crate) use self::nat::{UdpNat, handle};
 #[cfg(test)]
 use self::recv::{adopt, receive_loop};
 use self::session::{Overflow, hand_over, poll_inline, send_failed, session_for};
-use self::sweep::start_scanner;
+use self::sweep::sweep_by;
 use crate::flow::{FlowState, pre_handle};
 use crate::route::{Decision, route};
 use crate::runtime::{Inner, Runtime};
@@ -194,8 +196,9 @@ struct Flow {
     phase: RwLock<FlowPhase>,
     pending: Mutex<Pending>,
     sniffed: Notify,
+    /// In seconds of `UdpNat::now`, as every `last_active`.
     last_active: AtomicU32,
-    /// In sweep ticks.
+    /// In seconds.
     idle: AtomicU32,
 }
 
@@ -209,8 +212,12 @@ impl Flow {
             }),
             sniffed: Notify::new(),
             last_active: AtomicU32::new(now),
-            idle: AtomicU32::new(idle::ticks(idle)),
+            idle: AtomicU32::new(idle::seconds(idle)),
         })
+    }
+
+    fn end(&self) -> u32 {
+        idle::end(&self.last_active, &self.idle)
     }
 
     fn check_ready(&self) -> ControlFlow<Option<(Arc<Session>, UdpTarget)>> {
@@ -485,6 +492,7 @@ pub(crate) mod tests {
 
     mod alloc;
     mod assoc;
+    mod expiry;
     mod lend;
     pub(crate) mod lifecycle;
     mod quic_block;
@@ -537,6 +545,8 @@ pub(crate) mod tests {
         stall_once: AtomicBool,
         sent: Mutex<Vec<(usize, Vec<u8>)>>,
         batches: bool,
+        /// Frames a batch where it is held, with one byte in front.
+        in_place: bool,
         /// How many of each batch call to take; an empty script takes them all, 0 is Pending.
         accepts: Mutex<VecDeque<usize>>,
         batched: Mutex<Vec<Vec<Vec<u8>>>>,
@@ -640,6 +650,36 @@ pub(crate) mod tests {
             }
             let payloads = batch[..take].iter().map(|d| d.payload.to_vec()).collect();
             lock(&self.batched).push(payloads);
+            Poll::Ready(Ok(take))
+        }
+
+        fn batch_room(&self) -> Option<usize> {
+            self.in_place.then_some(1)
+        }
+
+        /// `LOST` cannot be turned back into its payload.
+        fn poll_send_in_place(
+            &self,
+            _cx: &mut Context<'_>,
+            batch: &mut [HeldDatagram],
+        ) -> Poll<io::Result<usize>> {
+            for held in batch.iter_mut().filter(|held| !held.framed) {
+                assert_eq!(held.packet.headroom(), 1);
+                assert_eq!(held.packet.len(), held.payload_len);
+                held.packet.prepend(1).fill(b'+');
+                held.framed = true;
+            }
+            let take = lock(&self.accepts).pop_front();
+            let take = take.unwrap_or(batch.len()).min(batch.len());
+            if take == 0 {
+                for held in batch {
+                    held.framed = held.packet.as_slice() == b"+LOST";
+                    held.packet.consume(usize::from(!held.framed));
+                }
+                return Poll::Pending;
+            }
+            let wire = batch[..take].iter().map(|held| held.packet.as_slice());
+            lock(&self.batched).push(wire.map(<[u8]>::to_vec).collect());
             Poll::Ready(Ok(take))
         }
 
@@ -854,7 +894,7 @@ pub(crate) mod tests {
             restore: Restores::default(),
             flows: Mutex::new(Some(HashMap::new())),
             last_active: AtomicU32::new(0),
-            idle: AtomicU32::new(idle::ticks(UDP_IDLE)),
+            idle: AtomicU32::new(idle::seconds(UDP_IDLE)),
             overflow: Overflow::default(),
             ended: AtomicBool::new(false),
             replies: Mutex::new(None),
@@ -948,7 +988,7 @@ pub(crate) mod tests {
             }),
             sniffed: Notify::new(),
             last_active: AtomicU32::new(0),
-            idle: AtomicU32::new(idle::ticks(UDP_IDLE)),
+            idle: AtomicU32::new(idle::seconds(UDP_IDLE)),
         })
     }
 
@@ -960,7 +1000,8 @@ pub(crate) mod tests {
     }
 
     fn send(inner: &Arc<Inner>, session: &Arc<Session>, payload: UdpPayload<'_>, target: &Address) {
-        session::send(inner, session, payload, socket_of(target).into());
+        let now = inner.nat.now();
+        session::send(inner, session, now, payload, socket_of(target).into());
     }
 
     #[tokio::test]
@@ -1051,7 +1092,7 @@ pub(crate) mod tests {
             addr: socket_of(&target()),
             exit: false,
         };
-        super::session::send(&inner, &session, UdpPayload::Borrowed(b"x"), target);
+        super::session::send(&inner, &session, 0, UdpPayload::Borrowed(b"x"), target);
         timeout(Duration::from_secs(5), async {
             while lock(&wire.sent).is_empty() {
                 tokio::task::yield_now().await;
@@ -1114,14 +1155,14 @@ pub(crate) mod tests {
         (client, ended, inner)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reply_keeps_the_flow_it_answers_alive() {
         let (_tunnel, inner) = inner();
         let wire = Arc::new(Wire::default());
         lock(&wire.incoming).push_back(target());
         let client = Arc::new(Client::default());
         let session = session(&inner, wire, client.clone());
-        inner.nat.clock.store(42, Ordering::Relaxed);
+        tokio::time::advance(Duration::from_secs(42)).await;
         let id = FlowId {
             src: source(),
             conn: 0,
@@ -1390,6 +1431,70 @@ pub(crate) mod tests {
             per_packet(&wire),
             [b"c".to_vec(), b"d".to_vec(), b"e".to_vec()]
         );
+    }
+
+    fn framing() -> Arc<Wire> {
+        Arc::new(Wire {
+            batches: true,
+            in_place: true,
+            ..Wire::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn what_a_full_socket_leaves_framed_in_place_waits_as_its_payload() {
+        let (_tunnel, inner) = inner();
+        let wire = framing();
+        lock(&wire.accepts).extend([2, 0]);
+        let session = session(&inner, wire.clone(), Arc::default());
+
+        let round = BatchRound::begin(&inner);
+        for payload in [&b"a"[..], b"b", b"c", b"LOST", b"d"] {
+            send(&inner, &session, UdpPayload::Borrowed(payload), &target());
+        }
+        drop(round);
+        assert_eq!(held(), (0, 0, 0));
+        let waiting: Vec<_> = lock(&session.overflow.queue)
+            .iter()
+            .map(|(queued, _)| match queued {
+                Queued::Bytes(bytes) => bytes.to_vec(),
+                Queued::Polled(_) => panic!("a whole packet buffer waits"),
+            })
+            .collect();
+        assert_eq!(waiting, [b"c", b"d"]);
+        sent_count(&wire, 2).await;
+
+        assert_eq!(payloads(&wire), [vec![b"+a".to_vec(), b"+b".to_vec()]]);
+        assert_eq!(per_packet(&wire), [b"c".to_vec(), b"d".to_vec()]);
+        let record = &session.registration.tracked().record;
+        assert_eq!(record.upload.load(Ordering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    async fn a_round_over_several_framing_sessions_sends_all_in_order_and_bounds_its_buffers() {
+        let (_tunnel, inner) = inner();
+        let wires = [framing(), framing()];
+        let sessions = wires
+            .each_ref()
+            .map(|wire| session(&inner, wire.clone(), Arc::default()));
+        let all: Vec<Vec<u8>> = (0..50u8).map(|i| vec![i; 3]).collect();
+
+        let round = BatchRound::begin(&inner);
+        for payload in &all {
+            for session in &sessions {
+                send(&inner, session, UdpPayload::Borrowed(payload), &target());
+            }
+        }
+        let (bytes, staged, _) = held();
+        assert_eq!(staged, 100);
+        assert_eq!(bytes, 3 * (100 - BATCH_DATAGRAMS));
+        drop(round);
+
+        let framed: Vec<_> = all.iter().map(|p| [b"+", &p[..]].concat()).collect();
+        for wire in &wires {
+            assert_eq!(payloads(wire), std::slice::from_ref(&framed));
+        }
+        assert_eq!(held(), (0, 0, 0));
     }
 
     #[tokio::test]

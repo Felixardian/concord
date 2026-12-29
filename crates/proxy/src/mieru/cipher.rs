@@ -218,11 +218,13 @@ impl XChaCha {
         seal_append(key, nonce, &[], plain, out).map_err(|_| invalid("encryption failed"))
     }
 
-    fn open_with(key: &LessSafeKey, nonce: Nonce, sealed: &[u8]) -> io::Result<Vec<u8>> {
-        let mut plain = vec![0; sealed.len().saturating_sub(TAG_LEN)];
-        open_into(key, nonce, &[], sealed, &mut plain)
-            .map_err(|_| invalid("authentication failed"))?;
-        Ok(plain)
+    fn open_with(
+        key: &LessSafeKey,
+        nonce: Nonce,
+        sealed: &[u8],
+        plain: &mut [u8],
+    ) -> io::Result<()> {
+        open_into(key, nonce, &[], sealed, plain).map_err(|_| invalid("authentication failed"))
     }
 
     fn seal(&mut self, nonce: &[u8; NONCE_LEN], out: &mut Vec<u8>, plain: &[u8]) -> io::Result<()> {
@@ -230,9 +232,9 @@ impl XChaCha {
         XChaCha::seal_with(key, short, out, plain)
     }
 
-    fn open(&mut self, nonce: &[u8; NONCE_LEN], sealed: &[u8]) -> io::Result<Vec<u8>> {
+    fn open(&mut self, nonce: &[u8; NONCE_LEN], sealed: &[u8], plain: &mut [u8]) -> io::Result<()> {
         let (key, short) = self.key_for(nonce)?;
-        XChaCha::open_with(key, short, sealed)
+        XChaCha::open_with(key, short, sealed, plain)
     }
 
     fn seal_once(
@@ -247,7 +249,9 @@ impl XChaCha {
 
     fn open_once(&self, nonce: &[u8; NONCE_LEN], sealed: &[u8]) -> io::Result<Vec<u8>> {
         let (input, short) = XChaCha::split(nonce);
-        XChaCha::open_with(&self.subkey(&input)?, short, sealed)
+        let mut plain = vec![0; sealed.len().saturating_sub(TAG_LEN)];
+        XChaCha::open_with(&self.subkey(&input)?, short, sealed, &mut plain)?;
+        Ok(plain)
     }
 }
 
@@ -334,8 +338,14 @@ impl Opener {
         Ok(())
     }
 
-    /// The first `open` after `start` uses the nonce as read; later ones step it first.
     pub(crate) fn open(&mut self, sealed: &[u8]) -> io::Result<Vec<u8>> {
+        let mut plain = vec![0; sealed.len().saturating_sub(TAG_LEN)];
+        self.open_to(sealed, &mut plain)?;
+        Ok(plain)
+    }
+
+    /// The first `open` after `start` uses the nonce as read; later ones step it first.
+    pub(super) fn open_to(&mut self, sealed: &[u8], plain: &mut [u8]) -> io::Result<()> {
         let nonce = self
             .nonce
             .as_mut()
@@ -346,7 +356,7 @@ impl Opener {
             increment(nonce);
         }
         let nonce = *nonce;
-        self.aead.open(&nonce, sealed)
+        self.aead.open(&nonce, sealed, plain)
     }
 }
 

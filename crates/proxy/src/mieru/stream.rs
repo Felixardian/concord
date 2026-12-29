@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker, ready};
 use std::time::Duration;
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
+use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
 use concord_common::sync::lock;
 use concord_common::{BoxRead, BoxWrite, CoreError, Stream};
 use futures_util::task::AtomicWaker;
@@ -34,9 +35,12 @@ impl Response {
     }
 
     /// Takes the socks5 reply off the front of `data`; the rest is application data.
-    fn feed(&mut self, data: &mut Bytes) -> io::Result<()> {
-        while !self.done && !data.is_empty() {
-            self.raw.push(data.get_u8());
+    fn feed(&mut self, data: &mut StreamBuffer) -> io::Result<()> {
+        while !self.done
+            && let Some(&byte) = data.as_slice().first()
+        {
+            data.consume(1)?;
+            self.raw.push(byte);
             if self.raw.first().is_some_and(|version| *version != 5) {
                 return Err(io::Error::other("invalid socks5 version in the reply"));
             }
@@ -74,10 +78,11 @@ fn poll_send(
     id: u32,
     sink: &mut PollSender<Out>,
     cx: &mut Context<'_>,
-    frame: impl FnOnce() -> Out,
+    frame: impl FnOnce() -> io::Result<Out>,
 ) -> Poll<io::Result<()>> {
     let reserved = sink.poll_reserve(cx).map_err(broken)?;
-    link.submit(id, sink, reserved.is_ready().then(frame))?;
+    let frame = reserved.is_ready().then(frame).transpose()?;
+    link.submit(id, sink, frame)?;
     reserved.map(Ok)
 }
 
@@ -129,10 +134,10 @@ impl First {
         let frame = || {
             let mut data_with_head = std::mem::take(&mut self.head);
             data_with_head.extend_from_slice(data);
-            Out::First {
+            Ok(Out::First {
                 id: shared.id,
                 data: data_with_head,
-            }
+            })
         };
         poll_send(
             &*shared.underlay,
@@ -204,7 +209,7 @@ impl Drop for Shared {
 struct ReadPart {
     shared: Arc<Shared>,
     events: mpsc::Receiver<Event>,
-    pending: Bytes,
+    pending: StreamBuffer,
     response: Response,
     wait: ReplyWait,
 }
@@ -307,7 +312,7 @@ impl MieruStream {
             read: ReadPart {
                 shared: shared.clone(),
                 events,
-                pending: Bytes::new(),
+                pending: StreamBuffer::default(),
                 response: Response::new(),
                 wait: ReplyWait::Unstarted,
             },
@@ -346,8 +351,8 @@ impl ReadPart {
             return Poll::Ready(Next::Closed);
         }
         let next = match ready!(self.events.poll_recv(cx)) {
-            Some(Event::Data(bytes)) => {
-                self.pending = bytes;
+            Some(Event::Data(data)) => {
+                self.pending = data;
                 return Poll::Ready(Next::Data);
             }
             Some(Event::Closed) => Next::Closed,
@@ -371,6 +376,45 @@ impl ReadPart {
             Stage::ClosedUnsent => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
+
+    /// Ready(true) once data is pending, Ready(false) at the end of the stream.
+    fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        let started = ready!(self.poll_open(cx))?;
+        loop {
+            if !self.pending.is_empty() {
+                if !self.response.done {
+                    self.response.feed(&mut self.pending)?;
+                    continue;
+                }
+                return Poll::Ready(Ok(true));
+            }
+            if self.response.done {
+                self.wait = ReplyWait::Over;
+            } else if matches!(self.wait, ReplyWait::Unstarted) {
+                let limit = sleep_until(started + RESPONSE_TIMEOUT);
+                self.wait = ReplyWait::Running(Box::pin(limit));
+            }
+            if let ReplyWait::Running(limit) = &mut self.wait
+                && limit.as_mut().poll(cx).is_ready()
+            {
+                self.wait = ReplyWait::Over;
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "mieru handshake timed out",
+                )));
+            }
+            match ready!(self.poll_next(cx)) {
+                Next::Data => {}
+                Next::Reset if !matches!(self.shared.sending().stage, Stage::ShutDown(_)) => {
+                    return Poll::Ready(Err(reset()));
+                }
+                Next::Closed | Next::Reset if self.response.done => return Poll::Ready(Ok(false)),
+                Next::Closed | Next::Reset => {
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                }
+            }
+        }
+    }
 }
 
 impl AsyncRead for ReadPart {
@@ -380,43 +424,89 @@ impl AsyncRead for ReadPart {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let started = ready!(this.poll_open(cx))?;
-        loop {
-            if !this.pending.is_empty() {
-                if !this.response.done {
-                    this.response.feed(&mut this.pending)?;
-                    continue;
-                }
-                let take = this.pending.len().min(out.remaining());
-                out.put_slice(&this.pending.split_to(take));
-                return Poll::Ready(Ok(()));
-            }
-            if this.response.done {
-                this.wait = ReplyWait::Over;
-            } else if matches!(this.wait, ReplyWait::Unstarted) {
-                let limit = sleep_until(started + RESPONSE_TIMEOUT);
-                this.wait = ReplyWait::Running(Box::pin(limit));
-            }
-            if let ReplyWait::Running(limit) = &mut this.wait
-                && limit.as_mut().poll(cx).is_ready()
-            {
-                this.wait = ReplyWait::Over;
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "mieru handshake timed out",
-                )));
-            }
-            match ready!(this.poll_next(cx)) {
-                Next::Data => {}
-                Next::Reset if !matches!(this.shared.sending().stage, Stage::ShutDown(_)) => {
-                    return Poll::Ready(Err(reset()));
-                }
-                Next::Closed | Next::Reset if this.response.done => return Poll::Ready(Ok(())),
-                Next::Closed | Next::Reset => {
-                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-                }
-            }
+        if ready!(this.poll_pending(cx))? {
+            let take = this.pending.len().min(out.remaining());
+            out.put_slice(this.pending.as_slice().get(..take).unwrap_or_default());
+            this.pending.consume(take)?;
         }
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// What a write queues: a copy of a borrowed slice, or a relay's own buffer.
+enum Source<'a> {
+    Slice(&'a [u8]),
+    Buffer(&'a mut StreamBuffer),
+}
+
+impl Source<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Source::Slice(data) => data,
+            Source::Buffer(buffer) => buffer.as_slice(),
+        }
+    }
+
+    fn start(&self, count: usize) -> &[u8] {
+        self.as_slice().get(..count).unwrap_or_default()
+    }
+
+    fn consume(&mut self, count: usize) -> io::Result<()> {
+        match self {
+            Source::Slice(_) => Ok(()),
+            Source::Buffer(buffer) => buffer.consume(count),
+        }
+    }
+
+    fn take(&mut self, count: usize) -> io::Result<Bytes> {
+        if let Source::Buffer(buffer) = self
+            && buffer.half_full()
+        {
+            return buffer.split_to(count);
+        }
+        let copy = Bytes::copy_from_slice(self.start(count));
+        self.consume(count)?;
+        Ok(copy)
+    }
+}
+
+impl WritePart {
+    fn poll_queue(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut data: Source<'_>,
+    ) -> Poll<io::Result<usize>> {
+        let shared = &self.shared;
+        let mut sending = shared.sending();
+        if matches!(sending.stage, Stage::ShutDown(_) | Stage::ClosedUnsent) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let link = &*shared.underlay;
+        let Sending { sink, stage } = &mut *sending;
+        let len = data.as_slice().len();
+        if len == 0 {
+            return Poll::Ready(link.submit(shared.id, sink, None).map(|()| 0));
+        }
+        let take = len.min(self.fragment);
+        if let Stage::NotSent(first) = stage {
+            let take = take.min(MAX_PDU - first.head.len());
+            first.halves.write.register(cx.waker());
+            let sent = ready!(first.poll(shared, sink, data.start(take)));
+            Sending::complete_first(sending, sent)?;
+            data.consume(take)?;
+            return Poll::Ready(Ok(take));
+        }
+        let frame = || {
+            Ok(Out::Data {
+                id: shared.id,
+                data: data.take(take)?,
+            })
+        };
+        let sent = ready!(poll_send(link, shared.id, sink, cx, frame));
+        if sent.is_err() {
+            sink.abort_send();
+        }
+        Poll::Ready(sent.map(|()| take))
     }
 }
 
@@ -426,33 +516,7 @@ impl AsyncWrite for WritePart {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let shared = &this.shared;
-        let mut sending = shared.sending();
-        if matches!(sending.stage, Stage::ShutDown(_) | Stage::ClosedUnsent) {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        let link = &*shared.underlay;
-        let Sending { sink, stage } = &mut *sending;
-        if data.is_empty() {
-            return Poll::Ready(link.submit(shared.id, sink, None).map(|()| 0));
-        }
-        let take = data.len().min(this.fragment);
-        if let Stage::NotSent(first) = stage {
-            let take = take.min(MAX_PDU - first.head.len());
-            first.halves.write.register(cx.waker());
-            let sent = ready!(first.poll(shared, sink, data.get(..take).unwrap_or_default()));
-            return Poll::Ready(Sending::complete_first(sending, sent).map(|_| take));
-        }
-        let frame = || Out::Data {
-            id: shared.id,
-            data: data.get(..take).unwrap_or_default().to_vec(),
-        };
-        let sent = ready!(poll_send(link, shared.id, sink, cx, frame));
-        if sent.is_err() {
-            sink.abort_send();
-        }
-        Poll::Ready(sent.map(|()| take))
+        self.get_mut().poll_queue(cx, Source::Slice(data))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -516,8 +580,30 @@ impl AsyncWrite for MieruStream {
 }
 
 impl Stream for MieruStream {
-    concord_common::stream_policy!(own: into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
+    concord_common::stream_policy!(own: into_split, poll_read_buffer, poll_write_buffer;
+        default: read_requirements, write_requirements, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
+
+    fn poll_read_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        options: ReadBufferOptions,
+    ) -> Poll<io::Result<StreamBuffer>> {
+        if let Some(room) = self.read.shared.underlay.reads() {
+            room.note(options);
+        }
+        if !ready!(self.read.poll_pending(cx))? {
+            return Poll::Ready(Ok(StreamBuffer::default()));
+        }
+        Poll::Ready(options.hand_over(&mut self.read.pending))
+    }
+
+    fn poll_write_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut StreamBuffer,
+    ) -> Poll<io::Result<usize>> {
+        self.write.poll_queue(cx, Source::Buffer(buffer))
+    }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let MieruStream { read, write } = *self;
@@ -532,7 +618,7 @@ mod response_tests {
     #[test]
     fn a_socks5_error_reply_is_a_target_refusal() {
         let mut response = Response::new();
-        let mut data = Bytes::from_static(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let mut data = Bytes::from_static(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).into();
         let err = response.feed(&mut data).unwrap_err();
         assert_eq!(err.to_string(), "server returned socks5 error code 4");
         assert_eq!(err.kind(), io::ErrorKind::Other);
@@ -541,7 +627,7 @@ mod response_tests {
             Some(CoreError::TargetRefused(_))
         ));
         let err = Response::new()
-            .feed(&mut Bytes::from_static(&[4]))
+            .feed(&mut Bytes::from_static(&[4]).into())
             .unwrap_err();
         assert!(CoreError::of(&err).is_none());
     }
@@ -549,6 +635,7 @@ mod response_tests {
 
 #[cfg(test)]
 mod abandon_tests {
+    use concord_common::stream_buffer::BufferRequirements;
     use tokio::io::AsyncWriteExt;
 
     use super::*;
@@ -611,6 +698,51 @@ mod abandon_tests {
 
     fn drain(queue: &mut mpsc::Receiver<Out>) {
         while queue.try_recv().is_ok() {}
+    }
+
+    #[tokio::test]
+    async fn an_upload_queues_the_relays_buffer_and_copies_a_tail_that_would_hold_it() {
+        let (mut stream, mut queue, _wire, _events) = full(2);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut stream).poll_write(&mut cx, b"x").is_ready());
+        assert!(matches!(queue.try_recv(), Ok(Out::First { .. })));
+
+        let data: Vec<u8> = (0..8 * 1024).map(|n| (n % 251) as u8).collect();
+        let writer = BufferRequirements {
+            mtu: data.len(),
+            ..Default::default()
+        };
+        let options = ReadBufferOptions::for_copy(Default::default(), writer).unwrap();
+        let mut buffer = options.take();
+        buffer.spare_mut().copy_from_slice(&data);
+        buffer.advance(data.len()).unwrap();
+        let at = buffer.as_slice().as_ptr() as usize;
+
+        let mut queued = Vec::new();
+        let mut take = |queue: &mut mpsc::Receiver<Out>| match queue.try_recv() {
+            Ok(Out::Data { data, .. }) => queued.push(data),
+            _ => panic!("expected a data segment"),
+        };
+        let mut waited = 0;
+        while !buffer.is_empty() {
+            let left = buffer.len();
+            match stream.poll_write_buffer(&mut cx, &mut buffer) {
+                Poll::Ready(sent) => assert_eq!(sent.unwrap(), 1024),
+                Poll::Pending => {
+                    assert_eq!(buffer.as_slice(), &data[data.len() - left..]);
+                    waited += 1;
+                    take(&mut queue);
+                }
+            }
+        }
+        take(&mut queue);
+        take(&mut queue);
+        assert_eq!(waited, 6);
+        assert_eq!(queued.concat(), data);
+        let in_place = |(i, part): (usize, &Bytes)| part.as_ptr() as usize == at + i * 1024;
+        let in_place: Vec<_> = queued.iter().enumerate().map(in_place).collect();
+        assert_eq!(in_place[..5], [true; 5], "copied");
+        assert_eq!(in_place[5..], [false; 3], "a tail holds the whole buffer");
     }
 
     type Half = Box<dyn FnMut(&mut Context<'_>) -> Poll<io::Result<()>>>;

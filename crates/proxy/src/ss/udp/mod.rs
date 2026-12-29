@@ -21,7 +21,7 @@ use self::wire::{TYPE_CLIENT, TYPE_SERVER};
 use super::window::SlidingWindow;
 use crate::addr_codec::{MAX_ADDR_LEN, SOCKS};
 use crate::ctx::Clock;
-use crate::dgram::{Encoder, Opener, Unframe};
+use crate::dgram::{Encoder, Opener, Prefix, Unframe};
 use crate::util::{invalid_data, unix_secs};
 
 /// A new server session replaces the current one only once the previous has been silent this long.
@@ -155,6 +155,9 @@ impl SsUdp {
         dst: &Address,
         session: &Session2022,
     ) -> io::Result<()> {
+        if pkt.spare_mut().len() < self.kind.tag_len() {
+            return Err(invalid_data("udp packet too large"));
+        }
         let packet = session.packet.fetch_add(1, Ordering::Relaxed);
         let padding = dns_padding(dst, pkt.len());
         write_2022_header(pkt, dst, self.now(), Header2022::Client, padding)?;
@@ -162,7 +165,7 @@ impl SsUdp {
             session: session.id,
             packet,
         };
-        seal_2022_envelope(ids, &session.seal, pkt)
+        seal_2022_envelope(ids, &session.seal, pkt, &[])
     }
 
     fn unframe_2022(&self, pkt: &mut PacketBuf, session: &Session2022) -> io::Result<()> {
@@ -228,13 +231,14 @@ impl Encoder for SsUdp {
 
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
         match &self.mode {
-            Mode::Legacy(scheme) => seal_legacy(self.kind, *scheme, &self.key, pkt, dst),
+            Mode::Legacy(scheme) => seal_legacy(self.kind, *scheme, &self.key, pkt, dst, &[]),
             Mode::Session(session) => self.seal_2022(pkt, dst, session),
         }
     }
 
-    fn prefix(&self, dst: &Address, head: &mut [u8]) -> Option<io::Result<usize>> {
-        matches!(self.mode, Mode::Legacy(Legacy::Plain)).then(|| SOCKS.write_into(dst, head))
+    fn prefix(&self) -> Option<Prefix> {
+        matches!(self.mode, Mode::Legacy(Legacy::Plain))
+            .then_some(|dst, head| SOCKS.write_into(dst, head))
     }
 
     fn unframe(&self) -> Option<Unframe<Self>> {
@@ -288,7 +292,6 @@ mod tests {
     /// A reply as a Shadowsocks 2022 server seals it in server session `server`.
     fn from_server(codec: &SsUdp, server: u64, packet: u64) -> Vec<u8> {
         let session = session_of(codec);
-        let tag = codec.kind.tag_len();
         let mut pkt = PacketBuf::with_headroom(codec.headroom());
         pkt.extend_from_slice(b"answer");
         seal_addr(&mut pkt, &Address::new("203.0.113.5", 53)).unwrap();
@@ -301,16 +304,15 @@ mod tests {
         ids[8..].copy_from_slice(&packet.to_be_bytes());
         if matches!(session.seal, Seal2022::Chacha(_)) {
             pkt.prepend(16).copy_from_slice(&ids);
-            pkt.advance(tag);
             let mut nonce = [0u8; NONCE_2022];
             rand::rng().fill(&mut nonce);
-            body_of(&session.seal).encrypt_packet(&nonce, pkt.as_mut_slice());
+            body_of(&session.seal).seal(&nonce, &mut pkt, &[]).unwrap();
             pkt.prepend(NONCE_2022).copy_from_slice(&nonce);
         } else {
-            pkt.advance(tag);
             Cipher2022::new(codec.kind, &codec.key, server)
                 .unwrap()
-                .encrypt_packet(&ids[4..], pkt.as_mut_slice());
+                .seal(&ids[4..], &mut pkt, &[])
+                .unwrap();
             EcbKey::new(&codec.key).unwrap().encrypt(&mut ids).unwrap();
             pkt.prepend(16).copy_from_slice(&ids);
         }
@@ -449,7 +451,7 @@ mod tests {
         let mut head = [0xff; 64];
 
         let none = codec(CipherKind::NONE);
-        let len = none.prefix(&dst, &mut head).unwrap().unwrap();
+        let len = none.prefix().unwrap()(&dst, &mut head).unwrap();
         let mut whole = PacketBuf::from_slice(b"payload");
         none.encode(&mut whole, &dst).unwrap();
         assert_eq!([&head[..len], b"payload"].concat(), whole.as_slice());
@@ -459,7 +461,28 @@ mod tests {
             CipherKind::AES_256_CTR,
             CipherKind::AEAD2022_BLAKE3_AES_128_GCM,
         ] {
-            assert!(codec(kind).prefix(&dst, &mut head).is_none(), "{kind}");
+            assert!(codec(kind).prefix().is_none(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn every_aead_2022_datagram_cipher_reports_a_bad_tag() {
+        for kind in [
+            AES,
+            CipherKind::AEAD2022_BLAKE3_AES_256_GCM,
+            CipherKind::AEAD2022_BLAKE3_CHACHA20_POLY1305,
+            CipherKind::AEAD2022_BLAKE3_CHACHA8_POLY1305,
+        ] {
+            let cipher = Cipher2022::new(kind, &key_for(kind), 7).unwrap();
+            let aes = Scheme::of(kind) == Scheme::Aes2022;
+            let nonce = vec![3; if aes { 12 } else { NONCE_2022 }];
+            let mut pkt = PacketBuf::with_headroom(0);
+            cipher.seal(&nonce, &mut pkt, b"payload").unwrap();
+            let mut altered = pkt.as_slice().to_vec();
+            *altered.last_mut().unwrap() ^= 1;
+            assert!(!cipher.decrypt_packet(&nonce, &mut altered), "{kind}");
+            assert!(cipher.decrypt_packet(&nonce, pkt.as_mut_slice()), "{kind}");
+            assert!(pkt.as_slice().starts_with(b"payload"), "{kind}");
         }
     }
 
@@ -638,10 +661,10 @@ mod tests {
             let mut ids = [0u8; 16];
             ids[..8].copy_from_slice(&7u64.to_be_bytes());
             ids[8..].copy_from_slice(&1u64.to_be_bytes());
-            pkt.advance(AES.tag_len());
             Cipher2022::new(AES, &codec.key, 7)
                 .unwrap()
-                .encrypt_packet(&ids[4..], pkt.as_mut_slice());
+                .seal(&ids[4..], &mut pkt, &[])
+                .unwrap();
             EcbKey::new(&codec.key).unwrap().encrypt(&mut ids).unwrap();
             pkt.prepend(16).copy_from_slice(&ids);
             pkt

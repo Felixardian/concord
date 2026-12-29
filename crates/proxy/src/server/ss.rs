@@ -614,6 +614,7 @@ impl SsDatagrams {
 
 #[cfg(test)]
 mod tests {
+    use shadowsocks::crypto::v2::udp::UdpCipher;
     use shadowsocks::relay::udprelay::crypto_io::decrypt_server_payload;
     use shadowsocks::relay::udprelay::options::UdpSocketControlData;
 
@@ -703,6 +704,7 @@ mod tests {
             .await
             .unwrap();
         let payloads: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 100]).collect();
+        assert_eq!(session.batch_room().is_some(), cipher != "none", "{cipher}");
 
         let sends = crate::testing::send_round(&*session, &payloads, dst).await;
 
@@ -733,6 +735,94 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(10), round)
                 .await
                 .expect(cipher);
+        }
+    }
+
+    #[test]
+    fn a_reply_of_any_size_opens_under_shadowsocks_crypto_and_one_too_long_is_refused() {
+        let context = SsContext::new_shared(ServerType::Local);
+        let from = Address::Socket("1.1.1.1:443".parse().unwrap());
+        for (cipher, password) in [
+            ("aes-128-gcm", "password"),
+            ("aes-256-gcm", "password"),
+            ("aes-128-gcm-siv", "password"),
+            ("chacha20-ietf-poly1305", "password"),
+            (CIPHER, IPSK),
+            ("2022-blake3-aes-256-gcm", WIDE),
+            ("2022-blake3-chacha20-poly1305", WIDE),
+        ] {
+            let kind = parse_method(cipher).unwrap();
+            let server = server_of(cipher, password, &[], &Arc::default());
+            let mut sent = packet_of(cipher, password, &[], 1);
+            let seal = server.open(&mut sent, client()).expect(cipher).seal;
+            for size in [0, 1, 15, 16, 17, 1400, 65_000] {
+                let payload = crate::testing::pattern(size);
+                let mut wire = seal.seal(&payload, &from).unwrap().as_slice().to_vec();
+                let mut altered = wire.clone();
+                *altered.last_mut().unwrap() ^= 1;
+                let key = key_of(cipher, password);
+                let opened = decrypt_server_payload(&context, kind, &key, &mut altered);
+                assert!(opened.is_err(), "{cipher} {size}");
+                let (len, _, _) =
+                    decrypt_server_payload(&context, kind, &key, &mut wire).expect(cipher);
+                assert!(wire[..len] == payload, "{cipher} {size}");
+            }
+            let too_long = seal.seal(&[7; PacketBuf::CAPACITY], &from);
+            assert!(too_long.is_err(), "{cipher}");
+        }
+    }
+
+    #[allow(clippy::disallowed_methods, reason = "a loopback server socket")]
+    #[tokio::test]
+    async fn a_datagram_too_long_to_seal_is_refused_alone_in_a_batch() {
+        use concord_common::packet::HeldDatagram;
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dst: SocketAddr = "203.0.113.9:443".parse().unwrap();
+        for (cipher, password) in [("aes-128-gcm", "password"), (CIPHER, IPSK)] {
+            let outbound = crate::testing::outbound(&serde_json::json!({
+                "name": "s", "type": "ss", "server": "127.0.0.1",
+                "port": socket.local_addr().unwrap().port(),
+                "cipher": cipher, "password": password, "udp": true,
+            }));
+            let env = crate::testing::test_env();
+            let cx = concord_common::DialCx::new(&env, concord_common::Initiator::Direct, None);
+            let session = outbound
+                .associate(&cx, &Address::Socket(dst))
+                .await
+                .unwrap();
+            let room = session.batch_room().unwrap();
+            let mut batch: Vec<_> = [100, PacketBuf::CAPACITY - room - 1, 200]
+                .iter()
+                .map(|&size| {
+                    let mut packet = PacketBuf::with_headroom(room);
+                    packet.extend_from_slice(&crate::testing::pattern(size));
+                    HeldDatagram {
+                        payload_len: size,
+                        packet,
+                        dst,
+                        framed: false,
+                    }
+                })
+                .collect();
+            let send = async |batch: &mut [HeldDatagram]| {
+                let sent = std::future::poll_fn(|cx| session.poll_send_in_place(cx, batch));
+                tokio::time::timeout(std::time::Duration::from_secs(5), sent)
+                    .await
+                    .expect("the socket never took the batch")
+            };
+            assert_eq!(send(&mut batch).await.unwrap(), 1, "{cipher}");
+            assert!(send(&mut batch[1..]).await.is_err(), "{cipher}");
+            assert_eq!(send(&mut batch[2..]).await.unwrap(), 1, "{cipher}");
+
+            let server = server_of(cipher, password, &[], &Arc::default());
+            let mut got = [0u8; 2048];
+            for size in [100, 200] {
+                let n = socket.recv(&mut got).await.unwrap();
+                let mut packet = PacketBuf::from_slice(&got[..n]);
+                server.open(&mut packet, client()).expect(cipher);
+                assert!(packet.as_slice() == crate::testing::pattern(size));
+            }
         }
     }
 
@@ -1353,7 +1443,7 @@ mod tests {
 
         let make_client_pkt = |packet_id: u64| {
             let ecb = EcbKey::new(&raw_key).unwrap();
-            let cipher = Cipher2022::new(kind, &raw_key, 7).unwrap();
+            let cipher = UdpCipher::new(kind, &raw_key, 7);
             let ids = PacketIds {
                 session: 7,
                 packet: packet_id,

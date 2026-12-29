@@ -5,6 +5,7 @@ pub(crate) mod meta;
 pub(crate) mod packet;
 pub(crate) mod padding;
 pub(crate) mod pattern;
+pub(crate) mod reader;
 pub(crate) mod session;
 pub(crate) mod sessions;
 pub(crate) mod stream;

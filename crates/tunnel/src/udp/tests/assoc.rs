@@ -604,7 +604,7 @@ async fn a_close_before_the_establish_task_runs_dials_nothing() {
     assert_eq!(rig.gate.dials.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_full_table_drops_its_least_recently_active_flow_for_an_association_s_new_one() {
     // When each queued flow was last active, as (the second one's tick, the others', the one
     // that goes): the second one longest ago, then all of them in the new flow's own tick.
@@ -621,7 +621,7 @@ async fn a_full_table_drops_its_least_recently_active_flow_for_an_association_s_
             let active = if n == 1 { second } else { others };
             flow.last_active.store(active, Ordering::Relaxed);
         }
-        rig.inner.nat.clock.store(6, Ordering::Relaxed);
+        tokio::time::advance(Duration::from_secs(6)).await;
         let assoc = rig.open();
 
         rig.send(&assoc, &target(), b"one more");

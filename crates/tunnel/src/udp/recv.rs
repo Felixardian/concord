@@ -66,7 +66,14 @@ fn take_one(
     let mut open = true;
     let received = session.inner.poll_lend(cx, &mut |cx, payload, from| {
         let (to, ticket) = waiting.get_or_insert_with(|| {
-            let to = arrived(inner, session, tracked, answered, payload.len(), &from);
+            let to = arrived(
+                inner.nat.now(),
+                session,
+                tracked,
+                answered,
+                payload.len(),
+                &from,
+            );
             (to, Ticket::default())
         });
         if session.cancelled() {
@@ -118,10 +125,11 @@ pub(super) fn take_batch(
             }
             Poll::Ready(Ok(())) => {}
         }
+        let now = inner.nat.now();
         let reply = session.reply.load();
         let mut backlog = Backlog::new();
         for (payload, from) in batch.iter() {
-            let from = arrived(inner, session, tracked, answered, payload.len(), from);
+            let from = arrived(now, session, tracked, answered, payload.len(), from);
             if session.cancelled() {
                 return Poll::Ready(None);
             }
@@ -146,14 +154,13 @@ pub(super) fn take_batch(
 
 /// Records a datagram from `from` and returns the address to answer the client from.
 pub(super) fn arrived(
-    inner: &Inner,
+    now: u32,
     session: &Session,
     tracked: &Arc<Tracked>,
     answered: &mut Answered,
     len: usize,
     from: &Address,
 ) -> Address {
-    let now = inner.nat.now();
     note_received(session, tracked, now, len as u64);
     answer_from(session, answered, now, from)
 }

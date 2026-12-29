@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
+use concord_common::packet::HeldDatagram;
 use concord_common::waiters::Ticket;
 use concord_common::{Address, Datagram, DialCx, PacketBuf, PacketSession};
 use concord_platform::{SplitDatagram, UDP_BATCH, UdpBatch};
@@ -157,8 +158,8 @@ impl<C: Encoder + Opener> UdpRelay<C> {
         let mut count = 0;
         for ((datagram, end), whole) in batch.iter().zip(&mut ends).zip(&mut sealed) {
             let dst = Address::Socket(datagram.dst);
-            let framed = match self.codec.prefix(&dst, heads.spare_mut()) {
-                Some(written) => written.map(|len| heads.advance(len)),
+            let framed = match self.codec.prefix() {
+                Some(prefix) => prefix(&dst, heads.spare_mut()).map(|len| heads.advance(len)),
                 None => self
                     .frame(datagram.payload, &dst, 0)
                     .map(|wire| *whole = Some(wire)),
@@ -187,7 +188,41 @@ impl<C: Encoder + Opener> UdpRelay<C> {
         poll_send_connected(cx, socket, || gso.send_connected(socket, wire))
     }
 
-    fn poll_send_in_place(
+    fn poll_send_held(
+        &self,
+        cx: &mut Context<'_>,
+        socket: &UdpSocket,
+        gso: &UdpBatch,
+        batch: &mut [HeldDatagram],
+    ) -> Poll<io::Result<usize>> {
+        ready!(socket.poll_send_ready(cx))?;
+        let unfilled = SplitDatagram {
+            head: &[],
+            body: &[],
+        };
+        let mut wire = [unfilled; UDP_BATCH];
+        let mut count = 0;
+        for (held, slot) in batch.iter_mut().zip(&mut wire) {
+            if !held.framed {
+                let dst = Address::Socket(held.dst);
+                match self.codec.encode(&mut held.packet, &dst) {
+                    Ok(()) => held.framed = true,
+                    Err(err) if count == 0 => return Poll::Ready(Err(err)),
+                    // Its error is returned once it is the first.
+                    Err(_) => break,
+                }
+            }
+            slot.body = held.packet.as_slice();
+            count += 1;
+        }
+        let wire = wire.get(..count).unwrap_or_default();
+        if let [one] = wire {
+            return poll_send_connected(cx, socket, || socket.try_send(one.body)).map_ok(|_| 1);
+        }
+        poll_send_connected(cx, socket, || gso.send_connected(socket, wire))
+    }
+
+    fn poll_send_one_in_place(
         &self,
         cx: &mut Context<'_>,
         socket: &UdpSocket,
@@ -221,7 +256,7 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
             && let Some(unframe) = self.codec.unframe()
             && pkt.headroom() >= front
         {
-            return self.poll_send_in_place(cx, socket, unframe, pkt, dst);
+            return self.poll_send_one_in_place(cx, socket, unframe, pkt, dst);
         }
         self.poll_send_slice(cx, ticket, &mut None, pkt.as_slice(), dst)
     }
@@ -357,6 +392,36 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
         }
         self.poll_send_framed(cx, socket, gso, batch)
     }
+
+    fn batch_room(&self) -> Option<usize> {
+        let in_place = matches!(self.carrier, Carrier::Socket(..))
+            && self.codec.prefix().is_none()
+            && self.codec.unframe().is_some();
+        in_place.then(|| self.codec.headroom().min(PacketBuf::DEFAULT_HEADROOM))
+    }
+
+    fn poll_send_in_place(
+        &self,
+        cx: &mut Context<'_>,
+        batch: &mut [HeldDatagram],
+    ) -> Poll<io::Result<usize>> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let (Carrier::Socket(socket, gso), Some(unframe)) = (&self.carrier, self.codec.unframe())
+        else {
+            return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
+        };
+        let sent = self.poll_send_held(cx, socket, gso, batch);
+        if sent.is_pending() {
+            for held in batch.iter_mut().filter(|held| held.framed) {
+                held.framed = unframe(&self.codec, &mut held.packet)
+                    .inspect_err(|err| tracing::debug!("lost a udp packet not sent: {err}"))
+                    .is_err();
+            }
+        }
+        sent
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -404,12 +469,11 @@ pub(super) mod refused {
         }
     }
 
-    /// Sends through a socket that is full although it was last seen writable, then again once
-    /// it has room. The first `nonce` bytes of the two attempts must differ.
-    pub(crate) async fn assert_sealed_anew_in_place<C: Encoder + Opener>(codec: C, nonce: usize) {
+    /// A socket that is full although it was last seen writable, and its other end.
+    async fn full_socket() -> (UdpSocket, UnixStream) {
         // A stream refuses a write by `WouldBlock` on every Unix; macOS drops a full
         // datagram socket's write with `ENOBUFS`.
-        let (near, mut far) = UnixStream::pair().unwrap();
+        let (near, far) = UnixStream::pair().unwrap();
         near.set_nonblocking(true).unwrap();
         far.set_nonblocking(true).unwrap();
         let mut filler = near.try_clone().unwrap();
@@ -418,7 +482,13 @@ pub(super) mod refused {
         for piece in [&[0; 1024][..], &[0]] {
             while filler.write(piece).is_ok() {}
         }
+        (socket, far)
+    }
 
+    /// Sends through a full socket, then again once it has room, alone and as a batch held for
+    /// it. The first `nonce` bytes of the two attempts must differ.
+    pub(crate) async fn assert_sealed_anew_in_place<C: Encoder + Opener>(codec: C, nonce: usize) {
+        let (socket, mut far) = full_socket().await;
         let sealed = Arc::new(Mutex::new(Vec::new()));
         let relay = UdpRelay::with_carrier(
             Carrier::Socket(socket, UdpBatch::default()),
@@ -446,13 +516,54 @@ pub(super) mod refused {
         let len = far.read(&mut wire).unwrap();
         assert_eq!(pkt.as_slice(), &wire[..len], "sent from another buffer");
         assert!(pkt.as_slice().as_ptr_range().contains(&at));
-        let sealed = lock(&sealed);
-        assert_eq!(sealed.len(), 2);
-        if nonce > 0 {
-            assert_ne!(sealed[0][..nonce], sealed[1][..nonce]);
+        {
+            let sealed = lock(&sealed);
+            assert_eq!(sealed.len(), 2);
+            if nonce > 0 {
+                assert_ne!(sealed[0][..nonce], sealed[1][..nonce]);
+            }
         }
         relay.codec.unframe().unwrap()(&relay.codec, &mut pkt).unwrap();
         assert_eq!(pkt.as_slice(), payload);
+        assert_held_is_restored(relay, &payload).await;
+    }
+
+    async fn assert_held_is_restored<C: Encoder + Opener>(
+        mut relay: UdpRelay<Recorded<C>>,
+        payload: &[u8],
+    ) {
+        let (socket, mut far) = full_socket().await;
+        relay.carrier = Carrier::Socket(socket, UdpBatch::default());
+        let Some(room) = relay.batch_room() else {
+            return;
+        };
+        let mut packet = PacketBuf::with_headroom(room);
+        packet.extend_from_slice(payload);
+        let at = packet.as_slice().as_ptr();
+        let mut held = [HeldDatagram {
+            payload_len: payload.len(),
+            packet,
+            dst: SocketAddr::from(([203, 0, 113, 9], 443)),
+            framed: false,
+        }];
+        let before = lock(&relay.codec.1).len();
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert!(relay.poll_send_in_place(cx, &mut held).is_pending());
+        assert_eq!(lock(&relay.codec.1).len(), before + 1, "never sealed");
+        assert!(!held[0].framed);
+        assert_eq!(held[0].packet.as_slice(), payload);
+        assert_eq!(held[0].packet.as_slice().as_ptr(), at);
+
+        let mut wire = [0; 4096];
+        while far.read(&mut wire).is_ok() {}
+        let send = poll_fn(|cx| relay.poll_send_in_place(cx, &mut held));
+        let sent = tokio::time::timeout(Duration::from_secs(5), send)
+            .await
+            .expect("the refused batch was not woken");
+        assert_eq!(sent.unwrap(), 1);
+        let len = far.read(&mut wire).unwrap();
+        assert_eq!(held[0].packet.as_slice(), &wire[..len]);
+        assert!(held[0].packet.as_slice().as_ptr_range().contains(&at));
     }
 }
 
@@ -463,6 +574,7 @@ mod tests {
     use std::task::Waker;
 
     use super::*;
+    use crate::dgram::Prefix;
     use crate::testing::{outbound, test_env};
     use crate::util::lock;
     use concord_common::PacketSessionExt as _;
@@ -958,9 +1070,11 @@ mod tests {
                 Ok(())
             }
 
-            fn prefix(&self, _dst: &Address, head: &mut [u8]) -> Option<io::Result<usize>> {
-                head[0] = b'p';
-                Some(Ok(1))
+            fn prefix(&self) -> Option<Prefix> {
+                Some(|_, head| {
+                    head[0] = b'p';
+                    Ok(1)
+                })
             }
         }
 

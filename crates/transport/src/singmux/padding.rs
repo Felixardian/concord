@@ -50,6 +50,10 @@ impl ReadLayer for Passthrough {
     ) -> Poll<io::Result<()>> {
         Pin::new(io).poll_read(cx, buf)
     }
+
+    fn finished(&self) -> bool {
+        true
+    }
 }
 
 struct RequestFirst {

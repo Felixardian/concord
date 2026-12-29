@@ -6,7 +6,7 @@ use concord_common::BoxStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::protocol::{Hash, hmac, rand_below, rand_bytes};
-use super::stream::{Decode, Encode, READ_CHUNK, codec, codec_after};
+use super::stream::{Decode, Encode, READ_CHUNK, Record, codec, codec_after};
 use crate::ctx::{BuildError, Clock};
 use crate::util::invalid_data;
 
@@ -261,10 +261,20 @@ struct TlsEncoder {
 
 struct TlsDecoder;
 
-fn pack_record(out: &mut Vec<u8>, data: &[u8]) {
-    out.extend_from_slice(&[0x17, 3, 3]);
-    out.extend_from_slice(&u16::try_from(data.len()).unwrap_or(u16::MAX).to_be_bytes());
-    out.extend_from_slice(data);
+fn cut_records(mut data: &[u8]) -> Vec<Record<'_>> {
+    let mut records = Vec::new();
+    while !data.is_empty() {
+        let size = if data.len() > 2048 {
+            (rand_below(4096) + 100).min(data.len())
+        } else {
+            data.len()
+        };
+        let (body, rest) = data.split_at(size);
+        let [high, low] = u16::try_from(size).unwrap_or(u16::MAX).to_be_bytes();
+        records.push(([0x17, 3, 3, high, low], body));
+        data = rest;
+    }
+    records
 }
 
 impl ObfsFactory {
@@ -390,18 +400,17 @@ fn flight_len(input: &[u8]) -> Option<usize> {
 }
 
 impl Encode for TlsEncoder {
-    fn encode(&mut self, out: &mut Vec<u8>, mut data: &[u8]) -> io::Result<()> {
+    fn encode(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
         out.append(&mut self.finished);
-        while data.len() > 2048 {
-            let size = (rand_below(4096) + 100).min(data.len());
-            let (chunk, rest) = data.split_at(size);
-            pack_record(out, chunk);
-            data = rest;
-        }
-        if !data.is_empty() {
-            pack_record(out, data);
+        for (head, body) in cut_records(data) {
+            out.extend_from_slice(&head);
+            out.extend_from_slice(body);
         }
         Ok(())
+    }
+
+    fn records<'a>(&self, data: &'a [u8]) -> Option<Vec<Record<'a>>> {
+        self.finished.is_empty().then(|| cut_records(data))
     }
 }
 
@@ -429,7 +438,17 @@ impl Decode for TlsDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::flight_len;
+    use std::collections::VecDeque;
+    use std::io::IoSlice;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    use concord_common::sync::lock;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use super::*;
+    use crate::testing::{pattern, poll_write};
 
     fn record(kind: u8, len: u8) -> Vec<u8> {
         let mut out = vec![kind, 3, 3, 0, len];
@@ -454,5 +473,101 @@ mod tests {
             more.extend_from_slice(&record(0x17, 5));
             assert_eq!(flight_len(&more), Some(flight.len()));
         }
+    }
+
+    #[derive(Default)]
+    struct Wire {
+        /// How much each coming write takes, 0 for `Pending`; then writes take everything.
+        turns: VecDeque<usize>,
+        /// Where the parts of each write lay, and their lengths.
+        calls: Vec<Vec<(usize, usize)>>,
+        written: Vec<u8>,
+    }
+
+    #[derive(Clone, Default)]
+    struct Vectored(Arc<Mutex<Wire>>);
+
+    impl AsyncRead for Vectored {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Vectored {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.poll_write_vectored(cx, &[IoSlice::new(data)])
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            parts: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let mut wire = lock(&self.0);
+            let all: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
+            let taken = match wire.turns.pop_front() {
+                Some(0) => return Poll::Pending,
+                turn => turn.unwrap_or(all.len()).min(all.len()),
+            };
+            let places = parts.iter().map(|p| (p.as_ptr() as usize, p.len()));
+            wire.calls.push(places.collect());
+            wire.written.extend_from_slice(&all[..taken]);
+            Poll::Ready(Ok(taken))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl concord_common::Stream for Vectored {
+        concord_common::stream_policy!(default: all);
+    }
+
+    #[test]
+    fn records_leave_in_one_write_from_the_payload_and_a_short_write_loses_nothing() {
+        let io = Vectored::default();
+        let encoder = TlsEncoder {
+            finished: b"finished".to_vec(),
+        };
+        let mut stream = codec_after(io.clone(), encoder, TlsDecoder, BytesMut::new());
+        let data = pattern(32 * 1024);
+        assert!(poll_write(&mut stream, &data[..100]).is_ready());
+        lock(&io.0).calls.clear();
+
+        lock(&io.0).turns.extend([0, 3000, 1000, 0, 0]);
+        assert!(poll_write(&mut stream, &data).is_pending());
+        let sent = poll_write(&mut stream, &data);
+        assert!(matches!(sent, Poll::Ready(Ok(n)) if n == data.len()));
+        assert!(poll_write(&mut stream, b"after").is_pending());
+        assert!(poll_write(&mut stream, b"after").is_ready());
+
+        let wire = lock(&io.0);
+        let mut at = data.as_ptr() as usize;
+        for body in wire.calls[0].iter().skip(1).step_by(2) {
+            assert_eq!(body.0, at, "copied");
+            at += body.1;
+        }
+        assert_eq!(at, data.as_ptr() as usize + data.len());
+        let records = wire.written.strip_prefix(b"finished").unwrap();
+        let mut got = BytesMut::new();
+        TlsDecoder.decode(&mut records.into(), &mut got).unwrap();
+        assert!(got == [&data[..100], &data, b"after"].concat());
     }
 }

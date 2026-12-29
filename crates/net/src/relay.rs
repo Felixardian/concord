@@ -6,18 +6,18 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
-use concord_common::{Attached, BoxStream, IoSide, Stream};
+use concord_common::{BoxStream, IoSide, Stream};
 use concord_platform::{BATCH_TCP_COPY, SEND_TCP_VECTORED, SplicePipe};
 use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tokio::task::coop::poll_proceed;
-use tokio::time::{Instant, Sleep, sleep};
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 mod gather;
 mod stack;
 use gather::Gather;
-use stack::{Attach, attach};
+use stack::{Attach, Handover, attach};
 
 // Matches the kernel's UIO_FASTIOV: a bounded batch keeps imported iovecs on its stack.
 const TCP_BATCH_BUFFERS: usize = 8;
@@ -635,37 +635,6 @@ impl Half {
     }
 }
 
-struct Handover {
-    handle: Box<dyn Attached>,
-    stack_first: bool,
-    /// Upload and download the copy path moved before the stack took the socket.
-    base: (u64, u64),
-}
-
-/// What an attached connection moved since the last report, as upload and download.
-fn report(handover: &Handover, up: &mut Half, down: &mut Half, meter: &dyn Meter) -> bool {
-    let (to_socket, from_socket) = handover.handle.moved();
-    let (moved_up, moved_down) = if handover.stack_first {
-        (to_socket, from_socket)
-    } else {
-        (from_socket, to_socket)
-    };
-    let (upload, download) = (handover.base.0 + moved_up, handover.base.1 + moved_down);
-    let (new_up, new_down) = (
-        upload.saturating_sub(up.total),
-        download.saturating_sub(down.total),
-    );
-    if new_up > 0 {
-        meter.on_upload(new_up);
-    }
-    if new_down > 0 {
-        meter.on_reported_download(new_down);
-    }
-    up.total = upload;
-    down.total = download;
-    new_up > 0 || new_down > 0
-}
-
 /// Copies both ways until both sides have closed. When one side reaches EOF its
 /// write half is shut down on the other stream, and the other direction runs until its own EOF,
 /// or ends there when nothing written to `a` can arrive.
@@ -682,13 +651,12 @@ pub async fn relay(
     let on_download = |bytes| meter.on_download(bytes);
     let mut attached: Option<Handover> = None;
     let mut attach_off = false;
-    let mut ticker: Option<Pin<Box<Sleep>>> = None;
     let mut first_finished = None;
 
     let end = poll_fn(|cx| {
         if cancelled.as_mut().poll(cx).is_ready() {
             if let Some(handover) = attached.as_ref() {
-                report(handover, &mut up, &mut down, meter);
+                handover.report(&mut up, &mut down, meter);
             }
             return Poll::Ready(RelayEnd::Cancelled);
         }
@@ -699,6 +667,8 @@ pub async fn relay(
                         handle,
                         stack_first,
                         base: (up.total, down.total),
+                        ticker: Some(Box::pin(sleep(ATTACHED_REPORT))),
+                        moved: false,
                     });
                 }
                 Attach::NotNow => {}
@@ -707,17 +677,13 @@ pub async fn relay(
         }
         if let Some(handover) = attached.as_mut() {
             let done = handover.handle.poll_done(cx);
-            report(handover, &mut up, &mut down, meter);
+            handover.moved |= handover.report(&mut up, &mut down, meter);
             match done {
                 Poll::Ready(Ok(())) => return Poll::Ready(RelayEnd::Eof),
                 Poll::Ready(Err(err)) => return Poll::Ready(RelayEnd::Error(err)),
                 Poll::Pending => {}
             }
-            let tick = ticker.get_or_insert_with(|| Box::pin(sleep(ATTACHED_REPORT)));
-            while tick.as_mut().poll(cx).is_ready() {
-                tick.as_mut().reset(Instant::now() + ATTACHED_REPORT);
-            }
-            return Poll::Pending;
+            return handover.poll_report(cx, &mut up, &mut down, meter);
         }
         let a = a.as_deref_mut().expect("copy retains its first stream");
         let b = b.as_deref_mut().expect("copy retains its second stream");

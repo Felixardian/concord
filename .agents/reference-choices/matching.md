@@ -809,7 +809,7 @@ Concord already takes these from the references; keep them unless the reference 
   (`Poll::Ready(Ok(()))` only, sampling the post-send timestamp under `RelayOut`'s single `Mutex` state lock,
   matching `common/canceler/packet_timeout.go:39-40,53-57`, while `Pending`/errors do not renew and sends at
   or after expiry are refused with `BrokenPipe` without touching the socket; separate from `concord-tunnel`'s
-  per-port UDP idle timeouts in `crates/tunnel/src/udp/idle.rs` and 1 s sweep tick at
+  per-port UDP idle timeouts in `crates/tunnel/src/udp/idle.rs` and the sweep at
   `crates/tunnel/src/udp/sweep.rs`), validates declared endpoints and access policy upfront (`0x08`
   on wire `ATYP_DOMAIN`, unknown `ATYP`, or incompatible cross-family declarations other than
   unspecified-address fallback to the TCP peer IP and cross-family loopback port-0 fallback to loopback;

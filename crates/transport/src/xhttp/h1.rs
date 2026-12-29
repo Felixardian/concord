@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, ready};
 
 use concord_common::BoxStream;
+use concord_common::stream_buffer::{self, BufferRequirements, OwnedDrain, StreamBuffer};
 use concord_common::sync::lock;
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -295,9 +296,19 @@ enum FlushMode {
     PerChunk { flush_due: bool },
 }
 
+const CHUNK_END: &[u8] = b"\r\n";
+/// The size line of a chunk no longer than a relay's buffer, at most four hex digits.
+const CHUNK_HEAD: usize = 4 + CHUNK_END.len();
+
+fn chunk_head(len: usize) -> String {
+    format!("{len:x}\r\n")
+}
+
 pub(crate) struct Chunked<W> {
     inner: W,
     out: Outgoing,
+    /// A chunk framed in the caller's buffer; an encoded one waits in `out`.
+    owned: OwnedDrain,
     flush: FlushMode,
     finished: bool,
 }
@@ -307,6 +318,7 @@ impl<W: AsyncWrite + Unpin> Chunked<W> {
         Chunked {
             inner,
             out: Outgoing::new(),
+            owned: OwnedDrain::default(),
             flush: FlushMode::Buffered,
             finished: false,
         }
@@ -316,6 +328,7 @@ impl<W: AsyncWrite + Unpin> Chunked<W> {
         Chunked {
             inner,
             out: Outgoing::new(),
+            owned: OwnedDrain::default(),
             flush: FlushMode::PerChunk { flush_due: false },
             finished: false,
         }
@@ -327,8 +340,53 @@ impl<W: AsyncWrite + Unpin> Chunked<W> {
         }
     }
 
+    pub(crate) fn requirements() -> BufferRequirements {
+        BufferRequirements {
+            rear: CHUNK_END.len(),
+            extra: CHUNK_HEAD + CHUNK_END.len(),
+            ..BufferRequirements::frame_head(CHUNK_HEAD)
+        }
+    }
+
+    pub(crate) fn poll_write_owned(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut StreamBuffer,
+    ) -> Poll<io::Result<usize>> {
+        let (len, head) = (buffer.len(), chunk_head(buffer.len()));
+        if len == 0
+            || self.finished
+            || matches!(self.flush, FlushMode::PerChunk { .. })
+            || buffer.headroom() < head.len()
+            || buffer.tailroom() < CHUNK_END.len()
+        {
+            return stream_buffer::poll_write_buffer(self, cx, buffer);
+        }
+        ready!(self.poll_pending(cx))?;
+        buffer.prepend(head.len())?.copy_from_slice(head.as_bytes());
+        buffer.append(CHUNK_END.len())?.copy_from_slice(CHUNK_END);
+        self.owned.start(buffer);
+        if let Poll::Ready(Err(err)) = self.poll_pending(cx) {
+            self.out.defer_error(err);
+        }
+        Poll::Ready(Ok(len))
+    }
+
+    fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.out.check_state()?;
+        let inner = &mut self.inner;
+        let sent = self
+            .owned
+            .poll_drain(|buffer| stream_buffer::poll_write_buffer(inner, cx, buffer));
+        if let Err(err) = ready!(sent) {
+            self.owned = OwnedDrain::default();
+            return Poll::Ready(Err(self.out.fail(err)));
+        }
+        self.out.poll_drain(&mut self.inner, cx)
+    }
+
     fn poll_drain_and_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.out.poll_drain(&mut self.inner, cx))?;
+        ready!(self.poll_pending(cx))?;
         match Pin::new(&mut self.inner).poll_flush(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => {
@@ -357,15 +415,16 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Chunked<W> {
         if let FlushMode::PerChunk { flush_due: true } = this.flush {
             ready!(this.poll_drain_and_flush(cx))?;
         }
+        ready!(this.poll_pending(cx))?;
         let written = ready!(this.out.poll_write_record(
             &mut this.inner,
             cx,
             data,
             usize::MAX,
             |out, chunk| {
-                out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                out.extend_from_slice(chunk_head(chunk.len()).as_bytes());
                 out.extend_from_slice(chunk);
-                out.extend_from_slice(b"\r\n");
+                out.extend_from_slice(CHUNK_END);
             },
         ))?;
         if let FlushMode::PerChunk { flush_due } = &mut this.flush
@@ -513,7 +572,7 @@ impl H1Transport {
             let body: BoxRead = Box::new(H1Body::new(read, reader.into_rest(), &head));
             Ok((status, body))
         });
-        let writer = Upload::Other(Box::new(Chunked::buffered(write)));
+        let writer = Upload::H1(Chunked::buffered(write));
         Ok((writer, response))
     }
 }
@@ -521,10 +580,13 @@ impl H1Transport {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::task::Waker;
 
+    use concord_common::stream_buffer::ReadBufferOptions;
     use tokio::io::duplex;
 
     use super::*;
+    use crate::wire_gate::{WireGate, payload, shutdown};
 
     fn head(text: &str) -> ResponseHead {
         ResponseHead::parse(text.as_bytes()).unwrap()
@@ -870,5 +932,79 @@ mod tests {
             "expected BrokenPipe after closed, got {after:?}"
         );
         assert_eq!(chunked.inner.written, b"3\r\nONE\r\n");
+    }
+
+    fn framed(data: &[u8], writer: BufferRequirements) -> (StreamBuffer, usize) {
+        let mut buffer = ReadBufferOptions::for_copy(Default::default(), writer)
+            .unwrap()
+            .take();
+        buffer.spare_mut()[..data.len()].copy_from_slice(data);
+        buffer.advance(data.len()).unwrap();
+        let at = buffer.as_slice().as_ptr() as usize;
+        (buffer, at)
+    }
+
+    #[test]
+    fn an_owned_chunk_is_framed_in_its_buffer_and_ends_before_the_body_does() {
+        let requirements = Chunked::<WireGate>::requirements();
+        let gate = WireGate::default();
+        let mut body = Chunked::buffered(gate.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        let data = payload(32 * 1024);
+        let (mut buffer, at) = framed(&data, requirements);
+        gate.turns(&[10, 0, 0]);
+        let sent = body.poll_write_owned(&mut cx, &mut buffer);
+        assert!(matches!(sent, Poll::Ready(Ok(n)) if n == data.len()));
+        assert!(buffer.is_empty());
+
+        let (mut short, _) = framed(b"short", requirements);
+        assert!(body.poll_write_owned(&mut cx, &mut short).is_pending());
+        assert_eq!(short.as_slice(), b"short");
+        gate.turns(&[]);
+        assert!(body.poll_write_owned(&mut cx, &mut short).is_ready());
+        // Without the room a chunk is encoded elsewhere.
+        let (mut bare, _) = framed(b"bare", Default::default());
+        assert!(body.poll_write_owned(&mut cx, &mut bare).is_ready());
+        let (mut last, _) = framed(b"last", requirements);
+        gate.turns(&[3, 0]);
+        assert!(body.poll_write_owned(&mut cx, &mut last).is_ready());
+        assert!(shutdown(&mut body).is_ready());
+
+        let wire = gate.lock();
+        let places: Vec<_> = wire
+            .writes
+            .iter()
+            .take(2)
+            .map(|w| (w.at, w.taken))
+            .collect();
+        let whole = 6 + data.len() + 2;
+        assert_eq!(places, [(at - 6, 10), (at + 4, whole - 10)], "copied");
+        let want = [
+            b"8000\r\n",
+            &data[..],
+            b"\r\n5\r\nshort\r\n4\r\nbare\r\n4\r\nlast\r\n0\r\n\r\n",
+        ];
+        assert!(wire.written == want.concat());
+    }
+
+    #[test]
+    fn an_owned_chunk_that_fails_after_it_was_taken_is_reported_and_not_sent_again() {
+        let gate = WireGate::default();
+        let mut body = Chunked::buffered(gate.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        let requirements = Chunked::<WireGate>::requirements();
+        let (mut buffer, _) = framed(b"taken", requirements);
+        gate.turns(&[4]);
+        gate.lock().write_err = Some(io::ErrorKind::ConnectionReset);
+        assert!(body.poll_write_owned(&mut cx, &mut buffer).is_ready());
+        let (mut next, _) = framed(b"next", requirements);
+        let Poll::Ready(Err(err)) = body.poll_write_owned(&mut cx, &mut next) else {
+            panic!("the failed chunk went unreported");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(next.as_slice(), b"next");
+        gate.lock().write_err = None;
+        assert!(!matches!(shutdown(&mut body), Poll::Ready(Ok(()))));
+        assert_eq!(gate.lock().written, b"5\r\nt");
     }
 }

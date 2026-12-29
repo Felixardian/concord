@@ -346,6 +346,20 @@ pub trait PacketSession: Send + Sync {
         Poll::Ready(Err(io::Error::from(io::ErrorKind::Unsupported)))
     }
 
+    /// Front room for a batch that goes to `poll_send_in_place` and not `poll_send_batch`.
+    fn batch_room(&self) -> Option<usize> {
+        None
+    }
+
+    /// After `Pending` each datagram is the payload again, or stays `framed` when it is lost.
+    fn poll_send_in_place(
+        &self,
+        _cx: &mut Context<'_>,
+        _batch: &mut [HeldDatagram],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Err(io::Error::from(io::ErrorKind::Unsupported)))
+    }
+
     /// True when [`poll_recv_batch`](Self::poll_recv_batch) takes several datagrams for
     /// the cost of one `poll_recv`. A session that says so implements
     /// [`next_recv_len`](Self::next_recv_len) too: without it, a TUN reply source reads only
@@ -424,6 +438,13 @@ impl UdpPayload<'_> {
 pub struct Datagram<'a> {
     pub payload: &'a [u8],
     pub dst: SocketAddr,
+}
+
+pub struct HeldDatagram {
+    pub packet: PacketBuf,
+    pub payload_len: usize,
+    pub dst: SocketAddr,
+    pub framed: bool,
 }
 
 /// Room for one datagram of any size.

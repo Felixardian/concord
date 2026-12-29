@@ -16,13 +16,14 @@ use std::task::{Context, Poll, ready};
 
 use concord_common::idle::hold_all;
 use concord_common::resets::Resets;
-use concord_common::stream_buffer::{self, StreamBuffer};
+use concord_common::stream_buffer::{self, BufferRequirements, StreamBuffer};
 use concord_common::{BoxStream, IdleConnections, Stream, Tasks};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio_util::task::AbortOnDropHandle;
 
 use config::{Draw, Mode, SessionIds, Settings, effective_mode, session_id_generator};
 pub use config::{XhttpOptions, XhttpReuse, XhttpSide};
+use h1::Chunked;
 use packet_up::{Launcher, PacketUp};
 use request::RequestFactory;
 pub use server::XhttpServer;
@@ -336,6 +337,7 @@ fn checked(pending: Pending, what: &'static str, ok: fn(u16) -> bool) -> Pending
 
 /// The body of an upload request.
 pub(crate) enum Upload {
+    H1(Chunked<concord_common::BoxWrite>),
     H2(H2Writer),
     Other(BoxWrite),
 }
@@ -343,6 +345,7 @@ pub(crate) enum Upload {
 impl Upload {
     fn writer(&mut self) -> Pin<&mut (dyn AsyncWrite + Send + Unpin)> {
         let writer: &mut (dyn AsyncWrite + Send + Unpin) = match self {
+            Upload::H1(writer) => writer,
             Upload::H2(writer) => writer,
             Upload::Other(writer) => writer,
         };
@@ -492,8 +495,15 @@ impl AsyncWrite for XhttpConn {
 }
 
 impl Stream for XhttpConn {
-    concord_common::stream_policy!(own: into_split, poll_write_buffer;
-        default: read_requirements, write_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
+    concord_common::stream_policy!(own: into_split, write_requirements, poll_write_buffer;
+        default: read_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
+
+    fn write_requirements(&self) -> BufferRequirements {
+        match &self.write.writer {
+            Upload::H1(_) => Chunked::<concord_common::BoxWrite>::requirements(),
+            Upload::H2(_) | Upload::Other(_) => BufferRequirements::default(),
+        }
+    }
 
     fn poll_write_buffer(
         &mut self,
@@ -502,6 +512,7 @@ impl Stream for XhttpConn {
     ) -> Poll<io::Result<usize>> {
         self.write.check()?;
         match &mut self.write.writer {
+            Upload::H1(writer) => writer.poll_write_owned(cx, buffer),
             Upload::H2(writer) => writer.poll_owned_data(cx, buffer),
             Upload::Other(writer) => stream_buffer::poll_write_buffer(writer, cx, buffer),
         }

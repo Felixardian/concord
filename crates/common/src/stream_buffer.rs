@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::io;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
@@ -233,6 +233,19 @@ impl ReadBufferOptions {
         buffer.headroom() >= self.front && buffer.tailroom() >= self.rear
     }
 
+    pub fn hand_over(self, received: &mut StreamBuffer) -> io::Result<StreamBuffer> {
+        if received.len() <= COPY_BUFFER_SIZE && self.fits(received) {
+            return Ok(received.take_owned());
+        }
+        let mut buffer = self.take();
+        let mut copy = ReadBuf::new(buffer.spare_mut());
+        let count = copy.remaining().min(received.len());
+        copy.put_slice(received.as_slice().get(..count).unwrap_or_default());
+        buffer.advance(count)?;
+        received.consume(count)?;
+        Ok(buffer)
+    }
+
     pub fn take(self) -> StreamBuffer {
         let class = if (COPY_BUFFER_SIZE + 1..=EXTENDED_COPY_CLASS).contains(&self.capacity) {
             Some(EXTENDED_COPY_CLASS)
@@ -248,6 +261,7 @@ impl ReadBufferOptions {
         StreamBuffer {
             storage: Some(storage),
             shared: Bytes::new(),
+            held: 0,
             class,
             start: self.front,
             end: self.front,
@@ -257,11 +271,34 @@ impl ReadBufferOptions {
     }
 }
 
+/// The room every frame of a shared connection is read with: what the first stream to take a
+/// whole frame asked for. A frame it does not suit is copied.
+#[derive(Default)]
+pub struct ReadRoom(OnceLock<ReadBufferOptions>);
+
+impl ReadRoom {
+    pub fn note(&self, options: ReadBufferOptions) {
+        if self.0.get().is_none() {
+            let _ = self.0.set(options);
+        }
+    }
+
+    pub fn take(&self, len: usize) -> io::Result<StreamBuffer> {
+        let options = match self.0.get() {
+            Some(options) => *options,
+            None => ReadBufferOptions::for_copy(Default::default(), Default::default())?,
+        };
+        options.take_for_read(len, 0)
+    }
+}
+
 #[derive(Default)]
 pub struct StreamBuffer {
     storage: Option<Box<[u8]>>,
     /// What [`split_to`](Self::split_to) left, in place of `storage`; `start` is then 0.
     shared: Bytes,
+    /// The size of the storage `shared` keeps alive.
+    held: usize,
     class: Option<usize>,
     start: usize,
     end: usize,
@@ -310,22 +347,24 @@ impl StreamBuffer {
         if count > self.len() {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        let held = self.held();
         let mut rest = if self.storage.is_some() {
             Bytes::from_owner(Handed(self.take_owned()))
         } else {
             std::mem::take(&mut self.shared)
         };
         let front = rest.split_to(count);
-        *self = StreamBuffer {
-            storage: None,
-            class: None,
-            start: 0,
-            end: rest.len(),
-            read_limit: rest.len(),
-            capacity: rest.len(),
-            shared: rest,
-        };
+        *self = rest.into();
+        self.held = held;
         Ok(front)
+    }
+
+    fn held(&self) -> usize {
+        self.storage.as_ref().map_or(self.held, |s| s.len())
+    }
+
+    pub fn half_full(&self) -> bool {
+        self.len().saturating_mul(2) >= self.held()
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -411,6 +450,21 @@ impl StreamBuffer {
             .as_deref_mut()
             .and_then(|s| s.get_mut(start..end))
             .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+    }
+}
+
+impl From<Bytes> for StreamBuffer {
+    fn from(shared: Bytes) -> Self {
+        StreamBuffer {
+            storage: None,
+            class: None,
+            start: 0,
+            end: shared.len(),
+            read_limit: shared.len(),
+            capacity: shared.len(),
+            held: shared.len(),
+            shared,
+        }
     }
 }
 
@@ -563,6 +617,57 @@ mod tests {
             drain_error(&mut drain, |_| Poll::Ready(Ok(3))),
             Some(io::ErrorKind::InvalidData)
         );
+    }
+
+    #[test]
+    fn a_short_tail_left_by_a_split_does_not_count_the_storage_as_its_own() {
+        let mut buffer = filled(&[7; 32 * 1024]);
+        let whole = buffer.split_to(12 * 1024).unwrap();
+        assert!(buffer.half_full());
+        buffer.consume(10 * 1024).unwrap();
+        assert_eq!(buffer.len(), 10 * 1024);
+        assert!(!buffer.half_full());
+        assert_eq!((buffer.headroom(), buffer.tailroom()), (0, 0));
+        assert!(buffer.append(1).is_err());
+        assert_eq!(whole, [7; 12 * 1024][..]);
+        assert!(StreamBuffer::from(whole).half_full());
+    }
+
+    #[test]
+    fn a_received_buffer_is_handed_over_when_it_suits_the_writer_and_copied_otherwise() {
+        let writer = |front| BufferRequirements {
+            front,
+            rear: 16,
+            ..Default::default()
+        };
+        let options = ReadBufferOptions::for_copy(Default::default(), writer(20)).unwrap();
+        let data: Vec<u8> = (0..COPY_BUFFER_SIZE + 5000)
+            .map(|n| (n % 251) as u8)
+            .collect();
+        let received = |len: usize| {
+            let mut buffer = options.take_for_read(len, 0).unwrap();
+            buffer.spare_mut().copy_from_slice(&data[..len]);
+            buffer.advance(len).unwrap();
+            buffer
+        };
+
+        let mut whole = received(COPY_BUFFER_SIZE);
+        let at = whole.as_slice().as_ptr();
+        let taken = options.hand_over(&mut whole).unwrap();
+        assert_eq!(taken.as_slice().as_ptr(), at);
+        assert!(whole.is_empty());
+
+        let wider = ReadBufferOptions::for_copy(Default::default(), writer(40)).unwrap();
+        for (options, len) in [(wider, 100), (options, data.len())] {
+            let mut left = received(len);
+            let mut got = Vec::new();
+            while !left.is_empty() {
+                let part = options.hand_over(&mut left).unwrap();
+                assert!(options.fits(&part) && part.len() <= COPY_BUFFER_SIZE);
+                got.extend_from_slice(part.as_slice());
+            }
+            assert_eq!(got, data[..len]);
+        }
     }
 
     fn assert_empty(buffer: &mut StreamBuffer) {

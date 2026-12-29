@@ -2,6 +2,7 @@ use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use concord_common::packet::HeldDatagram;
 use concord_common::{Address, Datagram, Outbound, PacketBuf, PacketSession, send_packet};
 use concord_config::{Capabilities, ProxyParse, parse_proxy};
 use concord_tls::TrustStore;
@@ -36,6 +37,9 @@ pub(crate) async fn send_round(
         }
         return payloads.len();
     }
+    if let Some(room) = session.batch_room() {
+        return send_held_round(session, payloads, dst, room).await;
+    }
     let datagrams: Vec<_> = payloads
         .iter()
         .map(|payload| Datagram { payload, dst })
@@ -48,6 +52,44 @@ pub(crate) async fn send_round(
             .unwrap();
         rest = rest.get(sent..).unwrap();
         sends += 1;
+    }
+    sends
+}
+
+/// Each datagram must leave from the buffer its payload was put in, where it was put.
+async fn send_held_round(
+    session: &dyn PacketSession,
+    payloads: &[Vec<u8>],
+    dst: SocketAddr,
+    room: usize,
+) -> usize {
+    let mut held: Vec<_> = payloads
+        .iter()
+        .map(|payload| {
+            let mut packet = PacketBuf::with_headroom(room);
+            packet.extend_from_slice(payload);
+            HeldDatagram {
+                payload_len: payload.len(),
+                packet,
+                dst,
+                framed: false,
+            }
+        })
+        .collect();
+    let put_at: Vec<_> = held
+        .iter()
+        .map(|one| one.packet.as_slice().as_ptr())
+        .collect();
+    let (mut done, mut sends) = (0, 0);
+    while done < held.len() {
+        done += poll_fn(|cx| session.poll_send_in_place(cx, &mut held[done..]))
+            .await
+            .unwrap();
+        sends += 1;
+    }
+    for (one, at) in held.iter().zip(put_at) {
+        assert!(one.framed);
+        assert!(one.packet.as_slice().as_ptr_range().contains(&at));
     }
     sends
 }

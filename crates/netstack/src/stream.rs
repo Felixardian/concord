@@ -11,7 +11,7 @@ use futures_util::task::AtomicWaker;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-use crate::attach::{Handle, PendingAttachment, Socket};
+use crate::attach::{Handle, Link, PendingAttachment, Socket};
 use crate::buffer::{ByteQueue, ChunkPool};
 
 const DIRECT_SLICES: usize = 8;
@@ -65,7 +65,8 @@ pub(crate) struct SharedState {
     /// A socket handed over by the application, waiting for the engine to take it.
     pub attach: Option<Box<PendingAttachment>>,
     pub passthrough: Option<Arc<Socket>>,
-    pub passed: u64,
+    /// Counts what goes straight to `passthrough`; it stays when that is taken away.
+    pub link: Option<Arc<Link>>,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
 }
@@ -99,7 +100,9 @@ impl SharedState {
     }
 
     pub fn record_passed(&mut self, n: usize) {
-        self.passed += n as u64;
+        if let Some(link) = &self.link {
+            link.count_up(n);
+        }
         self.recv_consumed += n as u64;
     }
 

@@ -457,6 +457,8 @@ impl<S> CryptoStream<S> {
             EncryptedWriter::Aead(writer) => writer.can_encrypt_in_place(),
             #[cfg(feature = "aead-cipher-2022")]
             EncryptedWriter::Aead2022(writer) => writer.can_encrypt_in_place(),
+            #[cfg(feature = "stream-cipher")]
+            EncryptedWriter::Stream(writer) => writer.can_encrypt_in_place(),
             _ => false,
         }
     }
@@ -468,6 +470,8 @@ impl<S> CryptoStream<S> {
             EncryptedWriter::Aead(writer) => writer.encrypt_in_place(packet),
             #[cfg(feature = "aead-cipher-2022")]
             EncryptedWriter::Aead2022(writer) => writer.encrypt_in_place(packet),
+            #[cfg(feature = "stream-cipher")]
+            EncryptedWriter::Stream(writer) => writer.encrypt_in_place(packet),
             _ => false,
         }
     }

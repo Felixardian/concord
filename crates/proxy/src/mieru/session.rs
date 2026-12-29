@@ -40,7 +40,7 @@ const BURST: usize = 128;
 
 pub(crate) enum OutAction {
     First { data: Vec<u8>, separate_open: bool },
-    Data(Vec<u8>),
+    Data(Bytes),
 }
 
 /// Role-specific framing and transport hooks for the shared mieru UDP ARQ session.
@@ -774,7 +774,7 @@ impl<R: SessionRole> Session<R> {
             }
             if !segment.payload.is_empty() {
                 self.ready
-                    .push_back(Event::Data(Bytes::from(segment.payload)));
+                    .push_back(Event::Data(Bytes::from(segment.payload).into()));
             }
         }
         self.advance_peer_close(seq, before)

@@ -86,10 +86,13 @@ optional = true
 version = "1.7"
 
 [dependencies.aws-lc-rs]
-version = "1.16"
+version = "1.20"
 optional = true
 default-features = false
-features = ["aws-lc-sys"]
+features = [
+    "alloc",
+    "aws-lc-sys",
+]
 
 [dependencies.base64]
 version = "0.23"

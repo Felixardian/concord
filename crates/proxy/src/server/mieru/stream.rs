@@ -4,8 +4,9 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant as StdInstant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use concord_common::serve::{InboundCx, Peer, ServeFuture, StreamService};
+use concord_common::stream_buffer::{ReadRoom, StreamBuffer};
 use concord_common::{BoxRead, BoxWrite};
 use rand::RngExt;
 use tokio::io::AsyncReadExt;
@@ -18,11 +19,10 @@ use super::{Shared, serve_over_tcp};
 use crate::mieru::cipher::Opener;
 use crate::mieru::meta::{self, Kinds, Meta, NONCE_LEN, invalid};
 use crate::mieru::packet::NON_HEADER;
+use crate::mieru::reader::{ReadError, Reader, fill};
 use crate::mieru::sessions::Sessions;
 use crate::mieru::stream::MieruStream;
-use crate::mieru::underlay::{
-    End, Event, FrameWriter, Link, Out, ReadError, Reader, Underlay, fill,
-};
+use crate::mieru::underlay::{End, Event, FrameWriter, Link, Out, Underlay};
 use crate::server::bounded;
 
 /// `enfein/mieru/v3` `pkg/protocol/underlay_stream.go:846-870` (`drainAfterError`).
@@ -161,7 +161,7 @@ struct Authenticated {
     user: Arc<str>,
     key: [u8; 32],
     first_id: u32,
-    first_payload: Vec<u8>,
+    first_payload: StreamBuffer,
 }
 
 enum AuthOutcome {
@@ -194,7 +194,7 @@ async fn authenticate(shared: &Shared, mut source: BoxRead) -> Option<AuthOutcom
         return Some(AuthOutcome::Drain(source, buf.len()));
     };
     let mut reader = Reader::resume(source, buf, opener);
-    let first_payload = match reader.body(meta, &|| {}).await {
+    let first_payload = match reader.body(meta, &ReadRoom::default(), &|| {}).await {
         Ok(payload) => payload,
         Err(ReadError::Crypto) => {
             return Some(AuthOutcome::Drain(reader.io, reader.buf.len()));
@@ -229,7 +229,11 @@ impl Accepted {
 impl End for Accepted {
     const KINDS: &'static Kinds = &meta::SERVER;
 
-    async fn opened(underlay: &Arc<Underlay<Self>>, id: u32, payload: Vec<u8>) -> io::Result<()> {
+    async fn opened(
+        underlay: &Arc<Underlay<Self>>,
+        id: u32,
+        payload: StreamBuffer,
+    ) -> io::Result<()> {
         if id == 0 {
             return Err(invalid("reserved session id 0"));
         }
@@ -302,14 +306,14 @@ async fn start_underlay(
 async fn open_server_session(
     underlay: &Arc<Underlay<Accepted>>,
     id: u32,
-    initial_payload: Vec<u8>,
+    initial_payload: StreamBuffer,
 ) -> bool {
     let (events, events_rx) = match underlay.register(id, false) {
         Ok(channel) => channel,
         Err(err) => return err.kind() == io::ErrorKind::AlreadyExists,
     };
     if !initial_payload.is_empty() {
-        let _ = events.try_send(Event::Data(Bytes::from(initial_payload)));
+        let _ = events.try_send(Event::Data(initial_payload));
     }
     // Waiting for a place in the writer's queue is what stops a peer that does not read
     // from opening more sessions.
@@ -374,7 +378,9 @@ mod tests {
         let pattern = Arc::new(Pattern::parse("").unwrap());
         let writer = FrameWriter::new(&[7; 32], "alice", pattern);
         underlay.spawn_writer(Box::new(conn), queue, writer);
-        Accepted::opened(&underlay, 1, Vec::new()).await.unwrap();
+        Accepted::opened(&underlay, 1, StreamBuffer::default())
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(5), underlay.die().cancelled())
             .await
             .expect("the stuck underlay is closed as idle");
@@ -388,7 +394,7 @@ mod tests {
         let pattern = Arc::new(Pattern::parse("").unwrap());
         let writer = FrameWriter::new(&[7; 32], "alice", pattern);
         underlay.spawn_writer(Box::new(conn), queue, writer);
-        let data = vec![0; 2048];
+        let data = vec![0; 2048].into();
         let sender = underlay.sender();
         sender.send(Out::Data { id: 1, data }).await.ok().unwrap();
         let mut taken = 0;
@@ -421,7 +427,7 @@ mod tests {
         let places = underlay.sender().max_capacity();
         let mut opened = 0;
         for id in 1..=2 * places as u32 {
-            let open = Accepted::opened(&underlay, id, Vec::new());
+            let open = Accepted::opened(&underlay, id, StreamBuffer::default());
             match tokio::time::timeout(Duration::from_millis(100), open).await {
                 Ok(done) => done.unwrap(),
                 Err(_) => break,

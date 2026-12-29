@@ -1,25 +1,25 @@
 use std::collections::HashMap;
-use std::future::{Future, poll_fn};
+use std::future::Future;
 use std::io;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
-use concord_common::{BoxRead, BoxStream, BoxWrite, Tasks};
+use bytes::Bytes;
+use concord_common::stream_buffer::{ReadRoom, StreamBuffer};
+use concord_common::{BoxStream, BoxWrite, Tasks};
 use rand::RngExt;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{self, error::TrySendError};
-use tokio_util::io::poll_read_buf;
 use tokio_util::sync::{CancellationToken, PollSender};
 
-use super::cipher::{Opener, Sealer};
+use super::cipher::Sealer;
 use super::frame::{self, DataFrame};
-use super::meta::{self, Kinds, META_LEN, Meta, NONCE_LEN, TAG_LEN, invalid};
+use super::meta::{self, Kinds, META_LEN, Meta, TAG_LEN, invalid};
 use super::padding;
 use super::pattern::{LowEntropy, Pattern};
+use super::reader::{ReadError, Reader, Segment};
 use super::sessions::{CloseFrame, Sessions};
 use crate::util::lock;
 
@@ -58,6 +58,11 @@ pub(crate) trait Link: Send + Sync {
     fn release(&self, _id: u32, _close: bool) {}
 
     fn close(&self) {}
+
+    /// The room received data is opened with, on a connection its sessions share.
+    fn reads(&self) -> Option<&ReadRoom> {
+        None
+    }
 }
 
 /// Queues a close without waiting, which neither a `Drop` nor a reader may.
@@ -110,7 +115,7 @@ pub(crate) enum Out {
     },
     Data {
         id: u32,
-        data: Vec<u8>,
+        data: Bytes,
     },
     Close {
         id: u32,
@@ -121,7 +126,7 @@ pub(crate) enum Out {
 }
 
 pub(crate) enum Event {
-    Data(Bytes),
+    Data(StreamBuffer),
     Closed,
 }
 
@@ -133,7 +138,7 @@ pub(crate) trait End: Send + Sync + Sized + 'static {
     fn opened(
         underlay: &Arc<Underlay<Self>>,
         id: u32,
-        payload: Vec<u8>,
+        payload: StreamBuffer,
     ) -> impl Future<Output = io::Result<()>> + Send;
 
     /// Resolves once the underlay has been idle too long.
@@ -150,6 +155,7 @@ pub(crate) struct Underlay<E> {
     pub(super) sessions: Arc<Sessions>,
     die: CancellationToken,
     tasks: Tasks,
+    reads: ReadRoom,
     end: E,
 }
 
@@ -179,6 +185,7 @@ impl<E: End> Underlay<E> {
             sessions,
             die: tasks.child_token(),
             tasks: tasks.clone(),
+            reads: ReadRoom::default(),
             end,
         });
         (underlay, queue)
@@ -273,7 +280,7 @@ impl<E: End> Underlay<E> {
         loop {
             let segment = tokio::select! {
                 () = self.die.cancelled() => return Ok(()),
-                segment = reader.segment(&on_read) => segment?,
+                segment = reader.segment(&self.reads, &on_read) => segment?,
             };
             self.end.read_segment(segment.payload.len() + META_LEN);
             tokio::select! {
@@ -306,7 +313,7 @@ impl<E: End> Underlay<E> {
                     return Ok(());
                 }
                 if let Some(events) = self.sessions.target_or_owe(id) {
-                    let _ = events.send(Event::Data(Bytes::from(segment.payload))).await;
+                    let _ = events.send(Event::Data(segment.payload)).await;
                 } else {
                     self.out.send(Out::Close { id }).await.map_err(broken)?;
                 }
@@ -340,6 +347,10 @@ impl<E: End> Link for Underlay<E> {
     fn close(&self) {
         Underlay::close(self);
     }
+
+    fn reads(&self) -> Option<&ReadRoom> {
+        Some(&self.reads)
+    }
 }
 
 pub(super) struct Dialed {
@@ -352,11 +363,15 @@ pub(super) struct Dialed {
 impl End for Dialed {
     const KINDS: &'static Kinds = &meta::CLIENT;
 
-    async fn opened(underlay: &Arc<Underlay<Self>>, id: u32, payload: Vec<u8>) -> io::Result<()> {
+    async fn opened(
+        underlay: &Arc<Underlay<Self>>,
+        id: u32,
+        payload: StreamBuffer,
+    ) -> io::Result<()> {
         if !payload.is_empty()
             && let Some(events) = underlay.sessions.get(id)
         {
-            let _ = events.send(Event::Data(Bytes::from(payload))).await;
+            let _ = events.send(Event::Data(payload)).await;
         }
         Ok(())
     }
@@ -534,7 +549,10 @@ impl FrameWriter {
         }
         Ok(Encoded {
             alone: self.session(meta::OPEN_REQUEST, id, &[])?,
-            then: (!data.is_empty()).then_some(Out::Data { id, data }),
+            then: (!data.is_empty()).then(|| Out::Data {
+                id,
+                data: data.into(),
+            }),
         })
     }
 
@@ -653,149 +671,6 @@ fn encode_out(
     Ok(Encoded::alone(alone))
 }
 
-#[derive(Debug)]
-pub(crate) enum ReadError {
-    /// The peer's bytes do not open under the session key.
-    Crypto,
-    Io(io::Error),
-}
-
-impl From<io::Error> for ReadError {
-    fn from(err: io::Error) -> Self {
-        ReadError::Io(err)
-    }
-}
-
-impl std::fmt::Display for ReadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ReadError::Crypto => f.write_str("decryption failed"),
-            ReadError::Io(err) => err.fmt(f),
-        }
-    }
-}
-
-pub(crate) async fn fill(
-    io: &mut BoxRead,
-    buf: &mut BytesMut,
-    len: usize,
-    on_read: &(dyn Fn() + Sync),
-) -> io::Result<()> {
-    while buf.len() < len {
-        let read = poll_fn(|cx| {
-            let first = if buf.capacity() == 0 { 8 * 1024 } else { 0 };
-            buf.reserve(first.max(len - buf.len()));
-            let read = poll_read_buf(Pin::new(&mut *io), cx, buf);
-            if read.is_pending() && buf.is_empty() {
-                *buf = BytesMut::new();
-            }
-            read
-        });
-        if read.await? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        on_read();
-    }
-    Ok(())
-}
-
-pub(crate) struct Reader {
-    pub(crate) io: BoxRead,
-    /// Read from `io` and not yet parsed.
-    pub(crate) buf: BytesMut,
-    opener: Opener,
-}
-
-pub(crate) struct Segment {
-    pub(crate) meta: Meta,
-    pub(crate) payload: Vec<u8>,
-}
-
-impl Reader {
-    pub(super) fn new(io: BoxRead, key: &[u8; 32]) -> Reader {
-        Self::resume(io, BytesMut::new(), Opener::new(key))
-    }
-
-    pub(crate) fn resume(io: BoxRead, buf: BytesMut, opener: Opener) -> Reader {
-        Reader { io, buf, opener }
-    }
-
-    async fn take(&mut self, len: usize, on_read: &(dyn Fn() + Sync)) -> io::Result<BytesMut> {
-        fill(&mut self.io, &mut self.buf, len, on_read).await?;
-        Ok(self.buf.split_to(len))
-    }
-
-    pub(super) async fn segment(
-        &mut self,
-        on_read: &(dyn Fn() + Sync),
-    ) -> Result<Segment, ReadError> {
-        if !self.opener.started() {
-            fill(
-                &mut self.io,
-                &mut self.buf,
-                NONCE_LEN + META_LEN + TAG_LEN,
-                on_read,
-            )
-            .await?;
-            let nonce = self.buf.split_to(NONCE_LEN);
-            self.opener.start(&nonce)?;
-        }
-        let sealed = self.take(META_LEN + TAG_LEN, on_read).await?;
-        let plain = self.opener.open(&sealed).map_err(|_| ReadError::Crypto)?;
-        let meta = Meta::decode(&plain)?;
-        let payload = self.body(meta, on_read).await?;
-        Ok(Segment { meta, payload })
-    }
-
-    pub(crate) async fn body(
-        &mut self,
-        meta: Meta,
-        on_read: &(dyn Fn() + Sync),
-    ) -> Result<Vec<u8>, ReadError> {
-        let (prefix, len, suffix, low) = match meta {
-            Meta::Session {
-                payload_len,
-                suffix_len,
-                ..
-            } => (0, payload_len, suffix_len, None),
-            Meta::Data {
-                kind,
-                prefix_len,
-                payload_len,
-                suffix_len,
-                low,
-                ..
-            } => (
-                prefix_len,
-                payload_len,
-                suffix_len,
-                meta::is_low_entropy(kind).then_some(low),
-            ),
-        };
-        self.take(usize::from(prefix), on_read).await?;
-        let payload = self.payload(usize::from(len), low, on_read).await?;
-        self.take(usize::from(suffix), on_read).await?;
-        Ok(payload)
-    }
-
-    async fn payload(
-        &mut self,
-        len: usize,
-        low: Option<meta::LowEntropyMeta>,
-        on_read: &(dyn Fn() + Sync),
-    ) -> Result<Vec<u8>, ReadError> {
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        let wire = self.take(len + TAG_LEN, on_read).await?;
-        let opened = match low {
-            Some(low) => self.opener.open(&padding::restore_sealed(&wire, low)?),
-            None => self.opener.open(&wire),
-        };
-        opened.map_err(|_| ReadError::Crypto)
-    }
-}
-
 #[cfg(test)]
 mod writer_tests {
     use std::pin::Pin;
@@ -805,9 +680,12 @@ mod writer_tests {
 
     use std::sync::atomic::AtomicUsize;
 
+    use bytes::BytesMut;
+    use concord_common::BoxRead;
     use tokio_util::task::TaskTracker;
 
     use super::*;
+    use crate::mieru::reader::fill;
 
     /// One entry per write, and `None` where a frame was encoded.
     type Log = Arc<Mutex<Vec<Option<Vec<u8>>>>>;
@@ -883,9 +761,13 @@ mod writer_tests {
         let source = ByteByByte(std::io::Cursor::new(bytes), taken.clone());
         let mut reader = Reader::new(Box::new(source), &[7; 32]);
         let mut read = Vec::new();
-        while let Ok(segment) = reader.segment(&|| {}).await {
+        while let Ok(segment) = reader.segment(&ReadRoom::default(), &|| {}).await {
             let (Meta::Session { kind, .. } | Meta::Data { kind, .. }) = segment.meta;
-            read.push((kind, segment.payload, taken.load(Ordering::Relaxed)));
+            read.push((
+                kind,
+                segment.payload.as_slice().to_vec(),
+                taken.load(Ordering::Relaxed),
+            ));
         }
         assert_eq!(
             read.last().map(|(.., end)| *end),
@@ -1010,7 +892,7 @@ mod writer_tests {
     async fn close_on_wire(held: &Mutex<Held>) -> bool {
         let wire = lock(held).wire.clone();
         let mut peer = Reader::new(Box::new(std::io::Cursor::new(wire)), &[7; 32]);
-        while let Ok(segment) = peer.segment(&|| {}).await {
+        while let Ok(segment) = peer.segment(&ReadRoom::default(), &|| {}).await {
             if matches!(segment.meta, Meta::Session { kind, .. } if kind == meta::CLOSE_REQUEST) {
                 return true;
             }
@@ -1183,7 +1065,7 @@ mod writer_tests {
                     suffix_len: 0,
                     low: Default::default(),
                 },
-                payload: vec![0],
+                payload: Bytes::from_static(&[0]).into(),
             })
             .await
             .unwrap();
@@ -1214,7 +1096,7 @@ mod writer_tests {
         assert!(sender.poll_reserve(&mut cx).is_ready());
         let data = Out::Data {
             id: 1,
-            data: vec![1],
+            data: vec![1].into(),
         };
         let write = sessions.submit(1, &mut sender, Some(data));
         assert_eq!(write.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
@@ -1252,7 +1134,7 @@ mod writer_tests {
         sessions.insert(1, mpsc::channel(1).0, true).unwrap();
         let data = || Out::Data {
             id: 1,
-            data: vec![1; 1000],
+            data: vec![1; 1000].into(),
         };
         // One more than a batch takes.
         for _ in 0..BATCH {

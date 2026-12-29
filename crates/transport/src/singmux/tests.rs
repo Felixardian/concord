@@ -977,3 +977,183 @@ fn an_owned_write_waits_for_the_request_and_first_write_to_drain() {
         [&request[..], b"first", b"second"].concat()
     );
 }
+
+mod owned_buffers {
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    use concord_common::stream_buffer::{BufferRequirements, ReadBufferOptions, StreamBuffer};
+    use concord_common::{Stream, Tasks};
+
+    use super::super::MuxSession;
+    use super::super::smux::SmuxSession;
+    use super::super::yamux::YamuxSession;
+    use super::*;
+    use crate::wire_gate::{WireGate, payload, relay_buffer, write_buffer};
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    /// Each protocol's session over what `io` makes, with the length of its frame head.
+    fn session(smux: bool, io: BoxStream) -> (Box<dyn MuxSession>, usize) {
+        let tasks = Tasks::current(Default::default(), Default::default());
+        if smux {
+            (
+                Box::new(SmuxSession::client(io, &tasks, Arc::default(), None)),
+                8,
+            )
+        } else {
+            (
+                Box::new(YamuxSession::client(io, &tasks, Arc::default(), None)),
+                12,
+            )
+        }
+    }
+
+    fn data_len(smux: bool, head: &[u8]) -> usize {
+        if smux {
+            usize::from(u16::from_le_bytes([head[2], head[3]]))
+        } else if head[1] == 0 {
+            u32::from_be_bytes([head[8], head[9], head[10], head[11]]) as usize
+        } else {
+            0
+        }
+    }
+
+    fn unframed(smux: bool, head: usize, mut wire: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        while !wire.is_empty() {
+            let (frame, rest) = wire.split_at(head);
+            let (body, rest) = rest.split_at(data_len(smux, frame));
+            out.extend_from_slice(body);
+            wire = rest;
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn an_upload_leaves_in_the_relays_buffer_and_a_short_or_cut_one_is_copied() {
+        for smux in [true, false] {
+            let gate = WireGate::default();
+            let (session, head) = session(smux, Box::new(gate.clone()));
+            let mut stream = session.open().await.unwrap();
+            let full = payload(32 * 1024);
+            let (mut buffer, at) = relay_buffer(&*stream, &full);
+            let sent = write_buffer(&mut *stream, &mut buffer);
+            assert!(matches!(sent, Poll::Ready(Ok(n)) if n == full.len()));
+            assert!(buffer.is_empty());
+            stream.flush().await.unwrap();
+            let last = *gate.lock().writes.last().unwrap();
+            assert_eq!(
+                (last.at, last.taken),
+                (at - head, head + full.len()),
+                "copied"
+            );
+
+            let (mut short, at) = relay_buffer(&*stream, &full[..100]);
+            assert!(write_buffer(&mut *stream, &mut short).is_ready());
+            stream.flush().await.unwrap();
+            assert_ne!(gate.lock().writes.last().unwrap().at, at - head);
+
+            let long = payload(70_000);
+            let writer = stream.write_requirements();
+            let options = ReadBufferOptions::for_copy(Default::default(), writer).unwrap();
+            let mut buffer = options.take_for_read(long.len(), 0).unwrap();
+            buffer.spare_mut().copy_from_slice(&long);
+            buffer.advance(long.len()).unwrap();
+            while !buffer.is_empty() {
+                assert!(write_buffer(&mut *stream, &mut buffer).is_ready());
+            }
+            stream.flush().await.unwrap();
+            let got = unframed(smux, head, &gate.lock().written);
+            assert!(
+                got == [&full[..], &full[..100], &long].concat(),
+                "smux {smux}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_leaves_the_relays_buffer_alone() {
+        for smux in [true, false] {
+            let gate = WireGate::default();
+            let (session, head) = session(smux, Box::new(gate.clone()));
+            let mut stream = session.open().await.unwrap();
+            let data = payload(100);
+            let mut sent = 0;
+            // Nothing is awaited, so the connection's writer does not run.
+            let mut waiting = loop {
+                let (mut buffer, _) = relay_buffer(&*stream, &data);
+                if write_buffer(&mut *stream, &mut buffer).is_pending() {
+                    break buffer;
+                }
+                sent += 1;
+                assert!(sent < 1000, "the queue never filled");
+            };
+            assert_eq!(waiting.as_slice(), data);
+            let flushed = tokio::time::timeout(LIMIT, stream.flush()).await;
+            flushed.expect("the queue was not written").unwrap();
+            assert!(write_buffer(&mut *stream, &mut waiting).is_ready());
+            stream.flush().await.unwrap();
+            let got = unframed(smux, head, &gate.lock().written);
+            assert!(got == data.repeat(sent + 1), "smux {smux}");
+        }
+    }
+
+    async fn take(stream: &mut BoxStream, options: ReadBufferOptions) -> StreamBuffer {
+        let read = std::future::poll_fn(|cx| stream.poll_read_buffer(cx, options));
+        let read = tokio::time::timeout(LIMIT, read).await;
+        read.expect("the download stopped").unwrap()
+    }
+
+    /// More than either protocol's receive window, so the read bytes have to be given back.
+    #[tokio::test]
+    async fn a_download_is_read_where_the_relay_takes_it_and_gives_its_window_back() {
+        for smux in [true, false] {
+            let (near, mut far) = duplex(1 << 20);
+            let (session, head) = session(smux, Box::new(near));
+            let mut stream = session.open().await.unwrap();
+            let mut open = vec![0; head];
+            far.read_exact(&mut open).await.unwrap();
+            let writer = BufferRequirements {
+                front: 20,
+                rear: 16,
+                ..Default::default()
+            };
+            let options = ReadBufferOptions::for_copy(Default::default(), writer).unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(stream.poll_read_buffer(&mut cx, options).is_pending());
+
+            let frame = |body: &[u8]| {
+                let mut frame = if smux {
+                    let [l0, l1] = (body.len() as u16).to_le_bytes();
+                    vec![1, 2, l0, l1]
+                } else {
+                    vec![0, 0, 0, 2]
+                };
+                frame.extend_from_slice(&open[4..8]);
+                if !smux {
+                    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                }
+                frame.extend_from_slice(body);
+                frame
+            };
+            let data = payload(32 * 1024);
+            let wire = frame(&data);
+            for _ in 0..160 {
+                far.write_all(&wire).await.unwrap();
+                let got = take(&mut stream, options).await;
+                assert!(got.as_slice() == data);
+                assert_eq!((got.headroom(), got.tailroom()), (20, 16), "copied");
+            }
+            let long = payload(60_000);
+            far.write_all(&frame(&long)).await.unwrap();
+            let mut got = Vec::new();
+            while got.len() < long.len() {
+                let part = take(&mut stream, options).await;
+                assert!(part.len() <= 32 * 1024);
+                got.extend_from_slice(part.as_slice());
+            }
+            assert!(got == long, "smux {smux}");
+        }
+    }
+}

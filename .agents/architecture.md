@@ -102,17 +102,21 @@ The route decision and the outbound socket are two tables (`tunnel/src/udp/`): f
 destination) are routed once, and sessions keyed by (source, outbound) are shared, so each destination follows its
 own rule while the external mapping stays endpoint-independent. A protocol that can reach only one destination per
 session (plain vmess) adds the destination to the session key. One connection record per session. A task that runs
-only while there is UDP traffic sweeps idle flows and sessions once a second, and the NAT clock counts its ticks. A
+only while there are flows or sessions sleeps until the first of them may have expired, sweeps the tables, and sleeps
+until the next may; a new flow with an earlier end wakes it (`udp/sweep.rs`). Activity is kept in whole seconds, so an
+entry goes within a second after its limit. A
 flow's idle limit comes from its first datagram or else its destination port (`udp/idle.rs`); a session keeps the
 longest limit of any flow bound to it since it was made. An association (`udp/assoc.rs`), which every SOCKS5 relay and
 proxy-server UDP session opens, ends its sessions when it is closed, or once it is dropped and neither a flow being set
 up nor a drain of waiting datagrams holds its scope. A full flow table evicts the least recently active entry on
-each insert (as sing-tun's freelru does) from queues kept per sweep tick, moving the flows found active since to their newer tick, so a port scan does not rescan it for every
+each insert (as sing-tun's freelru does) from queues kept per second, moving the flows found active since to their newer second, so a port scan does not rescan it for every
 new flow. One eviction can move every entry first, under the queues' lock.
 
 The TUN driver hands each receive round to the tunnel as one batch (`udp/batch.rs`). Inside a `BatchRound`, datagrams
 for sessions that send in batches are copied into a per-thread buffer, chained per session, and each session's run is
-sent when the round ends. The round also keeps its last flow, so a run of datagrams to one flow skips the flow table,
+sent when the round ends. A session that rewrites the payload (Shadowsocks, SSR) names the front room it needs
+(`PacketSession::batch_room`): its datagrams are copied into packet buffers instead, framed there, and turned back
+into the payload when the socket is not ready. The round also keeps its last flow, so a run of datagrams to one flow skips the flow table,
 as sing-tun's `packetFlows` does; a flow this thread removes is forgotten at once, and another thread's removal
 reaches the round at the next round. Outside a round, sending tries the borrowed datagram inline and copies it into a
 bounded per-session queue when the session is not ready. Each session has one receive task, which writes a reply back

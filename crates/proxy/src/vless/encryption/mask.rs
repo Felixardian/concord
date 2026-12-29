@@ -96,6 +96,26 @@ impl MaskedWrite {
             out: Outgoing::new(),
         }
     }
+
+    /// Writes what `seal` makes of up to `max` bytes of `data`, masked where it was sealed.
+    pub(super) fn poll_write_sealed(
+        &mut self,
+        cx: &mut Context<'_>,
+        data: &[u8],
+        max: usize,
+        seal: impl FnOnce(&mut Vec<u8>, &[u8]) -> io::Result<()>,
+    ) -> Poll<io::Result<usize>> {
+        let mask = &mut self.mask;
+        self.out
+            .poll_write_record_try(&mut self.inner, cx, data, max, |out, chunk| {
+                let start = out.len();
+                seal(out, chunk)?;
+                if let Some(mask) = mask {
+                    mask.apply(out.split_at_mut(start).1, false);
+                }
+                Ok(())
+            })
+    }
 }
 
 impl AsyncWrite for MaskedWrite {
@@ -130,6 +150,10 @@ impl AsyncWrite for MaskedWrite {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use concord_common::sync::lock;
+
     use super::*;
     use crate::testing::{
         Gate, assert_flush_frees, assert_shutdown_resumes, pattern, poll_write as write,
@@ -179,6 +203,71 @@ mod tests {
         let mut decoded = gate.written();
         HeaderMask::new(b"key", [7; 16], 0).apply(&mut decoded, true);
         assert!(decoded == [&data[..], &data].concat());
+    }
+
+    #[derive(Default)]
+    struct Wire {
+        waits: bool,
+        places: Vec<usize>,
+        written: Vec<u8>,
+    }
+
+    struct Placed(Arc<Mutex<Wire>>);
+
+    impl AsyncWrite for Placed {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut wire = lock(&self.0);
+            if wire.waits {
+                return Poll::Pending;
+            }
+            wire.places.push(data.as_ptr() as usize);
+            wire.written.extend_from_slice(data);
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn a_record_is_masked_where_it_was_sealed_and_a_raw_write_after_it_is_masked_too() {
+        let wire = Arc::new(Mutex::new(Wire {
+            waits: true,
+            ..Wire::default()
+        }));
+        let mask = || HeaderMask::new(b"key", [7; 16], 0);
+        let mut writer = MaskedWrite::new(Box::new(Placed(wire.clone())), Some(mask()));
+        let mut sealed_at = 0;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let sent = writer.poll_write_sealed(&mut cx, b"sealed", 100, |out, chunk| {
+            out.extend_from_slice(&[23, 3, 3, 0, 6]);
+            out.extend_from_slice(chunk);
+            sealed_at = out.as_ptr() as usize;
+            Ok(())
+        });
+        assert!(matches!(sent, Poll::Ready(Ok(6))));
+        let raw = [23, 3, 3, 0, 3, b'r', b'a', b'w'];
+        assert!(write(&mut writer, &raw).is_pending());
+        lock(&wire).waits = false;
+        assert!(write(&mut writer, &raw).is_ready());
+
+        let wire = lock(&wire);
+        assert_eq!(wire.places.first(), Some(&sealed_at), "copied");
+        let want = [&[23, 3, 3, 0, 6][..], b"sealed", &raw].concat();
+        assert_ne!(wire.written[..5], want[..5]);
+        assert_ne!(wire.written[11..16], want[11..16]);
+        let mut got = wire.written.clone();
+        mask().apply(&mut got, true);
+        assert_eq!(got, want);
     }
 }
 

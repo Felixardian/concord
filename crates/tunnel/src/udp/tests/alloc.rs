@@ -78,6 +78,7 @@ const ROUND: usize = 16;
 #[derive(Default)]
 struct Socket {
     batches: bool,
+    in_place: bool,
     recv_batches: bool,
     sent: AtomicUsize,
     waiting: AtomicUsize,
@@ -135,6 +136,19 @@ impl PacketSession for Socket {
         &self,
         _cx: &mut Context<'_>,
         batch: &[Datagram<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.sent.fetch_add(batch.len(), Ordering::SeqCst);
+        Poll::Ready(Ok(batch.len()))
+    }
+
+    fn batch_room(&self) -> Option<usize> {
+        self.in_place.then_some(64)
+    }
+
+    fn poll_send_in_place(
+        &self,
+        _cx: &mut Context<'_>,
+        batch: &mut [HeldDatagram],
     ) -> Poll<io::Result<usize>> {
         self.sent.fetch_add(batch.len(), Ordering::SeqCst);
         Poll::Ready(Ok(batch.len()))
@@ -265,8 +279,18 @@ async fn an_upload_sent_as_it_arrives_does_not_allocate() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn an_upload_held_for_a_driver_round_does_not_allocate() {
+    held_upload(false);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_upload_framed_where_it_is_held_does_not_allocate() {
+    held_upload(true);
+}
+
+fn held_upload(in_place: bool) {
     let socket = Arc::new(Socket {
         batches: true,
+        in_place,
         ..Socket::default()
     });
     let reply: Arc<dyn UdpReply> = Arc::new(Tally::default());

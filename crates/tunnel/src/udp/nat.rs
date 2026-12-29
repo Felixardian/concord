@@ -53,12 +53,14 @@ pub(crate) struct UdpNat {
     /// How many flows the table holds, and how many targets one fixed-target listener holds.
     pub(crate) max_flows: usize,
     pub(super) flows: DashMap<FlowId, Arc<Flow>>,
-    /// The flows by the sweep tick each was queued under, in queueing order within a tick.
     pub(super) recency: Mutex<BTreeMap<u32, VecDeque<Recent>>>,
     pub(super) slots: DashMap<SessionKey, SessionSlot>,
-    /// Counts the idle sweep's ticks.
-    pub(super) clock: AtomicU32,
+    departed: AtomicUsize,
+    pub(super) started: Instant,
     pub(super) scanning: AtomicBool,
+    /// The scanner's next sweep, never later than any entry's end; `u32::MAX` for none.
+    pub(super) sweep_at: AtomicU32,
+    pub(super) sweep_sooner: Notify,
     #[cfg(test)]
     pub(super) before_plain_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -85,8 +87,11 @@ impl UdpNat {
             flows: DashMap::default(),
             recency: Mutex::default(),
             slots: DashMap::default(),
-            clock: AtomicU32::default(),
+            departed: AtomicUsize::default(),
+            started: Instant::now(),
             scanning: AtomicBool::default(),
+            sweep_at: AtomicU32::new(u32::MAX),
+            sweep_sooner: Notify::default(),
             #[cfg(test)]
             before_plain_publish: Mutex::default(),
         }
@@ -97,7 +102,20 @@ impl UdpNat {
     }
 
     pub(super) fn now(&self) -> u32 {
-        self.clock.load(Ordering::Relaxed)
+        idle::seconds(self.started.elapsed())
+    }
+
+    pub(super) fn sweep_by(&self, at: u32) {
+        if self.sweep_at.fetch_min(at, Ordering::AcqRel) > at {
+            self.sweep_sooner.notify_one();
+        }
+    }
+
+    /// Ends the scanner's sleep once nothing is left to expire: shutdown waits for it.
+    fn release_scanner(&self) {
+        if self.flows.is_empty() && self.slots.is_empty() {
+            self.sweep_by(0);
+        }
     }
 
     pub(super) fn take_flow(
@@ -109,6 +127,7 @@ impl UdpNat {
         let (_, flow) = self.flows.remove_if(id, |_, cur| {
             std::ptr::eq(Arc::as_ptr(cur), ptr) && binding.replace(cur.take_for_retire()).is_none()
         })?;
+        self.departed.fetch_add(1, Ordering::Relaxed);
         Some((flow, binding?))
     }
 
@@ -148,6 +167,7 @@ impl UdpNat {
             }
         }
         session.inner.close();
+        self.release_scanner();
     }
 
     pub(super) fn get_or_create_flow(
@@ -173,7 +193,11 @@ impl UdpNat {
             // excess, and the new flow, queued last, is not the one to go.
             let victim = {
                 let mut recency = lock(&self.recency);
-                let full = self.flows.len() > self.max_flows;
+                let held = self.flows.len();
+                if self.departed.load(Ordering::Relaxed) > held {
+                    self.forget_departed(&mut recency);
+                }
+                let full = held > self.max_flows;
                 let victim = full.then(|| self.take_oldest(&mut recency)).flatten();
                 recency.entry(tick).or_default().push_back(recent);
                 victim
@@ -208,8 +232,9 @@ impl UdpNat {
         }
     }
 
-    pub(super) fn forget_departed(&self) {
-        lock(&self.recency).retain(|_, queued| {
+    pub(super) fn forget_departed(&self, recency: &mut BTreeMap<u32, VecDeque<Recent>>) {
+        self.departed.store(0, Ordering::Relaxed);
+        recency.retain(|_, queued| {
             queued.retain(|recent| recent.flow.strong_count() > 0);
             !queued.is_empty()
         });
@@ -293,7 +318,8 @@ pub(super) fn handle_scoped(
             }
         }
     };
-    deliver(inner, &known, payload, reply);
+    let now = lease.now.unwrap_or_else(|| inner.nat.now());
+    deliver_at(inner, now, &known, payload, reply);
     lease.keep(id, known);
 }
 
@@ -303,9 +329,19 @@ pub(super) fn deliver(
     payload: UdpPayload<'_>,
     reply: &Arc<dyn UdpReply>,
 ) {
-    if let Some((session, target)) = flow.ready_or_queue(inner.nat.now(), payload.as_slice()) {
+    deliver_at(inner, inner.nat.now(), flow, payload, reply);
+}
+
+fn deliver_at(
+    inner: &Arc<Inner>,
+    now: u32,
+    flow: &Flow,
+    payload: UdpPayload<'_>,
+    reply: &Arc<dyn UdpReply>,
+) {
+    if let Some((session, target)) = flow.ready_or_queue(now, payload.as_slice()) {
         session.update_reply(reply);
-        send(inner, &session, payload, target);
+        send(inner, &session, now, payload, target);
     }
 }
 
@@ -341,7 +377,7 @@ fn build_flow(inner: &Inner, plan: Option<QuicPlan>, idle: Duration) -> Arc<Flow
 }
 
 fn spawn_established(inner: &Arc<Inner>, init: FlowInit) {
-    start_scanner(inner);
+    sweep_by(inner, init.flow.end());
     inner.tasks.spawn_to_end(establish(inner.clone(), init));
 }
 
@@ -388,6 +424,7 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
     let flow = init.flow.clone();
     let set_up = async {
         finish_sniffing(&init.flow, &mut init.state).await;
+        sweep_by(&inner, init.flow.end());
         if !matches!(*read(&init.flow.phase), FlowPhase::Setting) {
             return Ok(());
         }
@@ -413,6 +450,7 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
             );
         }
         inner.nat.retire_flow_instance(&init.id, &flow);
+        inner.nat.release_scanner();
     }
 }
 
@@ -432,7 +470,7 @@ pub(super) async fn finish_sniffing(flow: &Flow, state: &mut FlowState) {
     let prev = std::mem::replace(&mut lock(&flow.pending).sniff, SniffState::Idle);
     if let SniffState::Done(outcome) = prev {
         flow.idle
-            .store(idle::ticks(idle::QUIC_IDLE), Ordering::Relaxed);
+            .store(idle::seconds(idle::QUIC_IDLE), Ordering::Relaxed);
         outcome.apply(&mut state.sniff_target());
     }
 }
@@ -521,8 +559,11 @@ pub(super) async fn connect_and_flush(
     spec: &session::SessionSpec<'_>,
 ) -> io::Result<()> {
     let (session, target) = session_for(inner, runtime, spec).await?;
-    let bound =
-        bind_flow_to_session(flow.clone(), id, session, target, spec.reply).ok_or_else(aborted)?;
+    let bound = bind_flow_to_session(flow.clone(), id, session.clone(), target, spec.reply);
+    let Some(bound) = bound else {
+        sweep_by(inner, idle::end(&session.last_active, &session.idle));
+        return Err(aborted());
+    };
     flush_bound(inner, &bound)
         .await
         .then_some(())

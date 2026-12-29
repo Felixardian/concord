@@ -96,6 +96,9 @@ impl AsyncWrite for Transport {
     }
 }
 impl Stream for Transport {
+    fn write_closed(&self) -> bool {
+        lock(&self.0).shut
+    }
     fn write_requirements(&self) -> BufferRequirements {
         BufferRequirements {
             front: 3,
@@ -333,6 +336,105 @@ async fn startup_missing_headroom_and_oversized_inputs_keep_their_fallback() {
         let (response, request) = tokio::join!(sending, serving);
         assert_eq!(response, request, "{method}");
     }
+}
+
+/// An owned write that leaves from the caller's memory although the transport is full, then a
+/// split with it still owed. Returns the wire.
+async fn owned_through_a_split<I: SealedStream>(
+    mut stream: Framed<I>,
+    state: &Mutex<State>,
+    payload: &[u8],
+) -> Vec<u8> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut cx = Context::from_waker(Waker::noop());
+    stream.write_all(b"warm").await.unwrap();
+    let mut buffer = input(payload, stream.write_requirements());
+    let pointer = buffer.as_slice().as_ptr() as usize;
+    lock(state).write_allowance = 0;
+    assert!(matches!(
+        stream.poll_write_buffer(&mut cx, &mut buffer),
+        Poll::Ready(Ok(n)) if n == payload.len()
+    ));
+    assert_eq!(
+        lock(state).write_pointers.last().unwrap() + stream.requirements.front,
+        pointer,
+        "sent from another buffer"
+    );
+    let (read, mut write) = Box::new(stream).into_split();
+    assert!(
+        Pin::new(&mut write)
+            .poll_write(&mut cx, b"tail")
+            .is_pending()
+    );
+    lock(state).write_allowance = usize::MAX;
+    write.write_all(b"tail").await.unwrap();
+    write.shutdown().await.unwrap();
+    drop((read, write));
+    std::mem::take(&mut lock(state).outgoing)
+}
+
+#[tokio::test]
+async fn a_headerless_stream_sends_owned_writes_from_their_own_memory() {
+    use tokio::io::AsyncReadExt;
+
+    for kind in [
+        CipherKind::AES_128_GCM,
+        CipherKind::CHACHA20_POLY1305,
+        CipherKind::AES_256_CTR,
+    ] {
+        let key = SsKey::new(kind, "headerless").unwrap();
+        let (io, state) = transport(Vec::new());
+        let client = CryptoIo::new(io, &key, new_context());
+        let size = if kind.is_aead() {
+            chunk_payload(kind)
+        } else {
+            200_000
+        };
+        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let wire = owned_through_a_split(client, &state, &payload).await;
+
+        let (io, _) = transport(wire);
+        let context = SsContext::new_shared(ServerType::Server);
+        let mut server = CryptoIo::with_type(io, StreamType::Server, &key, context);
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        assert!(got == [b"warm", &payload[..], b"tail"].concat(), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn a_stream_cipher_encrypts_an_owned_write_of_any_size_in_place() {
+    use shadowsocks::relay::tcprelay::ProxyServerStream;
+    use tokio::io::AsyncReadExt;
+
+    let kind = CipherKind::AES_128_CFB128;
+    let key = SsKey::new(kind, "stream cipher").unwrap();
+    let (io, state) = transport(Vec::new());
+    let target = Address::new("example.test", 443);
+    let client = ClientStream::new(io, new_context(), &key, &target);
+    let payload: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+    let wire = owned_through_a_split(client, &state, &payload).await;
+
+    let (io, _) = transport(wire);
+    let context = SsContext::new_shared(ServerType::Server);
+    let mut server = ProxyServerStream::from_stream(context, io, kind, key.key());
+    server.handshake().await.unwrap();
+    let mut got = Vec::new();
+    server.read_to_end(&mut got).await.unwrap();
+    assert!(got == [b"warm", &payload[..], b"tail"].concat());
+}
+
+#[tokio::test]
+async fn a_headerless_stream_reports_a_closed_transport() {
+    use tokio::io::AsyncWriteExt;
+
+    let key = SsKey::new(CipherKind::AES_128_GCM, "headerless").unwrap();
+    let (io, _state) = transport(Vec::new());
+    let mut client = CryptoIo::new(io, &key, new_context());
+    assert!(!client.write_closed());
+    client.shutdown().await.unwrap();
+    assert!(client.write_closed());
 }
 
 fn methods_2022() -> [(CipherKind, &'static str); 4] {
