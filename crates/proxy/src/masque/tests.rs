@@ -463,3 +463,41 @@ async fn masque_l4_goaway_moves_new_streams_and_keeps_the_open_one() {
     read.await.unwrap().unwrap();
     assert_eq!(&byte, b"b");
 }
+
+#[tokio::test]
+async fn a_node_not_kept_idle_closes_its_connection_after_the_last_stream() {
+    for (l4, network, addrs) in [
+        (false, "h3", json!({})),
+        (true, "h3-l4proxy", json!({"ip":"", "ipv6":""})),
+    ] {
+        let server = fixture::h3_server(l4, 200).await;
+        let node = client(&server, network, addrs);
+        let dials = || {
+            server
+                .connections
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let target = "10.8.0.1:7".parse().unwrap();
+        let closed = async || server.drained().await;
+        crate::testing::lets_go_when_idle_at(&*node, target, dials, closed).await;
+    }
+}
+
+#[tokio::test]
+async fn a_node_with_a_stack_of_its_own_resolves_udp_names_by_its_ip_version() {
+    let (private, public) = fixture::keys();
+    let key = STANDARD.encode([2u8; 32]);
+    for mut node in [
+        json!({"type":"masque", "private-key":private, "public-key":STANDARD.encode(public), "ip":"10.8.0.2"}),
+        json!({"type":"masque", "protocol":"connect-ip"}),
+        json!({"type":"wireguard", "private-key":key, "public-key":key, "ip":"10.8.0.2"}),
+    ] {
+        let kind = node.to_string();
+        node["name"] = json!("n");
+        node["server"] = json!("192.0.2.1");
+        node["port"] = json!(443);
+        node["ip-version"] = json!("ipv6");
+        let version = crate::testing::outbound(&node).info().ip_version;
+        assert_eq!(version, concord_common::IpVersion::Ipv6, "{kind}");
+    }
+}

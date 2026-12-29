@@ -10,7 +10,7 @@ use super::body::{Body, Sent};
 use super::config::Config;
 use super::h3::Client;
 use super::{capsule, datagram};
-use crate::connect_ip::address::Control;
+use crate::connect_ip::address::{Control, everywhere, ranges};
 #[cfg(test)]
 pub(super) use crate::connect_ip::link::ip_packet;
 use crate::connect_ip::link::{Datagrams, Dialect, Inbox, LinkRecv, LinkSend, link};
@@ -60,7 +60,8 @@ impl Tunnel {
             let id = stream.id().into_inner();
             let datagrams = Datagrams::new(client.quic.conn.clone(), id)?;
             let mut body = Body::new(stream, client);
-            capsule::send(&mut body, 3, &capsule::routes()).await?;
+            let (kind, routes) = Control::Routes(ranges(&everywhere(), 0)).encode()?;
+            capsule::send(&mut body, kind, &routes).await?;
             (Box::new(body), Some(datagrams))
         };
         let mtu = config.mtu;

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
-use std::net::IpAddr;
 
+use concord_common::cidr::{parse_prefix, width};
 use concord_common::http_text::percent_decode;
 use ipnetwork::IpNetwork;
 use url::form_urlencoded;
@@ -226,18 +226,9 @@ fn parse_target(target: &str) -> Result<Target, ScopeError> {
     if target == "*" {
         return Ok(Target::Any);
     }
-    let prefix = match target.split_once('/') {
-        Some((addr, bits)) => {
-            let canonical = |number: &u8| number.to_string() == bits;
-            let bits = bits.parse::<u8>().ok().filter(canonical);
-            addr.parse::<IpAddr>().ok().zip(bits)
-        }
-        None => target.parse::<IpAddr>().ok().map(|addr| {
-            let bits = if addr.is_ipv4() { 32 } else { 128 };
-            (addr, bits)
-        }),
-    };
-    let prefix = prefix
+    let host = || target.parse().ok().map(|addr| (addr, width(addr)));
+    let prefix = parse_prefix(target)
+        .or_else(host)
         .and_then(|(addr, bits)| IpNetwork::new(addr, bits).ok())
         .filter(|prefix| prefix.network() == prefix.ip());
     match prefix {

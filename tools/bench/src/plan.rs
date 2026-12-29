@@ -110,18 +110,9 @@ impl Plan {
                 cases: cases::ALL
                     .iter()
                     .filter(|case| {
-                        !matches!(
-                            case.name,
-                            "ss-gost"
-                                | "gost-relay"
-                                | "vless-reality-vision"
-                                | "openvpn"
-                                | "openvpn-tcp"
-                                | "tailscale"
-                                | "easytier"
-                                | "easytier-udp"
-                                | "wireguard"
-                        ) && !cases::is_mitm(**case)
+                        !matches!(case.name, "vless-reality-vision" | "wireguard")
+                            && !cases::is_mitm(**case)
+                            && !cases::needs_more(**case)
                     })
                     .copied()
                     .collect(),

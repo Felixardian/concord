@@ -676,6 +676,7 @@ mod tests {
                 rematch_name: String::new(),
                 special_rules: String::new(),
                 special_proxy: String::new(),
+                dscp: 0,
             },
             Box::new([Arc::from("DIRECT")]),
             Box::new([]),

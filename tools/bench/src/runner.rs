@@ -132,7 +132,7 @@ impl Rig {
         cases::write_certs(&certs, ip).map_err(|e| e.to_string())?;
         let mut built = self.build_cases(ip, &certs, ports.https);
         if self.compares_servers()
-            && let Some(case) = built.iter().find(|c| c.listener.is_none())
+            && let Some(case) = built.iter().find(|c| c.listener().is_none())
         {
             return Err(format!("--server: {} has no listener", case.name()));
         }

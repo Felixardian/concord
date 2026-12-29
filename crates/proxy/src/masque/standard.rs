@@ -21,7 +21,7 @@ use self::tunnel::{Inside, Tunnel};
 use super::udp_disabled;
 use crate::connect_ip::DEFAULT_MTU;
 use crate::ctx::{BuildCtx, BuildError};
-use crate::node::{Egress, info};
+use crate::node::Egress;
 use crate::stack::net::{self, StackTunnel as _};
 use crate::stack::options;
 use crate::stack::remote_dns::dns_servers;
@@ -100,8 +100,7 @@ pub(crate) fn build(
     let egress = Egress::new(&def.name, &def.common);
     let mtu = options::mtu(opts.mtu, DEFAULT_MTU);
     Ok(Arc::new(ConnectIp {
-        info: info(
-            egress.name().clone(),
+        info: egress.info(
             def.kind.outbound_kind(),
             &opts.server,
             opts.port,

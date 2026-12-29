@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 
 use concord_common::budget::{BudgetExceeded, ByteBudget, DEFAULT_MRS_INFLATE_LIMIT};
-use concord_common::cidr::parse_prefix;
+use concord_common::cidr::{parse_prefix, width};
 use serde_json::Value;
 
 use super::{Behavior, Format, insert_domain, lines};
@@ -115,7 +115,7 @@ impl BareLine {
         } else if let Some((ip, bits)) = parse_prefix(entry) {
             BareLine::Range(ip, bits)
         } else if let Ok(ip) = entry.parse::<IpAddr>() {
-            BareLine::Range(ip, if ip.is_ipv4() { 32 } else { 128 })
+            BareLine::Range(ip, width(ip))
         } else {
             BareLine::Domain
         }

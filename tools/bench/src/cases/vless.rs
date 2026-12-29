@@ -2,12 +2,13 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{Case, Spec, UUID, reality};
+use super::{Case, Server, Spec, UUID, reality};
 
 pub(super) fn h3_case(spec: Spec, host: &str, port: u16, certs: &Path) -> Option<Case> {
     let mode = spec.name.strip_prefix("vless-xhttp-h3-")?;
     Some(Case {
-        xray_listener: Some(json!({
+        spec,
+        server: Server::Xray(json!({
             "listen": host, "port": port, "protocol": "vless",
             "settings": {"clients": [{"id": UUID}], "decryption": "none"},
             "streamSettings": {"network": "xhttp", "security": "tls",
@@ -19,7 +20,6 @@ pub(super) fn h3_case(spec: Spec, host: &str, port: u16, certs: &Path) -> Option
             "uuid": UUID, "tls": true, "servername": "localhost", "skip-cert-verify": true,
             "network": "xhttp", "alpn": ["h3"], "xhttp-opts": {"path": "/xh", "mode": mode}}),
         ),
-        ..Case::bare(spec)
     })
 }
 

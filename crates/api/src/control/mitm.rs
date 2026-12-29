@@ -218,17 +218,9 @@ fn exchange_query(params: MitmQueryParams) -> Result<ExchangeQuery, ApiError> {
     }
     Ok(ExchangeQuery {
         filter: ExchangeFilter {
-            statuses: filter
-                .statuses
-                .into_iter()
-                .map(convert::status_class)
-                .collect(),
+            statuses: filter.statuses,
             methods: filter.methods,
-            kinds: filter
-                .kinds
-                .into_iter()
-                .map(convert::content_kind)
-                .collect(),
+            kinds: filter.kinds,
             hosts: filter.hosts,
             apps: filter.apps,
             rewritten: filter.rewritten,

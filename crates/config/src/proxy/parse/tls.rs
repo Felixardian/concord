@@ -88,7 +88,7 @@ pub(super) fn jls_plugin(mut f: Fields<'_>) -> R<JlsPlugin> {
     let alpn = if f.has("alpn") {
         f.strings("alpn")?
     } else {
-        vec!["h2".into(), "http/1.1".into()]
+        Vec::from(DEFAULT_ALPN.map(str::to_owned))
     };
     let auth = JlsOpts {
         username: f.req_string("username")?,

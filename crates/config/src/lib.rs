@@ -50,7 +50,7 @@ pub use mitm::MitmDef;
 pub use profile::{LoadOptions, Profile, load, load_raw, load_str};
 pub use provider::parse_provider_content_bounded;
 pub use proxy::{Capabilities, ProxyDef, ProxyKind, ProxyParse, Quarantined, parse_proxy};
-pub use raw::{RawConfig, parse_raw, parse_raw_str, parse_raw_with_key, read_document};
+pub use raw::{RawConfig, parse_raw, parse_raw_str, read_document};
 pub use report::{
     Cause, Kind, Level, LoadReport, Notice, Platform, Reach, Subject, SubjectKind, Warning,
 };

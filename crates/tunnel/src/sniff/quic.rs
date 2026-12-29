@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use concord_common::varint::get_varint;
+
 use super::bitmap::Bitmap;
 use super::dispatcher::{DestOverride, Policy, SniffTarget, ValidatedHost, replace_domain};
 use super::error::SniffError;
@@ -54,12 +56,8 @@ impl<'a> Reader<'a> {
     }
 
     fn varint(&mut self) -> Option<u64> {
-        let first = self.u8()?;
-        let len = 1usize << (first >> 6);
-        let mut value = u64::from(first & 0x3f);
-        for byte in self.bytes(len - 1)? {
-            value = value << 8 | u64::from(*byte);
-        }
+        let (value, len) = get_varint(self.data.get(self.pos..)?)?;
+        self.pos += len;
         Some(value)
     }
 }

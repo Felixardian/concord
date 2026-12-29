@@ -8,7 +8,7 @@ use std::path::Path;
 use proc_macro2::{TokenStream, TokenTree};
 use toml_edit::{DocumentMut, Item};
 
-use crate::sources::{self, Source};
+use crate::sources::{self, Source, is_test_file};
 
 const SOURCE_ROOTS: &[&str] = &["crates", "bins", "tools"];
 const ALLOWED: &[&str] = &[
@@ -92,8 +92,7 @@ fn problems(sources: &[Source], exempt: &[&str]) -> Result<Vec<String>, String> 
 }
 
 fn permitted(name: &str) -> bool {
-    ALLOWED.iter().any(|prefix| name.starts_with(prefix))
-        || name.split('/').any(|part| part == "tests")
+    ALLOWED.iter().any(|prefix| name.starts_with(prefix)) || is_test_file(name)
 }
 
 /// The lines of `allow(...)` and `expect(...)` that name `unsafe_code`, wherever they stand: in an

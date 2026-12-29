@@ -84,6 +84,7 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
 }
 
 fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
+    let package = package(&options.target)?;
     let deployment =
         environment::deployment_target(&options.target, |name| std::env::var(name).ok());
     let deployment = deployment.as_deref();
@@ -98,11 +99,6 @@ fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
     let toolchain = environment::Toolchain::of(workspace, deployment)?;
     let changes = environment::release(&request, &toolchain, |name| std::env::var(name).ok())?;
 
-    let package = if options.target.contains("-android") {
-        "android"
-    } else {
-        "desktop"
-    };
     let sdk = macos_sdk(&options.target)?;
     let mut cargo = build_command(workspace, &options.target, package, &changes, deployment);
     if let Some(sdk) = sdk {
@@ -135,6 +131,22 @@ fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
         version: artifacts.version,
         inputs,
     })
+}
+
+/// The package under `bins` a host of `target` takes.
+fn package(target: &str) -> Result<&'static str, String> {
+    const DESKTOP: [&str; 4] = ["-apple-darwin", "-pc-windows-", "-linux-gnu", "-linux-musl"];
+    if target.contains("-linux-android") {
+        Ok("android")
+    } else if target.ends_with("-linux-ohos") {
+        Ok("ohos")
+    } else if target.ends_with("-apple-ios") || target.ends_with("-apple-ios-sim") {
+        Ok("ios")
+    } else if DESKTOP.iter().any(|system| target.contains(system)) {
+        Ok("desktop")
+    } else {
+        Err(format!("no core is released for {target}"))
+    }
 }
 
 fn build_command(
@@ -195,16 +207,15 @@ fn artifacts(messages: &str, manifest: &Path) -> Result<Artifacts, String> {
         };
         match message["reason"].as_str() {
             Some("compiler-artifact")
-                if message["target"]["name"] == "concord"
-                    && Path::new(&text(&message["manifest_path"])) == manifest =>
+                if Path::new(&text(&message["manifest_path"])) == manifest =>
             {
-                // The Android package is also an rlib; the host loads the shared object.
+                // The Android package is also an rlib; the host takes the shared object.
                 let path = message["executable"].as_str().or_else(|| {
                     let files = message["filenames"].as_array()?;
                     files
                         .iter()
                         .filter_map(Value::as_str)
-                        .find(|file| file.ends_with(".so"))
+                        .find(|file| file.ends_with(".so") || file.ends_with(".a"))
                 });
                 if let Some(path) = path {
                     core = Some(PathBuf::from(path));

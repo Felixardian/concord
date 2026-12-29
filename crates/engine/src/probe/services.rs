@@ -11,7 +11,7 @@ use futures_util::future::{BoxFuture, join_all};
 use super::ctx::{Ctx, ProbeError};
 use super::fetch::{ProbeRequest, ProbeResult, Until, acquire};
 use super::rules::{self, Patterns};
-use super::{BROWSER_USER_AGENT, DEFAULT_PROBE_TIMEOUT, Prober, timeout_from_millis};
+use super::{BROWSER_USER_AGENT, Prober, timeout_or_default};
 
 /// A sweep runs a few checks at a time so it cannot take every probe slot. It
 /// therefore runs in waves, and a rule like Disney+ spends several requests in
@@ -199,13 +199,13 @@ impl Prober {
         &self,
         proxy: &str,
         names: &[String],
-        timeout_ms: i64,
+        timeout: Option<Duration>,
     ) -> Vec<ServiceItem> {
         let wanted = self.services.selected(names);
         if wanted.is_empty() {
             return Vec::new();
         }
-        let timeout = timeout_from_millis(timeout_ms, DEFAULT_PROBE_TIMEOUT);
+        let timeout = timeout_or_default(timeout);
         let sweep = Ctx::new(timeout.checked_mul(SWEEP_BUDGET_FACTOR).unwrap_or(timeout));
 
         let (contexts, _claimed) = self.claim_services(&sweep, &wanted);

@@ -1224,7 +1224,6 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "aws-lc-rs",
- "base64 0.23.1",
  "bytes",
  "concord-common",
  "concord-config",

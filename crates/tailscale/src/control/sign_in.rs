@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use concord_common::mesh::MeshLogin;
+use concord_common::mesh::{CONTROL_TIMEOUT, MeshLogin};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -20,8 +20,8 @@ use crate::types::{BackendState, ControlCommand, NodeError, Secret};
 use crate::wire::register::{Login, User};
 
 /// Without a link by then the login shows as failed, though it goes on being tried: the bound
-/// Concord puts on a call to the node (`concord_common::mesh::CONTROL_TIMEOUT`).
-const LINK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Concord puts on a call to the node.
+const LINK_TIMEOUT: Duration = CONTROL_TIMEOUT;
 
 /// A login the server has accepted.
 pub(super) struct Joined {
@@ -229,7 +229,7 @@ impl Actor {
     }
 
     fn show_login(&self, phase: &MeshLogin) {
-        self.view.send_modify(|view| {
+        self.control.view.send_modify(|view| {
             view.login = phase.clone();
             if view.digest.state != BackendState::NeedsLogin {
                 view.digest = Digest::of_state(BackendState::NeedsLogin).into();

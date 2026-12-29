@@ -504,7 +504,7 @@ pub struct Connection<'a> {
     rule_payload: &'a str,
 }
 
-pub fn connection(info: &ConnectionInfo) -> Connection<'_> {
+pub fn connection(info: &ConnectionInfo, dscp: u8) -> Connection<'_> {
     Connection {
         id: DecimalStr(info.id),
         metadata: ConnectionMetadata {
@@ -531,7 +531,7 @@ pub fn connection(info: &ConnectionInfo) -> Connection<'_> {
             special_proxy: info.special_proxy.as_deref().unwrap_or_default(),
             special_rules: info.special_rules.as_deref().unwrap_or_default(),
             remote_destination: info.remote_destination.as_deref().unwrap_or_default(),
-            dscp: 0,
+            dscp,
             sniff_host: info.sniff_host.as_deref().unwrap_or_default(),
         },
         upload: info.upload,
@@ -560,7 +560,7 @@ fn connection_seq<S: Serializer>(
 ) -> Result<S::Ok, S::Error> {
     let mut entries = serializer.serialize_seq(Some(list.len()))?;
     for record in list {
-        entries.serialize_element(&connection(&connection_info(record)))?;
+        entries.serialize_element(&connection(&connection_info(record), record.meta.dscp))?;
     }
     entries.end()
 }
@@ -645,6 +645,7 @@ pub(crate) mod tests {
             rematch_name: String::new(),
             special_rules: String::new(),
             special_proxy: String::new(),
+            dscp: 0,
         };
         let mut record = ConnRecord::new(
             meta,
@@ -763,10 +764,10 @@ pub(crate) mod tests {
             "rematchName": "Next"
         }))
         .unwrap();
-        let value = serde_json::to_value(connection(&info)).unwrap();
+        let value = serde_json::to_value(connection(&info, 0)).unwrap();
         assert_eq!(value["metadata"]["rematchName"], "Next");
         info.rematch_name = None;
-        let value = serde_json::to_value(connection(&info)).unwrap();
+        let value = serde_json::to_value(connection(&info, 0)).unwrap();
         assert_eq!(value["metadata"]["rematchName"], "");
     }
 
@@ -870,7 +871,7 @@ pub(crate) mod tests {
 
         let list = [tcp_minimal, udp_multihop_special, neg_time, boundary_time];
         for info in &list {
-            let new_bytes = serde_json::to_vec(&connection(info)).unwrap();
+            let new_bytes = serde_json::to_vec(&connection(info, 0)).unwrap();
             let old_bytes = serde_json::to_vec(&legacy_connection(info)).unwrap();
             assert_eq!(
                 std::str::from_utf8(&new_bytes).unwrap(),

@@ -18,7 +18,8 @@ need (size, speed, a bench). A host takes a release build, Android's `libconcord
 cargo run --locked --target <host triple> -p xtask -- dist --target <triple> --out <dir>
 ```
 
-builds the core for `<triple>` in the release profile and puts it in `<dir>` with
+builds the core for `<triple>` in the release profile (the desktop executable, Android's `libconcord.so`, HarmonyOS's
+`libconcord_ohos.so` or iOS's `libconcord_ios.a`; a target of no host is refused) and puts it in `<dir>` with
 `dist.json`: the target, the core's version, its file's name and SHA-256, and the files and directories to watch: what
 the build read, plus the cargo configuration from the workspace up and in `$CARGO_HOME` and the manifest of every local
 package, with a file outside the workspace (a path dependency kept elsewhere) listed by its absolute name; a directory
@@ -29,7 +30,8 @@ place last). A file already in `<dir>` is kept, with its modification time, only
 dependencies, and links the file `--macos-info-plist` names into the macOS executable. It tells the desktop build script
 the plist through `CONCORD_DIST_RELEASE` (its absolute path, or empty for none), and the host's own
 `CONCORD_MACOS_INFO_PLIST` is then not read, in whatever form a cargo config gives it. Hosts do not set it themselves. The host passes what is its
-own: `CONCORD_PRODUCT_NAME`, `MACOSX_DEPLOYMENT_TARGET`, and for Android the NDK compiler variables. Two runs that
+own: `CONCORD_PRODUCT_NAME`, `MACOSX_DEPLOYMENT_TARGET`, for Android and HarmonyOS the NDK's compiler variables, and for
+iOS `IPHONEOS_DEPLOYMENT_TARGET` and the macOS SDK as `SDKROOT`, which build scripts link against. Two runs that
 share a cargo target directory and a triple, with different product names or plists, must not overlap: one could
 take the other's executable. `boring-sys` does not rebuild when `MACOSX_DEPLOYMENT_TARGET` changes, so before switching
 it in a target directory that already holds a build, run `cargo clean -p boring-sys --target <triple>`.

@@ -14,7 +14,8 @@ fn urls(servers: &[&Server]) -> Vec<String> {
     servers.iter().map(|server| server.url("")).collect()
 }
 
-async fn lookup(prober: &Prober, proxy: &str, urls: &[String], timeout: i64) -> OutboundIpResult {
+async fn lookup(prober: &Prober, proxy: &str, urls: &[String], timeout: u64) -> OutboundIpResult {
+    let timeout = Some(Duration::from_millis(timeout));
     prober.outbound_ip(proxy, urls, timeout, None).await
 }
 
@@ -83,25 +84,45 @@ async fn an_answer_stands_only_for_its_epoch_and_a_source_still_asked() {
 
     env.set_stamp(1, 2);
     let kept = prober
-        .outbound_ip("node-a", &urls(&[&server]), 4000, token)
+        .outbound_ip(
+            "node-a",
+            &urls(&[&server]),
+            Some(Duration::from_secs(4)),
+            token,
+        )
         .await;
     assert!(kept.reused, "{kept:?}");
     assert_eq!((kept.core_epoch, kept.route_version), (1, 2));
 
     let elsewhere = prober
-        .outbound_ip("node-a", &urls(&[&other]), 4000, token)
+        .outbound_ip(
+            "node-a",
+            &urls(&[&other]),
+            Some(Duration::from_secs(4)),
+            token,
+        )
         .await;
     assert!(!elsewhere.reused, "{elsewhere:?}");
     assert_eq!(elsewhere.body, "ip=203.0.113.8");
 
     let garbled = prober
-        .outbound_ip("node-a", &urls(&[&server]), 4000, Some("{"))
+        .outbound_ip(
+            "node-a",
+            &urls(&[&server]),
+            Some(Duration::from_secs(4)),
+            Some("{"),
+        )
         .await;
     assert_eq!(garbled.body, "ip=203.0.113.7", "{garbled:?}");
 
     env.set_stamp(2, 3);
     let reset = prober
-        .outbound_ip("node-a", &urls(&[&server]), 4000, token)
+        .outbound_ip(
+            "node-a",
+            &urls(&[&server]),
+            Some(Duration::from_secs(4)),
+            token,
+        )
         .await;
     assert!(!reset.reused, "{reset:?}");
     assert_eq!(lock(&server.requests).len(), 3);
@@ -123,11 +144,15 @@ async fn a_wall_clock_set_back_does_not_extend_an_answer() {
     let token = first.route.as_deref();
 
     pass(29).await;
-    let kept = prober.outbound_ip("node-a", &urls, 4000, token).await;
+    let kept = prober
+        .outbound_ip("node-a", &urls, Some(Duration::from_secs(4)), token)
+        .await;
     assert!(kept.reused, "{kept:?}");
 
     pass(2).await;
-    let aged = prober.outbound_ip("node-a", &urls, 4000, token).await;
+    let aged = prober
+        .outbound_ip("node-a", &urls, Some(Duration::from_secs(4)), token)
+        .await;
     assert!(!aged.reused, "{aged:?}");
 }
 
@@ -144,7 +169,7 @@ async fn an_answer_from_before_a_long_sleep_is_asked_again() {
 
     let token = token.to_string();
     let aged = prober
-        .outbound_ip("node-a", &urls, 4000, Some(&token))
+        .outbound_ip("node-a", &urls, Some(Duration::from_secs(4)), Some(&token))
         .await;
     assert!(!aged.reused, "{aged:?}");
 }
@@ -229,7 +254,11 @@ async fn a_lookup_from_an_older_epoch_is_cancelled() {
     let older = {
         let prober = prober.clone();
         let sources = urls(&[&hanging]);
-        tokio::spawn(async move { prober.outbound_ip("node-a", &sources, 5000, None).await })
+        tokio::spawn(async move {
+            prober
+                .outbound_ip("node-a", &sources, Some(Duration::from_secs(5)), None)
+                .await
+        })
     };
     reached.recv().await.unwrap();
     env.set_stamp(2, 0);
@@ -259,7 +288,11 @@ async fn a_lookup_from_the_same_epoch_is_left_alone() {
     let first = {
         let prober = prober.clone();
         let sources = urls(&[&slow]);
-        tokio::spawn(async move { prober.outbound_ip("node-a", &sources, 5000, None).await })
+        tokio::spawn(async move {
+            prober
+                .outbound_ip("node-a", &sources, Some(Duration::from_secs(5)), None)
+                .await
+        })
     };
     reached.recv().await.unwrap();
     lookup(&prober, "node-a", &urls(&[&fast]), 5000).await;

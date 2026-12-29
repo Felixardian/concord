@@ -21,17 +21,16 @@ use super::packets::{IdleSession, UdpSender};
 use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerError, TlsSetup, bounded, flows, packets};
 use crate::quic::controller;
-use crate::tuic::MAX_FRAG_V5;
 use crate::tuic::udp::{Relay, Sender, UdpMode};
 use crate::tuic::wire::{
     self, CMD_AUTH, CMD_CONNECT, CMD_DISSOCIATE, CMD_PACKET, CMD_RESPONSE, Credential,
     Incoming as Relayed, V4_OVERHEAD, V5_OVERHEAD, Version,
 };
+use crate::tuic::{MAX_FRAG_V5, MAX_FRAME};
 
 const MAX_IDLE: Duration = Duration::from_millis(15_000);
 const AUTH_TIMEOUT: Duration = Duration::from_millis(1_000);
 const UDP_PACKET: usize = 1500;
-const MAX_FRAME: usize = 1400;
 const AUTH_FAILED: u32 = 0xffff_fff1;
 const AUTH_TIMED_OUT: u32 = 0xffff_fff2;
 const SUCCEEDED: u8 = 0;

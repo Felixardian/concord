@@ -165,6 +165,16 @@ read ahead. BoringSSL keeps its own object and moves to the engine at a quiescen
 allows it; a buffered, previously read or closing connection keeps its original object behind the plain-lock
 fallback. Vision's explicit record-boundary connection and REALITY already own their records.
 
+A new outbound protocol is led by the compiler through `ProxyKind`, its builder and the notes of
+`config/src/proxy/warn.rs`. These places say nothing when it is left out:
+
+- its name in `T0_PROXY_TYPES` or `T1_PROXY_TYPES` and its arm in `parse_typed` (`config/src/proxy/parse.rs`), without
+  which the node is one of an unknown type;
+- `share_link/encode.rs` and `share_link/decode.rs` in `config`, when the protocol has a share link;
+- the defaults of `Outbound` (`common/src/outbound.rs`): `idle` when it keeps a connection open for later streams, or that
+  connection never closes on a node nothing leads to any more; `reset_sessions` and `link_changed` when it holds
+  sessions that a change of network breaks.
+
 ## TUN
 
 `concord-tun` opens the device (Linux with offload and one queue per worker, utun, wintun), installs routes and runs

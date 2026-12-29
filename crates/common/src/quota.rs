@@ -64,17 +64,6 @@ pub struct OwnedQuotaGuard {
     amount: u64,
 }
 
-impl OwnedQuotaGuard {
-    /// Atomically adds `extra` units to this guard; leaves quota unchanged on failure.
-    pub fn try_grow(&mut self, extra: u64) -> bool {
-        if !self.quota.try_reserve(extra) {
-            return false;
-        }
-        self.amount += extra;
-        true
-    }
-}
-
 impl Drop for OwnedQuotaGuard {
     fn drop(&mut self) {
         self.quota.release(self.amount);
@@ -114,13 +103,9 @@ mod tests {
         assert_eq!(max.used(), 0);
 
         let q = Arc::new(Quota::new(10));
-        let mut owned = q.try_acquire_owned(4).unwrap();
-        assert_eq!(q.used(), 4);
-        assert!(owned.try_grow(0));
-        assert!(owned.try_grow(6));
-        assert_eq!(q.used(), 10);
-        assert!(!owned.try_grow(1));
-        assert!(!owned.try_grow(u64::MAX));
+        let owned = q.try_acquire_owned(10).unwrap();
+        assert!(q.try_acquire_owned(1).is_none());
+        assert!(q.try_acquire_owned(u64::MAX).is_none());
         assert_eq!(q.used(), 10);
         drop(owned);
         assert_eq!(q.used(), 0);
@@ -147,20 +132,11 @@ mod tests {
                     barrier.wait();
                     for step in 0..ROUNDS {
                         let base = ((tid + step) % 5 + 1) as u64;
-                        if let Some(mut guard) = quota.try_acquire_owned(base) {
-                            let mut cur_held = base;
+                        if let Some(guard) = quota.try_acquire_owned(base) {
                             let cur = held.fetch_add(base, Ordering::AcqRel) + base;
                             peak.fetch_max(cur, Ordering::AcqRel);
-                            if step % 2 == 1 {
-                                let extra = ((step % 4) + 1) as u64;
-                                if guard.try_grow(extra) {
-                                    cur_held += extra;
-                                    let cur = held.fetch_add(extra, Ordering::AcqRel) + extra;
-                                    peak.fetch_max(cur, Ordering::AcqRel);
-                                }
-                            }
                             assert!(quota.used() <= LIMIT);
-                            held.fetch_sub(cur_held, Ordering::AcqRel);
+                            held.fetch_sub(base, Ordering::AcqRel);
                             drop(guard);
                         }
                     }

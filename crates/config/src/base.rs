@@ -13,19 +13,13 @@ pub fn is_match_rule(rule: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raw::parse_raw_with_key;
+    use crate::raw::parse_raw;
 
     #[test]
     fn a_byte_order_mark_does_not_hide_the_first_key() {
         let profile =
             "\u{feff}proxies:\n  - {name: a, type: socks5, server: 127.0.0.1, port: 1080}\n";
-        assert_eq!(
-            parse_raw_with_key(profile.as_bytes(), None)
-                .unwrap()
-                .proxies
-                .len(),
-            1
-        );
+        assert_eq!(parse_raw(profile.as_bytes()).unwrap().proxies.len(), 1);
     }
 
     #[test]

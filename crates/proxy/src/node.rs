@@ -54,8 +54,12 @@ impl Egress {
         udp: bool,
     ) -> OutboundInfo {
         OutboundInfo {
+            name: self.name.clone(),
+            kind,
+            addr: Arc::from(join_host_port(server.trim_matches(['[', ']']), port)),
+            udp,
+            provider: None,
             ip_version: self.version,
-            ..info(self.name.clone(), kind, server, port, udp)
         }
     }
 
@@ -177,23 +181,6 @@ pub(crate) async fn resolve_server(
         }
     };
     Ok(cx.env.sockets.ip4p(resolved))
-}
-
-pub(crate) fn info(
-    name: impl Into<Arc<str>>,
-    kind: OutboundKind,
-    server: &str,
-    port: u16,
-    udp: bool,
-) -> OutboundInfo {
-    OutboundInfo {
-        name: name.into(),
-        kind,
-        addr: Arc::from(join_host_port(server.trim_matches(['[', ']']), port)),
-        udp,
-        provider: None,
-        ip_version: IpVersion::Dual,
-    }
 }
 
 /// The server connection of a node: dial, TLS, then the transport layers.

@@ -51,10 +51,7 @@ impl SystemServers {
     }
 
     pub(crate) fn flush(&self) {
-        {
-            let mut slot = lock(&self.refreshed);
-            *slot = None;
-        }
+        *lock(&self.refreshed) = None;
     }
 
     /// `None` when the only servers the system names are the core's own TUN.
@@ -62,15 +59,14 @@ impl SystemServers {
         if let Some(servers) = lock(&self.handed_over).as_ref() {
             return Some(servers.clone());
         }
-        let mut cached = lock(&self.refreshed);
-        if let Some(fresh) = cached.as_ref()
+        if let Some(fresh) = lock(&self.refreshed).as_ref()
             && fresh.at.elapsed() < REFRESH
         {
             return Some(fresh.servers.clone());
         }
         let servers = self.platform.system_dns()?;
         if !servers.is_empty() {
-            *cached = Some(Refreshed {
+            *lock(&self.refreshed) = Some(Refreshed {
                 at: Instant::now(),
                 servers: servers.clone(),
             });

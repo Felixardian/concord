@@ -32,6 +32,7 @@ pub struct ConnMeta {
     pub rematch_name: String,
     pub special_rules: String,
     pub special_proxy: String,
+    pub dscp: u8,
 }
 
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -335,6 +336,7 @@ mod tests {
             rematch_name: String::new(),
             special_rules: String::new(),
             special_proxy: String::new(),
+            dscp: 0,
         };
         ConnRecord::new(
             meta,

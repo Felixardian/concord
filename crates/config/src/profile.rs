@@ -22,7 +22,7 @@ use crate::provider::{
     ProxyProviderDef, ProxySource, RuleProviderDef, read_proxy_provider, take_rule_providers,
 };
 use crate::proxy::{Capabilities, ProxyDef, ProxyParse, Quarantined, parse_proxy, proxy_notes};
-use crate::raw::{RawConfig, parse_raw_with_key};
+use crate::raw::{RawConfig, parse_raw};
 use crate::report::{Cause, Kind, LoadReport, Notice, Platform, SubjectKind, Warning};
 use crate::rule::{RuleDef, RuleLines};
 use crate::sniffer::SnifferConfig;
@@ -39,7 +39,6 @@ const DEFAULT_GROUP_INTERVAL: u32 = 300;
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
     pub capabilities: Capabilities,
-    pub age_secret_key: Option<String>,
     /// By name, each module the `mitm` section names by `path`, or why it could not be read.
     pub modules: crate::mitm::modules::ModuleTexts,
     pub module_limit: crate::mitm::module::ModuleLimit,
@@ -98,8 +97,7 @@ impl Profile {
 }
 
 pub fn load(bytes: &[u8], options: &LoadOptions) -> Result<Profile> {
-    let raw = parse_raw_with_key(bytes, options.age_secret_key.as_deref())?;
-    load_raw(raw, options)
+    load_raw(parse_raw(bytes)?, options)
 }
 
 pub fn load_str(text: &str, options: &LoadOptions) -> Result<Profile> {
@@ -484,11 +482,6 @@ fn note_dhcp_upstreams(dns: &DnsConfig, report: &mut LoadReport) {
     }
 }
 
-fn has_expressions(provider: &Map) -> Result<bool> {
-    let over = Fields::tracked(provider, false).sub("override")?;
-    Ok(over.is_some_and(|over| over.has("override-expr")))
-}
-
 pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     let platform = options.capabilities.platform;
     let mut report = std::mem::take(&mut raw.report);
@@ -554,7 +547,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
             .map_err(|err| err.prefixed(&format!("parse proxy provider {name} error: ")))?;
         // The expressions can set `dialer-proxy` or `skip-cert-verify`, so its nodes must not run
         // without them.
-        if has_expressions(&provider.raw)? {
+        if provider.override_.has_expressions {
             report.warn(
                 Cause::ProviderEmptied,
                 format!("proxy-providers.{name}"),

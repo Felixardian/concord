@@ -489,26 +489,22 @@ pub fn parse_raw_str(text: &str) -> Result<RawConfig> {
 }
 
 pub fn read_document(bytes: &[u8]) -> Result<ParsedDocument> {
-    let mut document = parse_encrypted_document(bytes, None)?;
+    let mut document = parse_plain_document(bytes)?;
     strip_anchored_templates(&mut document.root, &document.anchored);
     document.anchored = Templates::default();
     Ok(document)
 }
 
-fn parse_encrypted_document(bytes: &[u8], age_secret_key: Option<&str>) -> Result<ParsedDocument> {
-    let keys: Vec<&str> = age_secret_key.into_iter().collect();
-    let plain = crypt::decrypt_config(bytes, &keys)?;
+/// An encrypted document is refused.
+fn parse_plain_document(bytes: &[u8]) -> Result<ParsedDocument> {
+    let plain = crypt::decrypt_config(bytes, &[])?;
     let text = std::str::from_utf8(&plain)
         .map_err(|_| ConfigError::new("yaml: invalid leading UTF-8 octet"))?;
     yaml::parse_document(text.strip_prefix('\u{feff}').unwrap_or(text))
 }
 
-pub fn parse_raw_with_key(bytes: &[u8], age_secret_key: Option<&str>) -> Result<RawConfig> {
-    RawConfig::from_document(parse_encrypted_document(bytes, age_secret_key)?)
-}
-
 pub fn parse_raw(bytes: &[u8]) -> Result<RawConfig> {
-    parse_raw_with_key(bytes, None)
+    RawConfig::from_document(parse_plain_document(bytes)?)
 }
 
 #[cfg(test)]

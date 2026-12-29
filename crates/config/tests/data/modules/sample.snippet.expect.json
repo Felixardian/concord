@@ -1,16 +1,6 @@
 {
   "format": "quantumult-x",
-  "meta": {
-    "name": null,
-    "desc": null,
-    "author": null,
-    "icon": null,
-    "homepage": null,
-    "category": null,
-    "system": null,
-    "requirement": null,
-    "argumentsDesc": null
-  },
+  "meta": {},
   "off": null,
   "arguments": [],
   "hostname": [

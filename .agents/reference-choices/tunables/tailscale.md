@@ -25,7 +25,7 @@
 | `tailscale::control::GOODBYE_TIMEOUT` | 5 s | B | sing-box's tailscale 1.106.3 bounds an ephemeral node's logout at shutdown (`ipn/ipnlocal/local.go:1405`). |
 | `tailscale::control::REQUEST_TIMEOUT` | 30 s | B | Analogue: sing-box's tailscale 1.106.3 bounds a `set-device-attr` request to 30 s (`control/controlclient/direct.go:1911`); Concord applies it to each control request a caller waits for and as the pause after a login that could not be saved. |
 | `tailscale::control::register::MAX_ANSWER_BYTES` | 1 MiB | B | sing-box's tailscale 1.106.3 `decode` reads at most `1<<20` (`control/controlclient/direct.go:1450`). |
-| `tailscale::control::sign_in::LINK_TIMEOUT` | 30 s | O | The bound a host puts on one control call to a node, `CONTROL_TIMEOUT` (`crates/common/src/mesh.rs:222`). |
+| `tailscale::control::sign_in::LINK_TIMEOUT` | `CONTROL_TIMEOUT` | O | The bound a host puts on one control call to a node, 30 s (`crates/common/src/mesh.rs:236`). |
 | `tailscale::data::filter::FLOW_CAPACITY` | 512 | B | sing-box's tailscale 1.106.3 `lruMax` (`wgengine/filter/filter.go:109`). |
 | `tailscale::data::queue::PLACES` | 1024 | B | sing-box's wireguard-go (`sagernet/wireguard-go 20261126003404`) `DefaultQueueOutboundSize` and `DefaultQueueInboundSize` = 1024 (`device/queueconstants_default.go:14-15`, `device/queueconstants_ios.go:15-16`). A frame that finds a place goes in whole, so the queue to the peers can pass it by one frame, at most 127 packets. |
 | `tailscale::data::queue::PLACE_BYTES` | 1280 | B | sing-box's tailscale 1.106.3 TUN MTU, `safeTUNMTU` (`net/tstun/mtu.go:79`): one place per MTU of packet, which bounds the bytes of the queue from the peers too. |

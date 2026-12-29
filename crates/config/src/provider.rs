@@ -66,6 +66,8 @@ impl Eq for NameRewrite {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OverrideDef {
+    /// `override-expr` is set, which nothing here evaluates.
+    pub has_expressions: bool,
     pub tfo: Option<bool>,
     pub mptcp: Option<bool>,
     pub udp: Option<bool>,
@@ -208,6 +210,7 @@ fn parse_override(f: &mut Fields<'_>) -> Result<OverrideDef> {
         return Ok(OverrideDef::default());
     };
     let mut def = OverrideDef {
+        has_expressions: o.has("override-expr"),
         tfo: o.opt_bool("tfo")?,
         mptcp: o.opt_bool("mptcp")?,
         udp: o.opt_bool("udp")?,

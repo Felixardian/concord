@@ -45,15 +45,13 @@ pub(super) fn build(
     front: Option<AuthFront>,
 ) -> Result<Arc<Snell>, ServerError> {
     let psk = server.psk.as_bytes().to_vec();
-    let codec = match server.version {
-        1 => CodecSpec::Legacy(Scheme::Chacha),
-        2 | 3 => CodecSpec::Legacy(Scheme::Aes),
-        4 | 5 => CodecSpec::Legacy(Scheme::V4),
-        6 => CodecSpec::V6(
+    let codec = match (server.version, Scheme::of(server.version.into())) {
+        (6, _) => CodecSpec::V6(
             V6Mode::new(&server.psk, &server.mode)
                 .map_err(|err| ServerError::Invalid(err.to_string()))?,
         ),
-        other => {
+        (_, Some(scheme)) => CodecSpec::Legacy(scheme),
+        (other, None) => {
             return Err(ServerError::Invalid(format!(
                 "snell inbound version {other} is not supported"
             )));

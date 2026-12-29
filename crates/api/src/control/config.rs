@@ -279,33 +279,52 @@ impl Control {
         params: ConfigPatchParams,
     ) -> Result<ChangeSeq, ApiError> {
         let ticket = self.life_ticket()?;
-        let mut host = params.host;
+        let ConfigPatchParams {
+            tun,
+            allow_lan,
+            bind_address,
+            lan_allowed_ips,
+            lan_disallowed_ips,
+            mixed_port,
+            find_process_mode,
+            mode,
+            log_level,
+            ipv6,
+            tcp_concurrent,
+            mut host,
+            unified_delay,
+            authentication,
+            geo_auto_update,
+            geo_update_interval,
+            geox_url,
+            options,
+        } = params;
         let request = UpdateRequest {
             host_credential: host.host_credential.take(),
             controller: controller_patch(host),
             general: GeneralPatch {
-                tun: params.tun.map(|tun| EngineTunPatch {
+                tun: tun.map(|tun| EngineTunPatch {
                     enable: tun.enable,
                     device: tun.device,
                     auto_route: tun.auto_route,
                 }),
-                allow_lan: params.allow_lan,
-                bind_address: params.bind_address,
-                lan_allowed_ips: prefixes(params.lan_allowed_ips)?,
-                lan_disallowed_ips: prefixes(params.lan_disallowed_ips)?,
-                mixed_port: params.mixed_port,
-                find_process_mode: params.find_process_mode.map(convert::engine_lookup),
-                mode: params.mode.map(convert::engine_mode),
-                log_level: params.log_level.map(convert::engine_level),
-                ipv6: params.ipv6,
-                tcp_concurrent: params.tcp_concurrent,
-                unified_delay: params.unified_delay,
-                authentication: params.authentication.map(credentials).transpose()?,
-                geo_auto_update: params.geo_auto_update,
-                geo_update_interval: params.geo_update_interval.map(hours).transpose()?,
-                geox_url: geo_links(params.geox_url)?,
+                allow_lan,
+                bind_address,
+                lan_allowed_ips: prefixes(lan_allowed_ips)?,
+                lan_disallowed_ips: prefixes(lan_disallowed_ips)?,
+                mixed_port,
+                find_process_mode: find_process_mode.map(convert::engine_lookup),
+                mode: mode.map(convert::engine_mode),
+                log_level: log_level.map(convert::engine_level),
+                ipv6,
+                tcp_concurrent,
+                unified_delay,
+                authentication: authentication.map(credentials).transpose()?,
+                geo_auto_update,
+                geo_update_interval: geo_update_interval.map(hours).transpose()?,
+                geox_url: geo_links(geox_url)?,
             },
-            options: params.options.map(core_options),
+            options: options.map(core_options),
         };
         self.require_configured()?;
         self.commit_config_update(ticket, Origin::Host, request)
@@ -358,10 +377,16 @@ impl Control {
 }
 
 fn controller_patch(host: HostSettings) -> ControllerPatch {
+    let HostSettings {
+        external_controller,
+        secret,
+        external_controller_cors,
+        host_credential: _,
+    } = host;
     ControllerPatch {
-        address: host.external_controller,
-        cors: host.external_controller_cors.map(controller_cors),
-        secret: host.secret,
+        address: external_controller,
+        cors: external_controller_cors.map(controller_cors),
+        secret,
     }
 }
 

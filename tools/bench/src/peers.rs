@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::cases::{Case, Spec};
+use crate::cases::{Case, Server, Spec};
 use crate::isolate::{self, Placement};
 use crate::procs::Proc;
 
@@ -26,25 +26,19 @@ pub struct Tools {
     pub easytier: Option<PathBuf>,
 }
 
-/// The scheme an EasyTier case dials its peer with.
-fn easytier_transport(case: &str) -> Option<&'static str> {
-    match case {
-        "easytier" => Some("tcp"),
-        "easytier-udp" => Some("udp"),
-        _ => None,
-    }
-}
-
 pub fn case(spec: Spec, host: &str, port: u16) -> Option<Case> {
-    let Some(transport) = easytier_transport(spec.name) else {
-        return crate::tailscale::case(spec, host, port);
+    let transport = match spec.name {
+        "easytier" => "tcp",
+        "easytier-udp" => "udp",
+        _ => return crate::tailscale::case(spec, host, port),
     };
     Some(Case {
+        spec,
+        server: Server::EasyTier(transport),
         proxy: Some(json!({
             "name": spec.name, "type": "easytier", "network-name": "bench",
             "network-secret": "bench-secret", "peers": [format!("{transport}://{host}:{port}")], "udp": true,
         })),
-        ..Case::bare(spec)
     })
 }
 
@@ -58,7 +52,7 @@ pub async fn start(
     let mut servers =
         crate::tailscale::start(cases, ip, tools.tailscale.as_deref(), dir, placement).await?;
     for case in cases.iter() {
-        let Some(transport) = easytier_transport(case.name()) else {
+        let Server::EasyTier(transport) = case.server else {
             continue;
         };
         let fail = |why: String| std::io::Error::other(why);

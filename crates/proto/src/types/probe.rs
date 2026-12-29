@@ -173,7 +173,7 @@ dto! {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum MitmStatus {
     #[serde(rename = "1xx")]
     Informational,
@@ -195,7 +195,7 @@ pub enum MitmStatus {
 
 /// What a response holds, read from its `Content-Type`; `other` also takes a response
 /// without one and a request not answered yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum MitmKind {
     Json,

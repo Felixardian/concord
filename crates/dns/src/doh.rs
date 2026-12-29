@@ -29,6 +29,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_IDLE: usize = 2;
 
+#[derive(Clone)]
 pub(crate) struct DohTarget {
     pub secure: bool,
     pub host: String,

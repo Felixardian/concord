@@ -170,7 +170,7 @@ fn projection_module(id: &syn::Ident) -> Option<&'static str> {
 }
 
 fn projection_callers(parent: &mut syn::File) -> Result<[String; 2], String> {
-    let mut macros = BTreeSet::from(["project_struct", "project_enum"]);
+    let mut defined = false;
     let mut modules = BTreeSet::from(PROJECTION_MODULES);
     for item in std::mem::take(&mut parent.items) {
         if let syn::Item::Macro(m) = &item
@@ -178,22 +178,19 @@ fn projection_callers(parent: &mut syn::File) -> Result<[String; 2], String> {
             && let Some(id) = &m.ident
             && !test_only(&m.attrs)
         {
-            if !m.attrs.is_empty() || !macros.remove(id.to_string().as_str()) {
+            if !m.attrs.is_empty() || defined || id != "project_struct" {
                 return Err(format!("{CONVERT}: unexpected macro_rules! {id}"));
             }
+            defined = true;
             continue;
         }
         if let syn::Item::Mod(m) = &item
             && let Some(name) = projection_module(&m.ident)
             && !test_only(&m.attrs)
         {
-            if !macros.is_empty()
-                || m.content.is_some()
-                || !m.attrs.is_empty()
-                || !modules.remove(name)
-            {
+            if !defined || m.content.is_some() || !m.attrs.is_empty() || !modules.remove(name) {
                 return Err(format!(
-                    "{CONVERT}: expected one external mod {} after both macros",
+                    "{CONVERT}: expected one external mod {} after project_struct!",
                     m.ident
                 ));
             }
@@ -201,9 +198,9 @@ fn projection_callers(parent: &mut syn::File) -> Result<[String; 2], String> {
         }
         parent.items.push(item);
     }
-    if !macros.is_empty() || !modules.is_empty() {
+    if !defined || !modules.is_empty() {
         return Err(format!(
-            "{CONVERT}: missing top-level macros {macros:?} or modules {modules:?}"
+            "{CONVERT}: missing top-level macro project_struct! or modules {modules:?}"
         ));
     }
     Ok(PROJECTION_MODULES.map(|name| format!("crates/api/src/convert/{name}.rs")))
@@ -340,7 +337,7 @@ fn walk_use(
     }
 }
 
-fn parse_projection(i: ParseStream<'_>, variants: bool) -> syn::Result<Vec<syn::Expr>> {
+fn parse_projection(i: ParseStream<'_>) -> syn::Result<Vec<syn::Expr>> {
     i.parse::<syn::Visibility>()?;
     i.parse::<Token![fn]>()?;
     i.parse::<syn::Ident>()?;
@@ -348,19 +345,7 @@ fn parse_projection(i: ParseStream<'_>, variants: bool) -> syn::Result<Vec<syn::
     syn::parenthesized!(from in i);
     from.parse::<syn::Ident>()?;
     i.parse::<Token![->]>()?;
-    if !variants {
-        return Ok(vec![syn::Expr::Struct(i.parse()?)]);
-    }
-    i.parse::<syn::Ident>()?;
-    if i.peek(Token![,]) {
-        i.parse::<Token![,]>()?;
-        i.parse::<Token![fn]>()?;
-        i.parse::<syn::Ident>()?;
-    }
-    let body;
-    braced!(body in i);
-    body.parse_terminated(|item| item.parse::<syn::Ident>(), Token![,])?;
-    Ok(Vec::new())
+    Ok(vec![syn::Expr::Struct(i.parse()?)])
 }
 
 fn parse_select_exprs(i: ParseStream<'_>) -> syn::Result<Vec<syn::Expr>> {
@@ -520,10 +505,8 @@ impl<'ast> Visit<'ast> for Unowned<'_> {
         let line = line_of(&mac.path);
         let tokens = mac.tokens.clone();
         let parsed = match path.as_str() {
-            "project_struct" | "project_enum"
-                if self.projections && !self.shadowed.contains(&path) =>
-            {
-                (|i: ParseStream<'_>| parse_projection(i, path == "project_enum")).parse2(tokens)
+            "project_struct" if self.projections && !self.shadowed.contains(&path) => {
+                parse_projection.parse2(tokens)
             }
             "tokio::select" | "select" => parse_select_exprs.parse2(tokens),
             "matches" | "std::matches" | "core::matches" => parse_matches_exprs.parse2(tokens),
@@ -835,8 +818,7 @@ fn f() {
         );
     }
 
-    const PROJECTIONS: &str = "macro_rules! project_struct { ($($t:tt)*) => {} }
-                               macro_rules! project_enum { ($($t:tt)*) => {} }";
+    const PROJECTION: &str = "macro_rules! project_struct { ($($t:tt)*) => {} }";
     const CALLERS: &str = "mod capture; mod module;";
 
     fn projection_root() -> TempRoot {
@@ -844,8 +826,7 @@ fn f() {
         for name in ["capture", "module"] {
             root.write(
                 &format!("crates/api/src/convert/{name}.rs"),
-                "project_struct! { fn row(Entry) -> Row { id } }
-                 project_enum! { fn kind(Kind) -> Tag { A, B } }",
+                "project_struct! { fn row(Entry) -> Row { id } }",
             );
         }
         root
@@ -856,7 +837,7 @@ fn f() {
         let root = projection_root();
         root.write(
             CONVERT,
-            &format!("{PROJECTIONS} {CALLERS} #[cfg(any())] mod capture;"),
+            &format!("{PROJECTION} {CALLERS} #[cfg(any())] mod capture;"),
         );
         let error = check(&root.0, &[]).expect_err("attributed duplicate capture");
         assert!(
@@ -869,7 +850,7 @@ fn f() {
     fn projection_declarations_require_capture_even_without_calls() {
         let root = projection_root();
         root.write("crates/api/src/convert/capture.rs", "");
-        root.write(CONVERT, &format!("{PROJECTIONS} mod module;"));
+        root.write(CONVERT, &format!("{PROJECTION} mod module;"));
         let error = check(&root.0, &[]).expect_err("missing capture with empty child");
         assert!(
             error.contains("convert.rs") && error.contains("capture"),
@@ -882,16 +863,13 @@ fn f() {
         let root = TempRoot::new("parent");
         for (name, other) in [("module", "capture"), ("capture", "module")] {
             for body in [
-                format!("{PROJECTIONS} mod {other};"),
-                format!("{PROJECTIONS} {CALLERS} mod {name};"),
-                format!("{PROJECTIONS} {CALLERS} #[cfg(any())] mod r#{name};"),
-                format!("{PROJECTIONS} mod {other}; mod {name} {{}}"),
-                format!("{PROJECTIONS} mod {other}; #[path = \"x.rs\"] mod {name};"),
-                format!("{PROJECTIONS} {CALLERS} mod inner {{ mod {name}; }}"),
-                format!("mod {name}; {PROJECTIONS} mod {other};"),
-                format!(
-                    "macro_rules! project_enum {{}} mod {name}; macro_rules! project_struct {{}} mod {other};"
-                ),
+                format!("{PROJECTION} mod {other};"),
+                format!("{PROJECTION} {CALLERS} mod {name};"),
+                format!("{PROJECTION} {CALLERS} #[cfg(any())] mod r#{name};"),
+                format!("{PROJECTION} mod {other}; mod {name} {{}}"),
+                format!("{PROJECTION} mod {other}; #[path = \"x.rs\"] mod {name};"),
+                format!("{PROJECTION} {CALLERS} mod inner {{ mod {name}; }}"),
+                format!("mod {name}; {PROJECTION} mod {other};"),
             ] {
                 root.write(CONVERT, &body);
                 let error = check(&root.0, &[]).expect_err(&body);
@@ -905,9 +883,9 @@ fn f() {
         let root = projection_root();
         root.write(
             CONVERT,
-            "macro_rules! project_enum {} macro_rules! project_struct {}
+            "macro_rules! project_struct {}
             #[cfg(test)] mod capture;
-            #[cfg(test)] macro_rules! project_enum {}
+            #[cfg(test)] macro_rules! project_struct {}
             mod module; mod capture;",
         );
         check(&root.0, &[]).unwrap();
@@ -921,25 +899,21 @@ fn f() {
     #[test]
     fn projection_bindings_reject_parent_redefinitions() {
         let root = projection_root();
-        root.write(CONVERT, &format!("{PROJECTIONS} {CALLERS}"));
+        root.write(CONVERT, &format!("{PROJECTION} {CALLERS}"));
         check(&root.0, &[]).unwrap();
-        for name in ["project_struct", "project_enum"] {
-            let second = format!(
-                "macro_rules! {name} {{ ($($t:tt)*) => {{ fn leak() {{ tokio::spawn(async {{}}); }} }} }}"
+        let second = "macro_rules! project_struct { ($($t:tt)*) => { fn leak() { tokio::spawn(async {}); } } }";
+        for body in [
+            format!("{PROJECTION} {second} {CALLERS}"),
+            format!("{PROJECTION} mod capture; {second} mod module;"),
+            format!("{PROJECTION} mod inner {{ {second} }} {CALLERS}"),
+            format!("{PROJECTION} fn f() {{ {second} }} {CALLERS}"),
+        ] {
+            root.write(CONVERT, &body);
+            let err = check(&root.0, &[]).expect_err(&body);
+            assert!(
+                err.contains(CONVERT) && err.contains("macro_rules!"),
+                "{err}"
             );
-            for body in [
-                format!("{PROJECTIONS} {second} {CALLERS}"),
-                format!("{PROJECTIONS} mod capture; {second} mod module;"),
-                format!("{PROJECTIONS} mod inner {{ {second} }} {CALLERS}"),
-                format!("{PROJECTIONS} fn f() {{ {second} }} {CALLERS}"),
-            ] {
-                root.write(CONVERT, &body);
-                let err = check(&root.0, &[]).expect_err(&body);
-                assert!(
-                    err.contains(CONVERT) && err.contains("macro_rules!"),
-                    "{err}"
-                );
-            }
         }
     }
 
@@ -947,11 +921,10 @@ fn f() {
     fn projection_bindings_require_parent_definitions_before_both_modules() {
         let root = projection_root();
         for body in [
-            format!("mod inner {{ {PROJECTIONS} }} {CALLERS}"),
-            format!("macro_rules! project_struct {{}} {CALLERS}"),
-            format!("macro_rules! project_enum {{}} {CALLERS}"),
-            format!("mod capture; {PROJECTIONS} mod module;"),
-            format!("mod module; {PROJECTIONS} mod capture;"),
+            format!("mod inner {{ {PROJECTION} }} {CALLERS}"),
+            CALLERS.to_string(),
+            format!("mod capture; {PROJECTION} mod module;"),
+            format!("mod module; {PROJECTION} mod capture;"),
         ] {
             root.write(CONVERT, &body);
             check(&root.0, &[]).expect_err(&body);
@@ -961,25 +934,23 @@ fn f() {
     #[test]
     fn projections_check_nested_fields_and_only_the_known_syntax_and_paths() {
         let root = projection_root();
-        root.write(CONVERT, &format!("{PROJECTIONS} {CALLERS}"));
+        root.write(CONVERT, &format!("{PROJECTION} {CALLERS}"));
         root.write(
             "crates/api/src/convert/capture.rs",
             r#"
 project_struct! { fn row(Entry) -> Row { id, value: Some(tokio::spawn(async {})) } }
 project_struct! { fn row(Entry) -> Row { value: unknown!() } }
 project_struct! { fn row(Entry) -> Row { value: } }
-project_enum! { fn kind(Kind) -> Tag { A, tokio::spawn(async {}) } }
 "#,
         );
         let err = check(&root.0, &[]).unwrap_err();
         let found: Vec<_> = err.lines().collect();
-        assert_eq!(found.len(), 4, "{found:?}");
-        for (problem, expected) in found.iter().zip([
-            "tokio::spawn",
-            "unknown!",
-            "unparsed `project_struct!`",
-            "unparsed `project_enum!`",
-        ]) {
+        assert_eq!(found.len(), 3, "{found:?}");
+        for (problem, expected) in
+            found
+                .iter()
+                .zip(["tokio::spawn", "unknown!", "unparsed `project_struct!`"])
+        {
             assert!(problem.contains(expected), "{problem}");
         }
         root.write(

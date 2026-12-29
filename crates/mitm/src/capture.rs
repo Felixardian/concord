@@ -11,7 +11,11 @@ use crate::capture_body::{decode_body, is_coded};
 use crate::limits::{Limits, PRESSURE_NO_BODIES, Pressure};
 use crate::script::HeaderList;
 
-pub use self::ask::{ContentKind, ExchangeFilter, ExchangeQuery, StatusClass};
+pub use concord_proto::types::{
+    MitmAnswer as AnsweredBy, MitmKind as ContentKind, MitmStatus as StatusClass,
+};
+
+pub use self::ask::{ExchangeFilter, ExchangeQuery};
 
 mod ask;
 mod query;
@@ -20,8 +24,7 @@ mod wire;
 pub use query::{App, Facets, QueryAnswer, RateBucket};
 use query::{mime_of, split_url};
 pub use wire::{
-    Action, AnsweredBy, Body, BodyPart, Exchange, ExchangeList, ExchangeSummary, MemoryShort,
-    RouteNote,
+    Action, Body, BodyPart, Exchange, ExchangeList, ExchangeSummary, MemoryShort, RouteNote,
 };
 
 const EXCHANGE_OVERHEAD: i64 = std::mem::size_of::<Capture>() as i64;

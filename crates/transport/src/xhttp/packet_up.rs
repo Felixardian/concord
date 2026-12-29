@@ -267,7 +267,8 @@ mod tests {
         };
         let settings = Settings::resolve(&opts).unwrap();
         let factory = Arc::new(RequestFactory::new(opts, settings, Browser::new()));
-        let transport = Transport::within(http1, dial, 0, tasks.clone(), None, 0, resets.clone());
+        let transport =
+            Transport::within(http1, dial, None, tasks.clone(), None, 0, resets.clone());
         let launcher = Launcher {
             factory,
             transport: Lease::owned(transport),

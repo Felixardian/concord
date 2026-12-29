@@ -1,110 +1,78 @@
 //! What a host asks of the MITM capture across connections: the API builds it, the MITM
 //! engine answers it.
 
-/// How an exchange ended, as the capture's status filter and counts name it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum StatusClass {
-    Informational,
-    Success,
-    Redirect,
-    ClientError,
-    ServerError,
-    /// No response: the request failed, was aborted or the connection broke.
-    Failed,
-    /// Still waiting for its response.
-    Pending,
-}
+use concord_proto::types::{MitmKind as ContentKind, MitmStatus as StatusClass};
 
-impl StatusClass {
-    pub(crate) fn of(status: i32, error: &str, pending: bool) -> Self {
-        if !error.is_empty() {
-            return StatusClass::Failed;
-        }
-        match status / 100 {
-            1 => StatusClass::Informational,
-            2 => StatusClass::Success,
-            3 => StatusClass::Redirect,
-            4 => StatusClass::ClientError,
-            5 => StatusClass::ServerError,
-            _ if pending => StatusClass::Pending,
-            _ => StatusClass::Failed,
-        }
+pub(super) fn status_class(status: i32, error: &str, pending: bool) -> StatusClass {
+    if !error.is_empty() {
+        return StatusClass::Failed;
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            StatusClass::Informational => "1xx",
-            StatusClass::Success => "2xx",
-            StatusClass::Redirect => "3xx",
-            StatusClass::ClientError => "4xx",
-            StatusClass::ServerError => "5xx",
-            StatusClass::Failed => "failed",
-            StatusClass::Pending => "pending",
-        }
-    }
-
-    /// What the rate counts as an error.
-    pub(crate) fn is_error(self) -> bool {
-        matches!(
-            self,
-            StatusClass::ClientError | StatusClass::ServerError | StatusClass::Failed
-        )
+    match status / 100 {
+        1 => StatusClass::Informational,
+        2 => StatusClass::Success,
+        3 => StatusClass::Redirect,
+        4 => StatusClass::ClientError,
+        5 => StatusClass::ServerError,
+        _ if pending => StatusClass::Pending,
+        _ => StatusClass::Failed,
     }
 }
 
-/// What a response holds, read from its `Content-Type`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ContentKind {
-    Json,
-    Html,
-    Script,
-    Css,
-    Image,
-    Font,
-    Media,
-    Text,
-    /// Anything else, and a response without a type or not answered yet.
-    Other,
+pub(super) fn status_name(status: StatusClass) -> &'static str {
+    match status {
+        StatusClass::Informational => "1xx",
+        StatusClass::Success => "2xx",
+        StatusClass::Redirect => "3xx",
+        StatusClass::ClientError => "4xx",
+        StatusClass::ServerError => "5xx",
+        StatusClass::Failed => "failed",
+        StatusClass::Pending => "pending",
+    }
 }
 
-impl ContentKind {
-    /// `mime` is the type without its parameters, in lower case.
-    pub(crate) fn of(mime: &str) -> Self {
-        let (top, sub) = mime.split_once('/').unwrap_or((mime, ""));
-        match (top, sub) {
-            (_, "json") | (_, "ld+json") => ContentKind::Json,
-            (_, sub) if sub.ends_with("+json") => ContentKind::Json,
-            ("text", "html") | ("application", "xhtml+xml") => ContentKind::Html,
-            (
-                "text" | "application",
-                "javascript" | "ecmascript" | "x-javascript" | "x-ecmascript",
-            ) => ContentKind::Script,
-            ("text", "css") => ContentKind::Css,
-            ("image", _) => ContentKind::Image,
-            ("font", _) => ContentKind::Font,
-            ("application", sub) if sub.starts_with("font-") || sub.starts_with("x-font-") => {
-                ContentKind::Font
-            }
-            ("application", "vnd.ms-fontobject") => ContentKind::Font,
-            ("audio" | "video", _) => ContentKind::Media,
-            ("text", _) | ("application", "xml") => ContentKind::Text,
-            (_, sub) if sub.ends_with("+xml") => ContentKind::Text,
-            _ => ContentKind::Other,
-        }
-    }
+/// What the rate counts as an error.
+pub(super) fn is_error(status: StatusClass) -> bool {
+    matches!(
+        status,
+        StatusClass::ClientError | StatusClass::ServerError | StatusClass::Failed
+    )
+}
 
-    pub fn name(self) -> &'static str {
-        match self {
-            ContentKind::Json => "json",
-            ContentKind::Html => "html",
-            ContentKind::Script => "script",
-            ContentKind::Css => "css",
-            ContentKind::Image => "image",
-            ContentKind::Font => "font",
-            ContentKind::Media => "media",
-            ContentKind::Text => "text",
-            ContentKind::Other => "other",
+/// `mime` is the type without its parameters, in lower case.
+pub(super) fn content_kind(mime: &str) -> ContentKind {
+    let (top, sub) = mime.split_once('/').unwrap_or((mime, ""));
+    match (top, sub) {
+        (_, "json") | (_, "ld+json") => ContentKind::Json,
+        (_, sub) if sub.ends_with("+json") => ContentKind::Json,
+        ("text", "html") | ("application", "xhtml+xml") => ContentKind::Html,
+        ("text" | "application", "javascript" | "ecmascript" | "x-javascript" | "x-ecmascript") => {
+            ContentKind::Script
         }
+        ("text", "css") => ContentKind::Css,
+        ("image", _) => ContentKind::Image,
+        ("font", _) => ContentKind::Font,
+        ("application", sub) if sub.starts_with("font-") || sub.starts_with("x-font-") => {
+            ContentKind::Font
+        }
+        ("application", "vnd.ms-fontobject") => ContentKind::Font,
+        ("audio" | "video", _) => ContentKind::Media,
+        ("text", _) | ("application", "xml") => ContentKind::Text,
+        (_, sub) if sub.ends_with("+xml") => ContentKind::Text,
+        _ => ContentKind::Other,
+    }
+}
+
+pub(super) fn kind_name(kind: ContentKind) -> &'static str {
+    match kind {
+        ContentKind::Json => "json",
+        ContentKind::Html => "html",
+        ContentKind::Script => "script",
+        ContentKind::Css => "css",
+        ContentKind::Image => "image",
+        ContentKind::Font => "font",
+        ContentKind::Media => "media",
+        ContentKind::Text => "text",
+        ContentKind::Other => "other",
     }
 }
 
@@ -150,14 +118,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn counts_and_filters_name_a_class_alike() {
+        for name in ["1xx", "2xx", "3xx", "4xx", "5xx", "failed", "pending"] {
+            let status = serde_json::from_value(name.into()).unwrap();
+            assert_eq!(status_name(status), name);
+        }
+        for name in [
+            "json", "html", "script", "css", "image", "font", "media", "text", "other",
+        ] {
+            let kind = serde_json::from_value(name.into()).unwrap();
+            assert_eq!(kind_name(kind), name);
+        }
+    }
+
+    #[test]
     fn a_failure_wins_over_its_status_and_no_answer_yet_is_pending() {
-        assert_eq!(StatusClass::of(502, "reset", false), StatusClass::Failed);
-        assert_eq!(StatusClass::of(0, "", true), StatusClass::Pending);
-        assert_eq!(StatusClass::of(0, "", false), StatusClass::Failed);
-        assert_eq!(StatusClass::of(204, "", false), StatusClass::Success);
-        assert_eq!(StatusClass::of(404, "", false), StatusClass::ClientError);
-        assert!(StatusClass::of(503, "", false).is_error());
-        assert!(!StatusClass::of(304, "", false).is_error());
+        assert_eq!(status_class(502, "reset", false), StatusClass::Failed);
+        assert_eq!(status_class(0, "", true), StatusClass::Pending);
+        assert_eq!(status_class(0, "", false), StatusClass::Failed);
+        assert_eq!(status_class(204, "", false), StatusClass::Success);
+        assert_eq!(status_class(404, "", false), StatusClass::ClientError);
+        assert!(is_error(status_class(503, "", false)));
+        assert!(!is_error(status_class(304, "", false)));
     }
 
     #[test]
@@ -178,7 +160,7 @@ mod tests {
             ("application/octet-stream", ContentKind::Other),
             ("", ContentKind::Other),
         ] {
-            assert_eq!(ContentKind::of(mime), kind, "{mime}");
+            assert_eq!(content_kind(mime), kind, "{mime}");
         }
     }
 }

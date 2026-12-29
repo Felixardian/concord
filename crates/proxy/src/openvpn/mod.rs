@@ -20,7 +20,8 @@ use async_trait::async_trait;
 use concord_common::error::context;
 use concord_common::session_slot::SessionSlot;
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, PacketSession, Tasks, UdpIp,
+    Address, BoxStream, CoreError, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession,
+    Tasks, UdpIp,
 };
 use concord_config::proxy::{OpenVpnOpts, ProxyDef};
 
@@ -113,6 +114,10 @@ impl Outbound for OpenVpn {
         if let Some(tunnel) = self.shared.slot.reset() {
             tunnel.close();
         }
+    }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(&self.shared.slot)
     }
 }
 

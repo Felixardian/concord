@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use concord_common::stream_buffer::StreamBuffer;
 use concord_common::sync::lock;
@@ -258,7 +259,7 @@ impl Engine {
         &self,
         proxy: String,
         urls: Vec<String>,
-        timeout: i64,
+        timeout: Option<Duration>,
         reuse: Option<String>,
     ) -> OutboundIpResult {
         let reuse = reuse.as_deref();
@@ -269,7 +270,7 @@ impl Engine {
         &self,
         proxy: String,
         names: Vec<String>,
-        timeout: i64,
+        timeout: Option<Duration>,
     ) -> Vec<ServiceItem> {
         self.prober.services(&proxy, &names, timeout).await
     }

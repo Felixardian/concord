@@ -5,6 +5,7 @@ mod composition;
 
 pub use composition::{SubRuleError, resolve_sub_target, sub_rule_section, verify_sub_rules};
 
+use concord_common::InboundKind;
 use concord_common::domain::lowercase;
 
 use crate::error::{ConfigError, Result};
@@ -532,32 +533,15 @@ fn slash_list(payload: &str, what: &str) -> Result<Vec<String>> {
         .collect()
 }
 
-const IN_TYPES: &[&str] = &[
-    "HTTP",
-    "HTTPS",
-    "SOCKS4",
-    "SOCKS5",
-    "SHADOWSOCKS",
-    "SNELL",
-    "VMESS",
-    "VLESS",
-    "REDIR",
-    "TPROXY",
-    "TROJAN",
-    "TUNNEL",
-    "TUN",
-    "TUIC",
-    "HYSTERIA2",
-    "ANYTLS",
-    "MIERU",
-    "SUDOKU",
-    "TRUSTTUNNEL",
-    "SHADOWQUIC",
-    "NAIVE",
-    "MASQUE",
-    "INNER",
-    "SOCKS",
-];
+/// The names mihomo reads: two of them have no listener here, and `HYSTERIA2-REALM` and
+/// `TAILSCALE` are not among them.
+fn is_in_type(name: &str) -> bool {
+    let read = |kind: &InboundKind| {
+        !matches!(kind, InboundKind::Hysteria2Realm | InboundKind::Tailscale)
+            && kind.rule_name() == name
+    };
+    matches!(name, "SUDOKU" | "SOCKS") || InboundKind::ALL.iter().any(read)
+}
 
 fn build_cond(parts: &Parts<'_>, remaining: usize) -> Result<Cond> {
     let remaining = descend(remaining)?;
@@ -642,7 +626,7 @@ fn build_cond(parts: &Parts<'_>, remaining: usize) -> Result<Cond> {
         "IN-TYPE" => {
             let items = slash_list(payload, "in type")?;
             for item in &items {
-                if !IN_TYPES.contains(&item.to_uppercase().as_str()) {
+                if !is_in_type(&item.to_uppercase()) {
                     return Err(ConfigError::new(format!("unknown type: {item}")));
                 }
             }

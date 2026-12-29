@@ -288,15 +288,11 @@ fn outbound_with_controller(
     settings: Settings,
     initial: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync>,
 ) -> ShadowQuic {
+    let link = client_link(port, initial);
+    let kind = concord_common::OutboundKind::ShadowQuic;
     ShadowQuic {
-        info: crate::node::info(
-            "sq",
-            concord_common::OutboundKind::ShadowQuic,
-            "127.0.0.1",
-            port,
-            true,
-        ),
-        link: client_link(port, initial),
+        info: link.egress.info(kind, "127.0.0.1", port, true),
+        link,
         settings,
         current: concord_common::session_slot::SessionSlot::default(),
     }

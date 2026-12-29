@@ -103,7 +103,7 @@ pub(crate) fn live(root: &Path, dirs: &[&str]) -> Result<Vec<Parsed>, String> {
     Ok(parsed)
 }
 
-fn is_test_file(name: &str) -> bool {
+pub(crate) fn is_test_file(name: &str) -> bool {
     let file = name.rsplit('/').next().unwrap_or_default();
     name.split('/')
         .any(|part| part == "tests" || part == "benches")

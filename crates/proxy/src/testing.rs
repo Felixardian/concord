@@ -34,7 +34,7 @@ pub(crate) use gate::{
     Gate, assert_flush_frees, assert_shutdown_resumes, poll_flush, poll_write, wait_for_read,
 };
 pub(crate) use handover::assert_reads_are_handed_over;
-pub(crate) use idle::{echo_once, lets_go_when_idle};
+pub(crate) use idle::{echo_once, lets_go_when_idle, lets_go_when_idle_at};
 pub(crate) use link::link;
 pub(crate) use open::{pattern, read_with, refused, trickle};
 pub(crate) use relay::{outbound, send_round};

@@ -193,14 +193,39 @@ impl Engine {
         let (mode, ipv6) = (old.general.mode, old.general.ipv6);
         let general = &next.general;
         let mut live = self.env.tunnel.live();
-        if request.general.find_process_mode.is_some() {
+        let UpdateRequest {
+            general: patch,
+            host_credential,
+            options,
+            controller: _,
+        } = &request;
+        let GeneralPatch {
+            tun,
+            find_process_mode,
+            mode: mode_set,
+            unified_delay,
+            geox_url,
+            // Taken from `next`: the listeners, the dial flags and the resources.
+            allow_lan: _,
+            bind_address: _,
+            lan_allowed_ips: _,
+            lan_disallowed_ips: _,
+            mixed_port: _,
+            authentication: _,
+            log_level: _,
+            ipv6: _,
+            tcp_concurrent: _,
+            geo_auto_update: _,
+            geo_update_interval: _,
+        } = patch;
+        if find_process_mode.is_some() {
             live.find_process_mode = general.find_process_mode;
         }
-        if request.general.mode.is_some() {
+        if mode_set.is_some() {
             live.mode = general.mode;
         }
         self.env.tunnel.set_live(live);
-        if request.general.unified_delay.is_some() {
+        if unified_delay.is_some() {
             self.env.options.set_unified_delay(general.unified_delay);
         }
         if let Some(runtime) = self.runtime() {
@@ -212,22 +237,22 @@ impl Engine {
                 .mesh
                 .set_dial_flags(general.tcp_concurrent, general.ipv6);
         }
-        if let Some(line) = &request.host_credential {
+        if let Some(line) = host_credential {
             state.listeners.set_credential(line);
         }
-        match &request.options {
+        match options {
             Some(options) => self.patch_options(options, &next),
             None => self.sync_watchdog(&next),
         }
         self.reconcile_listeners(&mut state.listeners, &mut state.tun, &next)
             .await;
         // The fault is the service's to report; what was asked for stays saved.
-        let tun_on = request.general.tun.as_ref().is_some_and(|tun| tun.enable);
+        let tun_on = tun.as_ref().is_some_and(|tun| tun.enable);
         if tun_on && self.tun_fault().is_some() {
             next.tun.enable = false;
         }
         let general = &next.general;
-        self.resources.patch(general, &request.general.geox_url);
+        self.resources.patch(general, geox_url);
         if general.ipv6 != ipv6 {
             self.route.reset();
         } else if general.mode != mode {

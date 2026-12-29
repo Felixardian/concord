@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::cases::{Case, Spec};
+use crate::cases::{Case, Server, Spec};
 use crate::isolate::{self, Placement};
 use crate::procs::Proc;
 
@@ -19,12 +19,12 @@ pub fn case(spec: Spec, host: &str, port: u16) -> Option<Case> {
         return None;
     }
     Some(Case {
-        tailscale: true,
+        spec,
+        server: Server::Tailscale,
         proxy: Some(json!({
             "name": spec.name, "type": "tailscale", "control-url": format!("http://{host}:{port}"),
             "auth-key": "", "ephemeral": true, "udp": true, "accept-routes": true,
         })),
-        ..Case::bare(spec)
     })
 }
 
@@ -101,7 +101,7 @@ pub async fn start(
     placement: &Placement,
 ) -> std::io::Result<Vec<Proc>> {
     let mut servers = Vec::new();
-    for case in cases.iter_mut().filter(|case| case.tailscale) {
+    for case in cases.iter_mut().filter(|case| case.is_tailscale()) {
         if ip.is_loopback() {
             return Err(fail(
                 "tailscale needs --link: the peer routes the far origin",

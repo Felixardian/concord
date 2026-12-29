@@ -3,8 +3,8 @@ use std::sync::Arc;
 use concord_common::Address;
 use concord_common::dial::{POOL_DIALS, enter_dial};
 use concord_config::proxy::{
-    GrpcOpts, H2Opts, HttpOpts, ProxyDef, ShadowTlsLayer, ShadowTlsOpts, TlsOpts, Transport,
-    WsOpts, XhttpDownload as XhttpDownloadOpts, XhttpOpts,
+    DEFAULT_ALPN, GrpcOpts, H2Opts, HttpOpts, ProxyDef, ShadowTlsLayer, ShadowTlsOpts, TlsOpts,
+    Transport, WsOpts, XhttpDownload as XhttpDownloadOpts, XhttpOpts,
 };
 use concord_tls::TlsConnector;
 use concord_transport::{
@@ -283,7 +283,7 @@ fn transport_names(
         ),
         _ => {
             let alpn = if (trojan || tls.jls.is_some()) && !alpn_given {
-                vec!["h2".to_string(), "http/1.1".to_string()]
+                Vec::from(DEFAULT_ALPN.map(str::to_owned))
             } else {
                 tls.alpn.clone()
             };
@@ -359,7 +359,7 @@ pub(crate) fn build_link(spec: LinkSpec<'_>, ctx: &BuildCtx) -> Result<Link, Bui
     };
     let stack = TransportStack::new(layer.into_iter().collect(), ctx.tasks.clone());
 
-    let secure = if matches!(transport, Transport::Grpc(_) | Transport::Xhttp(_)) {
+    let secure = if stack.owns_dial() {
         None
     } else {
         secure_for(alpn, &sni)?
@@ -389,7 +389,7 @@ pub(crate) fn simple_link(
         let spec = TlsSpec {
             sni: sni.clone(),
             alpn: if tls.jls.is_some() && !tls.alpn_set {
-                vec!["h2".into(), "http/1.1".into()]
+                Vec::from(DEFAULT_ALPN.map(str::to_owned))
             } else {
                 tls.alpn.clone()
             },
@@ -470,11 +470,11 @@ fn xhttp_dial(
     tls: &TlsOpts,
     (server, port): (&str, u16),
     ctx: &BuildCtx,
-    period: i64,
+    reuse: Option<&XhttpReuse>,
 ) -> Result<(XhttpDial, bool), BuildError> {
     if tls.alpn.len() == 1 && tls.alpn.first().is_some_and(|alpn| alpn == "h3") {
         return Ok((
-            XhttpDial::Quic(xhttp_quic::dial(egress, tls, (server, port), ctx, period)?),
+            XhttpDial::Quic(xhttp_quic::dial(egress, tls, (server, port), ctx, reuse)?),
             false,
         ));
     }
@@ -489,24 +489,9 @@ fn xhttp_dial(
         sni: sni.clone(),
         alpn: vec![wire.to_string()],
     };
-    if let Some(layer) = &tls.shadow_tls {
-        let client = shadow_tls_client(layer, tls, spec, ctx)?;
-        return Ok((XhttpDial::Tcp(shadow_tls_dial(raw, client, sni)), http1));
-    }
-    let connector = Arc::new(connector(tls, spec, ctx, true)?);
-    Ok((
-        XhttpDial::Tcp(tls_dial(
-            raw,
-            connector,
-            sni,
-            (!http1 && !tls.is_reality()).then_some("h2"),
-        )),
-        http1,
-    ))
-}
-
-fn reuse_keep_alive(reuse: &Option<XhttpReuse>) -> i64 {
-    reuse.as_ref().map_or(0, |reuse| reuse.h_keep_alive_period)
+    let required_alpn = (!http1 && !tls.is_reality()).then_some("h2");
+    let dial = Secure::new(tls, spec, ctx)?.wrap(raw, sni, required_alpn);
+    Ok((XhttpDial::Tcp(dial), http1))
 }
 
 fn xhttp_download_tls(tls: &TlsOpts, ds: &XhttpDownloadOpts) -> TlsOpts {
@@ -560,13 +545,7 @@ fn xhttp_layer(
     (server, port): (&str, u16),
     ctx: &BuildCtx,
 ) -> Result<Layer, BuildError> {
-    let (dial, http1) = xhttp_dial(
-        egress,
-        tls,
-        (server, port),
-        ctx,
-        reuse_keep_alive(&opts.reuse),
-    )?;
+    let (dial, http1) = xhttp_dial(egress, tls, (server, port), ctx, opts.reuse.as_ref())?;
     let has_reality = tls.is_reality();
     let download = opts
         .download
@@ -581,7 +560,7 @@ fn xhttp_layer(
                 &side,
                 (host, ds.port.unwrap_or(port)),
                 ctx,
-                reuse_keep_alive(&reuse),
+                reuse.as_ref(),
             )?;
             let explicit = ds.host.as_deref().unwrap_or(&opts.host);
             let side = XhttpSide {

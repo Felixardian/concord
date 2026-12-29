@@ -10,7 +10,7 @@ use rcgen::{
 };
 use serde_json::json;
 
-use crate::cases::{Case, Spec};
+use crate::cases::{Case, Server, Spec};
 use crate::isolate::{self, Placement};
 use crate::procs::Proc;
 
@@ -102,13 +102,13 @@ pub fn case(spec: Spec, host: &str, port: u16, certs: &Path) -> Option<Case> {
         path(TLS_CRYPT),
     );
     Some(Case {
-        openvpn: Some(config),
+        spec,
+        server: Server::OpenVpn(config),
         proxy: Some(json!({
             "name": spec.name, "type": "openvpn", "server": host, "port": port, "proto": proto,
             "udp": true, "cipher": "AES-256-GCM", "ca": read(CA), "cert": read(CLIENT_CERT),
             "key": read(CLIENT_KEY), "tls-crypt": read(TLS_CRYPT),
         })),
-        ..Case::bare(spec)
     })
 }
 
@@ -123,7 +123,7 @@ pub async fn start(
     let fail = std::io::Error::other;
     let mut servers = Vec::new();
     for case in cases {
-        let Some(config) = &case.openvpn else {
+        let Server::OpenVpn(config) = &case.server else {
             continue;
         };
         if ip.is_loopback() {

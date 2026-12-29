@@ -319,6 +319,7 @@ impl FlowState {
                 .as_deref()
                 .map(str::to_string)
                 .unwrap_or_default(),
+            dscp: self.meta.dscp,
         }
     }
 }

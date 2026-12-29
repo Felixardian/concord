@@ -1,4 +1,4 @@
-use crate::capture::{ContentKind, StatusClass};
+use crate::capture::{AnsweredBy, ContentKind, StatusClass};
 use time::OffsetDateTime;
 
 use super::App;
@@ -58,15 +58,6 @@ pub struct RouteNote {
     pub rule: String,
     pub rule_payload: String,
     pub chains: Vec<String>,
-}
-
-/// What answered a request in place of its server; a request script that aborts it counts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AnsweredBy {
-    Reject,
-    Redirect,
-    MapLocal,
-    Script,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use base64::Engine as _;
 use bytes::BytesMut;
+use concord_common::basic;
 use concord_common::sync::lock;
 use concord_common::{Address, BoxStream, InboundKind};
 use tokio::io::{
@@ -511,8 +511,7 @@ fn with_url_credentials(mut headers: Headers, target: &Target) -> Headers {
     if let Some(userinfo) = &target.userinfo
         && headers.get("Authorization").is_none()
     {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(userinfo);
-        headers.push("Authorization", format!("Basic {encoded}").as_bytes());
+        headers.push("Authorization", basic::encode(userinfo).as_bytes());
     }
     headers
 }

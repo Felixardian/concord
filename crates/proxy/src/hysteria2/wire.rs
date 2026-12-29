@@ -1,6 +1,7 @@
 use std::io;
 
 use bytes::Bytes;
+use concord_common::varint::get_varint;
 use concord_quic::Fragment;
 use rand::RngExt;
 #[cfg(feature = "server")]
@@ -43,18 +44,6 @@ pub(crate) fn put_varint(out: &mut Vec<u8>, value: u64) {
         4 => out.extend_from_slice(&(value as u32 | 0x8000_0000).to_be_bytes()),
         _ => out.extend_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes()),
     }
-}
-
-/// Reads one varint, or `None` when `input` ends inside it.
-pub(crate) fn get_varint(input: &[u8]) -> Option<(u64, usize)> {
-    let first = *input.first()?;
-    let len = 1usize << (first >> 6);
-    let bytes = input.get(..len)?;
-    let mut value = u64::from(first & 0x3f);
-    for byte in bytes.iter().skip(1) {
-        value = (value << 8) | u64::from(*byte);
-    }
-    Some((value, len))
 }
 
 pub(crate) fn tcp_request(addr: &str) -> Vec<u8> {

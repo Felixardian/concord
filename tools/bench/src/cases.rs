@@ -277,36 +277,49 @@ const TUIC_UUID: &str = "b3f1a6d2-5c0e-4a11-9c43-7e2d8f6a0b15";
 const KEY16: &str = "MDEyMzQ1Njc4OWFiY2RlZg==";
 const KEY32: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 
+pub enum Server {
+    Origin,
+    Mihomo(String),
+    SingBox(Value),
+    Xray(Value),
+    Masque,
+    Gost {
+        variable: &'static str,
+        listen: String,
+    },
+    OpenVpn(String),
+    Tailscale,
+    EasyTier(&'static str),
+}
+
 pub struct Case {
     pub spec: Spec,
-    /// The mihomo `listeners:` entry; absent for DIRECT, rematch and the cases another server serves.
-    pub listener: Option<String>,
-    pub singbox_listener: Option<Value>,
-    pub xray_listener: Option<Value>,
+    pub server: Server,
     pub proxy: Option<Value>,
-    pub gost: Option<(&'static str, String)>,
-    /// The OpenVPN server's configuration, for `openvpn.rs` to run.
-    pub openvpn: Option<String>,
-    /// A headscale control server and a tailscaled peer, for `tailscale.rs` to run.
-    pub tailscale: bool,
 }
 
 impl Case {
     pub fn bare(spec: Spec) -> Case {
         Case {
             spec,
-            listener: None,
-            singbox_listener: None,
-            xray_listener: None,
+            server: Server::Origin,
             proxy: None,
-            gost: None,
-            openvpn: None,
-            tailscale: false,
         }
     }
 
     pub fn name(&self) -> &'static str {
         self.spec.name
+    }
+
+    pub fn listener(&self) -> Option<&str> {
+        match &self.server {
+            Server::Mihomo(listener) => Some(listener),
+            _ => None,
+        }
+    }
+
+    pub fn is_tailscale(&self) -> bool {
+        matches!(self.server, Server::Tailscale)
     }
 
     pub fn rule_target(&self) -> &str {
@@ -319,11 +332,23 @@ impl Case {
 }
 
 pub fn needs_mihomo(spec: Spec) -> bool {
-    outline(spec).listener.is_some()
+    matches!(outline(spec).server, Server::Mihomo(_))
 }
 
 pub fn needs_singbox(spec: Spec) -> bool {
-    outline(spec).singbox_listener.is_some()
+    matches!(outline(spec).server, Server::SingBox(_))
+}
+
+/// Served by a program a run is not given unless it asks for the case.
+pub fn needs_more(spec: Spec) -> bool {
+    match outline(spec).server {
+        Server::Origin | Server::Mihomo(_) | Server::SingBox(_) | Server::Masque => false,
+        Server::Xray(_)
+        | Server::Gost { .. }
+        | Server::OpenVpn(_)
+        | Server::Tailscale
+        | Server::EasyTier(_) => true,
+    }
 }
 
 /// The case as built for no run in particular, to ask what it is made of.
@@ -357,12 +382,13 @@ pub fn build(spec: Spec, host: &str, port: u16, decoy: u16, certs: &Path) -> Cas
     if spec.name == "masque-l4" {
         // Public test keys; the local benchmark peer does not request client authentication.
         return Case {
+            spec,
+            server: Server::Masque,
             proxy: Some(
                 json!({"name":spec.name,"type":"masque","server":host,"port":port,
                 "network":"h3-l4proxy", "private-key":"MHcCAQEEIIv8E335vR4FW1LFLLzFZYMueRGUm5fHUPlx0KCzPu23oAoGCCqGSM49AwEHoUQDQgAEd3X4sHYlzsLE8QDt31G5xCXnaY4+1L7dHARLSuUbcuFTRwyFFmwAnH5A2jwjs1A/HHd1yP28nuFTMXWKdgQh2A==",
                 "public-key":"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEd3X4sHYlzsLE8QDt31G5xCXnaY4+1L7dHARLSuUbcuFTRwyFFmwAnH5A2jwjs1A/HHd1yP28nuFTMXWKdgQh2A==", "skip-cert-verify":true, "sni":"localhost"}),
             ),
-            ..Case::bare(spec)
         };
     }
     if let Some(case) = singbox::case(spec, host, port, certs) {
@@ -376,29 +402,29 @@ pub fn build(spec: Spec, host: &str, port: u16, decoy: u16, certs: &Path) -> Cas
     }
     if spec.name == "gost-relay" {
         return Case {
-            gost: Some((
-                "CONCORD_GOST3",
-                format!("relay://user:password@{host}:{port}?nodelay=true"),
-            )),
+            spec,
+            server: Server::Gost {
+                variable: "CONCORD_GOST3",
+                listen: format!("relay://user:password@{host}:{port}?nodelay=true"),
+            },
             proxy: Some(
                 json!({"name":spec.name, "type":"gost-relay", "server":host, "port":port,
                 "username":"user", "password":"password", "udp":true}),
             ),
-            ..Case::bare(spec)
         };
     }
     if spec.name == "ss-gost" {
         return Case {
-            gost: Some((
-                "CONCORD_GOST2",
-                format!("ss+mws://aes-128-gcm:pw@{host}:{port}?path=/gost"),
-            )),
+            spec,
+            server: Server::Gost {
+                variable: "CONCORD_GOST2",
+                listen: format!("ss+mws://aes-128-gcm:pw@{host}:{port}?path=/gost"),
+            },
             proxy: Some(
                 json!({"name":spec.name, "type":"ss", "server":host, "port":port,
                 "cipher":"aes-128-gcm", "password":"pw", "plugin":"gost-plugin",
                 "plugin-opts":{"mode":"websocket", "host":"localhost", "path":"/gost"}}),
             ),
-            ..Case::bare(spec)
         };
     }
     let ss = |cipher: &str, password: &str| {
@@ -559,9 +585,9 @@ pub fn build(spec: Spec, host: &str, port: u16, decoy: u16, certs: &Path) -> Cas
     let base =
         json!({"name": spec.name, "type": kind, "server": host, "port": port, "udp": spec.udp});
     Case {
-        listener: Some(listener),
+        spec,
+        server: Server::Mihomo(listener),
         proxy: Some(merge(base, &extra)),
-        ..Case::bare(spec)
     }
 }
 
@@ -626,7 +652,7 @@ pub fn write_certs(dir: &Path, server: IpAddr) -> std::io::Result<()> {
 
 /// Concord's `mesh` section for the case, which goes in the `config.apply` overlay as the app sets it.
 pub fn mesh_section(case: &Case) -> Option<Value> {
-    if !case.tailscale {
+    if !case.is_tailscale() {
         return None;
     }
     let mut node = case.proxy.clone()?;
@@ -642,7 +668,7 @@ pub fn mesh_section(case: &Case) -> Option<Value> {
 /// Tailscale: mihomo takes it as a proxy entry, Concord as the built-in `TAILSCALE` policy of
 /// its [`mesh_section`].
 pub fn client_profile(case: &Case, mixed: u16, tun: Option<&Value>, concord: bool) -> String {
-    let (proxies, target) = if concord && case.tailscale {
+    let (proxies, target) = if concord && case.is_tailscale() {
         (String::new(), "TAILSCALE")
     } else {
         let proxies = match &case.proxy {
@@ -668,10 +694,10 @@ pub fn server_config(cases: &[Case]) -> String {
     let mut config = "log-level: error\nmode: direct\nipv6: false\nfind-process-mode: off\n\
                       geo-auto-update: false\nlisteners:\n"
         .to_string();
-    for listener in cases.iter().filter_map(|case| case.listener.as_deref()) {
+    for listener in cases.iter().filter_map(Case::listener) {
         config.push_str(listener);
     }
-    if cases.iter().all(|c| c.listener.is_none()) {
+    if cases.iter().all(|c| c.listener().is_none()) {
         config = config.replace("listeners:\n", "");
     }
     config
@@ -720,7 +746,11 @@ pub fn large_profile(mixed: u16, proxies: usize, rules: usize) -> String {
 }
 
 pub fn xray_config(cases: &[Case]) -> Value {
+    let inbound = |case: &Case| match &case.server {
+        Server::Xray(inbound) => Some(inbound.clone()),
+        _ => None,
+    };
     json!({"log": {"loglevel": "warning"},
-        "inbounds": cases.iter().filter_map(|case| case.xray_listener.clone()).collect::<Vec<_>>(),
+        "inbounds": cases.iter().filter_map(inbound).collect::<Vec<_>>(),
         "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}]})
 }

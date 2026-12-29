@@ -11,6 +11,9 @@ cargo xtask bench --quick --base <ref> --mihomo /path/to/mihomo --sing-box /path
 cargo xtask bench --full --base <ref> --mihomo /path/to/mihomo --sing-box /path/to/sing-box
 ```
 
+`--full` leaves out the MITM cases, `vless-reality-vision`, `wireguard` and those a program other than these two serves;
+name them with `--cases`.
+
 `xtask bench` builds `concord` and `concord-bench` in release and compares the working tree with:
 
 - `base`: the tree at `--base <ref>`, built in a scratch worktree into `target/bench/rev-target`, so the first one is a

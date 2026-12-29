@@ -27,6 +27,12 @@ use crate::http1::invalid;
 
 const CHROME_H2_KEEP_ALIVE: Duration = Duration::from_secs(45);
 
+pub(super) fn keep_alive(reuse: Option<&XhttpReuse>) -> Option<Duration> {
+    // Past `u32` the timer's deadline could overflow.
+    let longest = Duration::from_secs(u32::MAX.into());
+    XhttpReuse::keep_alive(reuse, CHROME_H2_KEEP_ALIVE).map(|period| period.min(longest))
+}
+
 /// What the client needs to hear from one HTTP request: the status, and the body
 /// when it is a stream.
 pub(crate) type Pending = BoxFuture<'static, io::Result<(u16, BoxRead)>>;
@@ -131,11 +137,10 @@ impl Transport {
         Arc::new(Self::H3(H3Transport::new(dial, tasks)))
     }
 
-    /// `period` is `h-keep-alive-period`: 0 keeps Chrome's 45 s.
     pub fn within(
         http1: bool,
         dial: DialFn,
-        period: i64,
+        keep_alive: Option<Duration>,
         tasks: Tasks,
         windows: Option<concord_common::H2WindowLimit>,
         stream_window: u32,
@@ -144,13 +149,6 @@ impl Transport {
         if http1 {
             return Arc::new(Transport::H1(H1Transport::new(dial)));
         }
-        let keep_alive = match period {
-            0 => Some(CHROME_H2_KEEP_ALIVE),
-            // Past `u32` the timer's deadline could overflow.
-            period => u64::try_from(period)
-                .ok()
-                .map(|secs| Duration::from_secs(secs.min(u32::MAX.into()))),
-        };
         Arc::new(Transport::H2(H2Transport {
             dial,
             tasks,
@@ -477,7 +475,7 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,
@@ -497,11 +495,20 @@ mod tests {
         ] {
             let dial: DialFn = Arc::new(|| Box::pin(async { Err(io::Error::other("unused")) }));
             let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+            let reuse = XhttpReuse {
+                h_keep_alive_period: period,
+                ..XhttpReuse::default()
+            };
+            let period = keep_alive(Some(&reuse));
             let made = Transport::within(false, dial, period, tasks, None, 0, Arc::default());
             let Transport::H2(h2) = &*made else {
-                panic!("{period}: not HTTP/2");
+                panic!("{period:?}: not HTTP/2");
             };
-            assert_eq!(h2.keep_alive, seconds.map(Duration::from_secs), "{period}");
+            assert_eq!(
+                h2.keep_alive,
+                seconds.map(Duration::from_secs),
+                "{period:?}"
+            );
         }
     }
 
@@ -584,7 +591,7 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,
@@ -691,7 +698,7 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,
@@ -750,7 +757,7 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,
@@ -873,7 +880,7 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,
@@ -998,7 +1005,7 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,
@@ -1124,7 +1131,7 @@ mod tests {
             Transport::within(
                 false,
                 dial.clone(),
-                0,
+                keep_alive(None),
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,

@@ -7,9 +7,7 @@
     "icon": "https://cdn.example.com/icon.png",
     "homepage": "https://example.com/sample",
     "category": "Samples",
-    "system": "iOS",
-    "requirement": null,
-    "argumentsDesc": null
+    "system": "iOS"
   },
   "off": null,
   "arguments": [

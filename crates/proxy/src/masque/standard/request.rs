@@ -1,8 +1,7 @@
 use std::io;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use concord_common::addr::authority;
+use concord_common::basic;
 use concord_config::proxy::ConnectIpOpts;
 use http::header::{AUTHORIZATION, HOST, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, StatusCode, Uri};
@@ -33,8 +32,8 @@ impl Asked {
             added.map_err(|err| refuse(name, &err))?;
         }
         if !opts.username.is_empty() {
-            let pair = STANDARD.encode(format!("{}:{}", opts.username, opts.password));
-            let value = HeaderValue::try_from(format!("Basic {pair}"))
+            let pair = format!("{}:{}", opts.username, opts.password);
+            let value = HeaderValue::try_from(basic::encode(pair))
                 .map_err(|err| refuse("Authorization", &err))?;
             let added = headers.try_insert(AUTHORIZATION, value);
             added.map_err(|err| refuse("Authorization", &err))?;

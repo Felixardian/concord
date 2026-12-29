@@ -2,12 +2,12 @@
 //! `[task_local]`, which a snippet also writes outside any section.
 
 use http::header::CONTENT_TYPE;
-use http::{HeaderMap, HeaderName, StatusCode};
+use http::{HeaderMap, StatusCode};
 
 use super::IgnoreReason;
 use super::loon::{Out, refused, unreadable};
 use super::rule::Refusal;
-use crate::mitm::rules::header_value;
+use crate::mitm::rules::{header_name, header_value};
 use crate::mitm::script::EVENT_NETWORK_CHANGED;
 use crate::mitm::text::{quote, unquote};
 use crate::mitm::{
@@ -254,8 +254,7 @@ impl Rule {
             let (name, text) = line
                 .split_once(':')
                 .ok_or_else(|| unreadable(format!("expected Name: value, not {}", quote(line))))?;
-            let name = HeaderName::from_bytes(name.trim().as_bytes())
-                .map_err(|_| unreadable(format!("invalid header name {}", quote(name))))?;
+            let name = header_name(name.trim()).map_err(refused)?;
             header.append(name, value(text.trim())?);
         }
         Ok(Out::MapLocal(Ok(MapLocalDef {

@@ -110,16 +110,20 @@ fn side(
         stream_window,
         ..
     } = opts.side;
-    let period = opts
-        .side
-        .reuse
-        .as_ref()
-        .map_or(0, |reuse| reuse.h_keep_alive_period);
+    let keep_alive = transport::keep_alive(opts.side.reuse.as_ref());
     let (tasks, resets) = (tasks.clone(), resets.clone());
     let make: Maker = match dial {
         XhttpDial::Tcp(dial) => Arc::new(move || {
             let (dial, tasks, resets) = (dial.clone(), tasks.clone(), resets.clone());
-            Transport::within(http1, dial, period, tasks, windows, stream_window, resets)
+            Transport::within(
+                http1,
+                dial,
+                keep_alive,
+                tasks,
+                windows,
+                stream_window,
+                resets,
+            )
         }),
         XhttpDial::Quic(dial) => Arc::new(move || Transport::h3(dial.clone(), tasks.clone())),
     };

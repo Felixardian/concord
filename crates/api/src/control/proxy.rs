@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use concord_common::Origin;
 use concord_engine::{
     DelayTarget, NodeStateView, NodeView, SelectError, SelectFailure, Selected, StatusRanges,
@@ -178,9 +180,7 @@ impl Control {
         &self,
         params: OutboundIpParams,
     ) -> Result<OutboundIp, ApiError> {
-        let timeout = params
-            .timeout
-            .map_or(0, |ms| i64::try_from(ms).unwrap_or(i64::MAX));
+        let timeout = params.timeout.map(Duration::from_millis);
         let result = self
             .engine
             .probe_outbound_ip(params.proxy, params.urls, timeout, params.reuse)
@@ -192,9 +192,7 @@ impl Control {
         &self,
         params: ServicesParams,
     ) -> Result<ServiceList, ApiError> {
-        let timeout = params
-            .timeout
-            .map_or(0, |ms| i64::try_from(ms).unwrap_or(i64::MAX));
+        let timeout = params.timeout.map(Duration::from_millis);
         let items = self
             .engine
             .probe_services(params.proxy, params.names, timeout)

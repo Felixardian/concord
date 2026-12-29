@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use aws_lc_rs::aead;
 use bytes::BytesMut;
+use concord_common::varint::get_varint;
 use concord_tls::server::{
     JlsQuicError, JlsQuicFlight, JlsQuicHandshake, JlsQuicServer, JlsQuicSuite,
 };
@@ -562,17 +563,9 @@ fn extract_server_cids(mut tp: &[u8]) -> (Option<ConnectionId>, Option<[u8; LOCA
 }
 
 fn read_quic_varint(buf: &mut &[u8]) -> Option<u64> {
-    let &first = buf.first()?;
-    let len = 1usize << (first >> 6);
-    let (head, rest) = buf.split_at_checked(len)?;
-    *buf = rest;
-    let mut val = u64::from(first & 0x3f);
-    if let Some(tail) = head.get(1..) {
-        for &b in tail {
-            val = (val << 8) | u64::from(b);
-        }
-    }
-    Some(val)
+    let (value, len) = get_varint(buf)?;
+    *buf = buf.get(len..)?;
+    Some(value)
 }
 
 fn crypto_error(alert: u8, reason: &str) -> TransportError {

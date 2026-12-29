@@ -309,9 +309,14 @@ mod tests {
         }
     }
 
+    fn plain_info(name: &str) -> OutboundInfo {
+        let egress = crate::node::Egress::new(name, &Default::default());
+        egress.info(OutboundKind::Direct, "127.0.0.1", 443, false)
+    }
+
     fn through(name: &str) -> Arc<Through> {
         Arc::new(Through {
-            info: crate::node::info(name, OutboundKind::Direct, "127.0.0.1", 443, false),
+            info: plain_info(name),
             next: OnceLock::new(),
         })
     }
@@ -370,7 +375,7 @@ mod tests {
         let dials = Arc::new(AtomicUsize::new(0));
         let streams_accepted = Arc::new(AtomicUsize::new(0));
         let inner = Arc::new(MeshInner {
-            info: crate::node::info("mesh-inner", OutboundKind::Direct, "127.0.0.1", 443, false),
+            info: plain_info("mesh-inner"),
             tasks: tracked.tasks.clone(),
             dials: dials.clone(),
             streams_accepted: streams_accepted.clone(),

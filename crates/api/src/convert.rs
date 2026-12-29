@@ -37,20 +37,6 @@ macro_rules! project_struct {
     };
 }
 
-macro_rules! project_enum {
-    ($vis:vis fn $name:ident($from:ident) -> $to:ident { $($variant:ident),+ $(,)? }) => {
-        $vis fn $name(input: $from) -> $to {
-            match input {
-                $($from::$variant => $to::$variant),+
-            }
-        }
-    };
-    (pub fn $name:ident($from:ident) -> $to:ident, fn $inverse:ident { $($variant:ident),+ $(,)? }) => {
-        project_enum!(pub fn $name($from) -> $to { $($variant),+ });
-        project_enum!(fn $inverse($to) -> $from { $($variant),+ });
-    };
-}
-
 mod capture;
 mod mesh;
 mod module;
@@ -60,8 +46,7 @@ mod stats;
 pub use self::stats::core_stats;
 
 pub use self::capture::{
-    body, certificate as mitm_certificate, content_kind, exchange, exchange_list, query_answer,
-    status_class,
+    body, certificate as mitm_certificate, exchange, exchange_list, query_answer,
 };
 pub use self::mesh::{mesh_ping, mesh_status};
 
@@ -733,6 +718,7 @@ mod tests {
             rematch_name: String::new(),
             special_rules: String::new(),
             special_proxy: String::new(),
+            dscp: 0,
         };
         ConnRecord::new(
             meta,

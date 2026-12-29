@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 
 use super::Rig;
-use crate::cases::{self, Case};
+use crate::cases::{self, Case, Server};
 use crate::core::{CoreSpec, Kind, Running};
 use crate::isolate::{self, Placement, Role};
 use crate::load::{self, Ctx, MIB, Metrics, Workload};
@@ -92,7 +92,7 @@ impl Rig {
         let log = |name: &str| self.dir.join(format!("logs/{name}.log"));
         let mut servers = Vec::new();
 
-        let by_mihomo = served(|c| c.listener.is_some());
+        let by_mihomo = served(|c| c.listener().is_some());
         if !by_mihomo.is_empty() {
             std::fs::write(home.join("config.yaml"), cases::server_config(built))?;
         }
@@ -107,7 +107,7 @@ impl Rig {
                 &far,
             )?);
         }
-        let by_singbox = served(|c| c.singbox_listener.is_some());
+        let by_singbox = served(|c| matches!(c.server, Server::SingBox(_)));
         if !by_singbox.is_empty() {
             let binary = self
                 .sing_box
@@ -127,7 +127,7 @@ impl Rig {
                 &far,
             )?);
         }
-        let by_xray = served(|c| c.xray_listener.is_some());
+        let by_xray = served(|c| matches!(c.server, Server::Xray(_)));
         if !by_xray.is_empty() {
             let binary = std::env::var_os("CONCORD_XRAY")
                 .ok_or_else(|| io::Error::other("xhttp HTTP/3 needs CONCORD_XRAY"))?;
@@ -144,7 +144,7 @@ impl Rig {
                 &far,
             )?);
         }
-        if let Some(case) = built.iter().find(|c| c.name() == "masque-l4") {
+        if let Some(case) = built.iter().find(|c| matches!(c.server, Server::Masque)) {
             let address = case.proxy.as_ref().and_then(|proxy| {
                 let (host, port) = (proxy["server"].as_str()?, proxy["port"].as_u64()?);
                 Some(format!("{host}:{port}"))

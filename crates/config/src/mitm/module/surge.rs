@@ -7,14 +7,14 @@ use super::loon::{self, Out};
 use super::network::{NetworkEdits, Refused};
 use super::qx;
 use super::requirement::evaluate;
-use super::resource::{ResourceKind, is_url, locate};
+use super::resource::{is_url, locate};
 use super::rule::{Refusal, RuleReader, inline_set, ip_rewrite};
 use super::source::{
     LineRequirement, ListMark, is_comment, key_value, list_mark, section_name, split_requirement,
 };
 use super::{
     HostLine, IgnoreReason, IgnoredLine, ModuleDef, ModuleFormat, ModuleInput, ModuleLine,
-    ModuleMeta, ModuleOff, Unreadable,
+    ModuleMeta, ModuleOff, ResourceKind, Unreadable,
 };
 use crate::mitm::rules::mime_by_extension;
 use crate::mitm::script::{

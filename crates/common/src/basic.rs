@@ -1,13 +1,19 @@
-//! `Basic` credentials (RFC 7617) as Go's `net/http` reads them.
+//! `Basic` credentials (RFC 7617), read as Go's `net/http` reads them.
 
 use base64::Engine as _;
-use base64::alphabet::STANDARD;
+use base64::alphabet;
+use base64::engine::general_purpose::STANDARD;
 use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 
 const LENIENT: GeneralPurpose = GeneralPurpose::new(
-    &STANDARD,
+    &alphabet::STANDARD,
     GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
 );
+
+/// The header value for `pair`, a name and a password joined by a colon.
+pub fn encode(pair: impl AsRef<[u8]>) -> String {
+    format!("Basic {}", STANDARD.encode(pair))
+}
 
 pub fn token(value: &[u8]) -> Option<&[u8]> {
     let (scheme, token) = value.split_at_checked(6)?;

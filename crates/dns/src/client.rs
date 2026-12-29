@@ -4,6 +4,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use concord_common::cidr::width;
 use concord_common::dns_relay::{framed, read_framed};
 use concord_config::dns::Upstream;
 use hickory_proto::op::{Message, MessageType, ResponseCode};
@@ -273,11 +274,8 @@ impl EcsClient {
                 .parse::<IpAddr>()
                 .ok()
                 .zip(bits.parse::<u8>().ok())
-                .filter(|(addr, bits)| *bits <= if addr.is_ipv4() { 32 } else { 128 }),
-            None => text
-                .parse::<IpAddr>()
-                .ok()
-                .map(|addr| (addr, if addr.is_ipv4() { 32 } else { 128 })),
+                .filter(|(addr, bits)| *bits <= width(*addr)),
+            None => text.parse::<IpAddr>().ok().map(|addr| (addr, width(addr))),
         };
         let Some((addr, bits)) = parsed else {
             tracing::warn!("DNS [{}] config with invalid ecs: {text}", inner.address());

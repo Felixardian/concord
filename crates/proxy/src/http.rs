@@ -2,8 +2,7 @@ use std::io;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use concord_common::basic;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, PacketSession, PeekedStream,
 };
@@ -39,8 +38,10 @@ pub(crate) async fn connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         set(key, value.clone());
     }
     if let Some((user, pass)) = auth {
-        let token = STANDARD.encode(format!("{user}:{pass}"));
-        set("Proxy-Authorization", format!("Basic {token}"));
+        set(
+            "Proxy-Authorization",
+            basic::encode(format!("{user}:{pass}")),
+        );
     }
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\n");
     for (key, value) in &headers {

@@ -696,7 +696,7 @@ impl concord_common::HostResolver for NestedRejecting {
     }
 }
 
-fn node(edit: impl FnOnce(&mut OpenVpnOpts)) -> std::sync::Arc<super::Shared> {
+pub(super) fn node(edit: impl FnOnce(&mut OpenVpnOpts)) -> std::sync::Arc<super::Shared> {
     std::sync::Arc::new(super::Shared {
         info: concord_common::OutboundInfo {
             name: "vpn".into(),

@@ -1,16 +1,15 @@
 use concord_engine::mitm_types::{
-    ArgumentDef, ArgumentKind, DomainEntry, FailureReason, FetchFailure, IgnoreReason, IgnoredView,
-    InlineRule, ListEdit, ModuleFormat, ModuleMeta, ModuleOff, ModuleProblem, ModuleRule,
-    ModuleStatus, ModuleView, NetworkDef, Policy, ProviderKind, RefusedRule, ResourceDef,
-    ResourceKind, ResourceState, ResourceStatus, RuleSetDef, RuleSetSource, RuleView,
+    ArgumentDef, ArgumentKind, DomainEntry, FailureReason, FetchFailure, IgnoredView, InlineRule,
+    ListEdit, ModuleProblem, ModuleRule, ModuleStatus, ModuleView, NetworkDef, Policy,
+    ProviderKind, RefusedRule, ResourceDef, ResourceState, ResourceStatus, RuleSetDef,
+    RuleSetSource, RuleView,
 };
 use concord_proto::types::{
-    MitmArgumentKind, MitmDomainEntry, MitmFetchFailure, MitmFetchFailureReason, MitmIgnoreReason,
-    MitmListEdit, MitmModuleArgument, MitmModuleFormat, MitmModuleIgnored, MitmModuleInlineRule,
-    MitmModuleMeta, MitmModuleNetwork, MitmModuleOff, MitmModulePolicy, MitmModuleProblem,
-    MitmModuleResource, MitmModuleResourceStatus, MitmModuleRule, MitmModuleRuleSet,
-    MitmModuleStatus, MitmModuleStatusList, MitmModuleView, MitmRefusedRule, MitmResourceKind,
-    MitmResourceState, MitmRuleProviderKind, MitmRuleSetSource,
+    MitmArgumentKind, MitmDomainEntry, MitmFetchFailure, MitmFetchFailureReason, MitmListEdit,
+    MitmModuleArgument, MitmModuleIgnored, MitmModuleInlineRule, MitmModuleNetwork,
+    MitmModulePolicy, MitmModuleProblem, MitmModuleResource, MitmModuleResourceStatus,
+    MitmModuleRule, MitmModuleRuleSet, MitmModuleStatus, MitmModuleStatusList, MitmModuleView,
+    MitmRefusedRule, MitmResourceState, MitmRuleProviderKind, MitmRuleSetSource,
 };
 
 pub fn module_view(view: ModuleView) -> MitmModuleView {
@@ -30,9 +29,9 @@ pub fn module_view(view: ModuleView) -> MitmModuleView {
         ignored,
     } = view;
     MitmModuleView {
-        format: module_format(format),
-        meta: module_meta(meta),
-        off: off.map(module_off),
+        format,
+        meta,
+        off,
         arguments: arguments.into_iter().map(argument).collect(),
         resources: resources.into_iter().map(resource).collect(),
         declared_scripts,
@@ -44,20 +43,6 @@ pub fn module_view(view: ModuleView) -> MitmModuleView {
         network: network(asked),
         ignored: ignored.into_iter().map(ignored_line).collect(),
     }
-}
-
-project_enum! {
-    fn module_format(ModuleFormat) -> MitmModuleFormat { Surge, Loon, QuantumultX, Stash }
-}
-
-project_struct! {
-    fn module_meta(ModuleMeta) -> MitmModuleMeta {
-        name, desc, author, icon, homepage, category, system, requirement, arguments_desc,
-    }
-}
-
-project_enum! {
-    fn module_off(ModuleOff) -> MitmModuleOff { Requirement, RequirementUnreadable }
 }
 
 fn argument(argument: ArgumentDef) -> MitmModuleArgument {
@@ -85,12 +70,8 @@ fn argument(argument: ArgumentDef) -> MitmModuleArgument {
     }
 }
 
-project_enum! {
-    fn resource_kind(ResourceKind) -> MitmResourceKind { Script, MapLocal, Jq }
-}
-
 project_struct! {
-    fn resource(ResourceDef) -> MitmModuleResource { url, kind: resource_kind(kind), lines }
+    fn resource(ResourceDef) -> MitmModuleResource { url, kind, lines }
 }
 
 fn rule(view: RuleView) -> MitmModuleRule {
@@ -183,19 +164,9 @@ project_struct! {
     }
 }
 
-project_enum! {
-    fn ignore_reason(IgnoreReason) -> MitmIgnoreReason {
-        Section, AppOnly, Proxies, Setting, ManagedCa, Requirement, RequirementUnreadable,
-        ScriptType, Event, Disabled, FinalRule, DeviceRule, RuleType, Policy, NestedRuleSet,
-        Reflect, SkipVerifyAll, NoAttachment, Unreadable, Condition, RuntimeValue,
-    }
-}
-
 project_struct! {
     fn ignored_line(IgnoredView) -> MitmModuleIgnored {
-        line, text,
-        reason: ignore_reason(reason),
-        detail,
+        line, text, reason, detail,
     }
 }
 
@@ -224,7 +195,7 @@ fn one_status(status: ModuleStatus) -> MitmModuleStatus {
             ModuleProblem::Unreadable { detail } => MitmModuleProblem::Unreadable { detail },
             ModuleProblem::Duplicate => MitmModuleProblem::Duplicate,
         }),
-        off: off.map(module_off),
+        off,
         resources: resources.into_iter().map(resource_status).collect(),
         refused_rules: refused_rules
             .into_iter()
@@ -248,7 +219,7 @@ fn resource_status(status: ResourceStatus) -> MitmModuleResourceStatus {
     } = status;
     MitmModuleResourceStatus {
         url,
-        kind: resource_kind(kind),
+        kind,
         lines,
         file,
         state: match state {
@@ -284,6 +255,9 @@ fn fetch_failure(failure: FetchFailure) -> MitmFetchFailure {
 
 #[cfg(test)]
 mod tests {
+    use concord_engine::mitm_types::{
+        IgnoreReason, ModuleFormat, ModuleMeta, ModuleOff, ResourceKind,
+    };
     use concord_proto::types::{
         MitmBodyReplacement, MitmBodyRewrite, MitmDataType, MitmHeader, MitmHeaderAction,
         MitmHeaderRewrite, MitmHostEntry, MitmHosts, MitmIssue, MitmIssueKind, MitmLineEntry,
@@ -666,7 +640,7 @@ mod tests {
             (ModuleFormat::QuantumultX, "quantumult-x"),
             (ModuleFormat::Stash, "stash"),
         ] {
-            assert_eq!(wire(module_format(format)), name);
+            assert_eq!(wire(format), name);
         }
         let set = RuleSetDef {
             name: "test".into(),

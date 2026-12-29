@@ -71,7 +71,6 @@ impl Node {
         let control = Control {
             config,
             env: env.clone(),
-            commands: control_rx,
             view: view_tx,
             install: install_tx,
             installed: installed_rx,
@@ -93,6 +92,7 @@ impl Node {
         };
         tasks.spawn_to_end(oversee(
             control,
+            control_rx,
             data,
             tasks.clone(),
             stop.clone(),
@@ -219,6 +219,7 @@ async fn ask<C, T>(
 /// `tasks` would be dropped where it stands by the very stop it has to answer.
 async fn oversee(
     control: Control,
+    commands: mpsc::Receiver<ControlCommand>,
     data: Data,
     tasks: Tasks,
     stop: CancellationToken,
@@ -231,7 +232,12 @@ async fn oversee(
     let _connected_guard = connected.clone().drop_guard();
     let (data_tasks, data_tracker) = tasks.child_scope(packets.clone());
     let mut carrying = data_tasks.spawn_returning(data::run(data, data_tasks.clone()));
-    let mut controlling = pin!(control::run(control, connected.clone(), leave.clone()));
+    let mut controlling = pin!(control::run(
+        control,
+        commands,
+        connected.clone(),
+        leave.clone()
+    ));
 
     let mut left = false;
     let failed = tokio::select! {

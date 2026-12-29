@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bytes::{Buf as _, Bytes};
+use concord_common::basic;
 use concord_common::budget::BudgetExceeded;
 use concord_common::redirect::{MAX_REDIRECTS, is_redirect_status, strip_cross_origin};
 use concord_common::{CoreError, CoreOptions};
@@ -139,7 +139,7 @@ fn basic_authorization(url: &url::Url) -> Option<String> {
     let mut pair: Vec<u8> = percent_decode_str(url.username()).collect();
     pair.push(b':');
     pair.extend(percent_decode_str(password.unwrap_or_default()));
-    Some(format!("Basic {}", BASE64_STANDARD.encode(pair)))
+    Some(basic::encode(pair))
 }
 
 /// Streams the body into `sink`. Each decoder write inflates at most the 32 KiB flate2 buffers,

@@ -1,14 +1,14 @@
 use std::io;
 use std::path::Path;
 
-use crate::cases::Case;
+use crate::cases::{Case, Server};
 use crate::isolate::{self, Placement};
 use crate::procs::Proc;
 
 pub fn start(cases: &[Case], dir: &Path, placement: &Placement) -> io::Result<Vec<Proc>> {
     let mut servers = Vec::new();
     for case in cases {
-        let Some((variable, listen)) = &case.gost else {
+        let Server::Gost { variable, listen } = &case.server else {
             continue;
         };
         let name = case.name();

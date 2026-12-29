@@ -23,7 +23,7 @@ use keys::Shared;
 use recv::{RecordBuffer, Recv};
 use send::Send;
 
-const MAX_WIRE_RECORD: usize = RECORD_HEADER_LEN + MAX_CIPHERTEXT;
+pub(crate) const MAX_WIRE_RECORD: usize = RECORD_HEADER_LEN + MAX_CIPHERTEXT;
 /// Linux `UIO_FASTIOV`: a `writev` of up to this many slices imports them on the stack.
 const MAX_WRITE_SLICES: usize = 8;
 /// Records one write seals, so they and a KeyUpdate answer leave in one `writev`.

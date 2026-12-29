@@ -14,7 +14,7 @@ use url::Url;
 
 use super::ctx::{Ctx, ProbeError, Stop};
 use super::fetch::ProbeRequest;
-use super::{BROWSER_USER_AGENT, DEFAULT_PROBE_TIMEOUT, LookupClaim, Prober, timeout_from_millis};
+use super::{BROWSER_USER_AGENT, LookupClaim, Prober, timeout_or_default};
 
 const STAGGER: Duration = Duration::from_millis(800);
 const MAX_BODY: usize = 4096;
@@ -119,7 +119,7 @@ impl Prober {
         &self,
         proxy: &str,
         urls: &[String],
-        timeout_ms: i64,
+        timeout: Option<Duration>,
         reuse: Option<&str>,
     ) -> OutboundIpResult {
         let stamp = self.env.stamp();
@@ -133,7 +133,7 @@ impl Prober {
             return failure(ProbeError::Failed);
         }
 
-        let timeout = timeout_from_millis(timeout_ms, DEFAULT_PROBE_TIMEOUT);
+        let timeout = timeout_or_default(timeout);
         let ctx = Ctx::new(timeout);
         if let Some(token) = reuse {
             let standing = tokio::select! {

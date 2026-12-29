@@ -28,7 +28,7 @@ use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, controller, node_crypto};
 use crate::uot;
 
-const MAX_FRAME: usize = 1400;
+pub(crate) const MAX_FRAME: usize = 1400;
 const UDP_PACKET: usize = 1252;
 const MAX_OPEN_STREAMS: u32 = 100;
 pub(crate) const MAX_FRAG_V5: usize = 1200 - wire::V5_OVERHEAD - 3;

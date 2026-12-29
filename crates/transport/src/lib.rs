@@ -181,6 +181,25 @@ pub enum Layer {
     ShadowTls(Arc<ShadowTlsClient>),
 }
 
+impl Layer {
+    /// The connections of a layer that dials for itself.
+    fn pool(&self) -> Option<&dyn IdleConnections> {
+        match self {
+            Layer::Grpc(client) => Some(client.idle()),
+            Layer::Xhttp(client) => Some(&**client),
+            Layer::Ws(_)
+            | Layer::H2(_)
+            | Layer::Http(_)
+            | Layer::SimpleObfs(_)
+            | Layer::V2rayPlugin(_)
+            | Layer::GostPlugin(_)
+            | Layer::Smux
+            | Layer::Tls(_)
+            | Layer::ShadowTls(_) => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TransportStack {
     layers: Vec<Layer>,
@@ -234,15 +253,11 @@ impl TransportStack {
     }
 
     pub fn idle(&self) -> Option<&dyn IdleConnections> {
-        self.layers.iter().find_map(|layer| match layer {
-            Layer::Grpc(client) => Some(client.idle()),
-            Layer::Xhttp(client) => Some(&**client),
-            _ => None,
-        })
+        self.layers.iter().find_map(Layer::pool)
     }
 
     pub fn owns_dial(&self) -> bool {
-        matches!(self.layers.first(), Some(Layer::Grpc(_) | Layer::Xhttp(_)))
+        self.layers.first().and_then(Layer::pool).is_some()
     }
 
     pub async fn apply(

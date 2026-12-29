@@ -48,7 +48,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct Control {
     pub(crate) config: Arc<NodeConfig>,
     pub(crate) env: Arc<dyn Env>,
-    pub(crate) commands: mpsc::Receiver<ControlCommand>,
     pub(crate) view: watch::Sender<NodeView>,
     pub(crate) install: watch::Sender<Install>,
     pub(crate) installed: watch::Receiver<Installed>,
@@ -65,11 +64,12 @@ pub(crate) struct Control {
 /// logged out; `connected` cuts the network part of that short.
 pub(crate) async fn run(
     control: Control,
+    mut commands: mpsc::Receiver<ControlCommand>,
     connected: CancellationToken,
     leave: CancellationToken,
 ) -> Result<(), NodeError> {
     let (connections, open_connections) = control.tasks.child_scope(connected.clone());
-    let (mut actor, mut commands) = Actor::new(control, connections);
+    let mut actor = Actor::new(control, connections);
     let result = tokio::select! {
         biased;
         () = leave.cancelled() => Ok(None),
@@ -146,16 +146,7 @@ enum Step {
 }
 
 struct Actor {
-    config: Arc<NodeConfig>,
-    env: Arc<dyn Env>,
-    view: watch::Sender<NodeView>,
-    install: watch::Sender<Install>,
-    installed: watch::Receiver<Installed>,
-    report: watch::Receiver<LocalReport>,
-    link: watch::Receiver<u64>,
-    polling: watch::Sender<bool>,
-    doh: Arc<Connections>,
-    tasks: Tasks,
+    control: Control,
     connections: Tasks,
     epoch: IdentityEpoch,
     /// The node and user the epoch stands for.
@@ -193,18 +184,9 @@ fn now() -> OffsetDateTime {
 }
 
 impl Actor {
-    fn new(control: Control, connections: Tasks) -> (Self, mpsc::Receiver<ControlCommand>) {
-        let actor = Self {
-            config: control.config,
-            env: control.env,
-            view: control.view,
-            install: control.install,
-            installed: control.installed,
-            report: control.report,
-            link: control.link,
-            polling: control.polling,
-            doh: control.doh,
-            tasks: control.tasks,
+    fn new(control: Control, connections: Tasks) -> Self {
+        Self {
+            control,
             connections,
             epoch: IdentityEpoch::default(),
             identity: None,
@@ -214,19 +196,21 @@ impl Actor {
             unheard: Backoff::default(),
             unmeasured: false,
             rejoin_after: Duration::ZERO,
-        };
-        (actor, control.commands)
+        }
     }
 
     async fn read_state(&mut self) -> Result<Open, NodeError> {
         // The names Go's tsnet falls back to; what the profile says wins.
-        let auth_key = from_environment(&self.config.auth_key, &["TS_AUTHKEY", "TS_AUTH_KEY"]);
+        let auth_key = from_environment(
+            &self.control.config.auth_key,
+            &["TS_AUTHKEY", "TS_AUTH_KEY"],
+        );
         let url = from_environment(
-            &Secret::new(self.config.control_url.clone()),
+            &Secret::new(self.control.config.control_url.clone()),
             &["TS_CONTROL_URL"],
         );
         let server = ControlUrl::parse(url.expose())?;
-        let mut store = Store::open(self.config.clone(), &self.tasks).await?;
+        let mut store = Store::open(self.control.config.clone(), &self.control.tasks).await?;
         let machine = match store.machine_key() {
             Some(machine) => machine,
             None => {
@@ -237,16 +221,16 @@ impl Actor {
             }
         };
         let reach = Reach {
-            config: self.config.clone(),
-            env: self.env.clone(),
+            config: self.control.config.clone(),
+            env: self.control.env.clone(),
             server,
             machine,
             connections: self.connections.clone(),
-            report: self.report.clone(),
-            link: self.link.clone(),
+            report: self.control.report.clone(),
+            link: self.control.link.clone(),
             lock_head: self.lock_head.subscribe(),
-            polling: self.polling.clone(),
-            tasks: self.tasks.clone(),
+            polling: self.control.polling.clone(),
+            tasks: self.control.tasks.clone(),
         };
         Ok(Open {
             store,
@@ -256,9 +240,11 @@ impl Actor {
     }
 
     async fn save(&self, store: &mut Store, change: Change) -> Result<(), NodeError> {
-        if let Some(warning) = store.commit(change, &self.tasks).await? {
+        if let Some(warning) = store.commit(change, &self.control.tasks).await? {
             tracing::warn!("[Tailscale] {warning}");
-            self.view.send_modify(|view| view.complaint = Some(warning));
+            self.control
+                .view
+                .send_modify(|view| view.complaint = Some(warning));
         }
         Ok(())
     }
@@ -294,7 +280,7 @@ impl Actor {
         // While the server is away the last map stays, and so do the expiries in it.
         let mut tailnet = Tailnet::default();
         let mut due: Option<Instant> = None;
-        let mut report = self.report.clone();
+        let mut report = self.control.report.clone();
         'poll: loop {
             let (fed, mut feed) = mpsc::channel(1);
             let mut polling = std::pin::pin!(
@@ -429,14 +415,14 @@ impl Actor {
         if netmap::own_expired(tailnet, now) {
             return Ok(Next::SignIn);
         }
-        let report = self.report.borrow().clone();
+        let report = self.control.report.borrow().clone();
         let exit = LastExit {
             node: self.exit,
             report: &report,
         };
         let built = netmap::build(
             tailnet,
-            &self.config,
+            &self.control.config,
             &joined.key,
             &verdict.refused,
             &exit,
@@ -519,16 +505,17 @@ impl Actor {
         let addrs = map.as_ref().map(|map| map.own.addrs.clone());
         let epoch = self.epoch;
         let mut version = 0;
-        self.install.send_modify(|install| {
+        self.control.install.send_modify(|install| {
             let before = install.clone();
             install.version += 1;
             version = install.version;
             install.epoch = epoch;
             install.map = map.map(Arc::new);
             // Nobody reads the new map before this is done.
-            self.doh.follow(&before, install);
+            self.control.doh.follow(&before, install);
         });
         if self
+            .control
             .installed
             .wait_for(|installed| installed.version >= version)
             .await
@@ -536,7 +523,7 @@ impl Actor {
         {
             return;
         }
-        self.view.send_replace(NodeView {
+        self.control.view.send_replace(NodeView {
             login,
             digest: Arc::new(digest),
             addrs: addrs.unwrap_or_default(),

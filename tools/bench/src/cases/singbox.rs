@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{Case, Spec, UUID};
+use super::{Case, Server, Spec, UUID};
 
 const WG_SERVER_KEY: &str = "ACZQygs1XuXUpChWgYMPVUrFqv8/8pcc9+SbWcXWu0s=";
 const WG_SERVER_PUBLIC: &str = "6vdKWTNfdMIhixXAsEWfF/JPdOZ0rGjTahYP2CWofXY=";
@@ -15,7 +15,8 @@ const WG_CLIENT_PUBLIC: &str = "eZme+9eIq0m9kFYpxDUY17WRJxV1zbAanS2OtB7Gbx4=";
 pub(super) fn case(spec: Spec, host: &str, port: u16, certs: &Path) -> Option<Case> {
     if spec.name == "hysteria-brutal" {
         return Some(Case {
-            singbox_listener: Some(json!({
+            spec,
+            server: Server::SingBox(json!({
                 "type": "hysteria", "tag": spec.name, "listen": host, "listen_port": port,
                 "up_mbps": 100, "down_mbps": 100,
                 "users": [{"name": "bench", "auth_str": "hy1-pw"}],
@@ -27,12 +28,12 @@ pub(super) fn case(spec: Spec, host: &str, port: u16, certs: &Path) -> Option<Ca
                 "udp": true, "auth-str": "hy1-pw", "up": "100", "down": "100",
                 "sni": "localhost", "skip-cert-verify": true
             })),
-            ..Case::bare(spec)
         });
     }
     if spec.name == "vless-h2-tls" {
         return Some(Case {
-            singbox_listener: Some(json!({
+            spec,
+            server: Server::SingBox(json!({
                 "type": "vless", "tag": spec.name, "listen": host, "listen_port": port,
                 "users": [{"uuid": UUID}],
                 "tls": {"enabled": true, "alpn": ["h2"],
@@ -44,12 +45,12 @@ pub(super) fn case(spec: Spec, host: &str, port: u16, certs: &Path) -> Option<Ca
                 "tls": true, "servername": "localhost", "skip-cert-verify": true,
                 "network": "h2", "h2-opts": {"path": "/h2"}
             })),
-            ..Case::bare(spec)
         });
     }
     if spec.name == "wireguard" {
         return Some(Case {
-            singbox_listener: Some(json!({
+            spec,
+            server: Server::SingBox(json!({
                 "type": "wireguard", "tag": spec.name, "listen_port": port,
                 "address": ["10.77.0.1/24"], "private_key": WG_SERVER_KEY,
                 "peers": [{"public_key": WG_CLIENT_PUBLIC, "allowed_ips": ["10.77.0.2/32"]}]
@@ -58,13 +59,13 @@ pub(super) fn case(spec: Spec, host: &str, port: u16, certs: &Path) -> Option<Ca
                 "name": spec.name, "type": "wireguard", "server": host, "port": port, "udp": true,
                 "ip": "10.77.0.2", "private-key": WG_CLIENT_KEY, "public-key": WG_SERVER_PUBLIC
             })),
-            ..Case::bare(spec)
         });
     }
     if matches!(spec.name, "naive" | "naive-quic") {
         let quic = spec.name == "naive-quic";
         return Some(Case {
-            singbox_listener: Some(json!({
+            spec,
+            server: Server::SingBox(json!({
                 "type": "naive", "tag": spec.name, "listen": host, "listen_port": port,
                 "network": if quic { "udp" } else { "tcp" },
                 "users": [{"username": "bench", "password": "naive-pw"}],
@@ -76,7 +77,6 @@ pub(super) fn case(spec: Spec, host: &str, port: u16, certs: &Path) -> Option<Ca
                 "username": "bench", "password": "naive-pw", "udp": true, "udp-over-tcp": true,
                 "sni": "localhost", "skip-cert-verify": true
             })),
-            ..Case::bare(spec)
         });
     }
     None
@@ -86,7 +86,10 @@ pub fn config(cases: &[Case], host: IpAddr) -> Result<Value, &'static str> {
     if host.is_loopback() && cases.iter().any(|case| case.name() == "wireguard") {
         return Err("wireguard needs --link: its tunnel carries no loopback origin");
     }
-    let listeners = cases.iter().filter_map(|c| c.singbox_listener.clone());
+    let listeners = cases.iter().filter_map(|case| match &case.server {
+        Server::SingBox(listener) => Some(listener.clone()),
+        _ => None,
+    });
     let (endpoints, inbounds): (Vec<_>, Vec<_>) =
         listeners.partition(|listener| listener["type"] == "wireguard");
     Ok(json!({

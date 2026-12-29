@@ -1,6 +1,8 @@
 //! The values of `xhttp-config` and `xhttp-opts` that `concord-config` and `concord-transport`
 //! both read (mihomo `transport/xhttp/config.go`).
 
+use std::time::Duration;
+
 /// A range that is neither `n` nor `min-max` with `min` at most `max`, as written, or one
 /// that must reach above zero and does not.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,6 +236,16 @@ pub struct XhttpReuse {
     pub h_max_reusable_secs: String,
     /// In seconds, 0 for the default and negative for none.
     pub h_keep_alive_period: i64,
+}
+
+impl XhttpReuse {
+    /// How often a connection sends a keep-alive, which is every `default` where the period is not set.
+    pub fn keep_alive(reuse: Option<&Self>, default: Duration) -> Option<Duration> {
+        match reuse.map_or(0, |reuse| reuse.h_keep_alive_period) {
+            0 => Some(default),
+            period => u64::try_from(period).ok().map(Duration::from_secs),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

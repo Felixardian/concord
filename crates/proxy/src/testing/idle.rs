@@ -30,6 +30,16 @@ pub(crate) async fn lets_go_when_idle(
     closed: impl AsyncFn(),
 ) {
     let target = concord_test_support::tcp_echo().await;
+    lets_go_when_idle_at(outbound, target, dials, closed).await;
+}
+
+/// The same with an echo server only the node can reach.
+pub(crate) async fn lets_go_when_idle_at(
+    outbound: &dyn Outbound,
+    target: SocketAddr,
+    dials: impl Fn() -> usize,
+    closed: impl AsyncFn(),
+) {
     let idle = outbound.idle().expect("the node keeps connections");
 
     echo_once(outbound, target).await;

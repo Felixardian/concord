@@ -1446,7 +1446,12 @@ async fn a_probe_through_a_group_names_the_node_it_left_by() {
     let url = format!("http://{server}/ip");
     let answer = rig
         .engine
-        .probe_outbound_ip("G".to_string(), vec![url], 5000, None)
+        .probe_outbound_ip(
+            "G".to_string(),
+            vec![url],
+            Some(Duration::from_secs(5)),
+            None,
+        )
         .await;
     assert_eq!(answer.body, "203.0.113.7", "{answer:?}");
     assert_eq!(answer.chains, ["up", "G"], "{answer:?}");

@@ -2,6 +2,8 @@ use std::net::{IpAddr, Ipv4Addr};
 #[cfg(any(windows, test))]
 use std::{net::SocketAddr, sync::Arc};
 
+use concord_common::cidr::same_net;
+
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -108,18 +110,7 @@ pub struct Subnet {
 
 impl Subnet {
     fn contains(&self, ip: IpAddr) -> bool {
-        let (net, ip, width) = match (self.addr, ip) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => (
-                u128::from(u32::from(net)) << 96,
-                u128::from(u32::from(ip)) << 96,
-                32,
-            ),
-            (IpAddr::V6(net), IpAddr::V6(ip)) => (u128::from(net), u128::from(ip), 128),
-            _ => return false,
-        };
-        let prefix = u32::from(self.prefix).min(width);
-        let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
-        net & mask == ip & mask
+        same_net(self.addr, ip, self.prefix)
     }
 }
 

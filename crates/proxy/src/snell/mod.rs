@@ -54,17 +54,8 @@ struct Snell {
     link: Link,
     psk: Vec<u8>,
     version: u32,
+    scheme: Scheme,
     reuse: bool,
-}
-
-impl Snell {
-    fn scheme(&self) -> Scheme {
-        match self.version {
-            1 => Scheme::Chacha,
-            2 | 3 => Scheme::Aes,
-            _ => Scheme::V4,
-        }
-    }
 }
 
 fn request(dst: &Address, command: u8) -> io::Result<Vec<u8>> {
@@ -91,8 +82,8 @@ impl Outbound for Snell {
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let raw = self.link.open(cx).await?;
-        let mut stream = SnellStream::new(raw, self.scheme(), &self.psk);
-        let command = if self.version == 2 || self.reuse {
+        let mut stream = SnellStream::new(raw, self.scheme, &self.psk);
+        let command = if self.reuse {
             CONNECT_V2
         } else {
             stream.without_end_chunk();
@@ -112,7 +103,7 @@ impl Outbound for Snell {
             return Err(io::Error::other("unsupport UDP version"));
         }
         let mut raw = self.link.open(cx).await?;
-        let scheme = self.scheme();
+        let scheme = self.scheme;
         let mut sealer = Sealer::new(scheme, &self.psk);
         let mut head = Vec::new();
         sealer.seal_chunk(&mut head, &[PROTOCOL, UDP, 0])?;
@@ -127,7 +118,7 @@ impl Outbound for Snell {
 }
 
 enum Version {
-    Legacy(u32),
+    Legacy(u32, Scheme),
     V6(v6_frame::Mode),
 }
 
@@ -155,7 +146,6 @@ fn validate(opts: &SnellOpts, udp: bool) -> Result<Version, BuildError> {
                 )));
             }
         }
-        3 | 4 => {}
         6 => {
             let mode = v6_frame::Mode::new(&opts.psk, &opts.mode)
                 .map_err(|err| BuildError::invalid(err.to_string()))?;
@@ -167,11 +157,11 @@ fn validate(opts: &SnellOpts, udp: bool) -> Result<Version, BuildError> {
             }
             return Ok(Version::V6(mode));
         }
-        other => {
-            return Err(BuildError::invalid(format!("snell version error: {other}")));
-        }
+        _ => {}
     }
-    Ok(Version::Legacy(version))
+    Scheme::of(version)
+        .map(|scheme| Version::Legacy(version, scheme))
+        .ok_or_else(|| BuildError::invalid(format!("snell version error: {version}")))
 }
 
 pub(crate) fn build(
@@ -250,11 +240,12 @@ pub(crate) fn build(
             mode,
             reuse: opts.reuse,
         }),
-        Version::Legacy(version) => Arc::new(Snell {
+        Version::Legacy(version, scheme) => Arc::new(Snell {
             info,
             link,
             psk,
             version,
+            scheme,
             reuse: version == 2 || (version == 4 && opts.reuse),
         }),
     })

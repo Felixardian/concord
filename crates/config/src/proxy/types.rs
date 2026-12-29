@@ -29,6 +29,9 @@ pub struct EchOpts {
     pub query_server_name: String,
 }
 
+/// What Trojan and JLS offer when the profile sets no `alpn`.
+pub const DEFAULT_ALPN: [&str; 2] = ["h2", "http/1.1"];
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JlsOpts {
     pub username: String,

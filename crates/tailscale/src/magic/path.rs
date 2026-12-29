@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use concord_common::addr::unmap_socket;
 use rand::seq::IndexedRandom as _;
 use tokio::time::Instant;
 use ts_keys::DiscoPublicKey;
@@ -331,7 +332,7 @@ impl Path {
         }
         match from {
             From::Direct(addr) => {
-                if let Some((candidate, fresh)) = self.slot(unmapped(addr), step.now)
+                if let Some((candidate, fresh)) = self.slot(unmap_socket(addr), step.now)
                     && (fresh || candidate.heard.is_some())
                 {
                     candidate.heard = Some(step.now);
@@ -382,7 +383,7 @@ impl Path {
         }
         // A link-local IPv6 address names no interface to leave by.
         let offered = || {
-            let all = endpoints.iter().map(|&addr| unmapped(addr));
+            let all = endpoints.iter().map(|&addr| unmap_socket(addr));
             all.filter(|addr| !matches!(addr.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local()))
                 .take(MAX_CANDIDATES)
         };
@@ -401,12 +402,12 @@ impl Path {
             From::Relay(_) => {}
             From::Direct(addr) if self.wireguard_only => {
                 let trust = now + WIREGUARD_HEARD_TRUST;
-                self.best = Some(Best::new(unmapped(addr), Duration::ZERO, trust));
+                self.best = Some(Best::new(unmap_socket(addr), Duration::ZERO, trust));
             }
             From::Direct(addr) => {
                 if self.silent
                     && let Some(best) = &mut self.best
-                    && best.addr == unmapped(addr)
+                    && best.addr == unmap_socket(addr)
                 {
                     best.until = Some(now + TRUST);
                 }
@@ -419,13 +420,13 @@ impl Path {
     }
 
     fn echoed(&mut self, from: SocketAddr, latency: Duration) {
-        if let Some(candidate) = self.candidate(unmapped(from)) {
+        if let Some(candidate) = self.candidate(unmap_socket(from)) {
             candidate.latency = Some(latency);
         }
     }
 
     fn unreachable(&mut self, addr: SocketAddr) {
-        let addr = unmapped(addr);
+        let addr = unmap_socket(addr);
         self.best = self.best.filter(|best| best.addr != addr);
         if let Some(candidate) = self.candidate(addr) {
             candidate.last_ping = None;
@@ -436,7 +437,7 @@ impl Path {
     fn listed(&mut self, endpoints: &[SocketAddr], now: Instant) {
         let listed = || {
             let all = endpoints.iter().take(MAX_CANDIDATES);
-            all.map(|&addr| unmapped(addr))
+            all.map(|&addr| unmap_socket(addr))
         };
         for candidate in &mut self.candidates {
             candidate.listed = listed().any(|addr| addr == candidate.addr);
@@ -578,16 +579,6 @@ impl Path {
         self.trusted(now).is_none()
             || (best.latency > GOOD_ENOUGH
                 && now.saturating_duration_since(last) >= UPGRADE_INTERVAL)
-    }
-}
-
-fn unmapped(addr: SocketAddr) -> SocketAddr {
-    match addr.ip() {
-        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
-            Some(v4) => SocketAddr::new(IpAddr::V4(v4), addr.port()),
-            None => addr,
-        },
-        IpAddr::V4(_) => addr,
     }
 }
 

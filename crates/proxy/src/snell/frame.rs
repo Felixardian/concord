@@ -28,6 +28,16 @@ pub(crate) enum Scheme {
 }
 
 impl Scheme {
+    /// `None` for version 6, which has a codec of its own, and for one that does not exist.
+    pub(crate) fn of(version: u32) -> Option<Scheme> {
+        match version {
+            1 => Some(Scheme::Chacha),
+            2 | 3 => Some(Scheme::Aes),
+            4 | 5 => Some(Scheme::V4),
+            _ => None,
+        }
+    }
+
     fn algorithm(self) -> &'static Algorithm {
         match self {
             Scheme::Chacha => &CHACHA20_POLY1305,

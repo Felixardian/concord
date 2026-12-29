@@ -1,12 +1,13 @@
-use concord_common::{Address, Initiator, IpVersion};
+use concord_common::{Address, Initiator, IpVersion, Outbound};
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
+use super::super::OpenVpn;
 use super::super::data::DataKey;
 use super::super::keys::Digest;
-use super::super::tests::pair;
+use super::super::tests::{node, pair};
 use super::super::wire::{CONTROL, DATA_V2};
 use super::*;
-use crate::testing::{assert_reads_are_handed_over, test_env, test_tasks};
+use crate::testing::{assert_reads_are_handed_over, echo_once, test_env, test_tasks};
 
 /// One end of an established tunnel, over a TCP carrier.
 fn end(address: &str, key: DataKey, carrier: DuplexStream) -> Arc<Tunnel> {
@@ -110,4 +111,50 @@ async fn a_control_packet_lost_from_a_stream_ends_the_tunnel() {
         .await
         .expect("the loss is noticed")
         .unwrap_err();
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods, reason = "the server is a loopback socket")]
+async fn a_node_not_kept_idle_closes_its_tunnel_after_the_last_stream_and_dials_again() {
+    let listening = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let shared = node(|opts| opts.port = listening.local_addr().unwrap().port());
+    let (near, far) = tokio::io::duplex(1 << 16);
+    let (client, server) = pair("AES-128-GCM", Digest::Sha256, 1);
+    let client = end("10.8.0.2", client, near);
+    let server = end("10.8.0.1", server, far);
+    server.net.stack.serve_tcp_echo(7);
+    let tunnel = Arc::downgrade(&client);
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let held = shared
+        .slot
+        .offer(&cx, Tunnel::usable, async move |_| Ok(client), |_| {})
+        .await;
+    drop(held.unwrap());
+
+    let node = OpenVpn { shared };
+    let idle = node.idle().expect("the node keeps its tunnel");
+    let target = "10.8.0.1:7".parse().unwrap();
+    echo_once(&node, target).await;
+    let stream = node.connect(&cx, &Address::Socket(target)).await.unwrap();
+    idle.keep(false);
+    echo_once(&node, target).await;
+    drop(stream);
+    let closed = async {
+        while tunnel.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), closed)
+        .await
+        .expect("the idle tunnel stayed open");
+
+    let soon = tokio::time::Instant::now() + Duration::from_millis(200);
+    let cx = DialCx::new(&env, Initiator::Direct, Some(soon));
+    let dialing = node.connect(&cx, &Address::Socket(target)).await;
+    assert!(dialing.is_err(), "nobody answers the handshake");
+    let mut packet = [0; 2048];
+    listening
+        .try_recv_from(&mut packet)
+        .expect("the closed tunnel was not dialed again");
 }

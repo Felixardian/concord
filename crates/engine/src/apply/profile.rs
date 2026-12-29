@@ -145,7 +145,6 @@ fn load_profile(
 ) -> Result<Profile, ConfigError> {
     let options = LoadOptions {
         capabilities: Capabilities::of_build(context.platform),
-        age_secret_key: None,
         modules,
         module_limit: context.module_limit(),
     };

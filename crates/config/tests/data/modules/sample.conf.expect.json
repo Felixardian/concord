@@ -2,14 +2,7 @@
   "format": "quantumult-x",
   "meta": {
     "name": "Sample rewrites",
-    "desc": "A Quantumult X configuration on reserved hosts.",
-    "author": null,
-    "icon": null,
-    "homepage": null,
-    "category": null,
-    "system": null,
-    "requirement": null,
-    "argumentsDesc": null
+    "desc": "A Quantumult X configuration on reserved hosts."
   },
   "off": null,
   "arguments": [],

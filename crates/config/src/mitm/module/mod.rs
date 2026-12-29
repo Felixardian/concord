@@ -54,10 +54,14 @@ use super::{Items, MitmDef, MitmLine, Read};
 use crate::report::Platform;
 
 pub use arguments::{ArgumentDef, ArgumentKind};
+pub use concord_proto::types::{
+    MitmIgnoreReason as IgnoreReason, MitmModuleFormat as ModuleFormat,
+    MitmModuleMeta as ModuleMeta, MitmModuleOff as ModuleOff, MitmResourceKind as ResourceKind,
+};
 pub use network::{DomainEntry, ListEdit, NetworkDef};
 pub use requirement::Environment;
 pub(crate) use resource::is_url;
-pub use resource::{InlineFile, ResourceDef, ResourceKind};
+pub use resource::{InlineFile, ResourceDef};
 pub use rule::{InlineRule, ModuleRule, Policy, ProviderKind, RuleSetDef, RuleSetSource};
 
 const MODULE_LIMIT: u64 = DEFAULT_RESOURCE_LIMIT;
@@ -106,42 +110,6 @@ pub struct ModuleInput<'a> {
     pub limit: ModuleLimit,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ModuleFormat {
-    #[default]
-    Surge,
-    Loon,
-    QuantumultX,
-    Stash,
-}
-
-/// The `#!` lines a host shows; each is the first one of its key, trimmed.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModuleMeta {
-    pub name: Option<String>,
-    pub desc: Option<String>,
-    pub author: Option<String>,
-    pub icon: Option<String>,
-    pub homepage: Option<String>,
-    pub category: Option<String>,
-    /// Shown only: it names the systems Surge runs the module on, so it never turns it off.
-    pub system: Option<String>,
-    pub requirement: Option<String>,
-    pub arguments_desc: Option<String>,
-}
-
-/// Why a module takes no effect as a whole, though its lines are still read.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "reason", rename_all = "camelCase")]
-pub enum ModuleOff {
-    /// `#!requirement` does not hold.
-    Requirement,
-    /// Also when it turns on a value Concord does not know.
-    RequirementUnreadable,
-}
-
 /// A definition and the module line it came from. One line may give several, as a hostname line
 /// of many items does.
 #[derive(Clone, Debug, PartialEq)]
@@ -176,54 +144,6 @@ pub struct ModuleLists {
     pub map_local: Vec<ModuleLine<Read<MapLocalDef>>>,
     pub request_body_mock: Vec<ModuleLine<Read<MapLocalDef>>>,
     pub script: Vec<ModuleLine<Read<ScriptDef>>>,
-}
-
-/// Why a line takes no effect. A host shows each reason in its own words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum IgnoreReason {
-    /// A section no format has, or one Concord does not read.
-    Section,
-    /// A section for a feature of the app the module was written for (a panel, a DHCP server).
-    AppOnly,
-    /// `[Proxy]` and `[Proxy Group]`, which a module may not change.
-    Proxies,
-    /// A key of `[General]` or `[MITM]` Concord does not take from a module.
-    Setting,
-    /// The CA, which the host manages.
-    ManagedCa,
-    /// A line requirement that does not hold.
-    Requirement,
-    RequirementUnreadable,
-    /// A script of a type Concord does not run.
-    ScriptType,
-    /// An event script for an event Concord does not raise.
-    Event,
-    /// `enable=false` and the like.
-    Disabled,
-    /// `FINAL`: module rules go before the profile's, which ends with its own.
-    FinalRule,
-    /// A rule on what only an Apple device knows of itself or its network.
-    DeviceRule,
-    /// A rule of a type Concord has no counterpart for.
-    RuleType,
-    /// A policy that names nothing, as an argument left unexpanded.
-    Policy,
-    /// `RULE-SET` or `DOMAIN-SET` inside a `[Ruleset]` section.
-    NestedRuleSet,
-    /// `reflect` in `[IP Rewrite]`.
-    Reflect,
-    /// `skip-server-cert-verify` while a hostname entry covers every host.
-    SkipVerifyAll,
-    /// A relative path no attachment provides.
-    NoAttachment,
-    /// A line of a section Concord reads that does not parse.
-    Unreadable,
-    /// A condition Concord cannot test, as `||` across the URL and a header.
-    Condition,
-    /// A value only the request at hand fills in, as the condition's capture inside a header
-    /// value or Surge's `{{{GATEWAY_ADDRESS}}}`; a URL rewrite's replacement may name the URL's.
-    RuntimeValue,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

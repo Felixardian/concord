@@ -6,18 +6,18 @@ use std::time::{Duration, Instant};
 
 use concord_common::scripts::{DnsScriptAnswer, ScriptHooks};
 use concord_common::sync::lock;
-use concord_common::{Address, Initiator, IpVersion, LookupIps};
+use concord_common::{Initiator, IpVersion, LookupIps};
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::RecordType;
 use tokio::sync::OnceCell;
 
 use crate::client::ClientRef;
-use crate::dialer::{Connector, Cx, Via};
+use crate::dialer::Cx;
 use crate::engine::Resolver;
 use crate::lru::LruCache;
 use crate::msg;
-use crate::plain::{PlainClient, Transport};
 use crate::resolver::batch_exchange;
+use crate::system::udp_client;
 
 const SCRIPT_CACHE_SIZE: usize = 4096;
 
@@ -330,14 +330,7 @@ impl Resolver {
     ) -> io::Result<Message> {
         let clients: Vec<ClientRef> = servers
             .iter()
-            .map(|server| {
-                let connector = Connector::new(self.dial.clone(), Via::Direct, None);
-                Arc::new(PlainClient::new(
-                    Transport::Udp,
-                    Address::Socket(*server),
-                    Arc::new(connector),
-                )) as ClientRef
-            })
+            .map(|server| udp_client(&self.dial, *server))
             .collect();
         Ok(batch_exchange(&clients, req, Cx::new(initiator)).await?.msg)
     }

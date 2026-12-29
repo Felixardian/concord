@@ -1,6 +1,6 @@
 use std::io;
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BytesMut};
 use concord_netstack::wire::{finish, sum_bytes};
 use quinn_proto::VarInt;
 use quinn_proto::coding::Codec;
@@ -74,19 +74,6 @@ pub(crate) async fn send(
     write.write_all(raw.get(..used).unwrap_or_default()).await?;
     write.write_all(payload).await?;
     write.flush().await
-}
-
-pub(crate) fn routes() -> Bytes {
-    let mut body = Vec::new();
-    body.push(4);
-    body.extend_from_slice(&[0; 4]);
-    body.extend_from_slice(&[255; 4]);
-    body.push(0);
-    body.push(6);
-    body.extend_from_slice(&[0; 16]);
-    body.extend_from_slice(&[255; 16]);
-    body.push(0);
-    body.into()
 }
 
 pub(super) fn prepend(packet: &mut BytesMut, head: &[u8]) -> io::Result<()> {

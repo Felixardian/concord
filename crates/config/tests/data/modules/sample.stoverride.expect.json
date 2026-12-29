@@ -6,10 +6,7 @@
     "author": "Sample Author",
     "icon": "https://cdn.example.com/icon.png",
     "homepage": "https://example.com/sample",
-    "category": "Samples",
-    "system": null,
-    "requirement": null,
-    "argumentsDesc": null
+    "category": "Samples"
   },
   "off": null,
   "arguments": [],

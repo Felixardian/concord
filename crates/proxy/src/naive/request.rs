@@ -2,8 +2,7 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use concord_common::basic;
 use concord_common::{Address, CoreError};
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Request, StatusCode};
@@ -67,10 +66,7 @@ impl Template {
         headers: &IndexMap<String, String>,
     ) -> Result<Template, BuildError> {
         let authorization = (!username.is_empty())
-            .then(|| {
-                let token = STANDARD.encode(format!("{username}:{password}"));
-                HeaderValue::try_from(format!("Basic {token}"))
-            })
+            .then(|| HeaderValue::try_from(basic::encode(format!("{username}:{password}"))))
             .transpose()
             .map_err(|err| BuildError::invalid(format!("invalid naive credentials: {err}")))?;
         let extra = headers
