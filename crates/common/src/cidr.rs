@@ -13,8 +13,52 @@ pub fn parse_prefix(text: &str) -> Option<(IpAddr, u8)> {
         return None;
     }
     let bits: u8 = bits.parse().ok()?;
-    let max = if addr.is_ipv4() { 32 } else { 128 };
-    (bits <= max).then_some((addr, bits))
+    (bits <= width(addr)).then_some((addr, bits))
+}
+
+pub fn width(ip: IpAddr) -> u8 {
+    if ip.is_ipv4() { 32 } else { 128 }
+}
+
+#[inline]
+pub fn same_net(a: IpAddr, b: IpAddr, bits: u8) -> bool {
+    match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)) & mask_v4(bits) == 0,
+        (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b)) & mask_v6(bits) == 0,
+        _ => false,
+    }
+}
+
+pub fn to_bits(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(v4) => u128::from(u32::from(v4)),
+        IpAddr::V6(v6) => u128::from(v6),
+    }
+}
+
+pub fn from_bits(v4: bool, bits: u128) -> IpAddr {
+    if v4 {
+        IpAddr::V4(Ipv4Addr::from(bits as u32))
+    } else {
+        IpAddr::V6(Ipv6Addr::from(bits))
+    }
+}
+
+/// The fewest prefixes that cover `start` to `end`, lowest first.
+pub fn cover(v4: bool, start: u128, end: u128) -> impl Iterator<Item = IpCidr> {
+    let width: u32 = if v4 { 32 } else { 128 };
+    let mut next = (start <= end).then_some(start);
+    std::iter::from_fn(move || {
+        let at = next?;
+        let fits = (end - at).checked_add(1).map_or(width, u128::ilog2);
+        let host = at.trailing_zeros().min(width).min(fits);
+        let last = at | !mask_v6((128 - host) as u8);
+        next = (last < end).then(|| last + 1);
+        Some(IpCidr {
+            addr: from_bits(v4, at),
+            prefix: (width - host) as u8,
+        })
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -24,6 +68,17 @@ pub struct IpCidr {
 }
 
 impl IpCidr {
+    pub fn new(addr: IpAddr, prefix: u8) -> Option<IpCidr> {
+        (prefix <= width(addr)).then_some(IpCidr { addr, prefix })
+    }
+
+    pub fn host(addr: IpAddr) -> IpCidr {
+        IpCidr {
+            addr,
+            prefix: width(addr),
+        }
+    }
+
     pub fn parse(text: &str) -> Option<IpCidr> {
         parse_prefix(text).map(|(addr, prefix)| IpCidr { addr, prefix })
     }
@@ -34,14 +89,22 @@ impl IpCidr {
 
     /// An address of the other family is never inside; an IPv4-mapped one is not unmapped here.
     pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.addr, ip) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                u32::from(net) & mask_v4(self.prefix) == u32::from(ip) & mask_v4(self.prefix)
-            }
-            (IpAddr::V6(net), IpAddr::V6(ip)) => {
-                u128::from(net) & mask_v6(self.prefix) == u128::from(ip) & mask_v6(self.prefix)
-            }
-            _ => false,
+        same_net(self.addr, ip, self.prefix)
+    }
+
+    /// The first and last address as numbers, an IPv4 one below `2^32`.
+    pub fn range(&self) -> (u128, u128) {
+        let host_bits = width(self.addr).saturating_sub(self.prefix);
+        let host = !mask_v6(128 - host_bits);
+        let start = to_bits(self.addr) & !host;
+        (start, start | host)
+    }
+
+    #[must_use]
+    pub fn masked(&self) -> IpCidr {
+        IpCidr {
+            addr: from_bits(self.is_ipv4(), self.range().0),
+            prefix: self.prefix,
         }
     }
 }
@@ -77,14 +140,16 @@ pub struct IpCidrSet {
     v6: Vec<(u128, u128)>,
 }
 
-fn mask_v4(bits: u8) -> u32 {
+#[inline]
+pub fn mask_v4(bits: u8) -> u32 {
     match bits {
         0 => 0,
         b => u32::MAX << (32 - u32::from(b.min(32))),
     }
 }
 
-fn mask_v6(bits: u8) -> u128 {
+#[inline]
+pub fn mask_v6(bits: u8) -> u128 {
     match bits {
         0 => 0,
         b => u128::MAX << (128 - u32::from(b.min(128))),
@@ -135,10 +200,9 @@ impl IpCidrSet {
         }
     }
 
-    /// Sorts and coalesces overlapping and adjacent ranges.
     pub fn merge(&mut self) {
-        merge_ranges(&mut self.v4, u32::MAX);
-        merge_ranges(&mut self.v6, u128::MAX);
+        merge_ranges(&mut self.v4, |last| last.saturating_add(1));
+        merge_ranges(&mut self.v6, |last| last.saturating_add(1));
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -175,80 +239,28 @@ impl Extend<(IpAddr, u8)> for IpCidrSet {
 }
 
 impl IpCidrSet {
-    /// Visits each range's minimal prefix cover in stored range order, IPv4 first.
     /// Call `merge` first when global ascending order and coalescing are needed.
-    pub fn try_prefixes<E>(
-        &self,
-        mut f: impl FnMut((IpAddr, u8)) -> Result<(), E>,
-    ) -> Result<(), E> {
-        for &(from, to) in &self.v4 {
-            let mut start = u64::from(from);
-            let end = u64::from(to);
-            while start <= end {
-                let align = start.trailing_zeros().min(32);
-                let span = 64 - (end - start + 1).leading_zeros() - 1;
-                let size = align.min(span);
-                f((IpAddr::V4(Ipv4Addr::from(start as u32)), (32 - size) as u8))?;
-                start += 1u64 << size;
-            }
-        }
-        for &(from, to) in &self.v6 {
-            let mut start = from;
-            loop {
-                let align = start.trailing_zeros();
-                let remaining = to - start;
-                let span = if remaining == u128::MAX {
-                    128
-                } else {
-                    127 - (remaining + 1).leading_zeros()
-                };
-                let size = align.min(span);
-                f((IpAddr::V6(Ipv6Addr::from(start)), (128 - size) as u8))?;
-                let step = if size == 128 {
-                    u128::MAX
-                } else {
-                    (1u128 << size) - 1
-                };
-                match start.checked_add(step) {
-                    Some(last) if last < to => start = last + 1,
-                    _ => break,
-                }
-            }
-        }
-        Ok(())
+    pub fn prefixes(&self) -> impl Iterator<Item = IpCidr> {
+        let v4 = self.v4.iter();
+        let v4 = v4.flat_map(|&(from, to)| cover(true, from.into(), to.into()));
+        v4.chain(
+            self.v6
+                .iter()
+                .flat_map(|&(from, to)| cover(false, from, to)),
+        )
     }
 }
 
-fn merge_ranges<T: Copy + Ord + Bounded>(ranges: &mut Vec<(T, T)>, max: T) {
+/// Sorts and coalesces overlapping and adjacent ranges; `next` saturates at the last value.
+pub fn merge_ranges<T: Copy + Ord>(ranges: &mut Vec<(T, T)>, next: impl Fn(T) -> T) {
     ranges.sort_unstable();
-    let mut out: Vec<(T, T)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.1 == max || last.1.next() >= from => {
-                if to > last.1 {
-                    last.1 = to;
-                }
-            }
-            _ => out.push((from, to)),
+    ranges.dedup_by(|later, kept| {
+        let joins = next(kept.1) >= later.0;
+        if joins {
+            kept.1 = kept.1.max(later.1);
         }
-    }
-    *ranges = out;
-}
-
-trait Bounded {
-    fn next(self) -> Self;
-}
-
-impl Bounded for u32 {
-    fn next(self) -> Self {
-        self.saturating_add(1)
-    }
-}
-
-impl Bounded for u128 {
-    fn next(self) -> Self {
-        self.saturating_add(1)
-    }
+        joins
+    });
 }
 
 fn range_contains<T: Copy + Ord>(ranges: &[(T, T)], value: T) -> bool {
@@ -303,12 +315,7 @@ mod tests {
     }
 
     fn prefixes(set: &IpCidrSet) -> Vec<(IpAddr, u8)> {
-        let mut out = Vec::new();
-        let Ok(()) = set.try_prefixes(|prefix| {
-            out.push(prefix);
-            Ok::<_, std::convert::Infallible>(())
-        });
-        out
+        set.prefixes().map(|net| (net.addr, net.prefix)).collect()
     }
 
     #[test]

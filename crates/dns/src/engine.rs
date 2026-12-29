@@ -136,10 +136,6 @@ impl Resolver {
         }
     }
 
-    pub fn mode(&self) -> DnsMode {
-        self.enhancer.mode
-    }
-
     pub fn hosts(&self) -> &Hosts {
         &self.hosts
     }
@@ -154,14 +150,6 @@ impl Resolver {
 
     pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
         self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.is_fake(ip))
-    }
-
-    pub fn fake_ip_reverse(&self, ip: IpAddr) -> Option<Host> {
-        self.fake_ip_host(ip)
-    }
-
-    pub fn find_host_by_ip(&self, ip: IpAddr) -> Option<Host> {
-        self.host_for(ip).map(|(host, _)| host)
     }
 
     pub fn find_answer_by_ip(&self, ip: IpAddr) -> Option<(Host, Option<u64>)> {

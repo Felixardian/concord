@@ -97,17 +97,6 @@ impl Engine {
         }
     }
 
-    /// Refused, with a warning, when the engine is not in a lifetime that admits it.
-    pub async fn start_listeners(self: &Arc<Self>) {
-        let started = match self.life_ticket() {
-            Ok(ticket) => self.start_listeners_with(ticket, None).await,
-            Err(err) => Err(err),
-        };
-        if let Err(err) = started {
-            tracing::warn!("start listeners: {err}");
-        }
-    }
-
     pub async fn start_listeners_with(
         self: &Arc<Self>,
         ticket: LifeTicket,

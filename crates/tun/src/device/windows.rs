@@ -1,5 +1,6 @@
 use super::*;
 use crate::options::TunOptions;
+use crate::route::Family;
 
 /// tun-rs answers from wintun's rings without drawing on Tokio's cooperative budget, which only
 /// its wait on an empty read ring does (`vendor/tun-rs/src/async_device/windows/mod.rs`,
@@ -38,16 +39,13 @@ pub(super) fn set_windows_dns(
     device: &tun_rs::AsyncDevice,
     options: &TunOptions,
 ) -> io::Result<()> {
-    for (addresses, is_v4) in [
-        (&options.inet4_address, true),
-        (&options.inet6_address, false),
-    ] {
-        let Some(first) = addresses.first() else {
+    for family in [Family::V4, Family::V6] {
+        if options.addresses(family).is_empty() {
             continue;
-        };
-        match first.next_host().filter(|_| options.auto_route) {
+        }
+        match options.resolver(family).filter(|_| options.auto_route) {
             Some(server) => device.set_dns_servers(&[server]),
-            None => device.clear_dns_servers(is_v4),
+            None => device.clear_dns_servers(family == Family::V4),
         }
         .map_err(|err| in_step("set the DNS servers", err))?;
     }
@@ -92,7 +90,7 @@ pub(super) fn add_ipv4_addresses(
     };
 
     for prefix in prefixes.iter().skip(1) {
-        let std::net::IpAddr::V4(addr) = prefix.addr() else {
+        let std::net::IpAddr::V4(addr) = prefix.addr else {
             continue;
         };
         let mut row = MIB_UNICASTIPADDRESS_ROW::default();
@@ -112,7 +110,7 @@ pub(super) fn add_ipv4_addresses(
             },
             sin_zero: [0; 8],
         };
-        row.OnLinkPrefixLength = prefix.len();
+        row.OnLinkPrefixLength = prefix.prefix;
         row.DadState = IpDadStatePreferred;
         #[allow(unsafe_code, reason = "IP Helper adds the address")]
         // SAFETY: `row` was initialized above and outlives the call, which only reads it.

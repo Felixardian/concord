@@ -2,7 +2,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use concord_common::addr::unmap;
+use concord_common::addr::{join_host_port, unmap};
 use concord_common::mesh::TAILSCALE;
 use concord_common::{
     Address, CORE_NAME, ConnMeta, ConnTiming, DialCx, DialEnv, DnsMode, FlowKey, FlowMeta, Host,
@@ -54,7 +54,6 @@ pub(crate) struct FlowState {
     pub process: Option<Arc<ProcessInfo>>,
     pub process_looked_up: bool,
     pub ip_resolved: bool,
-    pub dscp: u8,
     pub observed: Observed,
     /// The request a MITM upstream is dialed for, which HTTP rules read.
     pub http: Option<Arc<HttpFacts>>,
@@ -110,7 +109,6 @@ impl FlowState {
     }
 
     pub fn new(meta: FlowMeta) -> Self {
-        let dscp = meta.dscp;
         let (host, dst_ip) = match &meta.dst {
             Address::Socket(addr) => (None, Some(unmap(addr.ip()))),
             Address::Domain(host, _) => match host_ip(host) {
@@ -142,7 +140,6 @@ impl FlowState {
             }),
             process_looked_up: inner,
             ip_resolved: false,
-            dscp,
             observed: Observed::default(),
             http: None,
             resolved: Vec::new(),
@@ -257,11 +254,7 @@ impl FlowState {
             .map(ToString::to_string)
             .or_else(|| self.dst_ip.map(|ip| ip.to_string()))
             .unwrap_or_else(|| "<nil>".to_string());
-        if host.contains(':') {
-            format!("[{host}]:{}", self.port)
-        } else {
-            format!("{host}:{}", self.port)
-        }
+        join_host_port(&host, self.port)
     }
 
     pub fn source_detail(&self) -> String {

@@ -430,56 +430,6 @@ impl<'a> Track<'a> {
     }
 
     #[inline]
-    pub(crate) fn is_pass(&self, prog: &Prog, idx: u32) -> bool {
-        self.pass_target.is_some() && prog.table.target(idx) == self.pass_target
-    }
-
-    #[inline]
-    pub(crate) fn is_disabled(&self, idx: u32) -> bool {
-        self.has_disabled && self.stats.is_disabled(idx)
-    }
-
-    #[inline]
-    pub(crate) fn all_disabled(&self, start: u32, end: u32) -> bool {
-        self.has_disabled && !self.stats.any_enabled(start, end)
-    }
-
-    pub(crate) fn first_enabled(
-        &self,
-        mut from: u32,
-        end: u32,
-        mut next: impl FnMut(u32) -> Option<u32>,
-    ) -> Option<u32> {
-        loop {
-            let idx = next(from)?;
-            if !self.is_disabled(idx) {
-                return Some(idx);
-            }
-            from = idx + 1;
-            if from >= end {
-                return None;
-            }
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn queue_miss(&mut self, from: u32, to: u32) {
-        if !self.count || to <= from {
-            return;
-        }
-        if self.miss_from == self.miss_to {
-            self.miss_from = from;
-            self.miss_to = to;
-        } else if self.miss_to == from {
-            self.miss_to = to;
-        } else {
-            self.flush_misses();
-            self.miss_from = from;
-            self.miss_to = to;
-        }
-    }
-
-    #[inline]
     pub(crate) fn flush_misses(&mut self) {
         if self.miss_to > self.miss_from {
             let ts = self.now();
@@ -487,46 +437,6 @@ impl<'a> Track<'a> {
                 .record_run_miss(self.seg_start, self.miss_from, self.miss_to, ts);
             self.miss_from = 0;
             self.miss_to = 0;
-        }
-    }
-
-    #[inline]
-    pub(crate) fn enter_barrier(&mut self, idx: u32) {
-        self.flush_misses();
-        self.seg_start = idx;
-    }
-
-    #[inline]
-    pub(crate) fn leave_barrier(&mut self, idx: u32) {
-        self.flush_misses();
-        self.seg_start = idx + 1;
-    }
-
-    #[inline]
-    pub(crate) fn record_hit(&mut self, idx: u32) {
-        if self.count {
-            self.flush_misses();
-            let ts = self.now();
-            self.stats.record_hit(idx, ts);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn record_miss(&mut self, idx: u32) {
-        if self.count {
-            let ts = self.now();
-            self.stats.record_miss(idx, ts);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn record_run(&mut self, start: u32, end: u32, found: Option<u32>) {
-        match found {
-            Some(idx) => {
-                self.queue_miss(start, idx);
-                self.record_hit(idx);
-            }
-            None => self.queue_miss(start, end),
         }
     }
 }
@@ -613,57 +523,92 @@ impl Tracker for Track<'_> {
 
     #[inline]
     fn is_pass(&self, prog: &Prog, idx: u32) -> bool {
-        Track::is_pass(self, prog, idx)
+        self.pass_target.is_some() && prog.table.target(idx) == self.pass_target
     }
 
     #[inline]
     fn is_disabled(&self, idx: u32) -> bool {
-        Track::is_disabled(self, idx)
+        self.has_disabled && self.stats.is_disabled(idx)
     }
 
     #[inline]
     fn all_disabled(&self, start: u32, end: u32) -> bool {
-        Track::all_disabled(self, start, end)
+        self.has_disabled && !self.stats.any_enabled(start, end)
     }
 
-    #[inline]
     fn first_enabled(
         &self,
-        from: u32,
+        mut from: u32,
         end: u32,
-        next: impl FnMut(u32) -> Option<u32>,
+        mut next: impl FnMut(u32) -> Option<u32>,
     ) -> Option<u32> {
-        Track::first_enabled(self, from, end, next)
+        loop {
+            let idx = next(from)?;
+            if !self.is_disabled(idx) {
+                return Some(idx);
+            }
+            from = idx + 1;
+            if from >= end {
+                return None;
+            }
+        }
     }
 
     #[inline]
     fn enter_barrier(&mut self, idx: u32) {
-        Track::enter_barrier(self, idx);
+        self.flush_misses();
+        self.seg_start = idx;
     }
 
     #[inline]
     fn leave_barrier(&mut self, idx: u32) {
-        Track::leave_barrier(self, idx);
+        self.flush_misses();
+        self.seg_start = idx + 1;
     }
 
     #[inline(always)]
     fn queue_miss(&mut self, from: u32, to: u32) {
-        Track::queue_miss(self, from, to);
+        if !self.count || to <= from {
+            return;
+        }
+        if self.miss_from == self.miss_to {
+            self.miss_from = from;
+            self.miss_to = to;
+        } else if self.miss_to == from {
+            self.miss_to = to;
+        } else {
+            self.flush_misses();
+            self.miss_from = from;
+            self.miss_to = to;
+        }
     }
 
     #[inline]
     fn record_hit(&mut self, idx: u32) {
-        Track::record_hit(self, idx);
+        if self.count {
+            self.flush_misses();
+            let ts = self.now();
+            self.stats.record_hit(idx, ts);
+        }
     }
 
     #[inline]
     fn record_miss(&mut self, idx: u32) {
-        Track::record_miss(self, idx);
+        if self.count {
+            let ts = self.now();
+            self.stats.record_miss(idx, ts);
+        }
     }
 
     #[inline]
     fn record_run(&mut self, start: u32, end: u32, found: Option<u32>) {
-        Track::record_run(self, start, end, found);
+        match found {
+            Some(idx) => {
+                self.queue_miss(start, idx);
+                self.record_hit(idx);
+            }
+            None => self.queue_miss(start, end),
+        }
     }
 
     #[inline]
@@ -698,10 +643,7 @@ mod tests {
                 user_agent: user_agent.map(Into::into),
             })
         });
-        let ctx = MatchCtx {
-            geo: &kit.geo,
-            dscp: flow.dscp,
-        };
+        let ctx = MatchCtx::new(&kit.geo);
         let mut run = if counted {
             program.start()
         } else {

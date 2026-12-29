@@ -133,6 +133,11 @@ impl Control {
         })
     }
 
+    /// The kinds of geo database, in the order an update of them all takes.
+    pub fn geo_kinds() -> [&'static str; 3] {
+        concord_engine::Engine::geo_kinds()
+    }
+
     /// Starts an update of `kind`, or joins the one already running, and resolves with how it
     /// ended.
     pub fn geo_update_outcome(

@@ -1,6 +1,7 @@
 use std::io;
 
 use bytes::{Buf, Bytes, BytesMut};
+use concord_netstack::wire::{finish, sum_bytes};
 use quinn_proto::VarInt;
 use quinn_proto::coding::Codec;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -92,16 +93,8 @@ pub(super) fn decrement_hop(packet: &mut [u8]) -> bool {
             }
             header[8] -= 1;
             header[10..12].fill(0);
-            let mut sum: u32 = header
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&word| u32::from(u16::from_be_bytes(word)))
-                .sum();
-            while sum >> 16 != 0 {
-                sum = (sum & 0xffff) + (sum >> 16);
-            }
-            header[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+            let sum = finish(sum_bytes(0, header));
+            header[10..12].copy_from_slice(&sum.to_be_bytes());
             true
         }
         Some(6) => match packet.first_chunk_mut::<40>() {

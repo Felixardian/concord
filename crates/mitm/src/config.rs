@@ -30,7 +30,6 @@ pub struct ParseEnv {
 }
 
 pub struct Config {
-    pub enable: bool,
     pub decrypt_tls: bool,
     pub ca_fingerprint: String,
     pub hosts: HostList,
@@ -208,7 +207,6 @@ pub(crate) struct CompiledSection {
 impl Config {
     fn from_limits(def: &MitmDef, limits: Limits) -> Config {
         Config {
-            enable: def.enable,
             decrypt_tls: def.decrypt_tls.unwrap_or(true),
             ca_fingerprint: normalize_fingerprint(&def.ca_fingerprint),
             hosts: HostList::default(),
@@ -521,7 +519,7 @@ impl PreparedCandidate {
                         .or_default()
                         .push(Issue {
                             index: wire_index,
-                            kind: crate::view::issue_kind(err.kind),
+                            kind: err.kind,
                             message: err.message,
                         });
                 }
@@ -635,8 +633,7 @@ mod tests {
         let candidate =
             PreparedCandidate::prepare(MitmDef::read(&raw), env, &std::collections::HashMap::new());
         if let Some(issues) = candidate.validation.issues.get("limits") {
-            let mut config = Config::from_limits(&MitmDef::default(), Limits::defaults());
-            config.enable = false;
+            let config = Config::from_limits(&MitmDef::default(), Limits::defaults());
             return (
                 config,
                 issues.iter().map(|issue| issue.message.clone()).collect(),
@@ -666,7 +663,7 @@ mod tests {
         };
         let (mut expected, _) = HostList::parse(&raw.hostname);
         for line in &raw.hostname_disabled {
-            expected.remove(&HostList::parse(std::slice::from_ref(line)).0);
+            expected.remove_entries(&concord_config::mitm::parse_host_line(line).0);
         }
         let (config, errors) = parse_candidate(raw, &env);
         assert_eq!(config.hosts, expected);
@@ -922,7 +919,7 @@ mod tests {
         .unwrap();
         let (config, errors) = parse_candidate(raw, &env);
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(config.enable && config.auto_quic_block);
+        assert!(config.auto_quic_block);
         assert!(config.hosts.matches("x.a.test", 443) && !config.hosts.matches("skip.a.test", 443));
 
         let raw: RawConfig = serde_json::from_value(serde_json::json!({

@@ -3,6 +3,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use concord_common::escape::push_escaped;
+use concord_common::http_text::{self, canonical_header};
 use tokio::io::{AsyncRead, ReadBuf};
 
 const MAX_HEAD: usize = 10 << 20;
@@ -88,20 +89,6 @@ pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-pub(crate) fn canonical_key(key: &str) -> String {
-    let mut out = String::with_capacity(key.len());
-    let mut upper = true;
-    for ch in key.chars() {
-        if upper {
-            out.push(ch.to_ascii_uppercase());
-        } else {
-            out.push(ch.to_ascii_lowercase());
-        }
-        upper = ch == '-';
-    }
-    out
-}
-
 /// Headers as `net/http` writes them: canonical keys, sorted, values of one key
 /// in insertion order.
 #[derive(Clone, Debug, Default)]
@@ -111,7 +98,8 @@ pub(crate) struct HeaderMap {
 
 impl HeaderMap {
     pub fn add(&mut self, key: &str, value: &str) {
-        self.entries.push((canonical_key(key), value.to_string()));
+        self.entries
+            .push((canonical_header(key), value.to_string()));
     }
 
     pub fn set(&mut self, key: &str, value: &str) {
@@ -336,23 +324,7 @@ impl HeadScan {
 }
 
 pub(crate) fn percent_decode(input: &(impl AsRef<[u8]> + ?Sized)) -> io::Result<Vec<u8>> {
-    let bytes = input.as_ref();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0;
-    while let Some(&byte) = bytes.get(idx) {
-        if byte == b'%' {
-            let digit = |at| char::from(*bytes.get(at)?).to_digit(16);
-            let (Some(hi), Some(lo)) = (digit(idx + 1), digit(idx + 2)) else {
-                return Err(invalid("invalid URL escape"));
-            };
-            out.push((hi << 4 | lo) as u8);
-            idx += 3;
-        } else {
-            out.push(byte);
-            idx += 1;
-        }
-    }
-    Ok(out)
+    http_text::percent_decode(input.as_ref()).ok_or_else(|| invalid("invalid URL escape"))
 }
 
 /// Go's `url.URL.EscapedPath` for a path that carries no `RawPath`.
@@ -394,15 +366,6 @@ pub(crate) fn query_unescape(value: &(impl AsRef<[u8]> + ?Sized)) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn canonical_keys_follow_mime_rules() {
-        assert_eq!(
-            canonical_key("sec-websocket-protocol"),
-            "Sec-Websocket-Protocol"
-        );
-        assert_eq!(canonical_key("USER-agent"), "User-Agent");
-    }
 
     #[test]
     fn head_end_accepts_bare_newlines() {

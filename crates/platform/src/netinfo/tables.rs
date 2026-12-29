@@ -74,17 +74,6 @@ impl Tables {
         }
     }
 
-    #[cfg(not(any(unix, windows)))]
-    pub fn read(excluded: &[String]) -> Self {
-        Self {
-            subnets: Vec::new(),
-            interfaces: Vec::new(),
-            local: Vec::new(),
-            default: None,
-            excluded: excluded.to_vec(),
-        }
-    }
-
     /// An interface without an address is missing from the table, so it is looked up live.
     pub fn by_name(&self, name: &str) -> Option<InterfaceInfo> {
         self.interfaces

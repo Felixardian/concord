@@ -4,11 +4,10 @@ use concord_download::FetchErrorKind;
 use concord_group::{
     DelayTarget, NodeStateView, NodeView, Outbounds, ProviderError, ProxyProvider,
 };
-use concord_rules::Format;
 
 use super::Engine;
 use crate::error::{BoxError, Failure, ResourceError};
-use crate::resources::{Loaded, RuleProvider, RuleProviders, behavior_of};
+use crate::resources::{Loaded, RuleProvider, RuleProviders};
 use crate::views::{ProviderHolds, ProviderView};
 
 /// The proxy and rule providers of the config in force.
@@ -113,7 +112,7 @@ impl<'a> Providers<'a> {
     }
 
     /// `update` for a name a rule provider shares.
-    pub async fn update_proxy(&self, name: &str) -> Result<(), Failure> {
+    async fn update_proxy(&self, name: &str) -> Result<(), Failure> {
         self.proxy_provider(name)?
             .update()
             .await
@@ -218,8 +217,8 @@ fn proxy_provider_view(provider: &ProxyProvider) -> ProviderView {
 fn rule_provider_view(provider: &RuleProvider) -> ProviderView {
     let set = provider.handle.load();
     let loaded = set.format().map(|_| set.behavior());
-    let behavior = provider.def.behavior.map(behavior_of).or(loaded);
-    let format = provider.def.format.map(Format::from).or(set.format());
+    let behavior = provider.def.behavior.or(loaded);
+    let format = provider.def.format.or(set.format());
     let (updated_at, load_error) = match provider.loaded() {
         Loaded::NotYet => (None, None),
         Loaded::Failed(err) => (None, Some(err)),
@@ -367,7 +366,6 @@ mod tests {
                 size_limit: 0,
             }),
             fallback: Vec::new(),
-            path_in_bundle: String::new(),
             from_module: false,
             raw: Default::default(),
         }];

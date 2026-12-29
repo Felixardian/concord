@@ -17,7 +17,7 @@ use std::task::{Context, Poll, ready};
 use concord_common::idle::hold_all;
 use concord_common::resets::Resets;
 use concord_common::stream_buffer::{self, BufferRequirements, StreamBuffer};
-use concord_common::{BoxStream, IdleConnections, Stream, Tasks};
+use concord_common::{BoxStream, Guarded, IdleConnections, Stream, Tasks};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -377,14 +377,10 @@ enum Incoming {
     Failed(Arc<io::Error>),
 }
 
-/// Keeps the connection leases alive until both halves are gone; never locked.
-type Keep = Arc<Mutex<Vec<Box<dyn Send>>>>;
-
 struct XhttpWrite {
     writer: Upload,
     /// Why a stream-up upload was refused, which its next write reports.
     failure: Option<Arc<OnceLock<Arc<io::Error>>>>,
-    _keep: Keep,
 }
 
 impl XhttpWrite {
@@ -398,7 +394,6 @@ impl XhttpWrite {
 
 struct XhttpRead {
     incoming: Incoming,
-    _keep: Keep,
 }
 
 /// One xhttp connection: writes go to the uplink requests, reads wait for the
@@ -406,21 +401,21 @@ struct XhttpRead {
 struct XhttpConn {
     write: XhttpWrite,
     read: XhttpRead,
+    /// The connection leases, which last until both halves are gone.
+    keep: Vec<Box<dyn Send>>,
 }
 
 impl XhttpConn {
     fn new(writer: Upload, pending: Pending, keep: Vec<Box<dyn Send>>) -> XhttpConn {
-        let keep = Arc::new(Mutex::new(keep));
         XhttpConn {
             write: XhttpWrite {
                 writer,
                 failure: None,
-                _keep: keep.clone(),
             },
             read: XhttpRead {
                 incoming: Incoming::Waiting(pending),
-                _keep: keep,
             },
+            keep,
         }
     }
 }
@@ -519,8 +514,12 @@ impl Stream for XhttpConn {
     }
 
     fn into_split(self: Box<Self>) -> (concord_common::BoxRead, concord_common::BoxWrite) {
-        let XhttpConn { write, read } = *self;
-        (Box::new(read), Box::new(write))
+        let XhttpConn { write, read, keep } = *self;
+        let keep = Arc::new(Mutex::new(keep));
+        (
+            Box::new(Guarded::new(read, Some(keep.clone()))),
+            Box::new(Guarded::new(write, Some(keep))),
+        )
     }
 }
 

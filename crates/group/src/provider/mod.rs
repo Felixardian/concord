@@ -609,17 +609,6 @@ impl ProxyProvider {
         Claim::take(&self.updating).ok_or(ProviderError::Updating)
     }
 
-    pub async fn definition(
-        &self,
-        name: &str,
-    ) -> Result<Option<Map<String, Value>>, ProviderError> {
-        let snapshot = self.nodes();
-        let Some(index) = snapshot.winner(name) else {
-            return Ok(None);
-        };
-        self.definition_at(snapshot, index).await.map(Some)
-    }
-
     pub(crate) async fn definition_at(
         &self,
         snapshot: Arc<ProviderNodes>,

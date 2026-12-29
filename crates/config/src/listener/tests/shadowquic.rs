@@ -39,7 +39,6 @@ fn shadowquic_reads_mihomo_defaults_and_explicit_options() {
                 rate_limit: 0,
             },
             alpn: vec!["h3".into()],
-            zero_rtt: false,
             congestion: Congestion::default(),
             up: String::new(),
             down: String::new(),
@@ -80,7 +79,6 @@ fn shadowquic_reads_mihomo_defaults_and_explicit_options() {
     assert_eq!(ip_def.jls_upstream.proxy, "out");
     assert_eq!(ip_def.jls_upstream.rate_limit, 64_000);
     assert_eq!(ip_def.alpn, vec!["h3", "sq"]);
-    assert!(ip_def.zero_rtt);
     assert_eq!(ip_def.cwnd, 64);
     assert_eq!(
         (ip_def.congestion, ip_def.bbr_profile),

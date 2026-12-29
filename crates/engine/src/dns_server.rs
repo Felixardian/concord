@@ -4,12 +4,13 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use concord_common::dns_relay::framed;
 use concord_common::quota::Quota;
 use concord_common::{Initiator, Tasks};
 use concord_config::net::listen_address;
 use concord_dns::{Admission, admit};
 use concord_tunnel::Runtime;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio_util::sync::CancellationToken;
@@ -61,12 +62,8 @@ impl Drop for DnsServer {
 }
 
 fn bound_socket(addr: SocketAddr, ty: Type, protocol: Protocol, mark: u32) -> io::Result<Socket> {
-    let socket = Socket::new(Domain::for_address(addr), ty, Some(protocol))?;
-    if mark != 0 {
-        concord_platform::set_routing_mark(&socket, mark)?;
-    }
     let wildcard = addr.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-    concord_platform::prepare_listener(&socket, wildcard)?;
+    let socket = concord_platform::listener_socket(addr, ty, Some(protocol), wildcard, mark)?;
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     Ok(socket)
@@ -279,11 +276,8 @@ where
                 answered.ok_or(io::ErrorKind::InvalidData)?
             }
         };
-        let len = u16::try_from(answer.len()).map_err(|_| io::ErrorKind::InvalidData)?;
-        let mut framed = Vec::with_capacity(answer.len() + 2);
-        framed.extend_from_slice(&len.to_be_bytes());
-        framed.extend_from_slice(&answer);
-        tokio::time::timeout(STREAM_WRITE_TIMEOUT, stream.write_all(&framed))
+        let answer = framed(&answer).ok_or(io::ErrorKind::InvalidData)?;
+        tokio::time::timeout(STREAM_WRITE_TIMEOUT, stream.write_all(&answer))
             .await
             .map_err(|_| io::ErrorKind::TimedOut)??;
     }

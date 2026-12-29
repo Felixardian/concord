@@ -29,16 +29,15 @@ pub fn plan_linux(options: &TunOptions, iface: &IfaceInfo) -> io::Result<Plan> {
     plan.steps.push(Step::RpFilter {
         ifname: iface.name.clone(),
     });
-    let gateway = |addrs: &[Prefix]| addrs.first().and_then(Prefix::next_host);
     for dest in auto_route_ranges(options, Os::Linux) {
-        let addrs = if dest.is_ipv4() {
-            &options.inet4_address
+        let family = if dest.is_ipv4() {
+            Family::V4
         } else {
-            &options.inet6_address
+            Family::V6
         };
         plan.steps.push(Step::Route(RouteSpec {
             dest,
-            gateway: gateway(addrs),
+            gateway: options.resolver(family),
             if_index: iface.index,
             table: Some(table),
         }));
@@ -60,10 +59,7 @@ pub fn plan_linux(options: &TunOptions, iface: &IfaceInfo) -> io::Result<Plan> {
         None => build_rules(options, &iface.name, table, range),
     };
     plan.steps.extend(rules.into_iter().map(Step::Rule));
-    let servers: Vec<_> = [&options.inet4_address, &options.inet6_address]
-        .into_iter()
-        .filter_map(|addresses| gateway(addresses))
-        .collect();
+    let servers = options.resolvers();
     if !servers.is_empty() {
         plan.steps.push(Step::Dns {
             ifname: iface.name.clone(),
@@ -414,14 +410,14 @@ mod netlink {
             message.header.flags |= RuleFlags::Invert;
         }
         if let Some(dst) = rule.dst {
-            message.header.dst_len = dst.len();
+            message.header.dst_len = dst.prefix;
             message
                 .attributes
-                .push(RuleAttribute::Destination(dst.addr()));
+                .push(RuleAttribute::Destination(dst.addr));
         }
         if let Some(src) = rule.src {
-            message.header.src_len = src.len();
-            message.attributes.push(RuleAttribute::Source(src.addr()));
+            message.header.src_len = src.prefix;
+            message.attributes.push(RuleAttribute::Source(src.addr));
         }
         let attributes = &mut message.attributes;
         match rule.action {
@@ -464,10 +460,10 @@ mod netlink {
 
     fn route_message(spec: &RouteSpec) -> rtnetlink::packet_route::route::RouteMessage {
         let prefix = spec.dest;
-        match prefix.addr() {
+        match prefix.addr {
             IpAddr::V4(dest) => {
                 let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
-                    .destination_prefix(dest, prefix.len())
+                    .destination_prefix(dest, prefix.prefix)
                     .output_interface(spec.if_index);
                 if let Some(IpAddr::V4(gateway)) = spec.gateway {
                     builder = builder.gateway(gateway);
@@ -479,7 +475,7 @@ mod netlink {
             }
             IpAddr::V6(dest) => {
                 let mut builder = RouteMessageBuilder::<Ipv6Addr>::new()
-                    .destination_prefix(dest, prefix.len())
+                    .destination_prefix(dest, prefix.prefix)
                     .output_interface(spec.if_index);
                 if let Some(IpAddr::V6(gateway)) = spec.gateway {
                     builder = builder.gateway(gateway);

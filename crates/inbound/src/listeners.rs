@@ -30,12 +30,6 @@ use crate::transparent::{Transparent, handle_redir, handle_tproxy};
 use crate::{ListenError, ListenerKind};
 use crate::{http, socks};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Bound {
-    pub kind: ListenerKind,
-    pub addr: SocketAddr,
-}
-
 /// A port is kept across a reload while all of these stay the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PortKey {
@@ -194,17 +188,6 @@ impl Listeners {
         }
     }
 
-    /// The global ports of `spec` alone; every other listener closes.
-    pub async fn reconcile(
-        &self,
-        spec: &ListenSpec,
-        handler: Arc<dyn FlowHandler>,
-        tasks: Tasks,
-    ) -> Vec<ListenError> {
-        self.reconcile_with(spec, Vec::new(), handler, None, tasks)
-            .await
-    }
-
     /// Brings the listeners in line with `spec` and `named`. Updates are per-port atomic
     /// rather than whole-set atomic: a live port whose bind address, sockets and protocol are
     /// unchanged keeps its socket and serves the new generation; a changed port closes before
@@ -268,23 +251,6 @@ impl Listeners {
             let err = owner_cancellation(err);
             tracing::warn!(%err, "listener owner runtime stopped before draining listeners");
         }
-    }
-
-    pub async fn bound(&self) -> Vec<Bound> {
-        let running = self.running.lock().await;
-        ListenerKind::ALL
-            .into_iter()
-            .filter_map(|kind| {
-                let port = running
-                    .get(&ListenerId::Global(kind))?
-                    .iter()
-                    .find(|port| port.listening())?;
-                Some(Bound {
-                    kind,
-                    addr: port.local,
-                })
-            })
-            .collect()
     }
 
     /// The addresses `id` listens on, in the order its ports were bound.
@@ -788,6 +754,10 @@ fn tunnel(ctx: &ListenCtx, stream: TcpStream, peer: Peer, target: Address) {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/global.rs"]
+mod global;
+
+#[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
     reason = "loopback test clients connect directly"
@@ -804,6 +774,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::{Notify, watch};
 
+    use super::global::GlobalPorts;
     use super::*;
 
     struct TaggedHandler {

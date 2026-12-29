@@ -62,18 +62,6 @@ impl Outbounds {
         self.refresh_picks();
     }
 
-    /// Whether routing moved.
-    pub async fn select(&self, group: &str, proxy: &str) -> Result<bool, SelectError> {
-        let staged = self.stage_selection(group, proxy)?;
-        self.probe_selection(&staged).await;
-        Ok(self.settle_selection(staged))
-    }
-
-    /// [`Self::prepare_selection`] and [`Self::publish_selection`] at once.
-    pub fn stage_selection(&self, group: &str, proxy: &str) -> Result<Staged, SelectError> {
-        Ok(self.publish_selection(self.prepare_selection(group, proxy)?))
-    }
-
     /// Checks that `proxy` may be picked in `group`, or cleared when empty, and changes
     /// nothing: the pick and the pending one stand until [`Self::publish_selection`].
     pub fn prepare_selection(&self, group: &str, proxy: &str) -> Result<Prepared, SelectError> {

@@ -9,7 +9,8 @@ use crate::body::{BodyState, Coding, Content, ExchangeBody, WholeBody, empty, fa
 use crate::body_pool::BodyLease;
 use crate::capture::{AnsweredBy, Cap, PHASE_REQUEST, PHASE_RESPONSE};
 use crate::exchange::{
-    Answer, OutRequest, RULE_SCRIPT, ReplyError, Sent, Target, has_response_body, set_length,
+    Answer, OutRequest, RULE_SCRIPT, ReplyError, Sent, Target, Verdict, has_response_body,
+    set_length,
 };
 use crate::headers::{
     from_list, is_grpc, parse_header_list, remove_hop_by_hop, script_header, to_list, with_host,
@@ -167,20 +168,22 @@ impl Session {
         out: &mut OutRequest,
         target: &mut Target,
         script: &Arc<Script>,
-    ) {
+    ) -> Verdict {
         if target.http1 {
-            return;
+            return Verdict::Send;
         }
         let address = out.url.raw.clone();
         if let Err(why) = self.core.check_script_pressure(script.kind) {
             self.left_undone(&target.cap, PHASE_REQUEST, why, &script.label(), &address);
-            return;
+            return Verdict::Send;
         }
         let read = if script.requires_body && !out.streamed {
             let record = (&target.cap, PHASE_REQUEST);
             let (headers, body) = (&mut out.headers, &mut out.body);
             let read = self.buffer_for_script(script, &address, record, headers, body);
-            let Some(read) = read.await else { return };
+            let Some(read) = read.await else {
+                return Verdict::Send;
+            };
             Some(read)
         } else {
             None
@@ -200,17 +203,16 @@ impl Session {
             .run_script(script, &address, invocation, &target.cap, PHASE_REQUEST)
             .await
         else {
-            return;
+            return Verdict::Send;
         };
         let ran = |applied, target: &Target| {
             self.script_ran(applied, script, &address, &target.cap, PHASE_REQUEST);
         };
         if result.abort {
             ran(Ok(()), target);
-            target.abort = true;
             self.answered(target, AnsweredBy::Script, RULE_SCRIPT, &script.name);
             tracing::info!("[MITM] {} aborted {address}", script.label());
-            return;
+            return Verdict::Abort;
         }
         if let Some(response) = result.response.take() {
             let mut answer = script_answer(response);
@@ -219,17 +221,23 @@ impl Session {
             let applied = lease.cover(if carries { answer.body.len() } else { 0 });
             ran(applied, target);
             if applied.is_err() {
-                return;
+                return Verdict::Send;
             }
             answer.body = leased(answer.body, lease);
-            target.answer = Some(answer);
             self.answered(target, AnsweredBy::Script, RULE_SCRIPT, &script.name);
             tracing::info!("[MITM] {} answered {address}", script.label());
-            return;
+            return Verdict::Answer(answer);
         }
-        let applied =
-            apply_request_script_result(out, target, script, &address, read, &seen, result);
-        ran(applied, target);
+        match apply_request_script_result(out, script, &address, read, &seen, result) {
+            Ok(verdict) => {
+                ran(Ok(()), target);
+                verdict
+            }
+            Err(why) => {
+                ran(Err(why), target);
+                Verdict::Send
+            }
+        }
     }
 
     pub(crate) async fn run_response_script(
@@ -354,13 +362,12 @@ fn seen_head(headers: &HeaderMap, read: Option<&ScriptBody>) -> HeaderMap {
 /// Applies nothing when there is no room for the body it returned; `seen` is what it was given.
 fn apply_request_script_result(
     out: &mut OutRequest,
-    target: &mut Target,
     script: &Script,
     address: &str,
     read: Option<ScriptBody>,
     seen: &HeaderMap,
     result: ScriptResult,
-) -> Result<(), Shortage> {
+) -> Result<Verdict, Shortage> {
     let unread = read.is_none();
     let (mut needed, mut replacement, mut encoded) = (0, None, None);
     if let Some(read) = read {
@@ -389,12 +396,11 @@ fn apply_request_script_result(
             .filter(|host| !host.is_empty());
         let length = frame_script_head(&mut header, replacement.as_ref().unwrap_or(&out.body));
         if invalid_framing || ambiguous_framing(&given, seen, length) {
-            target.abort = true;
             tracing::warn!(
                 "[MITM] {} framed {address} ambiguously; the request is rejected",
                 script.label()
             );
-            return Ok(());
+            return Ok(Verdict::Abort);
         }
         if encoded.is_some_and(|encoded| encoded.goes_on_under(&mut header)) {
             finalize_outbound_headers(&mut header, &out.body);
@@ -429,7 +435,7 @@ fn apply_request_script_result(
     if changed {
         tracing::info!("[MITM] {} rewrote the request of {address}", script.label());
     }
-    Ok(())
+    Ok(Verdict::Send)
 }
 
 /// Whether the framing `given` fails to frame a body of `length` in one way. Handed back

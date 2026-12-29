@@ -1549,7 +1549,6 @@ fn sq_cfg(user: &str, upstream_addr: &str) -> concord_config::listener::ShadowQu
             rate_limit: 0,
         },
         alpn: vec!["h3".into()],
-        zero_rtt: false,
         congestion: Default::default(),
         up: String::new(),
         down: String::new(),

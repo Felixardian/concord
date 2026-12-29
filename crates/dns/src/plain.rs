@@ -3,10 +3,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::Address;
+use concord_common::addr::join_host_port;
 use hickory_proto::op::Message;
 
 use crate::client::{
-    Client, by_deadline, decode, encode, exchange_framed, host_port, is_answer_to, with_random_id,
+    Client, by_deadline, decode, encode, exchange_framed, is_answer_to, with_random_id,
 };
 use crate::dialer::{Connector, Cx, Opened, UdpLink};
 use crate::engine::Resolver;
@@ -97,6 +98,6 @@ impl Client for PlainClient {
             Address::Socket(addr) => addr.ip().to_string(),
             Address::Domain(host, _) => host.to_string(),
         };
-        format!("{scheme}://{}", host_port(&host, self.server.port()))
+        format!("{scheme}://{}", join_host_port(&host, self.server.port()))
     }
 }

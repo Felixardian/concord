@@ -6,6 +6,8 @@ mod select;
 mod tables;
 mod watch;
 
+#[cfg(windows)]
+mod changes;
 #[cfg(unix)]
 mod ifaces;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -28,6 +30,8 @@ use concord_common::sync;
 
 use crate::InterfaceInfo;
 
+#[cfg(windows)]
+pub use changes::NetworkChanges;
 #[cfg(unix)]
 pub(crate) use resolv::parse_resolv_conf;
 pub use tables::{Cache, Tables};
@@ -141,8 +145,6 @@ fn beside(gateway: Ipv4Addr, interface: Option<&str>) -> Option<(Ipv4Addr, Ipv4A
     let subnets = ifaces::subnets();
     #[cfg(windows)]
     let subnets = win::subnets(&win::adapters());
-    #[cfg(not(any(unix, windows)))]
-    let subnets = Vec::new();
     let own = select::own_beside(&subnets, gateway, interface)?;
     Some((gateway, own))
 }

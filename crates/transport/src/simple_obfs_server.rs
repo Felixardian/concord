@@ -6,6 +6,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE;
 use concord_common::BoxStream;
 use concord_common::http_date::http_date;
+use concord_common::http_text::is_token;
 use concord_common::layered::Layered;
 use rand::RngExt;
 
@@ -36,13 +37,6 @@ pub fn wrap_simple_obfs_server(io: BoxStream, mode: ObfsMode) -> BoxStream {
             TlsWrite::new(server_hello),
         )),
     }
-}
-
-fn is_token(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 /// `http.ReadRequest`'s `parseRequestLine`, `validMethod`, `ParseHTTPVersion` and

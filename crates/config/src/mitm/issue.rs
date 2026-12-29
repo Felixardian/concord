@@ -1,19 +1,6 @@
 use std::fmt;
 
-/// What is wrong with a line of the section, for a host that marks lines by kind; the
-/// message says the rest to a person.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum IssueKind {
-    Syntax,
-    Missing,
-    Unknown,
-    Unsupported,
-    Invalid,
-    Pattern,
-    Jq,
-    Resource,
-    Script,
-}
+pub use concord_proto::types::MitmIssueKind as IssueKind;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LineError {

@@ -12,6 +12,7 @@ pub mod console;
 pub mod domain;
 pub mod escape;
 mod excerpt;
+pub mod http_text;
 pub mod meta;
 pub mod options;
 pub mod pressure;

@@ -4,7 +4,6 @@ pub use concord_config::mitm::module::{
     RuleSetDef, RuleSetSource,
 };
 pub use concord_config::mitm::modules::{ModuleProblem, RefusedRule};
-pub use concord_config::mitm::{DataType, IssueKind, UrlAction};
 pub use concord_mitm::{
     Action, AnsweredBy, App, Body, BodyPart, BodyReplacementView, BodyRewriteView, CertificateInfo,
     ContentKind, Exchange, ExchangeFilter, ExchangeList, ExchangeQuery, ExchangeSummary, Facets,

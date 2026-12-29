@@ -3,15 +3,14 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use concord_common::BoxStream;
+use concord_common::addr::join_host_port;
 use concord_common::resets::{Resets, Ticket};
 use concord_common::sync::lock;
 use concord_tls::{TlsConnector, TlsOptions};
 use hickory_proto::op::Message;
 use tokio::time::{Instant, timeout_at};
 
-use crate::client::{
-    Client, Params, by_deadline, exchange_framed, host_port, timed_out, with_random_id,
-};
+use crate::client::{Client, Params, by_deadline, exchange_framed, timed_out, with_random_id};
 use crate::dialer::{Connector, Cx};
 
 const MAX_IDLE: usize = 8;
@@ -138,7 +137,7 @@ impl Client for DotClient {
     }
 
     fn address(&self) -> String {
-        format!("tls://{}", host_port(&self.host, self.port))
+        format!("tls://{}", join_host_port(&self.host, self.port))
     }
 
     fn reset(&self) {

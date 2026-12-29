@@ -72,6 +72,10 @@ impl Engine {
         Ok((home, source, from))
     }
 
+    pub fn geo_kinds() -> [&'static str; GeoFile::ALL.len()] {
+        GeoFile::ALL.map(GeoFile::kind)
+    }
+
     /// Starts an update of `kind`, or joins the one already running, and resolves with how it
     /// ended.
     pub fn geo_update_outcome(

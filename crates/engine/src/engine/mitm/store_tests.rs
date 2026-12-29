@@ -201,7 +201,6 @@ impl Rig {
             ceilings: None,
             memory: None,
             home,
-            trust: TrustStore::from_parts(Vec::new(), &[], Vec::new()),
             dialer: tunnel.upstream_dialer(),
             clock: Arc::new(DeviceClock),
             events: events_sink,

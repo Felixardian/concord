@@ -27,6 +27,10 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use support::*;
 
 impl crate::Resolver {
+    fn find_host_by_ip(&self, ip: IpAddr) -> Option<concord_common::Host> {
+        self.host_for(ip).map(|(host, _)| host)
+    }
+
     fn is_exist_fake_ip(&self, ip: IpAddr) -> bool {
         self.enhancer.fake_ip_enabled() && self.enhancer.pools().any(|pool| pool.exists(ip))
     }
@@ -970,7 +974,7 @@ async fn fake_ip_allocates_in_order_and_reverses() {
     let mut cfg = fake_ip_config(server.udp_url());
     cfg.ipv6 = false;
     let (resolver, sink) = build(&cfg);
-    assert_eq!(resolver.mode(), concord_common::DnsMode::FakeIp);
+    assert_eq!(resolver.enhancer.mode, concord_common::DnsMode::FakeIp);
     let first = ask_a(&resolver, "a.fake.test").await;
     assert_eq!(first_a(&first), Some(ip("198.18.0.4")));
     assert_eq!(first.answers[0].ttl, 1);
@@ -983,7 +987,7 @@ async fn fake_ip_allocates_in_order_and_reverses() {
         Some(ip("198.18.0.5"))
     );
     assert_eq!(
-        resolver.fake_ip_reverse(ip("198.18.0.5")).as_deref(),
+        resolver.fake_ip_host(ip("198.18.0.5")).as_deref(),
         Some("b.fake.test")
     );
     assert_eq!(
@@ -1005,7 +1009,7 @@ async fn fake_ip_allocates_in_order_and_reverses() {
         .unwrap();
     assert!(parse(&aaaa).answers.is_empty());
     resolver.flush_fake_ip();
-    assert!(resolver.fake_ip_reverse(ip("198.18.0.4")).is_none());
+    assert!(resolver.fake_ip_host(ip("198.18.0.4")).is_none());
 }
 
 #[tokio::test]
@@ -1040,10 +1044,7 @@ async fn a_burst_of_fake_ips_is_one_snapshot_that_keeps_every_mapping() {
         }
     }
     for (host, addr) in &mapped {
-        assert_eq!(
-            restored.fake_ip_reverse(*addr).as_deref(),
-            Some(host.as_str())
-        );
+        assert_eq!(restored.fake_ip_host(*addr).as_deref(), Some(host.as_str()));
     }
 }
 
@@ -1252,7 +1253,7 @@ async fn redir_host_remembers_answers_and_hosts_answer_the_server_path() {
         Some(sink.records()[0].id),
         "the address keeps the record that gave it out"
     );
-    assert!(resolver.fake_ip_reverse(ip("93.184.216.34")).is_none());
+    assert!(resolver.fake_ip_host(ip("93.184.216.34")).is_none());
     assert!(!resolver.is_fake_ip(ip("93.184.216.34")));
     let pinned = ask_a(&resolver, "pinned.test").await;
     assert_eq!(first_a(&pinned), Some(ip("192.0.2.9")));

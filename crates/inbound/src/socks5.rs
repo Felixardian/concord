@@ -1,8 +1,8 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use concord_common::Address;
-use concord_common::addr::unmap;
+use concord_common::addr_codec::SOCKS;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::spec::{Asks, Authenticated};
@@ -47,52 +47,17 @@ fn refused(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-pub(crate) struct Writer<'a> {
-    out: &'a mut [u8],
-    at: usize,
-}
-
-impl<'a> Writer<'a> {
-    pub(crate) fn new(out: &'a mut [u8]) -> Self {
-        Writer { out, at: 0 }
-    }
-
-    pub(crate) fn put(&mut self, bytes: &[u8]) {
-        if let Some(slot) = self.out.get_mut(self.at..self.at + bytes.len()) {
-            slot.copy_from_slice(bytes);
-            self.at += bytes.len();
-        }
-    }
-}
-
-pub(crate) fn addr_len(addr: &Address) -> io::Result<usize> {
-    Ok(match addr {
-        Address::Socket(SocketAddr::V4(_)) => 1 + 4 + 2,
-        Address::Socket(SocketAddr::V6(_)) => 1 + 16 + 2,
-        Address::Domain(host, _) if host.len() <= 255 => 1 + 1 + host.len() + 2,
-        Address::Domain(..) => return Err(refused("domain name longer than 255 bytes")),
-    })
-}
-
-/// `out` must be `addr_len(addr)` bytes. An IPv4-mapped address goes out as IPv4.
-pub(crate) fn write_addr(out: &mut Writer<'_>, addr: &Address) {
-    match addr {
-        Address::Socket(sock) => match unmap(sock.ip()) {
-            IpAddr::V4(ip) => {
-                out.put(&[ATYP_IPV4]);
-                out.put(&ip.octets());
-            }
-            IpAddr::V6(ip) => {
-                out.put(&[ATYP_IPV6]);
-                out.put(&ip.octets());
-            }
-        },
-        Address::Domain(host, _) => {
-            out.put(&[ATYP_DOMAIN, host.len() as u8]);
-            out.put(host.as_bytes());
-        }
-    }
-    out.put(&addr.port().to_be_bytes());
+/// `head` and then `addr` at the start of `out`, an IPv4-mapped address as IPv4.
+pub(crate) fn write_head(out: &mut [u8], head: [u8; 3], addr: &Address) -> io::Result<usize> {
+    let (start, rest) = out
+        .split_first_chunk_mut()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    *start = head;
+    let written = match addr {
+        Address::Socket(addr) => SOCKS.write_into(&Address::from(*addr), rest),
+        domain => SOCKS.write_into(domain, rest),
+    };
+    Ok(start.len() + written?)
 }
 
 enum WireAddr {
@@ -249,14 +214,8 @@ pub(crate) async fn reply_success<S>(io: &mut S, local: SocketAddr) -> io::Resul
 where
     S: AsyncWrite + Unpin,
 {
-    let bound = Address::Socket(local);
     let mut reply = [0u8; 3 + 1 + 16 + 2];
-    let len = 3 + addr_len(&bound)?;
-    {
-        let mut out = Writer::new(&mut reply);
-        out.put(&[5, 0, 0]);
-        write_addr(&mut out, &bound);
-    }
+    let len = write_head(&mut reply, [5, 0, 0], &local.into())?;
     io.write_all(reply.get(..len).unwrap_or_default()).await?;
     io.flush().await
 }
@@ -572,18 +531,16 @@ mod tests {
             Address::new("2001:db8::1", 9),
             Address::new("example.com", 9),
         ] {
-            let len = 3 + addr_len(&addr).unwrap();
-            let mut buf = vec![0u8; len];
-            let mut out = Writer::new(&mut buf);
-            out.put(&[0, 0, 0]);
-            write_addr(&mut out, &addr);
-            assert_eq!(decode_udp(&buf), Some((addr, len)));
+            let mut buf = [0u8; MAX_UDP_HEADER];
+            let len = write_head(&mut buf, [0, 0, 0], &addr).unwrap();
+            assert_eq!(decode_udp(&buf[..len]), Some((addr, len)));
         }
     }
 
     #[test]
     fn an_overlong_domain_cannot_be_encoded() {
-        assert!(addr_len(&Address::new(&"a".repeat(256), 1)).is_err());
+        let addr = Address::new(&"a".repeat(256), 1);
+        assert!(write_head(&mut [0; 512], [0, 0, 0], &addr).is_err());
     }
 
     #[tokio::test]

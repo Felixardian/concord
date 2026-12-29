@@ -84,14 +84,14 @@ impl TunDevice {
             }
         }
         if let Some(first) = options.inet4_address.first()
-            && let std::net::IpAddr::V4(addr) = first.addr()
+            && let std::net::IpAddr::V4(addr) = first.addr
         {
-            builder = builder.ipv4(addr, first.len(), None);
+            builder = builder.ipv4(addr, first.prefix, None);
         }
         if let Some(first) = options.inet6_address.first()
-            && let std::net::IpAddr::V6(addr) = first.addr()
+            && let std::net::IpAddr::V6(addr) = first.addr
         {
-            builder = builder.ipv6(addr, first.len());
+            builder = builder.ipv6(addr, first.prefix);
             #[cfg(windows)]
             {
                 builder = builder.mtu_v6(mtu);
@@ -99,8 +99,8 @@ impl TunDevice {
         }
         let device = builder.build_async()?;
         for prefix in options.inet6_address.iter().skip(1) {
-            if let std::net::IpAddr::V6(addr) = prefix.addr() {
-                match device.add_address_v6(addr, prefix.len()) {
+            if let std::net::IpAddr::V6(addr) = prefix.addr {
+                match device.add_address_v6(addr, prefix.prefix) {
                     #[cfg(linux_host)]
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                     #[cfg(windows)]
@@ -113,8 +113,8 @@ impl TunDevice {
         super::windows::add_ipv4_addresses(device.if_index()?, &options.inet4_address)?;
         #[cfg(not(any(linux_host, windows)))]
         for prefix in options.inet4_address.iter().skip(1) {
-            if let std::net::IpAddr::V4(addr) = prefix.addr() {
-                device.add_address_v4(addr, prefix.len())?;
+            if let std::net::IpAddr::V4(addr) = prefix.addr {
+                device.add_address_v4(addr, prefix.prefix)?;
             }
         }
         #[cfg(windows)]

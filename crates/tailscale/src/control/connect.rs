@@ -7,6 +7,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use bytes::Bytes;
+use concord_common::addr::{authority, join_host_port};
 use concord_common::redirect::{MAX_REDIRECTS, is_redirect_status};
 use concord_common::{BoxStream, IpVersion, PeekedStream, Tasks};
 use concord_tls::{TlsConnector, TlsOptions};
@@ -115,21 +116,9 @@ impl ControlUrl {
         })
     }
 
-    fn bracketed_host(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        }
-    }
-
     fn authority(&self) -> String {
         let default = if self.https { HTTPS_PORT } else { HTTP_PORT };
-        if self.port == default {
-            self.bracketed_host()
-        } else {
-            format!("{}:{}", self.bracketed_host(), self.port)
-        }
+        authority(&self.host, self.port, default)
     }
 
     /// The port the upgrade is tried on in the clear, and the TLS port behind it. An `https` URL
@@ -485,7 +474,7 @@ async fn upgrade_once(
     let stream = connect(env, &server.host, port, tls).await?;
     let (mut sender, _driver) = single_request(stream, tasks).await?;
     let request = Request::post("/ts2021")
-        .header(HOST, format!("{}:{port}", server.bracketed_host()))
+        .header(HOST, join_host_port(&server.host, port))
         .header(UPGRADE, UPGRADE_PROTOCOL)
         .header(CONNECTION, "upgrade")
         .header(HANDSHAKE_HEADER, initiation)

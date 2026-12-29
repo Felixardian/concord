@@ -101,14 +101,6 @@ impl FakeIpPool {
         Some((state.by_ip.len() as u64, limit as u64, bytes))
     }
 
-    pub fn gateway(&self) -> IpAddr {
-        from_bits(self.gateway, self.v6)
-    }
-
-    pub fn broadcast(&self) -> IpAddr {
-        from_bits(self.last, self.v6)
-    }
-
     pub fn network(&self) -> IpCidr {
         self.network
     }
@@ -130,19 +122,11 @@ impl FakeIpPool {
         Some(ip)
     }
 
-    pub fn look_back(&self, ip: IpAddr) -> Option<String> {
-        self.name_of(ip).map(String::from)
-    }
-
-    pub(crate) fn name_of(&self, ip: IpAddr) -> Option<Host> {
+    pub fn look_back(&self, ip: IpAddr) -> Option<Host> {
         let mut state = lock(&self.state);
         let host = state.by_ip.get(&ip).cloned()?;
         state.by_host.get(host.as_str());
         Some(host)
-    }
-
-    pub fn exists(&self, ip: IpAddr) -> bool {
-        lock(&self.state).by_ip.contains(&ip)
     }
 
     fn hands_out(&self, ip: IpAddr) -> bool {
@@ -152,10 +136,6 @@ impl FakeIpPool {
     /// In the range and neither the gateway nor the broadcast address.
     pub fn is_fake(&self, ip: IpAddr) -> bool {
         self.network.contains(ip) && to_bits(ip) != self.gateway && to_bits(ip) != self.last
-    }
-
-    pub fn is_broadcast(&self, ip: IpAddr) -> bool {
-        to_bits(ip) == self.last && self.network.contains(ip)
     }
 
     /// Whether `other` hands out the same addresses and keeps as many mappings.
@@ -170,10 +150,6 @@ impl FakeIpPool {
         state.by_ip.clear();
         state.offset = self.first - 1;
         self.mark_changed(&mut state);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        lock(&self.state).by_ip.is_empty()
     }
 
     /// The snapshot to write, or `None` while the saved one is still current.
@@ -307,6 +283,24 @@ struct Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl FakeIpPool {
+        pub(crate) fn gateway(&self) -> IpAddr {
+            from_bits(self.gateway, self.v6)
+        }
+
+        pub(crate) fn broadcast(&self) -> IpAddr {
+            from_bits(self.last, self.v6)
+        }
+
+        pub(crate) fn exists(&self, ip: IpAddr) -> bool {
+            lock(&self.state).by_ip.contains(&ip)
+        }
+
+        pub(crate) fn is_broadcast(&self, ip: IpAddr) -> bool {
+            to_bits(ip) == self.last && self.network.contains(ip)
+        }
+    }
 
     fn pool(cidr: &str) -> FakeIpPool {
         FakeIpPool::new(IpCidr::parse(cidr).unwrap()).unwrap()
@@ -498,7 +492,7 @@ mod tests {
         let mut stray = bytes.clone();
         encode_entry(ip("198.19.0.4"), "stray.com", &mut stray);
         assert!(!same.restore(&stray));
-        assert!(same.is_empty());
+        assert!(lock(&same.state).by_ip.is_empty());
         assert!(same.restore(&bytes));
     }
 

@@ -19,6 +19,7 @@ use crate::body_pool::{BodyLease, BodyPool};
 use crate::headers::to_list;
 use crate::script::{HeaderList, ScriptDial};
 use crate::shortage::Shortage;
+use crate::target::path_and_query;
 
 const MAX_REDIRECTS: usize = 20;
 
@@ -180,12 +181,9 @@ impl Client {
         headers: &[(String, Vec<String>)],
         body: Option<&Bytes>,
     ) -> Result<Fetched, String> {
-        let mut path = url.path().to_string();
-        if let Some(query) = url.query() {
-            path.push('?');
-            path.push_str(query);
-        }
-        let mut request = Request::builder().method(method.clone()).uri(path);
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(path_and_query(url));
         let mut has_host = false;
         let mut has_encoding = false;
         for (name, values) in headers {

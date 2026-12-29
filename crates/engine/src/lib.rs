@@ -12,16 +12,12 @@ mod faults;
 mod host;
 mod inbounds;
 mod lan;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the engine hands it to the network it starts")
-)]
 mod mesh_state;
 pub mod mitm_types;
 mod ntp;
 mod oom;
 pub mod ops;
-pub mod probe;
+mod probe;
 mod probe_env;
 mod proxy_tasks;
 mod references;

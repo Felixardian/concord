@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use concord_common::Tasks;
 use concord_netstack::frag::Reassembler;
 use concord_netstack::wire::L4Checksum;
 use concord_netstack::{StackConfig, TcpConfig, TcpStack};
@@ -38,7 +37,7 @@ use super::replies::ReplySources;
 use super::reply_packet::most_reply_slots;
 use super::stats::report;
 use super::udp::UdpTable;
-use super::{DnsConfig, FlowSink, StackOptions};
+use super::{FlowSink, StackOptions};
 use crate::device::{Device, MAX_BATCH};
 use rx::RxRound;
 use tx::{BlockedFrame, DeviceEgress, PoolEgress};
@@ -260,8 +259,6 @@ struct Driver<D: Device> {
     tcp: TcpStack,
     pool: Arc<TxPool>,
     sink: Arc<dyn FlowSink>,
-    handlers: Tasks,
-    dns: Option<Arc<DnsConfig>>,
     udp: UdpTable,
     replies: ReplySources,
     fragments: Reassembler,
@@ -332,8 +329,6 @@ impl<D: Device> Driver<D> {
             replies,
             pool,
             sink,
-            handlers: options.tasks.clone(),
-            dns: options.dns.clone(),
             fragments: Reassembler::default(),
             inflight: VecDeque::with_capacity(device_batch),
             blocked_frame: None,
@@ -483,6 +478,9 @@ mod owner_tests {
     use std::num::{NonZeroU32, NonZeroUsize};
     use std::sync::atomic::{AtomicU8, Ordering};
 
+    use concord_common::Tasks;
+
+    use super::super::DnsConfig;
     use super::*;
     use tokio::io::AsyncReadExt;
 

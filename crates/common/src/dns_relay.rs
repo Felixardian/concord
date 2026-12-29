@@ -25,6 +25,21 @@ pub trait DnsHijack: Send + Sync + 'static {
     }
 }
 
+/// `message` behind its two byte length, or `None` where the length does not fit.
+pub fn framed(message: &[u8]) -> Option<Vec<u8>> {
+    let len = u16::try_from(message.len()).ok()?;
+    let mut out = Vec::with_capacity(message.len() + 2);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(message);
+    Some(out)
+}
+
+pub async fn read_framed<S: AsyncRead + Unpin + ?Sized>(io: &mut S) -> io::Result<Vec<u8>> {
+    let mut message = vec![0; usize::from(io.read_u16().await?)];
+    io.read_exact(&mut message).await?;
+    Ok(message)
+}
+
 /// The answer to one datagram, or `None` when the bytes carry no question to fail.
 pub async fn answer_datagram(
     hijack: &dyn DnsHijack,
@@ -91,11 +106,8 @@ where
         let answer = answer_within(&query, limit, hijack.answer_stream(&query))
             .await
             .ok_or(io::ErrorKind::InvalidData)?;
-        let framed_len = u16::try_from(answer.len()).map_err(|_| io::ErrorKind::InvalidData)?;
-        let mut out = Vec::with_capacity(answer.len() + 2);
-        out.extend_from_slice(&framed_len.to_be_bytes());
-        out.extend_from_slice(&answer);
-        stream.write_all(&out).await?;
+        let answer = framed(&answer).ok_or(io::ErrorKind::InvalidData)?;
+        stream.write_all(&answer).await?;
         stream.flush().await?;
     }
 }

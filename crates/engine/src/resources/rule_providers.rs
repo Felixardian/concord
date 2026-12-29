@@ -12,7 +12,7 @@ use concord_common::sync::lock;
 use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate, first_load,
 };
-use concord_config::provider::{HttpSource, RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
+use concord_config::provider::{HttpSource, RuleProviderDef, RuleSource};
 use concord_download::{FetchRequest, Fetcher, digest_open_stream};
 use concord_group::{
     CacheGate, CacheGuard, Claim, PROVIDER_TIMEOUT, Payload, Response, Revalidation, VehicleType,
@@ -20,7 +20,7 @@ use concord_group::{
 };
 use concord_platform::HomeDir;
 use concord_rules::{
-    Behavior, CompileEnv, Format, GeoFault, ParsedRuleSet, RuleSet, RuleSetHandle, RuleSetStore,
+    Behavior, CompileEnv, GeoFault, ParsedRuleSet, RuleSet, RuleSetHandle, RuleSetStore,
 };
 use md5::{Digest, Md5};
 use tokio_util::sync::CancellationToken;
@@ -70,14 +70,6 @@ pub(crate) struct RuleProvider {
     gate: Arc<CacheGate>,
     /// The compiled file of the source in force.
     compiled: Mutex<Option<String>>,
-}
-
-pub(crate) fn behavior_of(behavior: RuleBehavior) -> Behavior {
-    match behavior {
-        RuleBehavior::Domain => Behavior::Domain,
-        RuleBehavior::IpCidr => Behavior::IpCidr,
-        RuleBehavior::Classical => Behavior::Classical,
-    }
 }
 
 impl RuleProvider {
@@ -190,7 +182,7 @@ impl RuleProviders {
         let mut keep = HashSet::new();
         let dir = home.join(rule_cache::DIR);
         for def in defs {
-            let handle = store.declare(&def.name, def.behavior.map(behavior_of));
+            let handle = store.declare(&def.name, def.behavior);
             let confine =
                 |path: &str| confine_source(&home, path).map_err(RuleLoadError::path(&def, path));
             let path = match &def.source {
@@ -318,7 +310,7 @@ impl RuleProviders {
     }
 
     async fn parse_entries(&self, provider: &RuleProvider, entries: &[String]) -> ParsedRuleSet {
-        let behavior = provider.def.behavior.map(behavior_of);
+        let behavior = provider.def.behavior;
         let Ok(parsed) = self
             .parse_repairing(|| {
                 std::future::ready(Ok::<_, Infallible>(RuleSet::from_provider_entries(
@@ -337,8 +329,8 @@ impl RuleProviders {
         source: Arc<Payload>,
         compiled: Option<String>,
     ) -> Result<ParsedRuleSet, RuleLoadError> {
-        let behavior = provider.def.behavior.map(behavior_of);
-        let format: Option<RuleFormat> = provider.def.format;
+        let behavior = provider.def.behavior;
+        let format = provider.def.format;
         let read_limit = provider.limit();
         let mrs_limit = provider.mrs_inflate_limit();
         let (env, home) = (self.env.clone(), self.home.clone());
@@ -350,13 +342,7 @@ impl RuleProviders {
                         .and_then(|name| rule_cache::load(&home, name, format, bytes, mrs_limit));
                     match cached {
                         Some(parsed) => Ok(parsed),
-                        None => RuleSet::parse_provider(
-                            behavior,
-                            format.map(Format::from),
-                            bytes,
-                            &env,
-                            mrs_limit,
-                        ),
+                        None => RuleSet::parse_provider(behavior, format, bytes, &env, mrs_limit),
                     }
                 })
                 .map_err(RuleLoadError::from_io)?
@@ -879,7 +865,6 @@ mod tests {
                 path: "r.txt".to_string(),
             },
             fallback: vec!["127.0.0.1/32".to_string()],
-            path_in_bundle: String::new(),
             from_module: false,
             raw: Default::default(),
         }];
@@ -939,7 +924,6 @@ mod tests {
                 path: "rules/p.mrs".into(),
             },
             fallback: Vec::new(),
-            path_in_bundle: String::new(),
             from_module: false,
             raw: Default::default(),
         }];
@@ -1011,7 +995,6 @@ mod tests {
                 size_limit: 0,
             }),
             fallback: Vec::new(),
-            path_in_bundle: String::new(),
             from_module: false,
             raw: Default::default(),
         }];
@@ -1228,7 +1211,6 @@ mod tests {
                     path: "rules/p.txt".into(),
                 },
                 fallback: Vec::new(),
-                path_in_bundle: String::new(),
                 from_module: false,
                 raw: Default::default(),
             }];
@@ -1465,7 +1447,6 @@ mod tests {
                 size_limit: 0,
             }),
             fallback: Vec::new(),
-            path_in_bundle: String::new(),
             from_module: false,
             raw: Default::default(),
         }];
@@ -1584,7 +1565,6 @@ mod tests {
                     interval: 0,
                     source: RuleSource::File { path: rel.into() },
                     fallback: Vec::new(),
-                    path_in_bundle: String::new(),
                     from_module: false,
                     raw: Default::default(),
                 }];
@@ -1665,7 +1645,6 @@ mod tests {
                 size_limit: 0,
             }),
             fallback: vec!["GEOIP,CN".into(), "DOMAIN,fallback.example".into()],
-            path_in_bundle: String::new(),
             from_module: false,
             raw: Default::default(),
         }];
@@ -1763,7 +1742,6 @@ mod tests {
                         path: "rules/rp.txt".to_string(),
                     },
                     fallback: Vec::new(),
-                    path_in_bundle: String::new(),
                     from_module: false,
                     raw: Default::default(),
                 }];
@@ -1905,7 +1883,6 @@ mod tests {
                 interval: 3600,
                 source,
                 fallback: vec!["DOMAIN,fallback.example".to_string()],
-                path_in_bundle: String::new(),
                 from_module: false,
                 raw: Default::default(),
             }];
@@ -1968,7 +1945,6 @@ mod tests {
                 path: "rules/rp.txt".to_string(),
             },
             fallback: Vec::new(),
-            path_in_bundle: String::new(),
             from_module: false,
             raw: Default::default(),
         }];

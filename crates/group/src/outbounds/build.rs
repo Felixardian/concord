@@ -287,11 +287,7 @@ impl Outbounds {
             node_order.push(name);
         }
         let profile: &Profile = profile;
-        for item in profile
-            .quarantined
-            .iter()
-            .filter(|item| item.provider.is_none())
-        {
+        for item in &profile.quarantined {
             let name: Arc<str> = Arc::from(item.name.as_str());
             table.insert(
                 name,

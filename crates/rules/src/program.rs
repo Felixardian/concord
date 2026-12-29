@@ -1,4 +1,3 @@
-use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -77,24 +76,19 @@ impl Demands {
 #[derive(Clone, Copy)]
 pub struct MatchCtx<'a> {
     pub geo: &'a GeoStore,
-    pub dscp: u8,
 }
 
 impl<'a> MatchCtx<'a> {
     pub fn new(geo: &'a GeoStore) -> Self {
-        MatchCtx { geo, dscp: 0 }
+        MatchCtx { geo }
     }
 }
-
-type TargetCheck = dyn Fn(&str) -> bool + Send + Sync;
 
 pub struct CompileEnv {
     pub geo: Arc<GeoStore>,
     pub rule_sets: Arc<RuleSetStore>,
     /// Runs shorter than this stay as individual rules.
     pub merge_min: usize,
-    /// Rejects a rule whose target is not a known outbound, group or sub-rule name.
-    pub known_target: Option<Box<TargetCheck>>,
 }
 
 impl CompileEnv {
@@ -103,45 +97,45 @@ impl CompileEnv {
             geo,
             rule_sets,
             merge_min: 8,
-            known_target: None,
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum CompileError {
-    UnknownTarget {
-        section: String,
-        index: usize,
-        line: String,
-        target: String,
-    },
+    #[error("{section}[{index}] [{line}] error: sub-rule [{name}] not found")]
     UnknownSubRule {
         section: String,
         index: usize,
         line: String,
         name: String,
     },
+    #[error("{section}[{index}] [{line}] error: rule set [{name}] not found")]
     UnknownRuleSet {
         section: String,
         index: usize,
         line: String,
         name: String,
     },
+    #[error("sub-rule error: circular references [{0}]")]
     SubRuleCycle(String),
+    #[error("sub-rule name is empty")]
     EmptySubRuleName,
+    #[error("{section}[{index}] [{line}] error: {message}")]
     Invalid {
         section: String,
         index: usize,
         line: String,
         message: String,
     },
+    #[error("{section}[{index}] [{line}] error: {source}")]
     Geo {
         section: String,
         index: usize,
         line: String,
         source: GeoError,
     },
+    #[error("too many distinct rule targets")]
     TooManyTargets,
 }
 
@@ -160,76 +154,6 @@ impl CompileError {
                 source: GeoError::Missing { file, .. },
                 ..
             } => Some(*file),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for CompileError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CompileError::UnknownTarget {
-                section,
-                index,
-                line,
-                target,
-            } => {
-                write!(
-                    f,
-                    "{section}[{index}] [{line}] error: proxy [{target}] not found"
-                )
-            }
-            CompileError::UnknownSubRule {
-                section,
-                index,
-                line,
-                name,
-            } => {
-                write!(
-                    f,
-                    "{section}[{index}] [{line}] error: sub-rule [{name}] not found"
-                )
-            }
-            CompileError::UnknownRuleSet {
-                section,
-                index,
-                line,
-                name,
-            } => {
-                write!(
-                    f,
-                    "{section}[{index}] [{line}] error: rule set [{name}] not found"
-                )
-            }
-            CompileError::SubRuleCycle(path) => {
-                write!(f, "sub-rule error: circular references [{path}]")
-            }
-            CompileError::EmptySubRuleName => f.write_str("sub-rule name is empty"),
-            CompileError::Invalid {
-                section,
-                index,
-                line,
-                message,
-            } => {
-                write!(f, "{section}[{index}] [{line}] error: {message}")
-            }
-            CompileError::Geo {
-                section,
-                index,
-                line,
-                source,
-            } => {
-                write!(f, "{section}[{index}] [{line}] error: {source}")
-            }
-            CompileError::TooManyTargets => f.write_str("too many distinct rule targets"),
-        }
-    }
-}
-
-impl std::error::Error for CompileError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            CompileError::Geo { source, .. } => Some(source),
             _ => None,
         }
     }

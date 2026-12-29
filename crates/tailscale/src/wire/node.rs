@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
+use concord_common::cidr::{self, IpCidr};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -22,37 +23,28 @@ pub(crate) struct Prefix {
 
 impl Prefix {
     pub(crate) fn contains(self, ip: IpAddr) -> bool {
-        self.addr.is_ipv4() == ip.is_ipv4()
-            && network(ip, self.bits) == network(self.addr, self.bits)
+        cidr::same_net(self.addr, ip, self.bits)
     }
 
     #[must_use]
     pub(crate) fn masked(self) -> Self {
-        Self {
-            addr: network(self.addr, self.bits),
-            bits: self.bits,
-        }
+        let net = IpCidr {
+            addr: self.addr,
+            prefix: self.bits,
+        };
+        net.masked().into()
     }
 
     pub(crate) fn is_single_ip(self) -> bool {
-        self.bits == width(self.addr)
+        self.bits == cidr::width(self.addr)
     }
 }
 
-fn width(ip: IpAddr) -> u8 {
-    if ip.is_ipv4() { 32 } else { 128 }
-}
-
-fn network(ip: IpAddr, bits: u8) -> IpAddr {
-    let host = u32::from(width(ip).saturating_sub(bits));
-    match ip {
-        IpAddr::V4(ip) => {
-            let mask = u32::MAX.checked_shl(host).unwrap_or(0);
-            Ipv4Addr::from_bits(ip.to_bits() & mask).into()
-        }
-        IpAddr::V6(ip) => {
-            let mask = u128::MAX.checked_shl(host).unwrap_or(0);
-            Ipv6Addr::from_bits(ip.to_bits() & mask).into()
+impl From<IpCidr> for Prefix {
+    fn from(net: IpCidr) -> Self {
+        Self {
+            addr: net.addr,
+            bits: net.prefix,
         }
     }
 }
@@ -65,18 +57,8 @@ impl FromStr for Prefix {
     type Err = InvalidPrefix;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let invalid = || InvalidPrefix(text.to_owned());
-        let (addr, bits) = text.split_once('/').ok_or_else(invalid)?;
-        let addr: IpAddr = addr.parse().map_err(|_| invalid())?;
-        // `u8` also parses a sign and leading zeros, which Go refuses.
-        if bits.starts_with('+') || (bits.len() > 1 && bits.starts_with('0')) {
-            return Err(invalid());
-        }
-        let bits: u8 = bits.parse().map_err(|_| invalid())?;
-        if bits > width(addr) {
-            return Err(invalid());
-        }
-        Ok(Self { addr, bits })
+        let net = IpCidr::parse(text).ok_or_else(|| InvalidPrefix(text.to_owned()))?;
+        Ok(net.into())
     }
 }
 

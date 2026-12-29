@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
@@ -10,14 +9,13 @@ use std::time::{Duration, Instant};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use concord_common::dns_relay::DnsHijack;
 use concord_common::mesh::{MeshClaims, TAILSCALE};
-use concord_common::packet::PacketSession;
 use concord_common::scripts::ScriptHooks;
 use concord_common::{
     Address, Answer, BoxStream, DialEnv, FindProcessMode, FlowHandler, FlowKey, FlowMeta,
     HostResolver, InboundInfo, InboundKind, Initiator, IpVersion, LookupIps, Network, ProcessInfo,
     Tasks, TunnelMode, UdpFlow, UdpPayload, UdpReply, UdpRound,
 };
-use concord_dns::Resolver;
+use concord_dns::{LruCache, Resolver};
 use concord_group::{Outbounds, Touch};
 use concord_net::LoopbackGuard;
 use concord_platform::Platform;
@@ -196,65 +194,31 @@ impl Runtime {
 const OWNER_CACHE_CAPACITY: usize = 256;
 const OWNER_LIFETIME: Duration = Duration::from_millis(200);
 
-struct Owned {
-    owner: Option<Arc<ProcessInfo>>,
-    added: Instant,
-    used: u64,
-}
+type Owned = (Option<Arc<ProcessInfo>>, Instant);
 
 /// sing-box's process cache: answers, misses included, keyed by the flow and kept briefly, so
 /// a burst of flows from one socket costs one platform lookup.
-#[derive(Default)]
-pub(crate) struct OwnerCache {
-    entries: Mutex<OwnerEntries>,
-}
+pub(crate) struct OwnerCache(Mutex<LruCache<FlowKey, Owned>>);
 
-#[derive(Default)]
-struct OwnerEntries {
-    map: HashMap<FlowKey, Owned>,
-    clock: u64,
+impl Default for OwnerCache {
+    fn default() -> Self {
+        OwnerCache(Mutex::new(LruCache::new(OWNER_CACHE_CAPACITY)))
+    }
 }
 
 impl OwnerCache {
     pub fn get(&self, key: &FlowKey, now: Instant) -> Option<Option<Arc<ProcessInfo>>> {
-        let mut entries = concord_common::sync::lock(&self.entries);
-        entries.clock += 1;
-        let clock = entries.clock;
-        let entry = entries.map.get_mut(key)?;
-        if now.duration_since(entry.added) >= OWNER_LIFETIME {
-            entries.map.remove(key);
+        let mut entries = concord_common::sync::lock(&self.0);
+        let (owner, added) = entries.get(key)?.clone();
+        if now.duration_since(added) >= OWNER_LIFETIME {
+            entries.remove(key);
             return None;
         }
-        entry.used = clock;
-        Some(entry.owner.clone())
+        Some(owner)
     }
 
     pub fn put(&self, key: FlowKey, owner: Option<Arc<ProcessInfo>>, now: Instant) {
-        let mut entries = concord_common::sync::lock(&self.entries);
-        if entries.map.len() >= OWNER_CACHE_CAPACITY && !entries.map.contains_key(&key) {
-            entries
-                .map
-                .retain(|_, entry| now.duration_since(entry.added) < OWNER_LIFETIME);
-            if entries.map.len() >= OWNER_CACHE_CAPACITY
-                && let Some(oldest) = entries
-                    .map
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.used)
-                    .map(|(key, _)| *key)
-            {
-                entries.map.remove(&oldest);
-            }
-        }
-        entries.clock += 1;
-        let used = entries.clock;
-        entries.map.insert(
-            key,
-            Owned {
-                owner,
-                added: now,
-                used,
-            },
-        );
+        concord_common::sync::lock(&self.0).insert(key, (owner, now));
     }
 }
 
@@ -518,16 +482,6 @@ impl Tunnel {
                 .map(|left| (matched_rule(&runtime.program, left.rule), left.needs))
                 .collect(),
         })
-    }
-
-    pub async fn associate_inner(
-        &self,
-        target: &Address,
-        proxy: Option<&str>,
-    ) -> io::Result<Arc<dyn PacketSession>> {
-        let (runtime, closing) = self.inner.enter_own()?;
-        let own = Self::own(&runtime, &closing, target, proxy);
-        inner::associate_inner(&self.inner, &runtime, own).await
     }
 
     fn own<'a>(

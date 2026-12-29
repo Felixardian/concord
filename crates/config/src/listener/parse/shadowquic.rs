@@ -22,7 +22,7 @@ pub(super) fn shadowquic_server(f: &mut Fields<'_>) -> R<ShadowQuicServer> {
     };
     let quic_versions = f.strings("quic-versions")?;
     check_quic_versions(&quic_versions)?;
-    let zero_rtt = f.boolean("zero-rtt")?;
+    f.boolean("zero-rtt")?;
     let congestion = congestion_controller(f)?;
     let up = f.string("up")?;
     let down = f.string("down")?;
@@ -54,7 +54,6 @@ pub(super) fn shadowquic_server(f: &mut Fields<'_>) -> R<ShadowQuicServer> {
         users,
         jls_upstream,
         alpn,
-        zero_rtt,
         congestion,
         up,
         down,

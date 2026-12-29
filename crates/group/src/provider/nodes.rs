@@ -90,11 +90,4 @@ impl ProviderNodes {
             .enumerate()
             .filter_map(|(i, item)| (self.winner(item.name()) == Some(i)).then_some(item))
     }
-
-    pub fn ghosts(&self) -> impl Iterator<Item = &Arc<Ghost>> {
-        self.items.iter().filter_map(|item| match item {
-            Item::Ghost(ghost) => Some(ghost),
-            Item::Live(_) => None,
-        })
-    }
 }

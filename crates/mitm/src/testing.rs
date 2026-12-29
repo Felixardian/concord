@@ -405,7 +405,9 @@ impl Rig {
             Ok(prepared) => prepared,
             Err(err) => return vec![err.to_string()],
         };
-        self.mitm.commit(prepared, tasks).all_errors
+        let errors = prepared.all_errors();
+        let _ = self.mitm.commit(prepared, tasks);
+        errors
     }
 
     /// As `config`, with the engine running on `tasks`, as the host's apply does.
@@ -437,7 +439,7 @@ impl Rig {
             Ok(prepared) => prepared,
             Err(err) => return vec![err.to_string()],
         };
-        self.mitm.commit(prepared, tasks).errors
+        self.mitm.commit(prepared, tasks)
     }
 
     /// An HTTP/1.1 client of `example.test` on a connection the engine decrypts.
@@ -507,7 +509,6 @@ pub(crate) fn rig_within(
             reached: Box::new(|| {}),
         }),
         home: Arc::new(HomeDir::new(home.path())),
-        trust: TrustStore::new(&[], Vec::new()),
         dialer: dialer.clone(),
         clock: Arc::new(UtcClock),
         events: notices.clone(),

@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::panic::{UnwindSafe, catch_unwind};
 
-use crate::callback::{Callback, Deliver, Release};
+use crate::callback::{Callback, Deliver, HostContext, Release};
 use crate::dart::{self, DartPort};
 use crate::hub::{hub, notice};
 
@@ -50,7 +50,9 @@ pub unsafe extern "C" fn concord_open_callback(
     context: *mut c_void,
     release: Option<Release>,
 ) -> u64 {
-    let receiver = Box::new(Callback::new(deliver, context, release));
+    // SAFETY: forwarded from this function's contract.
+    let context = unsafe { HostContext::new(context, release) };
+    let receiver = Box::new(Callback { deliver, context });
     guarded(move || hub().map_or(0, |hub| hub.open(receiver)))
 }
 

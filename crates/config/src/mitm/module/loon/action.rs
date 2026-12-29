@@ -1,14 +1,14 @@
 //! A new-syntax rewrite's actions as Concord's definitions.
 
 use http::StatusCode;
-use http::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+use http::header::{HeaderMap, HeaderValue};
 use serde_json::Value;
 
 use super::condition::{Match, scoped};
 use super::lexer::Token;
-use super::{Cursor, Out, Refusal, Scope, condition, unreadable};
-use crate::mitm::rules::{mock_status, rewritable_header};
-use crate::mitm::text::{decode_base64, quote};
+use super::{Cursor, Out, Refusal, Scope, condition, refused, unreadable};
+use crate::mitm::rules::{header_value, mock_status, rewritable_header};
+use crate::mitm::text::decode_base64;
 use crate::mitm::{
     BodyActionDef, BodyRewriteDef, HeadConditionsDef, HeaderEditDef, HeaderRewriteDef,
     MapLocalBody, MapLocalDef, UrlAction, UrlRewriteDef,
@@ -312,7 +312,7 @@ impl Action<'_> {
             }
             _ => return Err(unreadable(format!("{} takes a status", self.name))),
         };
-        let status = mock_status(status).map_err(|err| unreadable(err.to_string()))?;
+        let status = mock_status(status).map_err(refused)?;
         let quick = match self.name {
             "reject" => UrlAction::Reject200,
             "reject_img" => UrlAction::RejectImg,
@@ -356,14 +356,13 @@ impl Action<'_> {
                     .ok_or_else(|| unreadable("expected a header name"))?,
             )?,
         )
-        .map_err(|err| unreadable(err.to_string()))?;
+        .map_err(refused)?;
         let value = |at: usize| -> Result<HeaderValue, Refusal> {
             let text = self.scope.string(
                 args.get(at)
                     .ok_or_else(|| unreadable("expected a header value"))?,
             )?;
-            HeaderValue::from_str(&text)
-                .map_err(|_| unreadable(format!("invalid header value {}", quote(&text))))
+            header_value(&text).map_err(refused)
         };
         let edits = match (verb, args.len()) {
             ("add", 2) => vec![HeaderEditDef::Add(name, value(1)?)],
@@ -454,7 +453,7 @@ impl Action<'_> {
         };
         let content_type = content_type(&kind)
             .ok_or_else(|| unreadable(format!("unknown content type {kind:?}")))?;
-        let mock_status = |text: &str| mock_status(text).map_err(|err| unreadable(err.to_string()));
+        let mock_status = |text: &str| mock_status(text).map_err(refused);
         let (status, base64) = match (request, args.get(2..).unwrap_or_default()) {
             (_, []) => (StatusCode::OK, None),
             (true, [flag]) => (StatusCode::OK, Some(flag)),
@@ -469,9 +468,7 @@ impl Action<'_> {
         };
         let body = match (file, base64) {
             (true, base64) => MapLocalBody::File { base64 },
-            (false, true) => MapLocalBody::Base64(
-                decode_base64(&data).map_err(|err| unreadable(err.to_string()))?,
-            ),
+            (false, true) => MapLocalBody::Base64(decode_base64(&data).map_err(refused)?),
             (false, false) => MapLocalBody::Text,
         };
         let def = local(self.matched, body, data, status, content_type, request);
@@ -491,8 +488,6 @@ pub(super) fn local(
     content_type: &'static str,
     request: bool,
 ) -> MapLocalDef {
-    let mut header = HeaderMap::new();
-    header.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     MapLocalDef {
         pattern: matched.url.clone(),
         conditions: HeadConditionsDef {
@@ -502,7 +497,7 @@ pub(super) fn local(
         body,
         data,
         status,
-        header,
+        header: HeaderMap::new(),
         content_type,
         request,
     }

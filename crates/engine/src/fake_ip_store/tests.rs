@@ -144,7 +144,7 @@ fn a_snapshot_never_lands_after_a_newer_one() {
 fn a_config_reads_back_what_the_saving_config_holds_now() {
     let store = FakeIpStore::default();
     let old = pool("198.18.0.1/16");
-    old.lookup("flushed.test");
+    let flushed = old.lookup("flushed.test").unwrap();
     let disk = Disk::default();
     let write = |name: &str, bytes: &[u8]| disk.write(name, bytes);
     store.commit([(V4, &old)], write);
@@ -156,7 +156,8 @@ fn a_config_reads_back_what_the_saving_config_holds_now() {
             new.restore(&disk.read(V4).unwrap());
         },
     );
-    assert!(new.is_empty(), "a flushed mapping came back from the file");
+    let back = new.look_back(flushed);
+    assert!(back.is_none(), "a flushed mapping came back from the file");
 }
 
 #[tokio::test(start_paused = true)]

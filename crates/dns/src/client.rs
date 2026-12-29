@@ -4,11 +4,12 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use concord_common::dns_relay::{framed, read_framed};
 use concord_config::dns::Upstream;
 use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::RecordType;
 use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsCode, EdnsOption};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::dialer::Cx;
 use crate::msg;
@@ -103,25 +104,19 @@ pub(crate) fn checked_with_id(req: &Message, resp: Message) -> io::Result<Messag
     }
 }
 
+pub(crate) fn framed_query(query: &[u8]) -> io::Result<Vec<u8>> {
+    framed(query).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "dns query too large"))
+}
+
 /// One framed message over a stream: a two byte length, then the message.
 pub(crate) async fn exchange_framed<S>(io: &mut S, req: &Message) -> io::Result<Message>
 where
     S: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    let bytes = encode(req)?;
-    let len = u16::try_from(bytes.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dns query too large"))?;
-    let mut frame = Vec::with_capacity(bytes.len() + 2);
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.extend_from_slice(&bytes);
-    io.write_all(&frame).await?;
+    io.write_all(&framed_query(&encode(req)?)?).await?;
     io.flush().await?;
     loop {
-        let mut head = [0u8; 2];
-        io.read_exact(&mut head).await?;
-        let mut body = vec![0u8; usize::from(u16::from_be_bytes(head))];
-        io.read_exact(&mut body).await?;
-        let resp = decode(&body)?;
+        let resp = decode(&read_framed(io).await?)?;
         if resp.metadata.id == req.metadata.id && is_answer_to(req, &resp) {
             return Ok(resp);
         }
@@ -322,14 +317,6 @@ impl Client for EcsClient {
     }
 }
 
-pub(crate) fn host_port(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
 pub(crate) struct Params<'a>(pub &'a Upstream);
 
 impl<'a> Params<'a> {
@@ -350,7 +337,7 @@ impl<'a> Params<'a> {
 mod tests {
     use hickory_proto::op::OpCode;
     use hickory_proto::rr::RecordType;
-    use tokio::io::duplex;
+    use tokio::io::{AsyncReadExt, duplex};
 
     use super::*;
 

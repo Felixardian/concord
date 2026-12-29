@@ -89,7 +89,6 @@ impl<'a> TcpArrival<'_, 'a> {
                 stack.send_reset(egress, local, remote, Reset::reply(&seg));
                 TcpInput::Reset
             }
-            Admit::Drop => TcpInput::Handled,
         }
     }
 }

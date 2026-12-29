@@ -7,6 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use concord_common::BoxStream;
+use concord_common::addr::{authority, join_host_port};
 use concord_common::resets::{Resets, Ticket, overtaken};
 use concord_common::sync::lock;
 use concord_tls::TlsConnector;
@@ -18,9 +19,7 @@ use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::time::{Instant, timeout_at};
 
-use crate::client::{
-    Client, Params, by_deadline, checked_with_id, decode, encode, host_port, timed_out,
-};
+use crate::client::{Client, Params, by_deadline, checked_with_id, decode, encode, timed_out};
 use crate::dialer::{Connector, Cx};
 use crate::dot::tls_connector;
 use crate::msg::MAX_MESSAGE_BYTES;
@@ -39,16 +38,11 @@ pub(crate) struct DohTarget {
 
 impl DohTarget {
     pub(crate) fn host_port(&self) -> String {
-        host_port(&self.host, self.port)
+        join_host_port(&self.host, self.port)
     }
 
     fn authority(&self) -> String {
-        let default = if self.secure { 443 } else { 80 };
-        match (self.port == default, self.host.contains(':')) {
-            (true, true) => format!("[{}]", self.host),
-            (true, false) => self.host.clone(),
-            (false, _) => self.host_port(),
-        }
+        authority(&self.host, self.port, if self.secure { 443 } else { 80 })
     }
 
     pub(crate) fn path(&self) -> &str {

@@ -1,121 +1,20 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::route::RuleRange;
+pub use concord_common::cidr::IpCidr as Prefix;
+use concord_common::cidr::{from_bits, to_bits};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Prefix {
-    addr: IpAddr,
-    len: u8,
-}
+use crate::route::{Family, RuleRange};
 
-impl Prefix {
-    pub(crate) const DEFAULT_V6: Self = Prefix {
-        addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        len: 0,
-    };
-
-    pub fn new(addr: IpAddr, len: u8) -> Option<Self> {
-        let max = if addr.is_ipv4() { 32 } else { 128 };
-        (len <= max).then_some(Prefix { addr, len })
-    }
-
-    pub fn host(addr: IpAddr) -> Self {
-        Prefix {
-            addr,
-            len: if addr.is_ipv4() { 32 } else { 128 },
-        }
-    }
-
-    /// Reads `a.b.c.d/len`, `v6/len`, and a bare address as a host prefix.
-    pub fn parse(text: &str) -> Option<Self> {
-        let text = text.trim();
-        match text.split_once('/') {
-            Some((addr, len)) => Prefix::new(addr.parse().ok()?, len.parse().ok()?),
-            None => Some(Prefix::host(text.parse().ok()?)),
-        }
-    }
-
-    pub fn addr(&self) -> IpAddr {
-        self.addr
-    }
-
-    #[allow(
-        clippy::len_without_is_empty,
-        reason = "a prefix length is not a collection size"
-    )]
-    pub fn len(&self) -> u8 {
-        self.len
-    }
-
-    pub fn is_ipv4(&self) -> bool {
-        self.addr.is_ipv4()
-    }
-
-    pub fn max_len(&self) -> u8 {
-        if self.addr.is_ipv4() { 32 } else { 128 }
-    }
-
-    pub fn masked(&self) -> Prefix {
-        let (start, _) = self.range();
-        Prefix {
-            addr: from_bits(self.addr.is_ipv4(), start),
-            len: self.len,
-        }
-    }
-
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        if ip.is_ipv4() != self.addr.is_ipv4() {
-            return false;
-        }
-        let (start, end) = self.range();
-        let bits = to_bits(ip);
-        bits >= start && bits <= end
-    }
-
-    pub(crate) fn range(&self) -> (u128, u128) {
-        let width = u32::from(self.max_len());
-        let host_bits = width - u32::from(self.len);
-        let mask = if host_bits >= 128 {
-            u128::MAX
-        } else {
-            (1u128 << host_bits) - 1
-        };
-        let start = to_bits(self.addr) & !mask;
-        (start, start | mask)
-    }
-
-    /// The address after the interface address, where the DNS hijack listens
-    /// and the gateway of the route table points.
-    pub fn next_host(&self) -> Option<IpAddr> {
-        let bits = to_bits(self.addr).checked_add(1)?;
-        let (_, end) = self.range();
-        (bits <= end).then(|| from_bits(self.addr.is_ipv4(), bits))
-    }
-}
-
-impl std::fmt::Display for Prefix {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.addr, self.len)
-    }
-}
-
-pub(crate) fn to_bits(ip: IpAddr) -> u128 {
-    match ip {
-        IpAddr::V4(v4) => u128::from(u32::from(v4)),
-        IpAddr::V6(v6) => u128::from(v6),
-    }
-}
-
-pub(crate) fn from_bits(v4: bool, bits: u128) -> IpAddr {
-    if v4 {
-        IpAddr::V4(Ipv4Addr::from(bits as u32))
-    } else {
-        IpAddr::V6(Ipv6Addr::from(bits))
-    }
+/// The address after the interface address, where the DNS hijack listens
+/// and the gateway of the route table points.
+pub(crate) fn next_host(prefix: &Prefix) -> Option<IpAddr> {
+    let bits = to_bits(prefix.addr).checked_add(1)?;
+    let (_, end) = prefix.range();
+    (bits <= end).then(|| from_bits(prefix.is_ipv4(), bits))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,16 +26,6 @@ pub struct IdRange {
 impl IdRange {
     pub fn single(id: u32) -> Self {
         IdRange { start: id, end: id }
-    }
-
-    /// Reads the `start:end` spelling of `*-uid-range` and `*-port-range`.
-    pub fn parse(text: &str) -> Option<Self> {
-        let (start, end) = text.split_once(':')?;
-        let range = IdRange {
-            start: start.trim().parse().ok()?,
-            end: end.trim().parse().ok()?,
-        };
-        (range.start <= range.end).then_some(range)
     }
 }
 
@@ -174,6 +63,8 @@ pub struct TunOptions {
     pub wintun_path: Option<PathBuf>,
 }
 
+pub const DEFAULT_MTU: u32 = 9000;
+
 pub(crate) const UDP_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(crate) const UDP_FLOWS: usize = 16_384;
@@ -197,7 +88,7 @@ impl Default for TunOptions {
     fn default() -> Self {
         TunOptions {
             device: None,
-            mtu: 9000,
+            mtu: DEFAULT_MTU,
             inet4_address: Vec::new(),
             inet6_address: Vec::new(),
             auto_route: false,
@@ -242,6 +133,25 @@ impl TunOptions {
         (self.mtu as usize).clamp(576, 65_535)
     }
 
+    pub(crate) fn addresses(&self, family: Family) -> &[Prefix] {
+        match family {
+            Family::V4 => &self.inet4_address,
+            Family::V6 => &self.inet6_address,
+        }
+    }
+
+    /// The address the system asks for names, which the hijack answers at.
+    pub(crate) fn resolver(&self, family: Family) -> Option<IpAddr> {
+        self.addresses(family).first().and_then(next_host)
+    }
+
+    pub(crate) fn resolvers(&self) -> Vec<IpAddr> {
+        let families = [Family::V4, Family::V6].into_iter();
+        families
+            .filter_map(|family| self.resolver(family))
+            .collect()
+    }
+
     pub(crate) fn inet4_broadcast(&self) -> Option<IpAddr> {
         let prefix = self.inet4_address.first()?;
         Some(from_bits(true, prefix.range().1))
@@ -280,11 +190,10 @@ mod tests {
     fn parse_and_mask() {
         let p = Prefix::parse("198.18.0.1/30").unwrap();
         assert_eq!(p.masked().to_string(), "198.18.0.0/30");
-        assert_eq!(p.next_host(), Some("198.18.0.2".parse().unwrap()));
+        assert_eq!(next_host(&p), Some("198.18.0.2".parse().unwrap()));
         assert!(p.contains("198.18.0.3".parse().unwrap()));
         assert!(!p.contains("198.18.0.4".parse().unwrap()));
         assert!(!p.contains("::1".parse().unwrap()));
-        assert_eq!(Prefix::parse("10.0.0.1").unwrap().len(), 32);
         assert!(Prefix::parse("10.0.0.1/33").is_none());
         assert!(Prefix::parse("nope").is_none());
     }
@@ -292,9 +201,9 @@ mod tests {
     #[test]
     fn host_prefix_has_no_next_host_past_the_end() {
         let p = Prefix::parse("fdfe:dcba:9876::1/126").unwrap();
-        assert_eq!(p.next_host(), Some("fdfe:dcba:9876::2".parse().unwrap()));
+        assert_eq!(next_host(&p), Some("fdfe:dcba:9876::2".parse().unwrap()));
         let last = Prefix::parse("255.255.255.255/32").unwrap();
-        assert_eq!(last.next_host(), None);
+        assert_eq!(next_host(&last), None);
     }
 
     #[test]
@@ -314,19 +223,6 @@ mod tests {
             );
         }
         assert_eq!(TunOptions::default().inet4_broadcast(), None);
-    }
-
-    #[test]
-    fn id_range_parses_colon_spelling() {
-        assert_eq!(
-            IdRange::parse("1000:2000"),
-            Some(IdRange {
-                start: 1000,
-                end: 2000
-            })
-        );
-        assert_eq!(IdRange::parse("2000:1000"), None);
-        assert_eq!(IdRange::parse("1000"), None);
     }
 
     #[test]

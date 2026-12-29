@@ -407,7 +407,7 @@ fn transport_errors_map_to_a_status() {
         ..ProbeResult::default()
     };
     let judged = item_from(&ok);
-    assert_eq!((judged.status, judged.delay), ("", 120));
+    assert_eq!((judged.status, judged.delay), (FAILED, 120));
 }
 
 #[test]

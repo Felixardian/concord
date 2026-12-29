@@ -3,9 +3,9 @@
 
 use std::fmt;
 use std::io::{self, IoSliceMut};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -20,44 +20,6 @@ use super::state::{FlowPath, IncomingAction};
 const RATE_LIMIT_BURST_PERIOD: Duration = Duration::from_millis(10);
 /// `metacubex/jls-quic-go 732f2fc9a34d` `internal/protocol/protocol.go:111`.
 const MAX_PACKET_BUFFER_SIZE: f64 = 1452.0;
-
-pub(super) async fn send_raw(
-    raw: &Weak<dyn AsyncUdpSocket>,
-    local_v6: bool,
-    path: FlowPath,
-    contents: &[u8],
-) -> io::Result<()> {
-    let Some(raw) = raw.upgrade() else {
-        return Err(io::ErrorKind::BrokenPipe.into());
-    };
-    let destination = match (local_v6, path.peer) {
-        (true, SocketAddr::V4(v4)) => {
-            SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
-        }
-        _ => path.peer,
-    };
-    let transmit = Transmit {
-        destination,
-        ecn: None,
-        contents,
-        segment_size: None,
-        src_ip: path.local,
-    };
-    for _ in 0..4 {
-        match raw.try_send(&transmit) {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                let mut poller = raw.clone().create_io_poller();
-                std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await?;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "JLS UDP socket remained unwritable",
-    ))
-}
 
 /// Per-socket `AsyncUdpSocket` wrapper: hands quinn only what belongs to it, splitting Linux
 /// GRO batches without disabling GSO, and gates what quinn sends.

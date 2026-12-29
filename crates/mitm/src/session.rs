@@ -712,12 +712,9 @@ mod tests {
         let target = Target {
             method: http::Method::POST,
             url,
-            rewritten: false,
             http1: false,
             version: "HTTP/2.0",
             id: String::new(),
-            answer: None,
-            abort: false,
             over_limit: None,
             cap,
         };

@@ -8,11 +8,11 @@ use concord_config::mitm::modules::MITM_DIR;
 use concord_config::mitm::{BodyActionDef, MitmDef};
 use serde_json::json;
 
+use crate::PreparedMitm;
 use crate::config::RawConfig;
 use crate::script::testkit::{FakeRuntime, sync_program};
 use crate::script::{EVENT_PROFILE_RELOADED, ScriptProgram, ScriptResult, ScriptRuntime};
 use crate::testing::{Client, Rig, TestServer, echo, rig_for, start_server};
-use crate::{CommitOutcome, PreparedMitm};
 use concord_test_support::eventually;
 
 /// A rig whose runtime knows each source in `programs`; the files are written by the test.
@@ -69,10 +69,19 @@ async fn prepare(rig: &Rig, def: MitmDef, tasks: &Tasks) -> PreparedMitm {
     rig.mitm.prepare(target, tasks).await.unwrap()
 }
 
-async fn apply(rig: &Rig, def: MitmDef) -> CommitOutcome {
+async fn apply(rig: &Rig, def: MitmDef) -> Vec<String> {
     let tasks = Tasks::current(Default::default(), Default::default());
     let prepared = prepare(rig, def, &tasks).await;
     rig.mitm.commit(prepared, tasks)
+}
+
+/// `apply`, for the errors the section's reading found too.
+async fn apply_all(rig: &Rig, def: MitmDef) -> Vec<String> {
+    let tasks = Tasks::current(Default::default(), Default::default());
+    let prepared = prepare(rig, def, &tasks).await;
+    let errors = prepared.all_errors();
+    let _ = rig.mitm.commit(prepared, tasks);
+    errors
 }
 
 /// What `/j` got of a two-key JSON body, after the request rewrites.
@@ -185,11 +194,11 @@ async fn a_jq_file_rewritten_in_place_runs_its_new_filter() {
         def.body_rewrite[0].read.as_mut().unwrap().action = BodyActionDef::JqFile("f.jq".into());
         def
     };
-    assert!(apply(&rig, def()).await.errors.is_empty());
+    assert!(apply(&rig, def()).await.is_empty());
     assert_eq!(posted(&rig).await, r#""one""#);
 
     replace_in_place(&file, ".b");
-    assert!(apply(&rig, def()).await.errors.is_empty());
+    assert!(apply(&rig, def()).await.is_empty());
     assert_eq!(posted(&rig).await, r#""two""#);
 }
 
@@ -249,7 +258,7 @@ async fn module_resource_errors_on_different_lines_are_distinct() {
         def.mark_origin(&"Sample".into());
         def
     };
-    assert_eq!(apply(&rig, section(&[line])).await.errors.len(), 1);
+    assert_eq!(apply(&rig, section(&[line])).await.len(), 1);
     for next in [line, "^x data-type=file data=https://cdn.test/other"] {
         let candidate = prepare(&rig, section(&[line, next]), &tasks).await;
         let new = rig.mitm.new_errors(&candidate);
@@ -287,17 +296,17 @@ async fn an_unchanged_apply_reports_its_own_lines_and_modules() {
         def.mark_origin(&Arc::from(origin));
         def
     };
-    let first = apply(&rig, def("One")).await.errors;
+    let first = apply(&rig, def("One")).await;
     assert_eq!(
         first.len(),
         1,
         "a section's own reading reports what did not read: {first:?}"
     );
-    assert_eq!(apply(&rig, def("One")).await.errors, first);
-    let renamed = apply(&rig, def("Two")).await.errors;
+    assert_eq!(apply(&rig, def("One")).await, first);
+    let renamed = apply(&rig, def("Two")).await;
     assert_eq!(renamed.len(), 1, "{renamed:?}");
     assert!(renamed[0].starts_with("module Two line "), "{renamed:?}");
-    assert_eq!(apply(&rig, MitmDef::read(&raw)).await.all_errors.len(), 2);
+    assert_eq!(apply_all(&rig, MitmDef::read(&raw)).await.len(), 2);
 }
 
 #[tokio::test]
@@ -440,28 +449,22 @@ async fn the_first_shortcut_hits_again_after_the_second_keeps_the_engine() {
     let compact = r"add = type=http-request,pattern=^https://example\.test/,script-path=s.js";
     let spaced = r"add = type=http-request,  pattern=^https://example\.test/,  script-path=s.js";
 
-    let first = apply(&rig, def_for(compact, Some("One"))).await.errors;
+    let first = apply(&rig, def_for(compact, Some("One"))).await;
     assert_eq!(compiles.load(Ordering::SeqCst), 1);
     assert_eq!(first.len(), 1, "{first:?}");
     assert!(first[0].starts_with("module One line "), "{first:?}");
     let engine = rig.mitm.engine().unwrap();
 
-    assert_eq!(
-        apply(&rig, def_for(compact, Some("One"))).await.errors,
-        first
-    );
+    assert_eq!(apply(&rig, def_for(compact, Some("One"))).await, first);
     assert_eq!(compiles.load(Ordering::SeqCst), 1);
 
-    let renamed = apply(&rig, def_for(compact, Some("Two"))).await.errors;
+    let renamed = apply(&rig, def_for(compact, Some("Two"))).await;
     assert_eq!(compiles.load(Ordering::SeqCst), 2);
     assert!(Arc::ptr_eq(&engine, &rig.mitm.engine().unwrap()));
     assert_eq!(renamed.len(), 1, "{renamed:?}");
     assert!(renamed[0].starts_with("module Two line "), "{renamed:?}");
 
-    assert_eq!(
-        apply(&rig, def_for(compact, Some("Two"))).await.errors,
-        renamed
-    );
+    assert_eq!(apply(&rig, def_for(compact, Some("Two"))).await, renamed);
     assert_eq!(
         compiles.load(Ordering::SeqCst),
         2,
@@ -469,22 +472,18 @@ async fn the_first_shortcut_hits_again_after_the_second_keeps_the_engine() {
     );
     assert!(Arc::ptr_eq(&engine, &rig.mitm.engine().unwrap()));
 
-    let respaced = apply(&rig, MitmDef::read(&raw_for(spaced)))
-        .await
-        .all_errors;
+    let respaced = apply_all(&rig, MitmDef::read(&raw_for(spaced))).await;
     assert_eq!(compiles.load(Ordering::SeqCst), 3);
     assert!(Arc::ptr_eq(&engine, &rig.mitm.engine().unwrap()));
     assert_eq!(respaced.len(), 2, "{respaced:?}");
     assert!(respaced[1].contains("  pattern="), "{respaced:?}");
 
     assert_eq!(
-        apply(&rig, MitmDef::read(&raw_for(spaced)))
-            .await
-            .all_errors,
+        apply_all(&rig, MitmDef::read(&raw_for(spaced))).await,
         respaced
     );
     assert_eq!(compiles.load(Ordering::SeqCst), 3);
-    let section_only = apply(&rig, def_for(spaced, None)).await.errors;
+    let section_only = apply(&rig, def_for(spaced, None)).await;
     assert_eq!(compiles.load(Ordering::SeqCst), 3);
     assert_eq!(section_only, vec![respaced[1].clone()]);
 }
@@ -577,7 +576,7 @@ async fn an_in_place_file_update_takes_effect_at_commit_for_script_and_noscript_
     // prepare, so commit must install what prepare read.
     let raw: RawConfig = serde_json::from_value(scripted("s.js")).unwrap();
     let p1 = prepare(&rig, MitmDef::read(&raw), &tasks).await;
-    assert!(rig.mitm.commit(p1, tasks.clone()).errors.is_empty());
+    assert!(rig.mitm.commit(p1, tasks.clone()).is_empty());
     assert_eq!(added(&rig).await, "a");
 
     replace_in_place(&script_file, "BB");
@@ -588,7 +587,7 @@ async fn an_in_place_file_update_takes_effect_at_commit_for_script_and_noscript_
         "a",
         "live engine must keep old script until commit"
     );
-    assert!(rig.mitm.commit(p2, tasks.clone()).errors.is_empty());
+    assert!(rig.mitm.commit(p2, tasks.clone()).is_empty());
     assert_eq!(added(&rig).await, "b");
 
     // A section with no script: file-based map-local and jq-file body rewrite.
@@ -615,7 +614,7 @@ async fn an_in_place_file_update_takes_effect_at_commit_for_script_and_noscript_
         Arc::ptr_eq(&before, &rig.mitm.engine().unwrap()),
         "no-script prepare must not swap live engine before commit"
     );
-    assert!(rig.mitm.commit(p_ns1, tasks.clone()).errors.is_empty());
+    assert!(rig.mitm.commit(p_ns1, tasks.clone()).is_empty());
     assert_eq!(mapped_body(&rig).await, "mapped-v1");
     assert_eq!(posted(&rig).await, r#""one""#);
 
@@ -624,7 +623,7 @@ async fn an_in_place_file_update_takes_effect_at_commit_for_script_and_noscript_
     let p_ns2 = prepare(&rig, make_ns(), &tasks).await;
     replace_in_place(&map_file, "mapped-v3");
     replace_in_place(&jq_file, ".a");
-    assert!(rig.mitm.commit(p_ns2, tasks).errors.is_empty());
+    assert!(rig.mitm.commit(p_ns2, tasks).is_empty());
     assert_eq!(mapped_body(&rig).await, "mapped-v2");
     assert_eq!(posted(&rig).await, r#""two""#);
 }
@@ -650,7 +649,7 @@ async fn commit_installs_the_ca_prepare_read_without_the_files() {
         std::fs::remove_file(authority.join(name)).unwrap();
     }
     let outcome = rig.mitm.commit(prepared, tasks);
-    assert!(outcome.errors.is_empty());
+    assert!(outcome.is_empty());
     assert_eq!(
         rig.mitm.authority().current().unwrap().fingerprint(),
         written.fingerprint()
@@ -681,7 +680,7 @@ async fn prepared_ca_does_not_revert_concurrent_certificate_rotation() {
 
     // Commit the stale prepared reload: Authority version changed, so PreparedCa(A) is discarded.
     let outcome = rig.mitm.commit(prepared, tasks.clone());
-    assert!(outcome.errors.is_empty());
+    assert!(outcome.is_empty());
 
     assert_eq!(
         rig.mitm.authority().current().unwrap().fingerprint(),
@@ -844,7 +843,7 @@ async fn body_pool_is_shared_across_reloads_and_tightens_limit_without_overlap()
         )
         .await
         .unwrap();
-    assert!(rig.mitm.commit(p1, tasks.clone()).errors.is_empty());
+    assert!(rig.mitm.commit(p1, tasks.clone()).is_empty());
     let engine1 = rig.mitm.engine().unwrap();
     assert_eq!(engine1.core.shared.bodies.limit(), 1024);
     let held_g1 = engine1.core.shared.bodies.try_acquire(1024).unwrap();
@@ -872,7 +871,7 @@ async fn body_pool_is_shared_across_reloads_and_tightens_limit_without_overlap()
         )
         .await
         .unwrap();
-    assert!(rig.mitm.commit(p2, tasks).errors.is_empty());
+    assert!(rig.mitm.commit(p2, tasks).is_empty());
     let engine2 = rig.mitm.engine().unwrap();
     assert!(!Arc::ptr_eq(&engine1, &engine2));
     assert!(
@@ -998,7 +997,7 @@ async fn a_load_compiles_each_script_once_together_and_every_line_says_why_one_f
         Some("unmatched.js".to_string())
     });
 
-    let errors = apply(&rig, section).await.errors;
+    let errors = apply(&rig, section).await;
 
     assert_eq!(*lock(&batches), [2]);
     assert_eq!(alone.load(std::sync::atomic::Ordering::SeqCst), 0);

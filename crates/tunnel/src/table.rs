@@ -231,7 +231,7 @@ impl ConnTable {
         CancellationToken::clone(&self.closing.load())
     }
 
-    pub fn register_under(
+    pub(crate) fn register_under(
         self: &Arc<Self>,
         record: Arc<ConnRecord>,
         closing: &CancellationToken,
@@ -246,7 +246,7 @@ impl ConnTable {
 
     /// `closing` is looked at once the connection is listed: a `close_all` that did not find it
     /// there had cancelled `closing` first.
-    pub fn list_under(&self, tracked: &Arc<Tracked>, closing: &CancellationToken) -> bool {
+    pub(crate) fn list_under(&self, tracked: &Arc<Tracked>, closing: &CancellationToken) -> bool {
         self.list(tracked);
         let open = !closing.is_cancelled();
         if !open {
@@ -344,7 +344,7 @@ impl ConnTable {
 
     /// Lists a connection whose dial failed as opened and closed at once, to watchers only:
     /// it never enters `connection.list`, and nothing is built while no one watches.
-    pub fn failed(&self, record: impl FnOnce() -> Arc<ConnRecord>) {
+    pub(crate) fn failed(&self, record: impl FnOnce() -> Arc<ConnRecord>) {
         if !self.events.enabled() {
             return;
         }

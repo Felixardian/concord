@@ -1,7 +1,7 @@
 use bytes::{Buf, Bytes};
 use concord_common::H2WindowLimit;
 use concord_common::stream_buffer::StreamBuffer;
-use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
+use concord_common::{BoxRead, BoxStream, BoxWrite, Guarded, Stream};
 use h2::client::ResponseFuture;
 use h2::{RecvStream, ResetHandle, SendStream};
 use std::io;
@@ -634,49 +634,9 @@ impl Stream for H2Body {
         } = *self;
         let held = Arc::new(Mutex::new(held));
         (
-            Box::new(Held {
-                io: reader,
-                _held: Arc::clone(&held),
-            }),
-            Box::new(Held {
-                io: writer,
-                _held: held,
-            }),
+            Box::new(Guarded::new(reader, Some(held.clone()))),
+            Box::new(Guarded::new(writer, Some(held))),
         )
-    }
-}
-
-/// A half that keeps the held values alive until both halves are gone.
-struct Held<T> {
-    io: T,
-    _held: Arc<Mutex<Vec<Box<dyn Send>>>>,
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for Held<T> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
-    }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for Held<T> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write(cx, data)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
     }
 }
 

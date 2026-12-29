@@ -182,10 +182,6 @@ impl UdpTable {
         }
     }
 
-    fn limit(&self) -> usize {
-        self.limit
-    }
-
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -196,7 +192,7 @@ impl UdpTable {
 
     pub fn reply_for(&mut self, local: SocketAddr) -> &Arc<dyn UdpReply> {
         let now = self.now;
-        if self.entries.len() >= self.limit() && !self.entries.contains_key(&local) {
+        if self.entries.len() >= self.limit && !self.entries.contains_key(&local) {
             self.evict_oldest();
         }
         let (pool, replies, mtu, recency) =

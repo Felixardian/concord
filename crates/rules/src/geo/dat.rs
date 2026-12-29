@@ -211,7 +211,6 @@ struct SiteAccumulator<'a> {
     builder: DomainSetBuilder,
     plain: Vec<Box<str>>,
     regexes: SiteRegexes,
-    count: usize,
 }
 
 impl<'a> SiteAccumulator<'a> {
@@ -222,7 +221,6 @@ impl<'a> SiteAccumulator<'a> {
             builder: DomainSetBuilder::new(),
             plain: Vec::new(),
             regexes: SiteRegexes::default(),
-            count: 0,
         }
     }
 
@@ -235,7 +233,6 @@ impl<'a> SiteAccumulator<'a> {
         }) {
             return Ok(());
         }
-        self.count += 1;
         let invalid = |field, reason| DatError::Record {
             category: category.to_owned(),
             record,
@@ -273,7 +270,6 @@ impl<'a> SiteAccumulator<'a> {
             plain: self.plain,
             plain_index,
             regexes: self.regexes,
-            count: self.count,
             polarity: self.polarity,
         }
     }
@@ -287,7 +283,6 @@ pub struct SiteMatcher {
     plain: Vec<Box<str>>,
     plain_index: Option<AhoCorasick>,
     regexes: SiteRegexes,
-    count: usize,
     polarity: MatchPolarity,
 }
 
@@ -320,10 +315,6 @@ impl SiteMatcher {
             None => self.plain.iter().any(|p| host.contains(&**p)),
         };
         plain || self.regexes.is_match(host)
-    }
-
-    pub fn count(&self) -> usize {
-        self.count
     }
 }
 
@@ -454,7 +445,6 @@ mod tests {
             4096,
         )
         .unwrap();
-        assert_eq!(matcher.count(), 1);
         assert!(matcher.matches("www.google.com") && !matcher.matches("a.www.google.com"));
         assert!(matches!(
             load_site_file(
@@ -529,7 +519,6 @@ mod tests {
         )
         .unwrap();
         assert!(matcher.matches("c.com") && !matcher.matches("a.com") && !matcher.matches("b.com"));
-        assert_eq!(matcher.count(), 1);
     }
 
     #[test]

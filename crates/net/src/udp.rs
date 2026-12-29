@@ -144,14 +144,6 @@ impl DirectPacketSession {
         read(&self.socket)
     }
 
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        match &*self.io() {
-            Io::Tokio(socket) => socket.local_addr(),
-            Io::Watched { socket, .. } => socket.local_addr(),
-            Io::Closed => Err(gone()),
-        }
-    }
-
     fn poll_name(&self, cx: &mut Context<'_>, host: &str) -> Poll<io::Result<IpAddr>> {
         let mut names = lock(&self.names);
         if let Some(ip) = names.known.get(host) {
@@ -484,6 +476,16 @@ mod tests {
     use super::*;
     use crate::Sockets;
     use crate::test_support::{FakePlatform, MapResolver, env, loopback_udp};
+
+    impl DirectPacketSession {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            match &*self.io() {
+                Io::Tokio(socket) => socket.local_addr(),
+                Io::Watched { socket, .. } => socket.local_addr(),
+                Io::Closed => Err(gone()),
+            }
+        }
+    }
 
     async fn session_to(
         resolver: Arc<MapResolver>,

@@ -11,8 +11,9 @@ use sha2::{Digest, Sha256};
 
 use super::IgnoreReason;
 use super::resource::is_url;
-use super::source::{split_commas, unquote};
+use super::source::split_commas;
 use crate::builtin::Reject;
+use crate::mitm::text::unquote;
 use crate::rule::{MAX_RULE_NESTING, REQUIRES_RESOLVE};
 
 /// A built-in policy in its Surge name, or one the host maps to an outbound.
@@ -605,7 +606,7 @@ fn cidr(text: &str) -> Option<String> {
         None => (text, None),
     };
     let address: IpAddr = address.parse().ok()?;
-    let max = if address.is_ipv4() { 32 } else { 128 };
+    let max = concord_common::cidr::width(address);
     let prefix = match prefix {
         Some(prefix) => prefix.parse::<u8>().ok().filter(|prefix| *prefix <= max)?,
         None => max,

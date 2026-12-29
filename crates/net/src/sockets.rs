@@ -11,7 +11,7 @@ use concord_common::{BoxStream, CoreError, SockOpts, SocketFactory, io_error, ip
 use concord_platform::{
     IcmpSocket, KEEP_ALIVE_IDLE, KEEP_ALIVE_INTERVAL, Platform, Protection, UDP_BUFFER,
     bind_to_interface, enable_tfo, grow_udp_buffers, icmp_echo_socket, is_global_unicast,
-    mptcp_protocol, prepare_udp_socket, raw_socket_of, set_routing_mark,
+    keep_alive_or, mptcp_protocol, prepare_udp_socket, raw_socket_of, set_routing_mark,
 };
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
@@ -55,14 +55,6 @@ fn domain_of(ip: IpAddr) -> Domain {
     match ip {
         IpAddr::V4(_) => Domain::IPV4,
         IpAddr::V6(_) => Domain::IPV6,
-    }
-}
-
-fn keep_alive(secs: u32, default: Duration) -> Duration {
-    if secs == 0 {
-        default
-    } else {
-        Duration::from_secs(u64::from(secs))
     }
 }
 
@@ -265,8 +257,8 @@ impl Sockets {
             socket.set_keepalive(false)?;
         } else {
             let params = TcpKeepalive::new()
-                .with_time(keep_alive(opts.keep_alive_idle_secs, KEEP_ALIVE_IDLE))
-                .with_interval(keep_alive(
+                .with_time(keep_alive_or(opts.keep_alive_idle_secs, KEEP_ALIVE_IDLE))
+                .with_interval(keep_alive_or(
                     opts.keep_alive_interval_secs,
                     KEEP_ALIVE_INTERVAL,
                 ));

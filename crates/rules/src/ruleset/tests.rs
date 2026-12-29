@@ -132,13 +132,13 @@ fn classification_picks_the_behavior_the_entries_fit() {
             "domains",
             &["example.com", "+.example.org", "*.example.net"],
             Behavior::Domain,
-            &["example.com", "+.example.org", "*.example.net"],
+            &[],
         ),
         (
             "ranges and bare addresses",
             &["10.0.0.0/8", "1.1.1.1", "2001:db8::1"],
             Behavior::IpCidr,
-            &["10.0.0.0/8", "1.1.1.1/32", "2001:db8::1/128"],
+            &[],
         ),
         (
             "domain rules",
@@ -190,13 +190,21 @@ fn classification_picks_the_behavior_the_entries_fit() {
         ),
     ];
     for (name, entries, behavior, keys) in cases {
-        let (got, got_keys) = classify(&strings(entries)).unwrap();
-        assert_eq!((got, got_keys), (behavior, strings(keys)), "{name}");
+        let entries = strings(entries);
+        let format = Format::Text;
+        assert_eq!(
+            inspect_entries(format, &entries, false),
+            Ok(SetInfo { behavior, format }),
+            "{name}"
+        );
+        let (_, got) = classify_classical(|| entries.iter());
+        assert_eq!(got, strings(keys), "{name}");
     }
-    assert_eq!(classify(&[]).unwrap_err(), CompileSetError::Empty);
+    let empty = inspect_entries(Format::Text, &[], false);
+    assert_eq!(empty, Err(CompileSetError::Empty));
 }
 
-use super::convert::{classify, mrs_text};
+use super::convert::{classify_classical, inspect_entries, mrs_text};
 
 #[test]
 fn inspecting_reads_each_source_format() {
@@ -582,7 +590,6 @@ fn handles_swap_without_new_references() {
     assert!(handle.match_domain("ads.example.com", &geo));
     assert!(!handle.store(RuleSet::empty(Behavior::IpCidr)));
     assert!(handle.match_domain("ads.example.com", &geo));
-    assert_eq!(store.names(), ["ads"]);
 }
 
 #[test]

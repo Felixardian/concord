@@ -7,32 +7,18 @@ use concord_config::mitm::{
     HostEntryDef, IP_ADDRESS, IPV4_ADDRESS, IPV6_ADDRESS, Items, RejectedItem, SIMPLE_HOSTNAME,
 };
 
+use crate::target::{HTTP_PORT, HTTPS_PORT};
 use crate::view::{HostEntryView, HostsView, LineView};
 
-const HTTPS_PORT: u16 = 443;
-const HTTP_PORT: u16 = 80;
 /// RFC 1035 §2.3.4 caps a DNS domain name at 253 wire-text bytes; longer inputs heap-allocate.
 const MAX_DNS_NAME_LEN: usize = 253;
 
 /// Surge's `[MITM] hostname`: entries match in order, so an exclusion has to
 /// come before the wider entry it carves out of.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct HostList {
     entries: Vec<HostEntryDef>,
     index: OnceLock<Arc<HostIndex>>,
-}
-
-impl Clone for HostList {
-    fn clone(&self) -> Self {
-        let index = OnceLock::new();
-        if let Some(compiled) = self.index.get() {
-            let _ = index.set(Arc::clone(compiled));
-        }
-        HostList {
-            entries: self.entries.clone(),
-            index,
-        }
-    }
 }
 
 impl PartialEq for HostList {
@@ -464,14 +450,6 @@ impl HostList {
         idx.first_exclude(host, port, sniffed) == Some(false)
     }
 
-    #[cfg(test)]
-    pub(crate) fn extend(&mut self, other: HostList) {
-        if !other.entries.is_empty() {
-            self.entries.extend(other.entries);
-            self.index = OnceLock::new();
-        }
-    }
-
     pub(crate) fn extend_entries(&mut self, entries: &[HostEntryDef]) {
         if !entries.is_empty() {
             self.entries.extend_from_slice(entries);
@@ -480,11 +458,6 @@ impl HostList {
     }
 
     /// Takes out the entries written exactly as one of `disabled`'s, not those it covers.
-    #[cfg(test)]
-    pub(crate) fn remove(&mut self, disabled: &HostList) {
-        self.remove_entries(&disabled.entries);
-    }
-
     pub(crate) fn remove_entries<'a>(
         &mut self,
         disabled: impl IntoIterator<Item = &'a HostEntryDef>,
@@ -812,11 +785,11 @@ mod tests {
         check(&list);
 
         let (disabled, _) = HostList::parse(&lines(&["-api.a.test:443", "exact.a.test:0"]));
-        list.remove(&disabled);
+        list.remove_entries(&disabled.entries);
         check(&list);
 
         let (more, _) = HostList::parse(&lines(&["-m1*.a.test:8443", "new.a.test:53"]));
-        list.extend(more);
+        list.extend_entries(&more.entries);
         check(&list);
     }
 

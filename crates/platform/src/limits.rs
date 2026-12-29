@@ -118,40 +118,9 @@ mod unix {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn open_fd_count() -> Option<usize> {
-        let pid = std::process::id() as libc::c_int;
-        let item = std::mem::size_of::<libc::proc_fdinfo>();
-        let max_cap = libc::c_int::MAX as usize / item;
-        let mut cap = 0usize;
-        loop {
-            // SAFETY: a null buffer asks only for the size the table needs.
-            let size = unsafe {
-                libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
-            };
-            let needed = usize::try_from(size).ok().filter(|n| *n > 0)? / item;
-            let next_cap = crate::owner::next_capacity(cap, needed.saturating_add(1), max_cap)?;
-            cap = next_cap;
-            let mut entries = vec![
-                libc::proc_fdinfo {
-                    proc_fd: 0,
-                    proc_fdtype: 0
-                };
-                cap
-            ];
-            // SAFETY: `entries` is writable for `cap * item` bytes, the size passed.
-            let written = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDLISTFDS,
-                    0,
-                    entries.as_mut_ptr().cast(),
-                    (cap * item) as libc::c_int,
-                )
-            };
-            let count = usize::try_from(written).ok().filter(|n| *n > 0)? / item;
-            if count < cap || cap == max_cap {
-                return Some(count);
-            }
-        }
+        let mut fds = Vec::new();
+        crate::owner::list_fds(std::process::id() as i32, &mut fds);
+        (!fds.is_empty()).then_some(fds.len())
     }
 
     #[cfg(not(any(

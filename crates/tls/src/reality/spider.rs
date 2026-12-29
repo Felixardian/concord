@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use concord_common::addr::bracketed;
 use concord_common::{BoxStream, Tasks};
 use rustls_pki_types::ServerName;
 use tokio_util::task::AbortOnDropHandle;
@@ -24,7 +25,13 @@ impl Browser {
     }
 
     pub(crate) async fn jls_fallback(&self, stream: Tls13Stream, name: &ServerName<'_>) {
-        jls_fallback(stream, authority(name), self.user_agent, &self.tasks).await;
+        jls_fallback(
+            stream,
+            bracketed(&name.to_str()).to_string(),
+            self.user_agent,
+            &self.tasks,
+        )
+        .await;
     }
 }
 
@@ -103,13 +110,4 @@ fn h2_driver(
     tasks.spawn(async move {
         let _ = connection.await;
     })
-}
-
-fn authority(name: &ServerName<'_>) -> String {
-    let host = name.to_str();
-    if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.into_owned()
-    }
 }

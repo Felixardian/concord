@@ -19,8 +19,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::super::inner::{self, response_from_upstream};
+use super::super::quic::send_direct;
 use super::classify::{classify_datagram, parse_raw_long_header, sign_cid};
-use super::socket::{UdpRateLimiter, send_raw};
+use super::socket::UdpRateLimiter;
 use super::state::{CaptureClaim, FlowPath, ForwardState, IncomingAction, SpawnJob};
 use crate::util::lock;
 
@@ -238,7 +239,7 @@ impl JlsForwarder {
                             }
                             idle.as_mut().reset(Instant::now() + FORWARD_IDLE_TIMEOUT);
                             if down_limiter.allow(pkt.len())
-                                && send_raw(&fwd.raw, fwd.local_v6, job.path, &pkt).await.is_err()
+                                && send_direct(&fwd.raw, fwd.local_v6, job.path.peer, job.path.local, &pkt).await.is_err()
                             {
                                 break;
                             }

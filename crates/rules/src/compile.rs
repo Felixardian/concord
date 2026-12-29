@@ -323,22 +323,15 @@ fn rule_target<'a>(
     loc: &Loc<'_>,
 ) -> Result<Option<(&'a Cond, u32)>, CompileError> {
     let name = &def.target;
-    let known = || cx.env.known_target.as_ref().is_none_or(|known| known(name));
     match &def.cond {
         // mihomo lets a top-level SUB-RULE aimed at a proxy fall back to an empty list.
         Cond::SubRule(inner) => {
             resolve_sub_target(cx.sub_ids.get(name.as_str()).copied(), cx.empty_sub, || {
-                cx.is_program() && matches!(cx.scope, ProgramScope::Main) && known()
+                cx.is_program() && matches!(cx.scope, ProgramScope::Main)
             })
             .map(|id| Some((inner.as_ref(), id)))
             .ok_or_else(|| loc.unknown_sub_rule(name))
         }
-        _ if cx.is_program() && !known() => Err(CompileError::UnknownTarget {
-            section: loc.section.to_string(),
-            index: loc.index,
-            line: loc.line.to_string(),
-            target: name.clone(),
-        }),
         _ => Ok(None),
     }
 }

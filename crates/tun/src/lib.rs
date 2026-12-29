@@ -20,7 +20,7 @@ pub mod testing;
 
 pub use device::{Device, TunDevice};
 pub use dns::{DnsHijack, DnsMatcher, DnsRuleError};
-pub use options::{IdRange, Prefix, StackLimits, TcpBufferCeilings, TunOptions};
+pub use options::{DEFAULT_MTU, IdRange, Prefix, StackLimits, TcpBufferCeilings, TunOptions};
 pub use redirect::{
     AUTO_REDIRECT, AddressSets, Backend, Marks, REDIRECT_OFF, Redirect, RedirectOptions, Refusal,
     redirect_backend, remove_stale_redirect, settle,
@@ -30,7 +30,7 @@ pub use runner::{
     TunRunner,
 };
 pub use stack::{
-    Congestion, DnsConfig, FlowSink, HandlerSink, StackOptions, StackStats, StatsSnapshot, Verdict,
+    Congestion, DnsConfig, FlowSink, HandlerSink, StackOptions, StackStats, StatsSnapshot,
 };
 
 /// Releases cached TCP chunk buffers held by all live TUN stacks back to the allocator.

@@ -123,7 +123,7 @@ async fn run(
             unreachable!("the semaphore is never closed");
         };
         let (socket, _) = listener.accept().await?;
-        Ok(Guarded::new(socket, Arc::new(slot)))
+        Ok(Guarded::new(socket, Some(Arc::new(slot))))
     };
     concord_platform::accept_loop("external controller", accept, |socket| {
         let (routes, in_force, bound) = (routes.clone(), in_force.clone(), settings.clone());

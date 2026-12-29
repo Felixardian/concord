@@ -483,10 +483,7 @@ async fn walk_rules<'a>(
     host_key: Option<&str>,
     rematch_chain: &mut Vec<Arc<str>>,
 ) -> io::Result<Decision> {
-    let ctx = MatchCtx {
-        geo: &runtime.geo,
-        dscp: flow.dscp,
-    };
+    let ctx = MatchCtx::new(&runtime.geo);
     let mut state = flow.route_state();
     if state.special_rules.is_some() {
         run.restart(state.special_rules.as_deref());

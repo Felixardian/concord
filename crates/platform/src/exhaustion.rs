@@ -41,11 +41,6 @@ fn out_of_descriptors_or_buffers(code: i32) -> bool {
     matches!(code, WSAEMFILE | WSAENOBUFS)
 }
 
-#[cfg(not(any(unix, windows)))]
-fn out_of_descriptors_or_buffers(_: i32) -> bool {
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use std::fmt;

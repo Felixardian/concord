@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use concord_common::addr::authority;
 use concord_common::{BoxRead, BoxStream, BoxWrite, IpVersion, PeekedStream};
 use concord_tls::{TlsConnector, TlsOptions, TrustStore};
 use crypto_box::SalsaBox;
@@ -236,7 +237,7 @@ async fn reach(
 
 fn host_of(region: &Region, index: usize, port: u16) -> String {
     let node = region.nodes.get(index);
-    node.map_or_else(String::new, |node| authority(&node.host, port))
+    node.map_or_else(String::new, |node| authority(&node.host, port, HTTPS_PORT))
 }
 
 /// The relay protocol's stream to a node of `region`.
@@ -359,19 +360,6 @@ async fn secure(
     }
     let tls = TlsConnector::new(options, trust.clone())?;
     Ok(Box::new(tls.connect_unaligned(stream, &node.host).await?))
-}
-
-fn authority(host: &str, port: u16) -> String {
-    let host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    };
-    if port == HTTPS_PORT {
-        host
-    } else {
-        format!("{host}:{port}")
-    }
 }
 
 /// Go's request, without the fast start: that needs the server's certificates from TLS.

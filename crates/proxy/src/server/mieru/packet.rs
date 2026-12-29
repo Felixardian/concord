@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant as StdInstant;
 
 use concord_common::Tasks;
-use concord_common::addr::unmap;
+use concord_common::addr::{destination_for, unmap};
 use concord_common::serve::{
     HeldUdp, InboundCx, Peer, ReloadOutcome, StartedUdp, UdpEndpoint, UdpReload, UdpServe,
 };
@@ -120,10 +120,7 @@ pub(super) async fn send_datagram(
     datagram: &[u8],
     peer: SocketAddr,
 ) -> io::Result<()> {
-    let target = match (bound_v6, peer) {
-        (true, SocketAddr::V4(v4)) => SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port()),
-        (_, peer) => peer,
-    };
+    let target = destination_for(bound_v6, peer);
     match until_cancelled(&socket.stop, socket.udp.socket().send_to(datagram, target)).await {
         Some(Ok(_)) => Ok(()),
         Some(Err(err)) if is_unconnected_icmp_report(&err) => Ok(()),

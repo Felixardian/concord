@@ -289,7 +289,6 @@ impl<'p> Run<'p> {
             state,
             &names,
             ctx.geo,
-            ctx.dscp,
             std::mem::take(&mut self.replay),
             std::mem::take(&mut self.observed),
             &program.url_set,
@@ -654,10 +653,7 @@ mod tests {
             assert_eq!(run.now_encoded, 0);
             let meta = Flow::domain("x.test").meta();
             let state = RouteState::seed(&meta.dst);
-            let ctx = MatchCtx {
-                geo: &kit.geo,
-                dscp: 0,
-            };
+            let ctx = MatchCtx::new(&kit.geo);
             assert!(matches!(
                 run.step(&meta, &state, &ctx),
                 Step::Candidate { target: matched, .. } if matched == target

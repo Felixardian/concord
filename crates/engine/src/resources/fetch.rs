@@ -79,30 +79,22 @@ impl TunnelFetcher {
     }
 }
 
-struct FetchHop {
-    url: url::Url,
-    target: Target,
+/// Where one request of a redirect chain goes.
+pub(crate) struct Hop {
+    pub url: url::Url,
+    pub target: Target,
 }
 
-impl FetchHop {
-    fn from_url(url: url::Url) -> Result<Self, FetchError> {
-        let target = Target::from_url(&url).map_err(http_error)?;
-        Ok(FetchHop { url, target })
+impl Hop {
+    pub(crate) fn new(url: url::Url) -> Result<Self, HttpError> {
+        let target = Target::from_url(&url)?;
+        Ok(Hop { url, target })
     }
+}
 
-    fn parse(raw: &str) -> Result<Self, FetchError> {
-        let url = url::Url::parse(raw)
-            .map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
-        Self::from_url(url)
-    }
-
-    fn follow(&self, location: &str) -> Result<Self, FetchError> {
-        let url = self
-            .url
-            .join(location)
-            .map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
-        Self::from_url(url)
-    }
+fn fetch_hop(url: Result<url::Url, url::ParseError>) -> Result<Hop, FetchError> {
+    let url = url.map_err(|err| FetchError::with_source(FetchErrorKind::Other, err))?;
+    Hop::new(url).map_err(http_error)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,7 +196,7 @@ impl Fetcher for FetchAs<'_> {
         sink: &mut (dyn AsyncWrite + Send + Unpin),
     ) -> Result<FetchHead, FetchError> {
         let deadline = Instant::now() + request.timeout;
-        let mut hop = FetchHop::parse(&request.url)?;
+        let mut hop = fetch_hop(url::Url::parse(&request.url))?;
         let (mut headers, encoding) = request_headers(&request.headers, &self.identity.user_agent);
         if let Some(authorization) = basic_authorization(&hop.url) {
             headers.retain(|(name, _)| !name.eq_ignore_ascii_case(AUTHORIZATION));
@@ -239,7 +231,7 @@ impl Fetcher for FetchAs<'_> {
                         .get(http::header::LOCATION)
                         .and_then(|value| value.to_str().ok())
                 {
-                    let next = hop.follow(location)?;
+                    let next = fetch_hop(hop.url.join(location))?;
                     strip_cross_origin(&mut headers, &hop.target.origin(), &next.target.origin());
                     hop = next;
                     let mut names = headers.iter().map(|(name, _)| name);

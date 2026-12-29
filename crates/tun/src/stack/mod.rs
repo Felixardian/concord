@@ -25,18 +25,7 @@ use crate::dns::{DnsHijack, DnsMatcher};
 pub use concord_netstack::Congestion;
 pub use stats::{StackStats, StatsSnapshot};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    Accept,
-    Reject,
-    Drop,
-}
-
 pub trait FlowSink: Send + Sync + 'static {
-    fn judge(&self, _flow: &FlowKey, _first: &[u8]) -> Verdict {
-        Verdict::Accept
-    }
-
     fn tcp(&self, flow: FlowKey, stream: BoxStream);
 
     fn redirected(&self, flow: FlowKey, stream: BoxStream) {

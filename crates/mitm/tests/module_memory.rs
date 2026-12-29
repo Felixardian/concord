@@ -95,7 +95,6 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
         ceilings: None,
         memory: None,
         home: Arc::new(HomeDir::new(home.path())),
-        trust: TrustStore::new(&[], Vec::new()),
         dialer: Arc::new(NoDial),
         clock: Arc::new(UtcClock),
         events: Arc::new(concord_common::NullSink),
@@ -106,9 +105,10 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
     let before = live();
 
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+    let trust = TrustStore::new(&[], Vec::new());
     let apply = |raw: RawConfig| {
         let mitm = &mitm;
-        let tasks = tasks.clone();
+        let (tasks, trust) = (tasks.clone(), trust.clone());
         async move {
             let def = concord_config::mitm::MitmDef::read(&raw);
             let limits = concord_mitm::resolve_limits(def.limits, None).unwrap().0;
@@ -117,7 +117,7 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
                     concord_mitm::PrepareTarget::from_def(
                         def,
                         limits,
-                        mitm.current_trust(),
+                        trust,
                         std::collections::HashMap::new(),
                         Default::default(),
                     ),
@@ -125,7 +125,9 @@ async fn adding_a_module_and_replacing_it_many_times_keeps_its_memory_bounded() 
                 )
                 .await
                 .unwrap();
-            mitm.commit(prepared, tasks).all_errors
+            let errors = mitm.new_errors(&prepared);
+            let _ = mitm.commit(prepared, tasks);
+            errors
         }
     };
     assert!(apply(module("first.example.com")).await.is_empty());

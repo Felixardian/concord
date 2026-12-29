@@ -15,7 +15,7 @@ use crate::body::{Body, Coding, ExchangeBody, Tap, failing, file_body, full};
 use crate::body_pool::BodyLease;
 use crate::capture::{Cap, PHASE_REQUEST, PHASE_RESPONSE};
 use crate::exchange::{
-    OutRequest, ReplyError, Sent, Target, Unsent, has_response_body, set_length,
+    OutRequest, ReplyError, Sent, Target, Unsent, Verdict, has_response_body, set_length,
 };
 use crate::headers::{
     head_text, is_grpc, parse_head, remove_hop_by_hop, response_head, text, version_text, with_host,
@@ -41,8 +41,8 @@ impl Session {
         out: &mut OutRequest,
         target: &mut Target,
         scan: &RequestScan,
-    ) -> ResponsePlan {
-        let plan = self.apply_request_rules(out, target, scan).await;
+    ) -> (Verdict, ResponsePlan) {
+        let judged = self.apply_request_rules(out, target, scan).await;
         let cap = &target.cap;
         if cap.is_some() {
             cap.set_request_length(
@@ -53,7 +53,7 @@ impl Session {
             );
             cap.retargeted(&out.url.raw);
         }
-        plan
+        judged
     }
 
     /// Header Rewrite comes first, as in Surge, so a URL rewrite and Map Local see its result.
@@ -101,7 +101,7 @@ impl Session {
         out: &mut OutRequest,
         target: &mut Target,
         scan: &RequestScan,
-    ) -> ResponsePlan {
+    ) -> (Verdict, ResponsePlan) {
         let rules = &self.core.config.rules;
         let (mock, body_rules, script) =
             if scan.request_mocks.is_empty() && scan.bodies.is_empty() && scan.scripts.is_empty() {
@@ -144,8 +144,7 @@ impl Session {
                     "[MITM] a request body to {} is past the rewrite limit",
                     out.url.host
                 );
-                target.abort = true;
-                return rules.prepare_response(&out.url.raw);
+                return (Verdict::Abort, rules.prepare_response(&out.url.raw));
             }
             let over = target.over_limit.insert(Arc::default()).clone();
             out.body.wrap(|body| {
@@ -169,19 +168,20 @@ impl Session {
                 Ok(false) => {}
                 Err(err) => {
                     out.body.set_stream(failing(err), length);
-                    return rules.prepare_response(&out.url.raw);
+                    return (Verdict::Send, rules.prepare_response(&out.url.raw));
                 }
             }
         }
-        if let Some(script) = script {
-            self.run_request_script(out, target, script).await;
-        }
+        let verdict = match script {
+            Some(script) => self.run_request_script(out, target, script).await,
+            None => Verdict::Send,
+        };
         let plan = rules.prepare_response(&out.url.raw);
         if !grpc && rules.response_plan_rewrites_body(&plan) {
             out.headers
                 .insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         }
-        plan
+        (verdict, plan)
     }
 
     /// Tells the user, and the exchange's record, that `work` did not run.

@@ -13,8 +13,8 @@ use arc_swap::{ArcSwap, Guard};
 use concord_common::cidr::IpCidrSet;
 use concord_common::sync::lock;
 use concord_common::{Address, FlowMeta, InboundInfo, InboundKind, Network, RouteState};
-use concord_config::provider::{RuleBehavior, RuleFormat};
 
+pub use concord_config::provider::{RuleBehavior as Behavior, RuleFormat as Format};
 pub use convert::{CompileSetError, SetInfo, dump_mrs};
 pub use detect::inspect_rule_set;
 
@@ -25,63 +25,6 @@ use crate::geo::{GeoFile, GeoStore};
 use crate::mrs::{self, MrsBehavior, MrsPayload};
 use crate::prog::Prog;
 use crate::program::{CompileEnv, CompileError, Demands};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Behavior {
-    Domain,
-    IpCidr,
-    Classical,
-}
-
-impl Behavior {
-    pub fn name(self) -> &'static str {
-        match self {
-            Behavior::Domain => "domain",
-            Behavior::IpCidr => "ipcidr",
-            Behavior::Classical => "classical",
-        }
-    }
-}
-
-impl From<RuleBehavior> for Behavior {
-    fn from(value: RuleBehavior) -> Self {
-        match value {
-            RuleBehavior::Domain => Behavior::Domain,
-            RuleBehavior::IpCidr => Behavior::IpCidr,
-            RuleBehavior::Classical => Behavior::Classical,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Format {
-    Yaml,
-    Text,
-    Mrs,
-    DomainSet,
-}
-
-impl Format {
-    pub fn name(self) -> &'static str {
-        match self {
-            Format::Yaml => "yaml",
-            Format::Text => "text",
-            Format::Mrs => "mrs",
-            Format::DomainSet => "domain-set",
-        }
-    }
-}
-
-impl From<RuleFormat> for Format {
-    fn from(value: RuleFormat) -> Self {
-        match value {
-            RuleFormat::Yaml => Format::Yaml,
-            RuleFormat::Text => Format::Text,
-            RuleFormat::Mrs => Format::Mrs,
-            RuleFormat::DomainSet => Format::DomainSet,
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RuleSetError {
@@ -407,7 +350,6 @@ impl RuleSet {
             &names,
             geo,
             0,
-            0,
             Default::default(),
             &EMPTY_URLS,
             None,
@@ -532,14 +474,6 @@ impl RuleSetStore {
             .filter(|set| seen.insert(Arc::as_ptr(set)))
             .try_fold(0u64, |sum, set| sum.checked_add(set.heap_bytes() as u64))?;
         Some((seen.len(), bytes))
-    }
-
-    pub fn names(&self) -> Vec<String> {
-        self.lock().keys().cloned().collect()
-    }
-
-    pub fn remove(&self, name: &str) -> Option<Arc<RuleSetHandle>> {
-        self.lock().remove(name)
     }
 }
 

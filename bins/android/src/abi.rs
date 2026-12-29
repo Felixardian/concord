@@ -3,12 +3,23 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use concord_embed::{Log, Process, ThreadHook};
+use concord_ffi::{HostContext, Release};
 
 use crate::core::Core;
 use crate::logcat;
 use crate::platform::PlatformHost;
 
 const PACKAGE_CAPACITY: usize = 223;
+
+type Protect = unsafe extern "C" fn(context: *mut c_void, fd: i32) -> bool;
+type ResolveUid = unsafe extern "C" fn(
+    context: *mut c_void,
+    protocol: i32,
+    source: *const c_char,
+    target: *const c_char,
+) -> i32;
+type ResolvePackage =
+    unsafe extern "C" fn(context: *mut c_void, uid: i32, buffer: *mut u8, capacity: usize) -> usize;
 
 /// The `VpnService` side as C callbacks, each called with `context` from any core thread. A string
 /// argument is a NUL-terminated `host:port`.
@@ -17,46 +28,27 @@ pub struct ConcordPlatformHost {
     pub context: *mut c_void,
     /// Keeps `fd` out of the VPN, as `VpnService.protect`, and returns its answer: `false` while
     /// no VPN is established. The core protects a refused socket again on the next TUN start.
-    pub protect: unsafe extern "C" fn(context: *mut c_void, fd: i32) -> bool,
+    pub protect: Protect,
     /// The uid that owns the connection, or -1.
-    pub resolve_uid: unsafe extern "C" fn(
-        context: *mut c_void,
-        protocol: i32,
-        source: *const c_char,
-        target: *const c_char,
-    ) -> i32,
+    pub resolve_uid: ResolveUid,
     /// Writes the package of `uid` as UTF-8 into `buffer` and returns its length, 0 when unknown. A
     /// length above `capacity` asks for one more call with a buffer that holds it.
-    pub resolve_package: unsafe extern "C" fn(
-        context: *mut c_void,
-        uid: i32,
-        buffer: *mut u8,
-        capacity: usize,
-    ) -> usize,
+    pub resolve_package: ResolvePackage,
     /// Runs with `context` once the core no longer holds this host.
-    pub release: Option<unsafe extern "C" fn(context: *mut c_void)>,
+    pub release: Option<Release>,
 }
 
-struct CHost(ConcordPlatformHost);
-
-// SAFETY: `concord_set_platform_host` requires callbacks that may run on any thread.
-unsafe impl Send for CHost {}
-// SAFETY: as above; the struct is only read.
-unsafe impl Sync for CHost {}
-
-impl Drop for CHost {
-    fn drop(&mut self) {
-        if let Some(release) = self.0.release {
-            // SAFETY: the host handed `context` over with the callbacks; this is its last use.
-            unsafe { release(self.0.context) }
-        }
-    }
+struct CHost {
+    context: HostContext,
+    protect: Protect,
+    resolve_uid: ResolveUid,
+    resolve_package: ResolvePackage,
 }
 
 impl PlatformHost for CHost {
     fn protect(&self, fd: i32) -> bool {
         // SAFETY: a callback of the registered host, called with its own context.
-        unsafe { (self.0.protect)(self.0.context, fd) }
+        unsafe { (self.protect)(self.context.get(), fd) }
     }
 
     fn resolve_uid(&self, protocol: i32, source: &str, target: &str) -> i32 {
@@ -64,7 +56,14 @@ impl PlatformHost for CHost {
             return -1;
         };
         // SAFETY: as in `protect`; both strings outlive the call.
-        unsafe { (self.0.resolve_uid)(self.0.context, protocol, source.as_ptr(), target.as_ptr()) }
+        unsafe {
+            (self.resolve_uid)(
+                self.context.get(),
+                protocol,
+                source.as_ptr(),
+                target.as_ptr(),
+            )
+        }
     }
 
     fn resolve_package(&self, uid: i32) -> String {
@@ -72,7 +71,7 @@ impl PlatformHost for CHost {
         for _ in 0..2 {
             // SAFETY: as in `protect`; `buffer` holds `capacity` writable bytes.
             let length = unsafe {
-                (self.0.resolve_package)(self.0.context, uid, buffer.as_mut_ptr(), buffer.len())
+                (self.resolve_package)(self.context.get(), uid, buffer.as_mut_ptr(), buffer.len())
             };
             if length <= buffer.len() {
                 buffer.truncate(length);
@@ -81,19 +80,6 @@ impl PlatformHost for CHost {
             buffer.resize(length, 0);
         }
         String::new()
-    }
-}
-
-struct Context(*mut c_void);
-
-// SAFETY: `concord_start` requires a hook that may run on any thread with its context.
-unsafe impl Send for Context {}
-// SAFETY: as above; the pointer is only passed back.
-unsafe impl Sync for Context {}
-
-impl Context {
-    fn get(&self) -> *mut c_void {
-        self.0
     }
 }
 
@@ -111,8 +97,9 @@ pub unsafe extern "C" fn concord_start(
     context: *mut c_void,
 ) -> i32 {
     let hook = on_thread_start.map(|hook| {
-        let context = Context(context);
         // SAFETY: forwarded from this function's contract.
+        let context = unsafe { HostContext::new(context, None) };
+        // SAFETY: as above.
         Arc::new(move || unsafe { hook(context.get()) }) as ThreadHook
     });
     let log = Log {
@@ -137,13 +124,13 @@ pub unsafe extern "C" fn concord_start(
 pub unsafe extern "C" fn concord_set_platform_host(host: *const ConcordPlatformHost) -> i32 {
     // SAFETY: forwarded from this function's contract.
     let host = unsafe { host.as_ref() }.map(|host| {
-        Arc::new(CHost(ConcordPlatformHost {
-            context: host.context,
+        Arc::new(CHost {
+            // SAFETY: as above.
+            context: unsafe { HostContext::new(host.context, host.release) },
             protect: host.protect,
             resolve_uid: host.resolve_uid,
             resolve_package: host.resolve_package,
-            release: host.release,
-        }))
+        })
     });
     let set = catch_unwind(AssertUnwindSafe(move || match CORE.get() {
         Some(core) => {
@@ -223,13 +210,14 @@ mod tests {
     }
 
     fn host(answers: &Answers) -> CHost {
-        CHost(ConcordPlatformHost {
-            context: std::ptr::from_ref(answers).cast_mut().cast(),
+        let context = std::ptr::from_ref(answers).cast_mut().cast();
+        CHost {
+            // SAFETY: `answers` outlives the host in every test, and its fields are locked.
+            context: unsafe { HostContext::new(context, Some(release)) },
             protect,
             resolve_uid,
             resolve_package,
-            release: Some(release),
-        })
+        }
     }
 
     fn answers(package: &'static str) -> Answers {

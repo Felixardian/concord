@@ -518,25 +518,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PeekedStream<S> {
     }
 }
 
-struct PeekedRead {
-    replay: Replay,
-    inner: BoxRead,
-}
-
-impl AsyncRead for PeekedRead {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.replay.fill(buf) {
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
-    }
-}
-
 impl<S: Stream> Stream for PeekedStream<S> {
     stream_policy!(inner;
         forward: read_requirements, write_requirements, poll_write_buffer, write_closed;
@@ -566,7 +547,7 @@ impl<S: Stream> Stream for PeekedStream<S> {
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let PeekedStream { replay, inner } = *self;
         let (inner, write) = Box::new(inner).into_split();
-        (Box::new(PeekedRead { replay, inner }), write)
+        (Box::new(PeekedStream { replay, inner }), write)
     }
 
     /// Once the head is replayed nothing is left above the socket, so `relay` may splice.

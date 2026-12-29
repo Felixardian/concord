@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use concord_common::Address;
 use concord_common::redirect::{MAX_REDIRECTS, is_redirect_status, strip_cross_origin};
-use concord_download::http::{HttpError, Streaming, Target, TlsSettings, connect};
+use concord_download::http::{HttpError, Streaming, TlsSettings, connect};
 use futures_util::{Stream, StreamExt, stream};
 use http::{HeaderMap, Method, header};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -15,6 +15,7 @@ use url::Url;
 
 use super::ctx::{Ctx, ProbeError, Stop};
 use super::{DEFAULT_PROBE_TIMEOUT, Dialed, Prober};
+use crate::resources::Hop;
 
 const SCAN_OVERLAP: usize = 256;
 const BODY_HEADERS: [&str; 5] = [
@@ -125,22 +126,6 @@ pub(super) async fn acquire(
     }
 }
 
-struct HopTarget {
-    url: Url,
-    target: Target,
-}
-
-impl HopTarget {
-    fn from_url(url: Url) -> Result<Self, ProbeError> {
-        let target = Target::from_url(&url)?;
-        Ok(HopTarget { url, target })
-    }
-
-    fn parse(raw: &str) -> Result<Self, ProbeError> {
-        Self::from_url(Url::parse(raw).map_err(|_| ProbeError::Failed)?)
-    }
-}
-
 struct Head {
     url: Url,
     response: Streaming,
@@ -176,20 +161,15 @@ impl Prober {
         ctx.cancel();
         match fetched {
             Ok(fetched) => ProbeResult {
-                status: fetched.status,
-                delay: fetched.delay,
-                body: fetched.body,
-                url: fetched.url,
-                chains: fetched.chains,
-                route: fetched.route,
-                headers: fetched.headers,
-                ..result
+                core_epoch: result.core_epoch,
+                route_version: result.route_version,
+                ..fetched
             },
             Err(error) => result.failed(error),
         }
     }
 
-    async fn fetch(&self, ctx: &Ctx, req: &ProbeRequest) -> Result<Fetched, ProbeError> {
+    async fn fetch(&self, ctx: &Ctx, req: &ProbeRequest) -> Result<ProbeResult, ProbeError> {
         let start = Instant::now();
         let head = tokio::select! {
             stop = ctx.done() => return Err(stop.kind()),
@@ -216,7 +196,7 @@ impl Prober {
         } else {
             head.url.to_string()
         };
-        Ok(Fetched {
+        Ok(ProbeResult {
             status,
             delay,
             body: String::from_utf8_lossy(&body).into_owned(),
@@ -224,11 +204,12 @@ impl Prober {
             chains: head.chains,
             route: head.route,
             headers,
+            ..ProbeResult::default()
         })
     }
 
     async fn exchange(&self, req: &ProbeRequest) -> Result<Head, ProbeError> {
-        let mut hop = HopTarget::parse(&req.url)?;
+        let mut hop = Hop::new(Url::parse(&req.url).map_err(|_| ProbeError::Failed)?)?;
         let mut headers = req.headers.clone();
         let mut method = req.method.clone();
         let mut body = Bytes::from(req.body.clone());
@@ -264,7 +245,7 @@ impl Prober {
                     !BODY_HEADERS.contains(&name.to_ascii_lowercase().as_str())
                 });
             }
-            let next = HopTarget::from_url(next)?;
+            let next = Hop::new(next)?;
             strip_cross_origin(&mut headers, &hop.target.origin(), &next.target.origin());
             hop = next;
         }
@@ -274,7 +255,7 @@ impl Prober {
     async fn round_trip(
         &self,
         proxy: &str,
-        hop: &HopTarget,
+        hop: &Hop,
         method: &Method,
         headers: &[(String, String)],
         body: &Bytes,
@@ -305,16 +286,6 @@ impl Prober {
         }
         Ok(self.env.dial(address, pinned).await?)
     }
-}
-
-struct Fetched {
-    status: u16,
-    delay: i64,
-    body: String,
-    url: String,
-    chains: Vec<String>,
-    route: Option<String>,
-    headers: HeaderMap,
 }
 
 fn redirect_target(from: &Url, response: &Streaming) -> Option<Url> {

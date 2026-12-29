@@ -60,10 +60,6 @@ impl<C: PlatformHost> AndroidPlatform<C> {
         self.host.store(host);
     }
 
-    pub fn has_host(&self) -> bool {
-        self.host.load().is_some()
-    }
-
     fn sdk_version(&self) -> i32 {
         self.sdk_version.get().map_or(0, |source| source())
     }
@@ -149,6 +145,12 @@ mod tests {
     use super::*;
 
     use concord_common::sync::lock;
+
+    impl<C: PlatformHost> AndroidPlatform<C> {
+        pub(crate) fn has_host(&self) -> bool {
+            self.host.load().is_some()
+        }
+    }
 
     #[derive(Default)]
     struct Recorder {

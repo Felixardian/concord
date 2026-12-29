@@ -4,7 +4,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
-use super::urlx::{EscapeMode, bracketed, escape, query_pairs, user_text, write_pairs};
+use concord_common::addr::bracketed;
+
+use super::urlx::{EscapeMode, escape, query_pairs, user_text, write_pairs};
 use crate::Map;
 use crate::lenient::{self, scalar_text, to_bool};
 use crate::proxy::PacketEncoding;
@@ -93,12 +95,8 @@ fn share_url(scheme: &str, user: Option<String>, host: &str, query: &Query, name
     out
 }
 
-fn join_host_port(host: &str, port: &str) -> String {
-    format!("{}:{port}", bracketed(host))
-}
-
 fn host_port(f: &Fields<'_>) -> String {
-    join_host_port(&f.str("server"), &f.str("port"))
+    format!("{}:{}", bracketed(&f.str("server")), f.str("port"))
 }
 
 pub fn encode_share_link(proxy: &Map) -> String {
@@ -557,7 +555,7 @@ fn mieru(f: &Fields<'_>) -> String {
     set_if(&mut query, "multiplexing", f.str("multiplexing"));
     set_if(&mut query, "handshake-mode", f.str("handshake-mode"));
     set_if(&mut query, "traffic-pattern", f.str("traffic-pattern"));
-    let host = bracketed(&f.str("server"));
+    let host = bracketed(&f.str("server")).to_string();
     let user = user_text(&f.str("username"), Some(&f.str("password")));
     share_url("mierus", Some(user), &host, &query, &f.str("name"))
 }

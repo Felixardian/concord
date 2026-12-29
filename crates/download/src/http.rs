@@ -1,7 +1,8 @@
 use std::io;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+use concord_common::addr::authority;
 use concord_common::budget::{BudgetExceeded, ByteBudget};
 use concord_common::redirect::RedirectOrigin;
 use concord_common::{Address, BoxStream, Tasks};
@@ -87,24 +88,8 @@ impl Target {
     }
 
     fn authority(&self) -> String {
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        let default = if self.tls { 443 } else { 80 };
-        if self.port == default {
-            host
-        } else {
-            format!("{host}:{}", self.port)
-        }
+        authority(&self.host, self.port, if self.tls { 443 } else { 80 })
     }
-}
-
-pub struct Response {
-    pub status: u16,
-    pub headers: HeaderMap,
-    pub body: Bytes,
 }
 
 /// A response whose body is read as it arrives under a `u64` wire-byte budget.
@@ -198,27 +183,7 @@ impl Connection {
         }
     }
 
-    /// Redirects are not followed. A body longer than `limit` is an error.
-    pub async fn send(
-        &mut self,
-        method: Method,
-        headers: &[(String, String)],
-        body: Bytes,
-        limit: u64,
-    ) -> Result<Response, HttpError> {
-        let mut response = self.open(method, headers, body, limit).await?;
-        let mut collected = BytesMut::new();
-        while let Some(chunk) = response.chunk().await? {
-            collected.extend_from_slice(&chunk);
-        }
-        Ok(Response {
-            status: response.status,
-            headers: response.headers,
-            body: collected.freeze(),
-        })
-    }
-
-    /// As [send](Self::send), handing the body over unread.
+    /// Redirects are not followed. A body longer than `limit` is an error once it is read.
     pub async fn open(
         &mut self,
         method: Method,
@@ -304,7 +269,7 @@ mod tests {
         .unwrap();
         for _ in 0..2 {
             let response = conn
-                .send(Method::HEAD, &[], Bytes::new(), 1024)
+                .open(Method::HEAD, &[], Bytes::new(), 1024)
                 .await
                 .unwrap();
             assert_eq!(response.status, 204);
@@ -336,7 +301,7 @@ mod tests {
         .await
         .unwrap();
         let headers = [("user-agent".to_string(), "probe".to_string())];
-        conn.send(Method::GET, &headers, Bytes::new(), 16)
+        conn.open(Method::GET, &headers, Bytes::new(), 16)
             .await
             .unwrap();
         assert_eq!(
@@ -524,7 +489,7 @@ mod tests {
         let wait_drop = dropped.notified();
         let timed_out = tokio::time::timeout(
             std::time::Duration::from_millis(20),
-            conn.send(Method::GET, &[], Bytes::new(), 1024),
+            conn.open(Method::GET, &[], Bytes::new(), 1024),
         )
         .await;
         assert!(timed_out.is_err());

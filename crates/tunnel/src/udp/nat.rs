@@ -5,6 +5,7 @@ use super::assoc::AssocScope;
 use super::session::{aborted, dispatch, send};
 use super::*;
 use crate::sniff::opens_quic;
+use crate::tcp::DIAL_TIMEOUT;
 
 pub(super) enum FlowSlot {
     Created(Arc<Flow>),
@@ -535,7 +536,7 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
             tracing::warn!("[UDP] Parse metadata failed: {err}");
         })?;
 
-    let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
+    let deadline = Instant::now() + DIAL_TIMEOUT;
     let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
     let (target, queries) =
         concord_common::query_trail::traced(timeout_at(deadline, preparing)).await;

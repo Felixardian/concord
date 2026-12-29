@@ -762,10 +762,6 @@ rules:
     assert!(opts_after.mitm_capture);
     assert_eq!(opts_after.mitm_trusted_ca.as_deref(), Some("aa:bb:cc"));
     assert_eq!(opts_after.test_url.as_deref(), Some("https://keep.test"));
-    assert_eq!(
-        engine.mitm().trusted_ca_option().as_deref(),
-        Some("aa:bb:cc")
-    );
     let after_cap = engine
         .mitm()
         .query(&concord_mitm::ExchangeQuery::default())
@@ -1354,7 +1350,7 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
     wait_for_clone(&gate, held)
         .await
         .expect("Gen A finished its download and queued on the gate");
-    let post = engine.mitm().commit_apply_locked(prep_b, None);
+    let post = prep_b.commit(None);
     engine.mitm().finish_post_commit(post).await;
     // Gen B's own fetch is held at the origin, so the next holder after Gen A, which queued
     // first, is this acquisition: whatever Gen A was let do is done when it returns.
@@ -2341,11 +2337,11 @@ rules:
         r#"{"old":1}"#
     );
     assert!(
-        engine.mitm().capture_option(),
+        engine.env.options.current.load().mitm_capture,
         "cancelled setup waiting on gate must not mutate mitm_capture"
     );
     assert_eq!(
-        engine.mitm().trusted_ca_option().as_deref(),
+        engine.env.options.current.load().mitm_trusted_ca.as_deref(),
         Some("aa:bb"),
         "cancelled setup waiting on gate must not mutate mitm_trusted_ca"
     );
@@ -3043,7 +3039,7 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
         })
         .await
         .unwrap();
-    assert!(engine.mitm().capture_option());
+    assert!(engine.env.options.current.load().mitm_capture);
     assert!(engine.mitm().current_mitm().unwrap().capture_enabled());
     // A setup on home A that turns capture OFF and updates trusted_ca pauses holding the
     // config guard; init_async(home_b) queues behind it; once the setup is released, B MUST read
@@ -3086,7 +3082,7 @@ async fn home_switch_reads_capture_and_trusted_ca_after_the_setup_in_flight() {
         .expect("init_async to home B succeeded");
 
     assert!(
-        !engine.mitm().capture_option(),
+        !engine.env.options.current.load().mitm_capture,
         "service capture option must reflect setup turning capture off"
     );
     let mitm_b = engine.mitm().current_mitm().unwrap();

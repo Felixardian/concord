@@ -265,6 +265,11 @@ impl RawConfig {
         &self.dns
     }
 
+    pub(crate) fn dns_mut(&mut self) -> &mut Map {
+        self.shapes = None;
+        &mut self.dns
+    }
+
     pub fn tun(&self) -> &Map {
         &self.tun
     }
@@ -275,31 +280,6 @@ impl RawConfig {
 
     pub fn ntp(&self) -> &Map {
         &self.ntp
-    }
-
-    pub fn general_mut(&mut self) -> &mut Map {
-        self.shapes = None;
-        &mut self.general
-    }
-
-    pub fn dns_mut(&mut self) -> &mut Map {
-        self.shapes = None;
-        &mut self.dns
-    }
-
-    pub fn tun_mut(&mut self) -> &mut Map {
-        self.shapes = None;
-        &mut self.tun
-    }
-
-    pub fn sniffer_mut(&mut self) -> &mut Map {
-        self.shapes = None;
-        &mut self.sniffer
-    }
-
-    pub fn ntp_mut(&mut self) -> &mut Map {
-        self.shapes = None;
-        &mut self.ntp
     }
 
     pub(crate) fn take_shapes(&mut self) -> Result<Shapes> {
@@ -349,21 +329,13 @@ impl RawConfig {
                     }
                 }
                 "hosts" => raw.hosts = expect_map(value, "hosts")?,
-                name @ ("dns" | "tun" | "sniffer" | "ntp" | "geox-url" | "profile") => {
+                name @ ("dns" | "tun" | "sniffer" | "ntp" | "geox-url" | "profile"
+                | "experimental" | "tls" | "mitm") => {
                     raw.section(name, value)?;
                 }
                 "mesh" => {
                     raw.mesh = expect_map(value, "mesh")?;
                     section_warnings(&mut raw.report, "mesh", &raw.mesh);
-                }
-                name @ ("experimental" | "tls" | "mitm") => {
-                    let user = expect_map(value, name)?;
-                    let (slot, defaults) = match name {
-                        "experimental" => (&mut raw.experimental, keys::experimental_defaults()),
-                        "tls" => (&mut raw.tls, keys::tls_defaults()),
-                        _ => (&mut raw.mitm, keys::mitm_defaults()),
-                    };
-                    *slot = keys::overlay(&defaults, user);
                 }
                 other => match keys::TOP.of(other) {
                     Some(Tier::T0 | Tier::T1 | Tier::Inert) => {
@@ -395,6 +367,9 @@ impl RawConfig {
             "sniffer" => (&mut self.sniffer, keys::sniffer_defaults()),
             "ntp" => (&mut self.ntp, keys::ntp_defaults()),
             "geox-url" => (&mut self.geox_url, keys::geox_defaults()),
+            "experimental" => (&mut self.experimental, keys::experimental_defaults()),
+            "tls" => (&mut self.tls, keys::tls_defaults()),
+            "mitm" => (&mut self.mitm, keys::mitm_defaults()),
             _ => (&mut self.profile, keys::profile_defaults()),
         };
         section_warnings(&mut self.report, name, &user);

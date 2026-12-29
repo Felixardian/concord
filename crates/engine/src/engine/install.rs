@@ -113,7 +113,7 @@ impl Saved {
         // Goes first, so it neither samples nor sheds a runtime it was not configured for.
         engine.memory.retire(&steps.watchdog);
         let trusted_ca = setup.options.mitm_trusted_ca.clone();
-        let mitm = engine.mitm.commit_apply_locked(setup.mitm, trusted_ca);
+        let mitm = setup.mitm.commit(trusted_ca);
         engine.install_merged_options(setup.options);
         let retiring = state.applied.as_ref().map(|old| old.stop.clone());
         built.globals.put_in_force(&engine.env, &engine.resources);

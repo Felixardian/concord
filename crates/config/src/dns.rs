@@ -575,14 +575,10 @@ fn cidr_entry(text: &str) -> Result<IpCidr> {
     if let Some(cidr) = IpCidr::parse(text.trim()) {
         return Ok(cidr);
     }
-    let ip: IpAddr = text
-        .trim()
+    text.trim()
         .parse()
-        .map_err(|_| ConfigError::new(format!("netip.ParsePrefix(\"{text}\"): invalid prefix")))?;
-    Ok(IpCidr {
-        addr: ip,
-        prefix: if ip.is_ipv4() { 32 } else { 128 },
-    })
+        .map(IpCidr::host)
+        .map_err(|_| ConfigError::new(format!("netip.ParsePrefix(\"{text}\"): invalid prefix")))
 }
 
 impl DnsConfig {

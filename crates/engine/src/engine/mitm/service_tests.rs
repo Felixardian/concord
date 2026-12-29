@@ -45,16 +45,6 @@ impl MitmService {
     pub(crate) fn current_mitm(&self) -> Option<Arc<Mitm>> {
         self.active.load_full().map(|active| active.mitm.clone())
     }
-
-    pub(crate) fn capture_option(&self) -> bool {
-        concord_common::sync::lock(&self.settings).capture
-    }
-
-    pub(crate) fn trusted_ca_option(&self) -> Option<String> {
-        concord_common::sync::lock(&self.settings)
-            .trusted_ca
-            .clone()
-    }
 }
 
 #[tokio::test]
@@ -132,7 +122,11 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
             tasks.clone(),
             &pressure,
             &Default::default(),
-            true,
+            HostSettings {
+                running: true,
+                capture: false,
+                trusted_ca: None,
+            },
         )
         .await;
 
@@ -170,7 +164,7 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
         )
         .await
         .unwrap();
-    let post = service.commit_apply_locked(prepared, None);
+    let post = prepared.commit(None);
     service.finish_post_commit(post).await;
 
     let wait_idle = || async {

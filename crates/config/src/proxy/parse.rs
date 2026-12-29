@@ -22,6 +22,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use indexmap::IndexMap;
 use serde_json::Value;
 
+use concord_common::IpVersion;
+
 use super::ProxyKind;
 use super::types::*;
 use crate::Map;
@@ -266,7 +268,7 @@ fn common_opts(f: &mut Fields<'_>) -> R<CommonOpts> {
         mptcp: f.boolean("mptcp")?,
         interface_name: f.string("interface-name")?,
         routing_mark: f.mark("routing-mark")?,
-        ip_version: IpVersionPref::parse(&f.string("ip-version")?),
+        ip_version: IpVersion::parse(&f.string("ip-version")?),
         dialer_proxy: f.string("dialer-proxy")?,
         udp: f.boolean("udp")?,
     })

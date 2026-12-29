@@ -23,7 +23,7 @@ use std::io;
 pub use concord_common::serve::Protocol;
 pub use ctx::{TlsDialer, TlsFuture};
 pub use listener::{HeldPort, ListenerId, NamedListener, ProxyAuth, Service, Settings, held_ports};
-pub use listeners::{Bound, Listeners};
+pub use listeners::Listeners;
 pub use spec::{ListenSpec, parse_credential};
 pub use transparent::{PlatformTransparent, TproxyDatagram, Transparent};
 

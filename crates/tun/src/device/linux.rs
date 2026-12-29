@@ -216,10 +216,10 @@ pub(crate) async fn add_ipv4_addresses(
     let (connection, handle, _) = rtnetlink::new_connection()?;
     let add = async {
         for prefix in prefixes.iter().skip(1) {
-            if prefix.addr().is_ipv4() {
+            if prefix.addr.is_ipv4() {
                 let added = handle
                     .address()
-                    .add(index, prefix.addr(), prefix.len())
+                    .add(index, prefix.addr, prefix.prefix)
                     .execute()
                     .await;
                 match added {

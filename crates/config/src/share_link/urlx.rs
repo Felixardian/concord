@@ -2,6 +2,7 @@ use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+use concord_common::http_text::percent_decode;
 use percent_encoding::percent_decode_str;
 
 const LENIENT: GeneralPurposeConfig = GeneralPurposeConfig::new()
@@ -31,19 +32,9 @@ pub fn unescape(text: &str) -> String {
     percent_decode_str(text).decode_utf8_lossy().into_owned()
 }
 
-/// Whether every `%` starts an escape, as Go's `url.PathUnescape` and `QueryUnescape` require.
-fn escapes_valid(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.iter().enumerate().all(|(i, b)| {
-        *b != b'%'
-            || bytes
-                .get(i + 1..i + 3)
-                .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
-    })
-}
-
+/// Refuses a bad escape, as Go's `url.PathUnescape` and `QueryUnescape` do.
 fn unescape_checked(text: &str) -> Option<String> {
-    escapes_valid(text).then(|| unescape(text))
+    percent_decode(text.as_bytes()).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub fn user_text(user: &str, password: Option<&str>) -> String {
@@ -85,9 +76,8 @@ impl<'a> PathRef<'a> {
         }
         let (rest, fragment) = text.split_once('#').unwrap_or((text, ""));
         let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-        if !escapes_valid(path) || !escapes_valid(fragment) {
-            return None;
-        }
+        percent_decode(path.as_bytes())?;
+        percent_decode(fragment.as_bytes())?;
         Some(PathRef {
             path,
             query: query_pairs(query).flatten().collect(),
@@ -283,14 +273,6 @@ pub fn escape(text: &str, mode: EscapeMode) -> String {
         }
     }
     out
-}
-
-pub(super) fn bracketed(host: &str) -> String {
-    if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    }
 }
 
 pub(super) fn write_pairs<'p>(pairs: impl IntoIterator<Item = (&'p String, &'p String)>) -> String {

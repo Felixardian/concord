@@ -126,6 +126,28 @@ pub fn ip4p_target(addr: SocketAddr) -> Option<SocketAddr> {
     ))
 }
 
+pub fn bracketed(host: &str) -> impl fmt::Display {
+    fmt::from_fn(move |f| {
+        if host.contains(':') {
+            write!(f, "[{host}]")
+        } else {
+            f.write_str(host)
+        }
+    })
+}
+
+pub fn join_host_port(host: &str, port: u16) -> String {
+    format!("{}:{port}", bracketed(host))
+}
+
+pub fn authority(host: &str, port: u16, default: u16) -> String {
+    if port == default {
+        bracketed(host).to_string()
+    } else {
+        join_host_port(host, port)
+    }
+}
+
 /// Splits `host:port` the way Go's `net.SplitHostPort` does: a bare IPv6 address
 /// without brackets is not a host and port.
 pub fn split_host_port(text: &str) -> Option<(&str, u16)> {
@@ -191,15 +213,24 @@ pub enum IpVersion {
 }
 
 impl IpVersion {
-    pub fn parse(text: &str) -> Option<Self> {
-        Some(match text {
-            "" | "dual" => IpVersion::Dual,
+    pub fn parse(text: &str) -> Self {
+        match text.to_ascii_lowercase().as_str() {
             "ipv4" => IpVersion::Ipv4,
             "ipv6" => IpVersion::Ipv6,
             "ipv4-prefer" => IpVersion::Ipv4Prefer,
             "ipv6-prefer" => IpVersion::Ipv6Prefer,
-            _ => return None,
-        })
+            _ => IpVersion::Dual,
+        }
+    }
+}
+
+/// `to` as a socket reaches it: an IPv6 one takes IPv4 in its mapped form.
+pub fn destination_for(v6_socket: bool, to: SocketAddr) -> SocketAddr {
+    match to {
+        SocketAddr::V4(v4) if v6_socket => {
+            SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port())
+        }
+        to => to,
     }
 }
 

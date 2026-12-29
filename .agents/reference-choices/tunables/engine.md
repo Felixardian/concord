@@ -44,7 +44,6 @@
 | `engine::probe::outbound_ip::MAX_REUSE_AGE` | 30 min | O | Only Concord answers an outbound IP probe from an earlier one, and the stated limit on how long it may is 30 minutes (`.agents/behaviour-checklist.md:36`, item 12): an exit address can change behind a route that holds, which no walk of the route sees. |
 | `engine::resources::geo::GEO_REPARSES` | 2 | B | mihomo downloads a geo file at most twice while a rule needs it, once when it is missing and once more when it is invalid, then fails (`component/geodata/init.go:93-110`); each round here fetches every fault of one parse, so a second round is the second download. |
 | `engine::resources::geo::GEO_TIMEOUT` | 90 s | B | mihomo downloads geo databases with defaultHttpTimeout = 90 s (`component/updater/utils.go:14`, used at `component/updater/update_geo.go:48`); Concord 90 s matches. |
-| `engine::tun::DEFAULT_MTU` | 9000 | B | mihomo's TUN listener defaults MTU to 9000 (`listener/sing_tun/server.go:192-194`); Concord 9000 matches. |
 | `engine::tun::PING_WAIT` | 10 s | B | Wait for a forwarded ICMP echo reply: sing-box's TUN takes `C.ICMPTimeout` (`protocol/tun/inbound.go:499`), 10 s (`constant/timeout.go:13`). |
 | `engine::oom::AVAILABLE_TRIGGER_MARGIN_MAX` | 128 MiB | B | sing-box `v1.15.0-alpha.13` `service/oomkiller/timer.go:30` (`availableTriggerMarginMax = 128 * 1024 * 1024`); same value. |
 | `engine::oom::AVAILABLE_TRIGGER_MARGIN_MIN` | 32 MiB | B | sing-box `v1.15.0-alpha.13` `service/oomkiller/timer.go:29` (`availableTriggerMarginMin = 32 * 1024 * 1024`); same value. |

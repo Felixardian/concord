@@ -14,17 +14,6 @@ pub struct NtpConfig {
     pub write_to_system: bool,
 }
 
-impl NtpConfig {
-    pub fn from_map(map: &Map) -> Result<NtpConfig> {
-        Ok(NtpConfig::read(map)?.0)
-    }
-
-    /// A number out of range takes its default, returned as a note.
-    pub fn read(map: &Map) -> Result<(NtpConfig, Vec<Ignored>)> {
-        NtpFields::decode(map, true)?.build()
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct NtpFields {
     ntp: NtpConfig,
@@ -57,6 +46,7 @@ impl NtpFields {
         })
     }
 
+    /// A number out of range takes its default, returned as a note.
     pub fn build(self) -> Result<(NtpConfig, Vec<Ignored>)> {
         match self.deferred {
             Some(err) => Err(err),
@@ -72,7 +62,8 @@ mod tests {
 
     #[test]
     fn defaults() {
-        let ntp = NtpConfig::from_map(&ntp_defaults()).unwrap();
+        let fields = NtpFields::decode(&ntp_defaults(), true).unwrap();
+        let (ntp, _) = fields.build().unwrap();
         assert_eq!(
             (ntp.server.as_str(), ntp.port, ntp.interval),
             ("time.apple.com", 123, 30)

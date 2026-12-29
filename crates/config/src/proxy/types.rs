@@ -1,39 +1,8 @@
+use concord_common::IpVersion;
 use concord_common::xhttp::{DataPlacement, IdPlacement, PaddingPlacement};
 use indexmap::IndexMap;
 
 use crate::congestion::{BbrProfile, Congestion};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum IpVersionPref {
-    #[default]
-    Dual,
-    V4,
-    V6,
-    V4Prefer,
-    V6Prefer,
-}
-
-impl IpVersionPref {
-    pub fn parse(text: &str) -> IpVersionPref {
-        match text.to_ascii_lowercase().as_str() {
-            "ipv4" => IpVersionPref::V4,
-            "ipv6" => IpVersionPref::V6,
-            "ipv4-prefer" => IpVersionPref::V4Prefer,
-            "ipv6-prefer" => IpVersionPref::V6Prefer,
-            _ => IpVersionPref::Dual,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            IpVersionPref::Dual => "dual",
-            IpVersionPref::V4 => "ipv4",
-            IpVersionPref::V6 => "ipv6",
-            IpVersionPref::V4Prefer => "ipv4-prefer",
-            IpVersionPref::V6Prefer => "ipv6-prefer",
-        }
-    }
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommonOpts {
@@ -41,7 +10,7 @@ pub struct CommonOpts {
     pub mptcp: bool,
     pub interface_name: String,
     pub routing_mark: u32,
-    pub ip_version: IpVersionPref,
+    pub ip_version: IpVersion,
     pub dialer_proxy: String,
     pub udp: bool,
 }
@@ -774,8 +743,6 @@ pub enum ProxyParse {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Quarantined {
-    pub index: Option<usize>,
-    pub provider: Option<String>,
     pub name: String,
     pub kind: String,
     pub reason: String,

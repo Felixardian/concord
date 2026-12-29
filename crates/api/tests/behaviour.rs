@@ -3286,7 +3286,7 @@ async fn an_inherited_tun_that_cannot_start_tells_the_host_why() {
         "{}",
         error.message
     );
-    assert!(rig.control.adopted_fds().is_empty());
+    assert!(rig.control.adopted_fds().take(handle).is_none());
     rig.finish().await;
 }
 

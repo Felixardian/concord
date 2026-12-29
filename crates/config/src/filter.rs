@@ -389,11 +389,10 @@ pub struct CompiledFilter {
 
 impl CompiledFilter {
     pub fn compile(filter: &str) -> Result<CompiledFilter> {
-        let mut parts = Vec::new();
-        for part in filter.split('`') {
-            parts.push(compile_pattern(part, false)?);
-        }
-        Ok(CompiledFilter { parts })
+        let parts = filter.split('`').map(|part| compile_pattern(part, false));
+        Ok(CompiledFilter {
+            parts: parts.collect::<Result<_>>()?,
+        })
     }
 
     pub fn is_match(&self, text: &str) -> bool {

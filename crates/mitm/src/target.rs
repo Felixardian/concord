@@ -1,10 +1,14 @@
-use url::{Host, Url};
+use url::{Host, Position, Url};
 
 pub(crate) const HTTPS_PORT: u16 = 443;
 pub(crate) const HTTP_PORT: u16 = 80;
 
 pub(crate) fn default_port(https: bool) -> u16 {
     if https { HTTPS_PORT } else { HTTP_PORT }
+}
+
+pub(crate) fn path_and_query(url: &Url) -> &str {
+    &url[Position::BeforePath..Position::AfterQuery]
 }
 
 /// Where a request is going. `raw` is what the rules match and the capture shows.
@@ -38,18 +42,13 @@ impl TargetUrl {
             (Some(host), None) => host.to_string(),
             _ => return None,
         };
-        let mut path_and_query = url.path().to_string();
-        if let Some(query) = url.query() {
-            path_and_query.push('?');
-            path_and_query.push_str(query);
-        }
         Some(TargetUrl {
             raw: url.as_str().to_string(),
             https,
             host,
             port: url.port_or_known_default().unwrap_or(default_port(https)),
             authority,
-            path_and_query,
+            path_and_query: path_and_query(&url).to_string(),
         })
     }
 

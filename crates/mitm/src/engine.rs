@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamDialer};
 use concord_common::mesh::Refused;
@@ -63,7 +62,6 @@ pub(crate) struct Shared {
     pub captures: Arc<CaptureStore>,
     pub pressure: Arc<Pressure>,
     pub regexes: RegexPool,
-    pub trust: Arc<ArcSwap<TrustStore>>,
     pub dialer: Arc<dyn UpstreamDialer>,
     pub scripts: Arc<ScriptHost>,
     pub clock: Arc<dyn LocalClock>,

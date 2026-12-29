@@ -21,7 +21,7 @@ mod windows;
 use concord_common::{FlowKey, ProcessInfo};
 
 #[cfg(target_os = "macos")]
-pub(crate) use darwin::Owners;
+pub(crate) use darwin::{Owners, list_fds};
 #[cfg(linux_host)]
 pub(crate) use linux::Owners;
 #[cfg(windows)]

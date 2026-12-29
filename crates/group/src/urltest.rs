@@ -29,8 +29,8 @@ fn head_headers() -> [(String, String); 1] {
 
 async fn head(connection: &mut http::Connection) -> io::Result<u16> {
     let headers = head_headers();
-    let sent = connection.send(Method::HEAD, &headers, Bytes::new(), HEAD_LIMIT as u64);
-    let response = sent.await.map_err(io::Error::other)?;
+    let opened = connection.open(Method::HEAD, &headers, Bytes::new(), HEAD_LIMIT as u64);
+    let response = opened.await.map_err(io::Error::other)?;
     Ok(response.status)
 }
 

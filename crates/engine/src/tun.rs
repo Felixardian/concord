@@ -14,8 +14,8 @@ use concord_platform::Platform;
 #[cfg(unix)]
 use concord_tun::StartError;
 use concord_tun::{
-    AddressSets, Congestion, DeviceSource, HandlerSink, IdRange, Prefix, SelfExclusion, Starting,
-    TunDeps, TunOptions, TunRunner,
+    AddressSets, Congestion, DEFAULT_MTU, DeviceSource, HandlerSink, IdRange, Prefix,
+    SelfExclusion, Starting, TunDeps, TunOptions, TunRunner,
 };
 use concord_tunnel::Tunnel;
 
@@ -27,7 +27,6 @@ pub(crate) mod redirect;
 use crate::engine::{Engine, GeneralPatch, TunPatch};
 use crate::error::Failure;
 
-const DEFAULT_MTU: u32 = 9000;
 const DEFAULT_INET4: &str = "198.18.0.1/30";
 const DEFAULT_INET6: &str = "fdfe:dcba:9876::1/126";
 
@@ -86,7 +85,7 @@ struct TunFlows {
 fn device_set(prefixes: impl IntoIterator<Item = Prefix>) -> IpCidrSet {
     prefixes
         .into_iter()
-        .map(|prefix| (prefix.addr(), prefix.len()))
+        .map(|prefix| (prefix.addr, prefix.prefix))
         .collect()
 }
 
@@ -125,18 +124,6 @@ impl FlowHandler for TunFlows {
         });
         true
     }
-
-    #[cfg(not(any(unix, windows)))]
-    fn handle_icmp(&self, _dst: IpAddr, _message: &[u8], _answer: IcmpAnswer) -> bool {
-        false
-    }
-}
-
-fn prefixes(cidrs: &[IpCidr]) -> Vec<Prefix> {
-    cidrs
-        .iter()
-        .filter_map(|cidr| Prefix::new(cidr.addr, cidr.prefix))
-        .collect()
 }
 
 fn ids<T: Copy + Into<u32>>(ids: &[T]) -> Vec<IdRange> {
@@ -181,8 +168,8 @@ pub(crate) fn options_of(
             .collect(),
         auto_route: config.auto_route,
         strict_route: config.strict_route,
-        route_address: prefixes(&config.route_address),
-        route_exclude_address: prefixes(&config.route_exclude_address),
+        route_address: config.route_address.clone(),
+        route_exclude_address: config.route_exclude_address.clone(),
         include_interface: config.include_interface.clone(),
         exclude_interface: config.exclude_interface.clone(),
         include_mac_address: config.include_mac_address.clone(),
@@ -198,6 +185,15 @@ pub(crate) fn options_of(
             .map_or_else(|| TunOptions::default().udp_timeout, Duration::from_secs),
         disable_icmp_forwarding: config.disable_icmp_forwarding,
         ..TunOptions::default()
+    }
+}
+
+/// A device address with or without its length, which unlike a config's may have a leading zero.
+#[cfg(unix)]
+fn device_address(text: &str) -> Option<Prefix> {
+    match text.split_once('/') {
+        Some((addr, len)) => Prefix::new(addr.parse().ok()?, len.parse().ok()?),
+        None => Some(Prefix::host(text.parse().ok()?)),
     }
 }
 
@@ -218,9 +214,9 @@ pub(crate) fn vpn_options(
         if address.is_empty() {
             continue;
         }
-        let prefix = Prefix::parse(address)
+        let prefix = device_address(address)
             .ok_or_else(|| InheritedTunError::Address(address.to_string()))?;
-        if prefix.addr().is_ipv4() {
+        if prefix.is_ipv4() {
             options.inet4_address.push(prefix);
         } else {
             options.inet6_address.push(prefix);
@@ -411,6 +407,21 @@ mod tests {
             Prefix::parse("28.0.0.1/30")
         );
         assert_eq!(inet4_of(None), Prefix::parse("198.18.0.1/30"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_address_is_read_loosely() {
+        let host = Some(cidr("10.0.0.1/32"));
+        let net = Some(cidr("10.0.0.1/8"));
+        for (text, read) in [
+            ("10.0.0.1", host),
+            ("10.0.0.1/08", net),
+            ("10.0.0.1/+8", net),
+            ("10.0.0.1/33", None),
+        ] {
+            assert_eq!(device_address(text), read, "{text}");
+        }
     }
 
     #[test]

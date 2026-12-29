@@ -151,7 +151,6 @@ pub(crate) struct Ev<'a> {
     pub flow: &'a FlowMeta,
     pub state: &'a RouteState,
     pub geo: &'a GeoStore,
-    pub dscp: u8,
     pub host: &'a str,
     pub observed: Observed,
     url_set: &'a UrlSet,
@@ -186,7 +185,6 @@ impl<'a> Ev<'a> {
         state: &'a RouteState,
         names: &'a Names<'a>,
         geo: &'a GeoStore,
-        dscp: u8,
         replay: u32,
         observed: Observed,
         url_set: &'a UrlSet,
@@ -197,7 +195,6 @@ impl<'a> Ev<'a> {
             state,
             names,
             geo,
-            dscp,
             host: &names.host,
             observed,
             url_set,
@@ -490,7 +487,7 @@ impl Ev<'_> {
         }
         let inbound = &self.flow.inbound;
         match node {
-            Node::Dscp(ranges) => ranges.iter().any(|r| r.contains(u16::from(self.dscp))),
+            Node::Dscp(ranges) => ranges.iter().any(|r| r.contains(u16::from(self.flow.dscp))),
             Node::InUser(users) => inbound
                 .user
                 .as_deref()

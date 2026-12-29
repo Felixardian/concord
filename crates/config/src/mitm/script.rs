@@ -5,7 +5,7 @@ use super::heads::{HeadConditionsDef, REQUEST_HEAD, RESPONSE_HEAD};
 use super::issue::LineError;
 use super::module::is_url;
 use super::pattern::check_pattern;
-use super::text::{quote, split_fields};
+use super::text::{key_value, quote, split_fields};
 
 pub const EVENT_NETWORK_CHANGED: &str = "network-changed";
 pub const EVENT_ENGINE_STARTED: &str = "engine-started";
@@ -148,6 +148,19 @@ fn file_name(path: &str) -> String {
 
 type Params = HashMap<String, String>;
 
+/// Whether a script may be given this many seconds.
+pub(crate) fn is_timeout(seconds: &f64) -> bool {
+    *seconds > 0.0 && seconds.is_finite()
+}
+
+pub(crate) fn timeout(text: &str) -> Option<f64> {
+    text.parse().ok().filter(is_timeout)
+}
+
+pub(crate) fn max_size(text: &str) -> Option<i64> {
+    text.parse().ok().filter(|size| *size >= -1)
+}
+
 /// Reads Surge's line and Loon's legacy one.
 pub fn parse_script(line: &str) -> Result<ScriptDef, LineError> {
     let (name, kind, params) = split_script_line(line)?;
@@ -188,10 +201,7 @@ pub fn parse_script(line: &str) -> Result<ScriptDef, LineError> {
         ScriptKind::Generic | ScriptKind::Rule | ScriptKind::Dns => {}
     }
     if let Some(text) = params.get("timeout") {
-        let seconds = text
-            .parse::<f64>()
-            .ok()
-            .filter(|seconds| *seconds > 0.0 && seconds.is_finite())
+        let seconds = timeout(text)
             .ok_or_else(|| LineError::invalid(format!("invalid timeout {}", quote(text))))?;
         script.timeout = Some(seconds);
     }
@@ -220,12 +230,8 @@ impl ScriptDef {
         self.body_mode = ScriptBodyMode::binary_if(script_bool(params, "binary-body-mode")?);
         self.full_header = script_bool(params, "full-header-mode")?;
         if let Some(text) = params.get("max-size") {
-            let size = text
-                .parse::<i64>()
-                .ok()
-                .filter(|size| *size >= -1)
+            self.max_size = max_size(text)
                 .ok_or_else(|| LineError::invalid(format!("invalid max-size {}", quote(text))))?;
-            self.max_size = size;
         }
         check_pattern(&pattern)?;
         self.pattern = Some(pattern);
@@ -326,9 +332,7 @@ fn script_params(text: &str) -> Result<Params, LineError> {
         if item.is_empty() {
             return Ok(());
         }
-        let (key, value) = item
-            .split_once('=')
-            .ok_or_else(|| LineError::syntax(format!("expected key=value, got {}", quote(item))))?;
+        let (key, value) = key_value(item)?;
         let mut value = value.trim().to_string();
         if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
             value = value
@@ -336,7 +340,7 @@ fn script_params(text: &str) -> Result<Params, LineError> {
                 .unwrap_or_default()
                 .replace("\\\"", "\"");
         }
-        params.insert(key.trim().to_ascii_lowercase(), value);
+        params.insert(key.trim().to_string(), value);
         Ok(())
     };
     let bytes = text.as_bytes();

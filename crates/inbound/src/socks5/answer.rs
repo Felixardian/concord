@@ -8,13 +8,11 @@ use std::task::{Context, Poll, ready};
 
 use concord_common::stream::split_with_lock;
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
-use concord_common::{
-    Address, Answer, BoxRead, BoxStream, BoxWrite, IoSide, Joined, OwnedTcp, Stream,
-};
+use concord_common::{Answer, BoxRead, BoxStream, BoxWrite, IoSide, Joined, OwnedTcp, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-use super::{ATYP_IPV4, REP_GENERAL_FAILURE, REP_NOT_ALLOWED, Writer, addr_len, write_addr};
+use super::{ATYP_IPV4, REP_GENERAL_FAILURE, REP_NOT_ALLOWED, write_head};
 
 const REP_SUCCEEDED: u8 = 0;
 const REP_NETWORK_UNREACHABLE: u8 = 3;
@@ -101,12 +99,8 @@ pub(crate) struct Answering {
 impl Answering {
     /// `bound` is the listener's own address, which mihomo's reply carries.
     pub(crate) fn new(tcp: TcpStream, bound: SocketAddr) -> (Self, Refusal) {
-        let bound = Address::Socket(bound);
         let mut reply = [0u8; 3 + 1 + 16 + 2];
-        let len = 3 + addr_len(&bound).unwrap_or_default();
-        let mut out = Writer::new(&mut reply);
-        out.put(&[5, REP_SUCCEEDED, 0]);
-        write_addr(&mut out, &bound);
+        let len = write_head(&mut reply, [5, REP_SUCCEEDED, 0], &bound.into()).unwrap_or_default();
         let refusal = Arc::new(AtomicU8::new(REP_SUCCEEDED));
         let answering = Answering {
             tcp: Some(tcp),

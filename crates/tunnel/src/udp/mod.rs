@@ -59,7 +59,6 @@ mod recv;
 mod session;
 mod sweep;
 
-const ASSOCIATE_TIMEOUT: Duration = Duration::from_secs(5);
 /// mihomo's per-session sender holds 128 datagrams (`senderCapacity` in tunnel.go); a
 /// queued one keeps only its bytes.
 pub(crate) const PENDING_CAPACITY: usize = 128;

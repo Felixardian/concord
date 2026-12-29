@@ -1,18 +1,16 @@
-use std::ffi::c_void;
 use std::io;
 use std::ptr::null_mut;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::sync_channel;
 use std::thread::JoinHandle;
 
-use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR};
+use concord_platform::NetworkChanges;
+use windows_sys::Win32::Foundation::NO_ERROR;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    CancelMibChangeNotify2, ConvertInterfaceLuidToAlias, FreeMibTable, GetIpInterfaceEntry,
-    GetIpInterfaceTable, InitializeIpInterfaceEntry, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
-    MIB_IPINTERFACE_TABLE, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange, NotifyRouteChange2,
-    SetIpInterfaceEntry,
+    ConvertInterfaceLuidToAlias, FreeMibTable, GetIpInterfaceEntry, GetIpInterfaceTable,
+    InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW, MIB_IPINTERFACE_TABLE, SetIpInterfaceEntry,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::{IF_MAX_STRING_SIZE, NET_LUID_LH};
-use windows_sys::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC};
+use windows_sys::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6};
 
 use super::Family;
 use super::binding::{DefaultRoute, Enforcer, InterfaceBinding, IpInterface, IpInterfaces, Notice};
@@ -130,48 +128,9 @@ impl IpInterfaces for System {
     }
 }
 
-struct Subscription(isize);
-
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        // SAFETY: the handle came from a successful registration and is cancelled once, on a
-        // thread that is not running its callback.
-        unsafe { CancelMibChangeNotify2(self.0 as HANDLE) };
-    }
-}
-
-/// A wake already waiting covers this change too.
-///
-/// # Safety
-/// `context` points to the `SyncSender` the subscription was registered with, still alive.
-unsafe fn wake(context: *const c_void) {
-    // SAFETY: the caller's contract.
-    let sender = unsafe { &*context.cast::<SyncSender<()>>() };
-    let _ = sender.try_send(());
-}
-
-unsafe extern "system" fn interface_changed(
-    context: *const c_void,
-    _row: *const MIB_IPINTERFACE_ROW,
-    _kind: MIB_NOTIFICATION_TYPE,
-) {
-    // SAFETY: `enforce` registers this with its sender, which outlives the subscription.
-    unsafe { wake(context) }
-}
-
-unsafe extern "system" fn route_changed(
-    context: *const c_void,
-    _row: *const MIB_IPFORWARD_ROW2,
-    _kind: MIB_NOTIFICATION_TYPE,
-) {
-    // SAFETY: `enforce` registers this with its sender, which outlives the subscription.
-    unsafe { wake(context) }
-}
-
 /// [`InterfaceBinding`] enforced until dropped.
 pub struct Enforcement {
-    subscriptions: Vec<Subscription>,
-    sender: Option<Box<SyncSender<()>>>,
+    changes: Option<NetworkChanges>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -179,49 +138,30 @@ pub struct Enforcement {
 /// change passes too: it is what moves the default interface, on which sing-tun `611d83b7`
 /// runs its pass as well (`tun_windows.go:201-203`).
 pub fn enforce(binding: InterfaceBinding) -> io::Result<Enforcement> {
-    let (sender, changes) = sync_channel(1);
-    let sender = Box::new(sender);
-    let context: *const c_void = (&raw const *sender).cast();
-    let mut handle: HANDLE = null_mut();
-    // SAFETY: `context` stays valid until the subscription is cancelled, as `sender` is
-    // dropped after it, here and in `Enforcement::drop`.
-    check(unsafe {
-        NotifyIpInterfaceChange(
-            AF_UNSPEC,
-            Some(interface_changed),
-            context,
-            false,
-            &mut handle,
-        )
+    let (sender, wakes) = sync_channel(1);
+    let changes = NetworkChanges::watch(move || {
+        // A wake already waiting covers this change too.
+        let _ = sender.try_send(());
     })?;
-    let interfaces = Subscription(handle as isize);
-    // SAFETY: as above.
-    check(unsafe {
-        NotifyRouteChange2(AF_UNSPEC, Some(route_changed), context, false, &mut handle)
-    })?;
-    let routes = Subscription(handle as isize);
     let mut enforcer = Enforcer::new(binding, System);
     enforcer.enforce().iter().for_each(Notice::log);
     let worker = std::thread::Builder::new()
         .name("concord-tun-bind".into())
         .spawn(move || {
-            while changes.recv().is_ok() {
+            while wakes.recv().is_ok() {
                 enforcer.enforce().iter().for_each(Notice::log);
             }
         })?;
     Ok(Enforcement {
-        subscriptions: vec![interfaces, routes],
-        sender: Some(sender),
+        changes: Some(changes),
         worker: Some(worker),
     })
 }
 
 impl Drop for Enforcement {
     fn drop(&mut self) {
-        // Cancelling waits for a callback that is running, so nothing reads the sender after;
-        // dropping it ends the worker, whose enforcer restores as it goes.
-        self.subscriptions.clear();
-        self.sender = None;
+        // Its sender goes with it, which ends the worker, whose enforcer restores as it goes.
+        self.changes = None;
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

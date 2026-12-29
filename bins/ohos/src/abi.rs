@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use concord_embed::{EmbedOptions, Log, Process};
 use concord_engine::HostProfile;
+use concord_ffi::HostContext;
 
 use crate::hilog;
 use crate::platform::{CHost, ConcordOhosHost, OhosPlatform};
@@ -58,11 +59,11 @@ pub extern "C" fn concord_start() -> i32 {
 pub unsafe extern "C" fn concord_set_platform_host(host: *const ConcordOhosHost) -> i32 {
     // SAFETY: forwarded from this function's contract.
     let host = unsafe { host.as_ref() }.map(|host| {
-        Arc::new(CHost(ConcordOhosHost {
-            context: host.context,
+        Arc::new(CHost {
+            // SAFETY: as above.
+            context: unsafe { HostContext::new(host.context, host.release) },
             protect: host.protect,
-            release: host.release,
-        }))
+        })
     });
     let set = catch_unwind(AssertUnwindSafe(move || match CORE.get() {
         Some(core) => {

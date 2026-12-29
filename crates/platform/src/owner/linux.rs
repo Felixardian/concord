@@ -10,13 +10,12 @@ use socket2::{Domain, Protocol, Socket, Type};
 use super::batch::Batch;
 use super::procnet::{self, ProcNetEntry};
 
-const NETLINK_SOCK_DIAG: i32 = 4;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
-const NLMSG_ERROR: u16 = 2;
-const NLMSG_DONE: u16 = 3;
-const NLM_F_REQUEST: u16 = 0x1;
-const NLM_F_REQUEST_DUMP: u16 = 0x1 | 0x300;
-const NLM_F_MULTI: u16 = 0x2;
+const NLMSG_ERROR: u16 = libc::NLMSG_ERROR as u16;
+const NLMSG_DONE: u16 = libc::NLMSG_DONE as u16;
+const NLM_F_REQUEST: u16 = libc::NLM_F_REQUEST as u16;
+const NLM_F_REQUEST_DUMP: u16 = (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16;
+const NLM_F_MULTI: u16 = libc::NLM_F_MULTI as u16;
 const HEADER: usize = 16;
 const DIAG_MSG: usize = 72;
 const DIAG_TIMEOUT: Duration = Duration::from_millis(100);
@@ -82,7 +81,7 @@ fn open_diag_socket() -> Option<Socket> {
     let socket = Socket::new(
         Domain::from(libc::AF_NETLINK),
         Type::RAW,
-        Some(Protocol::from(NETLINK_SOCK_DIAG)),
+        Some(Protocol::from(libc::NETLINK_SOCK_DIAG)),
     )
     .ok()?;
     socket.set_write_timeout(Some(DIAG_TIMEOUT)).ok()?;

@@ -154,7 +154,6 @@ async fn per_exchange(body: usize, rules: serde_json::Value) -> Counts {
         ceilings: None,
         memory: None,
         home: Arc::new(HomeDir::new(home.path())),
-        trust: TrustStore::new(&[], Vec::new()),
         dialer: Arc::new(Origin(response.into())),
         clock: Arc::new(UtcClock),
         events: Arc::new(concord_common::NullSink),
@@ -172,15 +171,13 @@ async fn per_exchange(body: usize, rules: serde_json::Value) -> Counts {
     let target = PrepareTarget::from_def(
         def,
         limits,
-        mitm.current_trust(),
+        TrustStore::new(&[], Vec::new()),
         Default::default(),
         Default::default(),
     );
     let prepared = mitm.prepare(target, &tasks).await.unwrap();
-    assert_eq!(
-        mitm.commit(prepared, tasks).all_errors,
-        Vec::<String>::new()
-    );
+    assert!(mitm.new_errors(&prepared).is_empty());
+    assert_eq!(mitm.commit(prepared, tasks), Vec::<String>::new());
 
     let dst = Address::new(&host(), 80);
     let flow = InterceptFlow {

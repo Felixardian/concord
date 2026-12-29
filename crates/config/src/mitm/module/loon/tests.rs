@@ -274,6 +274,7 @@ http-response ^https://a\.test/x script-path=https://a.test/s.js, argument=[{reg
         (mock.status.as_u16(), mock.content_type, mock.data.as_str()),
         (201, "application/json", "{}")
     );
+    assert!(mock.header.is_empty(), "the author wrote no header");
     assert_eq!(
         def.rules[0].def.rule,
         format!("RULE-SET,{}", def.rule_sets[0].name)
@@ -339,10 +340,7 @@ fn mock_request_body_answers_with_its_data() {
             true
         )
     );
-    assert_eq!(
-        mock.header["content-type"].to_str().unwrap(),
-        "application/json"
-    );
+    assert_eq!(mock.content_type, "application/json");
 }
 
 #[test]

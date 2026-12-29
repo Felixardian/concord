@@ -1,11 +1,11 @@
 use std::io;
 
 use concord_common::BoxStream;
+use concord_common::http_text::canonical_header;
 use http::uri::Authority;
 use http::{HeaderMap, Request, Uri};
 use tokio::io::AsyncWriteExt;
 
-use crate::http1::canonical_key;
 use crate::server::stamp_date;
 
 pub(super) fn parse(head: &[u8]) -> Option<Request<()>> {
@@ -30,7 +30,7 @@ pub(super) async fn accept(stream: &mut BoxStream, mut headers: HeaderMap) -> io
     stamp_date(&mut headers);
     let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();
     for (name, value) in &headers {
-        head.extend_from_slice(canonical_key(name.as_str()).as_bytes());
+        head.extend_from_slice(canonical_header(name.as_str()).as_bytes());
         head.extend_from_slice(b": ");
         head.extend_from_slice(value.as_bytes());
         head.extend_from_slice(b"\r\n");

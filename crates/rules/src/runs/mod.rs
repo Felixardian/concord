@@ -6,6 +6,7 @@ mod url;
 use std::net::IpAddr;
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
+use concord_common::cidr::{mask_v4, mask_v6};
 use concord_config::domain::wildcard_match;
 use concord_config::filter::Matcher;
 
@@ -257,20 +258,6 @@ pub(crate) struct IpRun {
 
 type Lane6 = (u8, Box<[(u128, u32)]>);
 
-fn mask4(len: u8) -> u32 {
-    match len {
-        0 => 0,
-        l => u32::MAX << (32 - u32::from(l.min(32))),
-    }
-}
-
-fn mask6(len: u8) -> u128 {
-    match len {
-        0 => 0,
-        l => u128::MAX << (128 - u32::from(l.min(128))),
-    }
-}
-
 impl IpRun {
     pub(crate) fn build(
         start: u32,
@@ -285,14 +272,14 @@ impl IpRun {
         for &(idx, addr, len) in nets {
             match addr {
                 IpAddr::V4(addr) => {
-                    let net = u32::from(addr) & mask4(len);
+                    let net = u32::from(addr) & mask_v4(len);
                     v4.push(((u64::from(len) << 32) | u64::from(net), idx));
                     if !lens4.contains(&len) {
                         lens4.push(len);
                     }
                 }
                 IpAddr::V6(addr) => {
-                    let net = u128::from(addr) & mask6(len);
+                    let net = u128::from(addr) & mask_v6(len);
                     match v6.iter_mut().find(|(l, _)| *l == len) {
                         Some((_, list)) => list.push((net, idx)),
                         None => v6.push((len, vec![(net, idx)])),
@@ -329,7 +316,7 @@ impl IpRun {
             IpAddr::V4(ip) => {
                 let bits = u32::from(ip);
                 for &len in self.lens4.iter() {
-                    let key = (u64::from(len) << 32) | u64::from(bits & mask4(len));
+                    let key = (u64::from(len) << 32) | u64::from(bits & mask_v4(len));
                     if let Some(idx) = self.v4.first_from(key, from, |_| true) {
                         best = best.min(idx);
                     }
@@ -338,7 +325,7 @@ impl IpRun {
             IpAddr::V6(ip) => {
                 let bits = u128::from(ip);
                 for (len, list) in &self.v6 {
-                    let net = bits & mask6(*len);
+                    let net = bits & mask_v6(*len);
                     let at = list.partition_point(|e| *e < (net, from));
                     if let Some(&(found, idx)) = list.get(at)
                         && found == net

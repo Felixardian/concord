@@ -363,7 +363,7 @@ fn all_pids() -> Vec<i32> {
 }
 
 /// Fills `fds` with the descriptors of `pid`, or empties it when `pid` is gone or another user's.
-fn list_fds(pid: i32, fds: &mut Vec<libc::proc_fdinfo>) {
+pub(crate) fn list_fds(pid: i32, fds: &mut Vec<libc::proc_fdinfo>) {
     const EMPTY: libc::proc_fdinfo = libc::proc_fdinfo {
         proc_fd: 0,
         proc_fdtype: 0,

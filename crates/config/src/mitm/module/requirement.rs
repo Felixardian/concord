@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 
 use crate::domain::wildcard_match;
+use crate::mitm::text::unquote;
 use crate::rule::MAX_RULE_NESTING;
 
 /// The values requirement expressions read.
@@ -203,12 +204,9 @@ impl<'a> Reader<'a> {
 
     fn operand(&mut self) -> Option<Result<Value<'a>, &'a str>> {
         let token = self.next()?;
-        for mark in ['\'', '"'] {
-            if token.len() >= 2
-                && let Some(text) = token.strip_prefix(mark).and_then(|t| t.strip_suffix(mark))
-            {
-                return Some(Ok(Value::Text(text)));
-            }
+        let text = unquote(token);
+        if text.len() < token.len() {
+            return Some(Ok(Value::Text(text)));
         }
         if let Ok(number) = token.parse::<f64>() {
             return Some(Ok(Value::Number(number, token)));

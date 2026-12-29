@@ -39,9 +39,34 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    BuildFailure, Built, Builtin, GroupDeps, NodeFactory, Outbounds, Resolved, Route, RouteMoved,
-    SelectionStore, TestDefaults, Touch,
+    BuildFailure, Built, Builtin, GroupDeps, NodeFactory, Outbounds, ProviderError, ProxyProvider,
+    Resolved, Route, RouteMoved, SelectError, SelectionStore, Staged, TestDefaults, Touch,
 };
+
+impl Outbounds {
+    pub async fn select(&self, group: &str, proxy: &str) -> Result<bool, SelectError> {
+        let staged = self.stage_selection(group, proxy)?;
+        self.probe_selection(&staged).await;
+        Ok(self.settle_selection(staged))
+    }
+
+    pub fn stage_selection(&self, group: &str, proxy: &str) -> Result<Staged, SelectError> {
+        Ok(self.publish_selection(self.prepare_selection(group, proxy)?))
+    }
+}
+
+impl ProxyProvider {
+    pub async fn definition(
+        &self,
+        name: &str,
+    ) -> Result<Option<Map<String, Value>>, ProviderError> {
+        let snapshot = self.nodes();
+        let Some(index) = snapshot.winner(name) else {
+            return Ok(None);
+        };
+        self.definition_at(snapshot, index).await.map(Some)
+    }
+}
 
 pub struct Behavior {
     pub delay: Mutex<Duration>,

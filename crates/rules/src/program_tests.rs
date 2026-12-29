@@ -902,24 +902,6 @@ fn compile_errors_read_like_mihomo() {
         .err()
         .unwrap();
     assert!(matches!(err, CompileError::Invalid { .. }), "{err}");
-
-    let mut env = kit.env(8);
-    env.known_target = Some(Box::new(|name| name == "DIRECT"));
-    let rules = ["DOMAIN,a.com,DIRECT", "DOMAIN,b.com,GHOST"]
-        .into_iter()
-        .collect();
-    let err = RouteProgram::compile_lines(&rules, &Default::default(), &env)
-        .err()
-        .unwrap();
-    assert!(
-        matches!(err, CompileError::UnknownTarget { index: 1, .. }),
-        "{err}"
-    );
-    let sub = ["SUB-RULE,(DOMAIN,a.com),missing"].into_iter().collect();
-    let err = RouteProgram::compile_lines(&sub, &Default::default(), &env)
-        .err()
-        .unwrap();
-    assert!(matches!(err, CompileError::UnknownSubRule { .. }), "{err}");
 }
 
 #[test]
@@ -1765,22 +1747,17 @@ fn a_broken_url_run_matches_lone_rule_demands_and_error_order() {
         }
     }
 
-    let env_known = |merge: usize| {
-        let mut env = kit.env(merge);
-        env.known_target = Some(Box::new(|target| target == "A"));
-        env
-    };
     let bad_rule = format!("URL-REGEX,{oversized},A");
     let cases: [&[&str]; 2] = [
-        &[bad_rule.as_str(), "URL-REGEX,/ok,UNKNOWN"],
-        &[bad_rule.as_str(), "DOMAIN,a.test,UNKNOWN"],
+        &[bad_rule.as_str(), "URL-REGEX,/ok,A", "RULE-SET,missing,A"],
+        &[bad_rule.as_str(), "RULE-SET,missing,A"],
     ];
     for lines in cases {
         let rules = lines.iter().copied().collect();
-        let merged = RouteProgram::compile_lines(&rules, &IndexMap::new(), &env_known(8))
+        let merged = RouteProgram::compile_lines(&rules, &IndexMap::new(), &kit.env(8))
             .err()
             .unwrap();
-        let lone = RouteProgram::compile_lines(&rules, &IndexMap::new(), &env_known(1))
+        let lone = RouteProgram::compile_lines(&rules, &IndexMap::new(), &kit.env(1))
             .err()
             .unwrap();
         assert!(
@@ -1790,13 +1767,13 @@ fn a_broken_url_run_matches_lone_rule_demands_and_error_order() {
         assert_eq!(merged.to_string(), lone.to_string());
     }
 
-    let sub_lines = defs(&[bad_rule.as_str(), "URL-REGEX,/ok,UNKNOWN"]);
+    let sub_lines = defs(&[bad_rule.as_str(), "RULE-SET,missing,A"]);
     let sub_rules = IndexMap::from([("inner".to_string(), sub_lines)]);
     let main_rules = ["SUB-RULE,(DOMAIN,a.test),inner"].into_iter().collect();
-    let merged = RouteProgram::compile_lines(&main_rules, &sub_rules, &env_known(8))
+    let merged = RouteProgram::compile_lines(&main_rules, &sub_rules, &kit.env(8))
         .err()
         .unwrap();
-    let lone = RouteProgram::compile_lines(&main_rules, &sub_rules, &env_known(1))
+    let lone = RouteProgram::compile_lines(&main_rules, &sub_rules, &kit.env(1))
         .err()
         .unwrap();
     assert!(

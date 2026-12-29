@@ -1185,7 +1185,7 @@ async fn each_action_names_its_line_and_the_module_it_came_from() {
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let target = crate::testing::target_from_def(def, rig.mitm.current_trust());
     let prepared = rig.mitm.prepare(target, &tasks).await.unwrap();
-    assert!(rig.mitm.commit(prepared, tasks).errors.is_empty());
+    assert!(rig.mitm.commit(prepared, tasks).is_empty());
     rig.mitm.set_capture(true);
     let mut client = rig.client().await;
     assert_eq!(

@@ -572,7 +572,8 @@ impl Routes {
     /// for, not refused.
     async fn update_geo(&self) -> Response<Body> {
         let mut pending = Vec::new();
-        for (index, kind) in GEO_KINDS.into_iter().enumerate() {
+        let kinds = Control::geo_kinds();
+        for (index, kind) in kinds.into_iter().enumerate() {
             match self.control.geo_update_outcome(kind) {
                 Ok(outcome) => pending.push((kind, outcome)),
                 Err(err) => {
@@ -581,7 +582,7 @@ impl Routes {
                         let started: Vec<_> = pending.iter().map(|(kind, _)| *kind).collect();
                         message.push_str(&format!("; {} still updating", started.join(", ")));
                     }
-                    let skipped = &GEO_KINDS[index + 1..];
+                    let skipped = &kinds[index + 1..];
                     if !skipped.is_empty() {
                         message.push_str(&format!("; {} not started", skipped.join(", ")));
                     }
@@ -602,7 +603,6 @@ impl Routes {
     }
 }
 
-const GEO_KINDS: [&str; 3] = ["MMDB", "ASN", "GEOSITE"];
 /// `groupbase.go:259`.
 const ALL_TIMED_OUT: &str = "get delay: all proxies timeout";
 const GROUP_DELAY_CONCURRENCY: u32 = 10;

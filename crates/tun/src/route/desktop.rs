@@ -1,6 +1,6 @@
 use super::ranges::auto_route_ranges;
 use super::{IfaceInfo, InterfaceBinding, Os, Plan, RouteSpec, RouteUndo, Step, StrictRoute};
-use crate::options::{Prefix, TunOptions};
+use crate::options::{Prefix, TunOptions, next_host};
 
 /// Routes for macOS and Windows: one entry per range pointing at the interface. macOS routes by
 /// interface alone, Windows through the address after the interface's own.
@@ -20,7 +20,7 @@ pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
     let next = |addresses: &[Prefix]| {
         addresses
             .first()
-            .and_then(|first| first.next_host().or(Some(first.addr())))
+            .and_then(|first| next_host(first).or(Some(first.addr)))
     };
     let ranges = auto_route_ranges(options, os);
     // Ahead of the routes, which would take in what an interface that ignores binding sends
@@ -47,10 +47,7 @@ pub fn plan_desktop(os: Os, options: &TunOptions, iface: &IfaceInfo) -> Plan {
         }));
     }
     if mac && options.auto_route {
-        let servers: Vec<_> = [&options.inet4_address, &options.inet6_address]
-            .into_iter()
-            .filter_map(|addresses| addresses.first().and_then(Prefix::next_host))
-            .collect();
+        let servers = options.resolvers();
         if !servers.is_empty() {
             plan.steps.push(Step::Dns {
                 ifname: iface.name.clone(),
@@ -138,7 +135,7 @@ mod manager {
     }
 
     pub(super) fn route_of(spec: &RouteSpec) -> Route {
-        let mut route = Route::new(spec.dest.addr(), spec.dest.len()).with_if_index(spec.if_index);
+        let mut route = Route::new(spec.dest.addr, spec.dest.prefix).with_if_index(spec.if_index);
         if let Some(gateway) = spec.gateway {
             route = route.with_gateway(gateway);
         }

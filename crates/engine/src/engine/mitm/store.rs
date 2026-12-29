@@ -272,7 +272,7 @@ impl ResourceStore {
 
     /// Puts a compiled engine in force. Caller holds `gate` and `state`.
     fn install(mitm: &Mitm, prepared: PreparedMitm, tasks: &Tasks) {
-        for error in &mitm.commit(prepared, tasks.clone()).errors {
+        for error in mitm.commit(prepared, tasks.clone()) {
             tracing::warn!("[MITM] {error}");
         }
     }
@@ -289,8 +289,9 @@ impl ResourceStore {
 }
 
 impl PreparedApply {
-    /// Installs the profile, with the host's word on the CA it trusts.
-    pub(super) fn commit(self, trusted_ca: Option<String>) -> PostCommitWork {
+    /// Installs the profile in memory alongside the main one, still under its `gate`, with the
+    /// host's word on the CA it trusts.
+    pub(crate) fn commit(self, trusted_ca: Option<String>) -> PostCommitWork {
         let PreparedApply {
             store,
             mitm,

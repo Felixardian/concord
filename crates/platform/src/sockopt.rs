@@ -30,6 +30,30 @@ pub fn send_tcp_vectored(
 }
 
 #[cfg(unix)]
+pub(crate) fn setsockopt_int(
+    fd: std::os::fd::RawFd,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
+    // SAFETY: `value` outlives the call and the length is its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            (&raw const value).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
 pub fn raw_socket_of<T: std::os::fd::AsRawFd>(socket: &T) -> RawSocket {
     RawSocket(i64::from(socket.as_raw_fd()))
 }
@@ -65,6 +89,14 @@ pub const KEEP_ALIVE: bool = !cfg!(target_os = "android");
 /// not the 15 s mihomo takes from Go.
 pub const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(5 * 60);
 pub const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(75);
+
+pub fn keep_alive_or(secs: u32, default: Duration) -> Duration {
+    if secs == 0 {
+        default
+    } else {
+        Duration::from_secs(u64::from(secs))
+    }
+}
 
 /// Whether a nonblocking TCP write goes through [`try_send_vectored`] instead of the stream's own.
 pub const TRY_SEND_VECTORED: bool = cfg!(target_os = "linux");
@@ -259,21 +291,12 @@ pub fn set_brutal(_socket: &std::net::TcpStream, _rate: u64) -> io::Result<()> {
 pub fn enable_tfo(socket: &Socket) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
-    let value: libc::c_int = 1;
-    // SAFETY: pointer and length describe `value`; the descriptor belongs to `socket`.
-    let rc = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_FASTOPEN_CONNECT,
-            std::ptr::from_ref(&value).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    setsockopt_int(
+        socket.as_raw_fd(),
+        libc::IPPROTO_TCP,
+        libc::TCP_FASTOPEN_CONNECT,
+        1,
+    )
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -294,20 +317,7 @@ pub fn preconnect(socket: &Socket, target: std::net::SocketAddr) -> io::Result<b
     use std::os::fd::AsRawFd;
 
     let fd = socket.as_raw_fd();
-    let force: libc::c_int = 1;
-    // SAFETY: pointer and length describe `force`; the descriptor belongs to `socket`.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            TCP_FASTOPEN_FORCE_ENABLE,
-            std::ptr::from_ref(&force).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    setsockopt_int(fd, libc::IPPROTO_TCP, TCP_FASTOPEN_FORCE_ENABLE, 1)?;
     let target = socket2::SockAddr::from(target);
     let endpoints = libc::sa_endpoints_t {
         sae_srcif: 0,

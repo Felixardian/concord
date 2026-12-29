@@ -16,7 +16,7 @@ use crate::dns;
 use crate::stack::pool::TxPool;
 use crate::stack::stats::StackStats;
 use crate::stack::udp::try_write_local_reply;
-use crate::stack::{DnsConfig, Verdict, flow_key};
+use crate::stack::{DnsConfig, flow_key};
 
 const TAG_FLOW: u32 = 0;
 const TAG_DNS: u32 = 1;
@@ -218,14 +218,14 @@ impl<D: Device> Driver<D> {
 
     fn on_udp(&mut self, src: SocketAddr, dst: SocketAddr, payload: UdpPayload<'_>) {
         self.pool.stats.udp_packets.fetch_add(1, Ordering::Relaxed);
-        if Self::hijacks(self.dns.as_deref(), dst) {
+        if Self::hijacks(self.options.dns.as_deref(), dst) {
             self.pool.stats.dns_hijacked.fetch_add(1, Ordering::Relaxed);
-            if let Some(dns) = self.dns.as_ref() {
+            if let Some(dns) = self.options.dns.as_ref() {
                 let handler = Arc::clone(&dns.handler);
                 let query = payload.as_slice().to_vec();
                 let pool = Arc::clone(&self.pool);
                 let mtu = self.options.mtu;
-                self.handlers.spawn(async move {
+                self.options.tasks.spawn(async move {
                     if let Some(answer) = dns::answer_udp(handler.as_ref(), &query).await {
                         try_write_local_reply(&pool, mtu, src, dst, &answer);
                     }
@@ -273,21 +273,16 @@ impl<D: Device> Driver<D> {
         } else {
             None
         };
-        let dns = self.dns.as_deref();
-        let sink = &self.sink;
-        let packet = view.packet;
+        let dns = self.options.dns.as_deref();
         let mut egress = PoolEgress::new(&self.pool, &self.dev, tx_empty);
         let result = arrival.deliver(
             &mut egress,
-            |remote, local| {
-                if Self::hijacks(dns, local) {
-                    return Admit::Accept(TAG_DNS);
-                }
-                match sink.judge(&flow_key(Network::Tcp, remote, local), packet) {
-                    Verdict::Accept => Admit::Accept(TAG_FLOW),
-                    Verdict::Reject => Admit::Reject,
-                    Verdict::Drop => Admit::Drop,
-                }
+            |_, local| {
+                Admit::Accept(if Self::hijacks(dns, local) {
+                    TAG_DNS
+                } else {
+                    TAG_FLOW
+                })
             },
             gather,
         );
@@ -311,8 +306,9 @@ impl<D: Device> Driver<D> {
             self.pool.stats.tcp_accepted.fetch_add(1, Ordering::Relaxed);
             if accepted.tag == TAG_DNS {
                 self.pool.stats.dns_hijacked.fetch_add(1, Ordering::Relaxed);
-                if let Some(dns) = &self.dns {
-                    self.handlers
+                if let Some(dns) = &self.options.dns {
+                    self.options
+                        .tasks
                         .spawn(dns::serve_tcp(accepted.stream, Arc::clone(&dns.handler)));
                 }
                 continue;

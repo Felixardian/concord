@@ -69,10 +69,7 @@ fn ip_entries(values: Vec<String>, what: &str) -> Result<SniffIps> {
             let cidr = crate::net::parse_cidr(&text)
                 .or_else(|_| {
                     text.parse::<std::net::IpAddr>()
-                        .map(|addr| IpCidr {
-                            addr,
-                            prefix: if addr.is_ipv4() { 32 } else { 128 },
-                        })
+                        .map(IpCidr::host)
                         .map_err(|_| ConfigError::new(format!("invalid CIDR {text}")))
                 })
                 .map_err(|err| ConfigError::new(format!("error in {what}, error:{err}")))?;

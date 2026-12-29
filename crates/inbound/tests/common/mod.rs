@@ -4,6 +4,8 @@
     reason = "test clients bind loopback sockets directly"
 )]
 
+mod global;
+
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
@@ -21,6 +23,8 @@ use concord_platform::NativePlatform;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
+
+pub use global::GlobalPorts;
 
 type TcpFn = dyn Fn(FlowMeta, BoxStream) + Send + Sync;
 

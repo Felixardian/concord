@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
 use concord_config::provider::{RuleBehavior, RuleFormat, RuleProviderDef};
 use concord_platform::{HomeDir, HomeEntry};
-use concord_rules::{Format, ParsedRuleSet, RuleSet};
+use concord_rules::{ParsedRuleSet, RuleSet};
 use regex::Regex;
 
 pub(super) const DIR: &str = "rule-set-cache";
@@ -25,7 +25,7 @@ pub(super) fn file_name(def: &RuleProviderDef, source: &[u8; 32]) -> Option<Stri
     };
     let format = match def.format {
         Some(RuleFormat::Mrs) => return None,
-        format => format.map_or("auto", |format| Format::from(format).name()),
+        format => format.map_or("auto", RuleFormat::name),
     };
     let source = hex::encode(source);
     let version = crate::VERSION;
@@ -57,7 +57,6 @@ pub(super) fn load(
 ) -> Option<ParsedRuleSet> {
     let path = home.join(DIR).join(name);
     let compiled = home.read_bounded(&path, DEFAULT_RESOURCE_LIMIT).ok()?;
-    let format = format.map(Format::from);
     let parsed = RuleSet::from_compiled(&compiled, format, source, mrs_inflate_limit);
     if parsed.is_none() {
         let _ = home.remove_file(path);
@@ -68,7 +67,7 @@ pub(super) fn load(
 /// A failure only costs the next load a parse.
 pub(super) fn store(home: &HomeDir, name: &str, set: &RuleSet, mrs_inflate_limit: u64) {
     let dir = home.join(DIR);
-    if set.format() == Some(Format::Mrs) || home.open_read(dir.join(name)).is_ok() {
+    if set.format() == Some(RuleFormat::Mrs) || home.open_read(dir.join(name)).is_ok() {
         return;
     }
     let Some(compiled) = set.to_compiled(mrs_inflate_limit) else {
@@ -157,7 +156,6 @@ mod tests {
                 path: "p.list".into(),
             },
             fallback: Vec::new(),
-            path_in_bundle: String::new(),
             from_module: false,
             raw: Default::default(),
         }

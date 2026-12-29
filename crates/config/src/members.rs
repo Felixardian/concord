@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use indexmap::IndexMap;
 
 use crate::error::Result;
-use crate::filter::{Matcher, compile_pattern};
+use crate::filter::CompiledFilter;
 use crate::group::GroupDef;
 
 /// What a group chooses its members from: a node the core dials, or only a name and a type.
@@ -65,15 +65,19 @@ pub fn selected<'a, T>(
 /// How a group picks and orders its members.
 pub struct Selection {
     use_position: IndexMap<String, i32>,
-    filter: Vec<Matcher>,
-    exclude_filter: Vec<Matcher>,
+    filter: CompiledFilter,
+    exclude_filter: CompiledFilter,
     exclude_type: Vec<String>,
 }
 
 impl Selection {
     pub fn of(def: &GroupDef) -> Result<Selection> {
         let compile = |key: &str, text: &str| {
-            compile_parts(text).map_err(|err| err.prefixed(&format!("{}: {key}: ", def.name)))
+            if text.is_empty() {
+                return Ok(CompiledFilter::default());
+            }
+            CompiledFilter::compile(text)
+                .map_err(|err| err.prefixed(&format!("{}: {key}: ", def.name)))
         };
         Ok(Selection {
             use_position: def.use_position.clone(),
@@ -98,12 +102,7 @@ impl Selection {
             items = self.in_filter_order(&items);
         }
         if !self.exclude_filter.is_empty() {
-            items.retain(|item| {
-                !self
-                    .exclude_filter
-                    .iter()
-                    .any(|filter| filter.is_match(item.name()))
-            });
+            items.retain(|item| !self.exclude_filter.is_match(item.name()));
         }
         if !self.exclude_type.is_empty() {
             items.retain(|item| {
@@ -138,7 +137,7 @@ impl Selection {
 
     fn matching<'a, T: Candidate>(&self, items: &'a [T], seen: &mut HashSet<&'a str>) -> Vec<T> {
         let mut kept = Vec::new();
-        for filter in &self.filter {
+        for filter in self.filter.parts() {
             for item in items {
                 if filter.is_match(item.name()) && seen.insert(item.name()) {
                     kept.push(item.clone());
@@ -177,13 +176,4 @@ impl Selection {
         }
         out
     }
-}
-
-fn compile_parts(text: &str) -> Result<Vec<Matcher>> {
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    text.split('`')
-        .map(|part| compile_pattern(part, false))
-        .collect()
 }

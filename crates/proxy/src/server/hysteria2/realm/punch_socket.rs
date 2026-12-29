@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, IoSliceMut};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 
 use super::{EVENT_BUFFER, MAX_PUNCH_ATTEMPTS};
 use crate::hysteria2::realm::{punch, stun};
+use crate::server::quic::send_direct;
 use crate::util::lock;
 
 type PunchAttempt = (punch::Metadata, mpsc::Sender<(SocketAddr, punch::Kind)>);
@@ -40,41 +41,8 @@ impl PunchShared {
         }
     }
 
-    fn map_dest(&self, to: SocketAddr) -> SocketAddr {
-        match (self.local_v6, to) {
-            (true, SocketAddr::V4(v4)) => {
-                SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
-            }
-            _ => to,
-        }
-    }
-
     pub(super) async fn send_raw(&self, to: SocketAddr, contents: &[u8]) -> io::Result<()> {
-        let Some(raw) = self.raw.upgrade() else {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        };
-        let destination = self.map_dest(to);
-        let transmit = Transmit {
-            destination,
-            ecn: None,
-            contents,
-            segment_size: None,
-            src_ip: None,
-        };
-        for _ in 0..4 {
-            match raw.try_send(&transmit) {
-                Ok(()) => return Ok(()),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    let mut poller = raw.clone().create_io_poller();
-                    std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "UDP socket remained unwritable",
-        ))
+        send_direct(&self.raw, self.local_v6, to, None, contents).await
     }
 
     pub(super) fn add_attempt(

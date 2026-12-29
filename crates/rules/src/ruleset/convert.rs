@@ -1,10 +1,9 @@
 //! What a rule set holds, for `ruleSet.inspect`, and `ruleSet.dump`: `.mrs` back to text.
 
-use std::borrow::Cow;
 use std::net::IpAddr;
 
 use concord_common::budget::{BudgetExceeded, ByteBudget, DEFAULT_MRS_INFLATE_LIMIT};
-use concord_common::cidr::{IpCidrSet, parse_prefix};
+use concord_common::cidr::parse_prefix;
 use serde_json::Value;
 
 use super::{Behavior, Format, insert_domain, lines};
@@ -123,21 +122,8 @@ impl BareLine {
     }
 }
 
-/// A bare address as the prefix an IP set takes.
-pub(super) fn as_prefix(entry: &str) -> Cow<'_, str> {
-    if entry.contains('/') {
-        return entry.into();
-    }
-    match entry.parse::<IpAddr>() {
-        Ok(ip) => format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }).into(),
-        Err(_) => entry.into(),
-    }
-}
-
 /// Whether bare lines hold domains, IP ranges, or both; `None` when a line is a rule.
-pub(super) fn bare_kinds(
-    entries: impl IntoIterator<Item = impl AsRef<str>>,
-) -> Option<(bool, bool)> {
+fn bare_kinds(entries: impl IntoIterator<Item = impl AsRef<str>>) -> Option<(bool, bool)> {
     let (mut domains, mut cidrs) = (false, false);
     for entry in entries {
         match BareLine::of(entry.as_ref()) {
@@ -199,37 +185,11 @@ where
     (found.unwrap_or(Behavior::Domain), entries)
 }
 
-pub(super) fn classify(entries: &[String]) -> Result<(Behavior, Vec<String>), CompileSetError> {
-    if entries.is_empty() {
-        return Err(CompileSetError::Empty);
-    }
-    match bare_kinds(entries) {
-        None => Ok(classify_classical(|| entries.iter())),
-        Some((_, false)) => Ok((Behavior::Domain, entries.to_vec())),
-        Some((false, true)) => Ok((
-            Behavior::IpCidr,
-            entries
-                .iter()
-                .map(|entry| as_prefix(entry).into_owned())
-                .collect(),
-        )),
-        Some((true, true)) => Ok((Behavior::Classical, Vec::new())),
-    }
-}
-
-fn holds_an_entry(behavior: Behavior, keys: &[String]) -> bool {
-    match behavior {
-        Behavior::Domain => {
-            let mut builder = DomainSetBuilder::new();
-            keys.iter()
-                .any(|key| insert_domain(&mut builder, key).is_none())
-        }
-        Behavior::IpCidr => {
-            let mut set = IpCidrSet::new();
-            keys.iter().any(|key| set.add_str(key))
-        }
-        Behavior::Classical => true,
-    }
+fn holds_a_domain(entries: &[String]) -> bool {
+    let mut builder = DomainSetBuilder::new();
+    entries
+        .iter()
+        .any(|entry| insert_domain(&mut builder, entry).is_none())
 }
 
 pub(super) fn inspect_mrs(buf: &[u8]) -> Result<SetInfo, CompileSetError> {
@@ -253,14 +213,18 @@ pub(super) fn inspect_entries(
     entries: &[String],
     allow_empty: bool,
 ) -> Result<SetInfo, CompileSetError> {
-    if entries.is_empty() && allow_empty {
-        return Ok(SetInfo {
-            behavior: Behavior::Classical,
-            format,
-        });
-    }
-    let (behavior, keys) = classify(entries)?;
-    if !holds_an_entry(behavior, &keys) {
+    let (behavior, usable) = match bare_kinds(entries) {
+        None => {
+            let (behavior, keys) = classify_classical(|| entries.iter());
+            let usable = behavior != Behavior::Domain || holds_a_domain(&keys);
+            (behavior, usable)
+        }
+        Some((true, false)) => (Behavior::Domain, holds_a_domain(entries)),
+        Some((false, true)) => (Behavior::IpCidr, true),
+        Some((true, true)) => (Behavior::Classical, true),
+        Some((false, false)) => (Behavior::Classical, allow_empty),
+    };
+    if !usable {
         return Err(CompileSetError::Empty);
     }
     Ok(SetInfo { behavior, format })
@@ -321,7 +285,8 @@ pub(super) fn mrs_text(buf: &[u8], kind: MrsBehavior, limit: u64) -> Result<Stri
             output.used()
         }
         MrsPayload::IpCidr(set) => {
-            set.try_prefixes(|(ip, bits)| append(&format!("{ip}/{bits}")))?;
+            set.prefixes()
+                .try_for_each(|net| append(&net.to_string()))?;
             budget.used()
         }
     };

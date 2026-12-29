@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use concord_common::ScriptNotification;
 use concord_common::console::console_line;
+use concord_common::http_text::canonical_header;
 use concord_config::mitm::ScriptBodyMode;
-use concord_config::mitm::text::canonical_header;
 use rand::Rng;
 
 use crate::body_pool::{BodyLease, BodyPool};
@@ -31,6 +31,7 @@ use crate::script::{
     ConsoleSink, Grant, HeaderList, NotifySink, OUT_OF_MEMORY, ScriptError, ScriptInvocation,
     ScriptResponse, ScriptResult,
 };
+use crate::target::path_and_query;
 
 pub(super) const POLYFILL: &str = include_str!("polyfill.js");
 pub(super) const PRELUDE: &str = include_str!("prelude.js");
@@ -257,14 +258,10 @@ pub(super) fn build_input(invocation: &ScriptInvocation) -> Result<String, Scrip
         .map_or(0.0, |elapsed| elapsed.as_secs_f64());
     let request = invocation.request.as_ref().map(|request| {
         let (scheme, path) = match Url::parse(&request.url) {
-            Ok(target) => {
-                let mut path = target.path().to_string();
-                if let Some(query) = target.query() {
-                    path.push('?');
-                    path.push_str(query);
-                }
-                (Some(target.scheme().to_string()), Some(path))
-            }
+            Ok(target) => (
+                Some(target.scheme().to_string()),
+                Some(path_and_query(&target).to_string()),
+            ),
             Err(_) => (None, None),
         };
         RequestPayload {

@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use concord_common::addr::unmap;
-use concord_common::cidr::parse_prefix;
+use concord_common::cidr::{parse_prefix, same_net};
 use concord_common::domain::has_suffix;
 use concord_common::mesh::{MeshState, assigned_by_tailscale, name_key};
 use concord_tailscale::{Digest, DigestPeer};
@@ -45,20 +45,6 @@ struct Route {
     net: IpAddr,
     bits: u8,
     label: Arc<str>,
-}
-
-fn same_net(a: IpAddr, b: IpAddr, bits: u8) -> bool {
-    match (a, b) {
-        (IpAddr::V4(a), IpAddr::V4(b)) => {
-            let mask = u32::MAX.checked_shl(32 - u32::from(bits)).unwrap_or(0);
-            (u32::from(a) ^ u32::from(b)) & mask == 0
-        }
-        (IpAddr::V6(a), IpAddr::V6(b)) => {
-            let mask = u128::MAX.checked_shl(128 - u32::from(bits)).unwrap_or(0);
-            (u128::from(a) ^ u128::from(b)) & mask == 0
-        }
-        _ => false,
-    }
 }
 
 /// A prefix with an IPv4-mapped address written as the IPv4 prefix it is, so that its length

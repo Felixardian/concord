@@ -33,7 +33,6 @@ pub enum Admit {
     /// Accept, remembering `tag` for when the handshake completes.
     Accept(u32),
     Reject,
-    Drop,
 }
 
 /// A host registration kept until a connection leaves the TCP stack.

@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use concord_common::Origin;
 use concord_common::mesh::MeshClaims;
 use concord_common::sync::lock;
 
-use super::{Engine, EngineConfig, PeerAdmission, SetupRequest, UpdateRequest};
+use super::{Engine, EngineConfig, PeerAdmission, SelectFailure, SetupRequest, UpdateRequest};
 use crate::error::Failure;
+use crate::views::Selected;
 
 impl Engine {
     /// Like [`Engine::new`], joined to a network whose claims the test writes.
@@ -70,6 +72,31 @@ impl Engine {
 
     pub fn watchdog_config(&self) -> Option<crate::oom::WatchdogConfig> {
         self.memory.active_config()
+    }
+
+    pub fn selections(&self) -> BTreeMap<String, String> {
+        self.outbounds()
+            .map(|outbounds| outbounds.selections().into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    pub async fn select(
+        self: &Arc<Self>,
+        group: &str,
+        proxy: &str,
+    ) -> Result<Selected, SelectFailure> {
+        self.select_as(Origin::Host, group, proxy).await
+    }
+
+    /// Refused, with a warning, when the engine is not in a lifetime that admits it.
+    pub async fn start_listeners(self: &Arc<Self>) {
+        let started = match self.life_ticket() {
+            Ok(ticket) => self.start_listeners_with(ticket, None).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = started {
+            tracing::warn!("start listeners: {err}");
+        }
     }
 
     /// Refused, with a warning, when the engine is not in a lifetime that admits it.

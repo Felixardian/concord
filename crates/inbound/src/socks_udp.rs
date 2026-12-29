@@ -24,7 +24,7 @@ use crate::ctx::{LanCheck, ListenCtx, Peer, Slot};
 use crate::listener::Service;
 use crate::socks5::{
     MAX_UDP_HEADER, REP_ADDRESS_TYPE_NOT_SUPPORTED, REP_COMMAND_NOT_SUPPORTED, REP_GENERAL_FAILURE,
-    REP_NOT_ALLOWED, UdpBindTarget, Writer, addr_len, decode_udp, write_addr,
+    REP_NOT_ALLOWED, UdpBindTarget, decode_udp, write_head,
 };
 use crate::spec::{Authenticated, Policy};
 use crate::udp::{poll_try_send, receive, recv_from};
@@ -187,15 +187,9 @@ impl UdpReply for SocksUdpReply {
         let Some(out) = self.out.upgrade() else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
-        let len = match addr_len(from) {
-            Ok(len) => 3 + len,
-            Err(err) => return Poll::Ready(Err(err)),
-        };
         let mut header = [0; MAX_UDP_HEADER];
-        let header = header.get_mut(..len).unwrap_or_default();
-        let mut writer = Writer::new(header);
-        writer.put(&[0, 0, 0]);
-        write_addr(&mut writer, from);
+        let len = write_head(&mut header, [0, 0, 0], from)?;
+        let header = header.get(..len).unwrap_or_default();
         out.poll_send(cx, ticket, header, payload)
     }
 }

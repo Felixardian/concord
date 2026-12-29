@@ -638,12 +638,7 @@ impl Rules {
         let idx = match kind {
             ScriptKind::Rule => compiled.rule_scripts.get(name).copied(),
             ScriptKind::Dns => compiled.dns_scripts.get(name).copied(),
-            _ => {
-                return self
-                    .scripts
-                    .iter()
-                    .find(|script| script.kind == kind && script.name == name);
-            }
+            _ => None,
         }?;
         self.scripts.get(idx)
     }

@@ -1,18 +1,20 @@
 //! What the QUIC servers share: an endpoint on the listener's socket, to which a reload
 //! hands the settings of new connections. The open ones end with the context they came in under.
 
+use std::future::poll_fn;
 use std::io;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use concord_common::addr::unmap;
+use concord_common::addr::{destination_for, unmap};
 use concord_common::serve::{
     InboundCx, Peer, ReloadOutcome, ServeFuture, StartedUdp, UdpEndpoint, UdpEndpointService,
     UdpReload, UdpServe,
 };
 use concord_quic::{ObfsSpec, Released};
 use quinn::crypto::rustls::QuicServerConfig;
+use quinn::udp::Transmit;
 use quinn::{AsyncUdpSocket, Endpoint, Incoming, VarInt};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +26,37 @@ pub(super) use crate::quic::HANDSHAKE_IDLE;
 /// quic-go drops a connection whose handshake has not completed within twice the handshake
 /// idle timeout (`config.go:17-18`, `connection.go:697`), which mihomo's QUIC servers keep.
 pub(super) const HANDSHAKE_LIMIT: Duration = HANDSHAKE_IDLE.saturating_mul(2);
+
+/// Sends one datagram past the endpoint, on the socket it shares while that lives.
+pub(super) async fn send_direct(
+    raw: &Weak<dyn AsyncUdpSocket>,
+    local_v6: bool,
+    to: SocketAddr,
+    src_ip: Option<IpAddr>,
+    contents: &[u8],
+) -> io::Result<()> {
+    let raw = raw.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+    let transmit = Transmit {
+        destination: destination_for(local_v6, to),
+        ecn: None,
+        contents,
+        segment_size: None,
+        src_ip,
+    };
+    for _ in 0..4 {
+        match raw.try_send(&transmit) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let mut poller = raw.clone().create_io_poller();
+                poll_fn(|cx| poller.as_mut().poll_writable(cx)).await?;
+            }
+            sent => return sent,
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "UDP socket remained unwritable",
+    ))
+}
 
 pub(super) trait QuicServer: Send + Sync + Sized + 'static {
     type SocketState: Clone + Send + Sync + 'static;

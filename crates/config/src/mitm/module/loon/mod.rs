@@ -16,7 +16,9 @@ use self::lexer::{Part, Token, lex};
 use super::IgnoreReason;
 use super::arguments::{ArgumentDef, Arguments};
 use super::rule::Refusal;
-use crate::mitm::{BodyRewriteDef, HeaderRewriteDef, MapLocalDef, Read, ScriptDef, UrlRewriteDef};
+use crate::mitm::{
+    BodyRewriteDef, HeaderRewriteDef, LineError, MapLocalDef, Read, ScriptDef, UrlRewriteDef,
+};
 
 pub(super) use action::jq_path;
 pub(super) use legacy::{legacy_script, read_legacy};
@@ -75,6 +77,10 @@ pub(super) fn read_new(
 
 pub(super) fn unreadable(detail: impl Into<String>) -> Refusal {
     (IgnoreReason::Unreadable, Some(detail.into()))
+}
+
+pub(super) fn refused(err: LineError) -> Refusal {
+    unreadable(err.message)
 }
 
 pub(super) fn condition(detail: impl Into<String>) -> Refusal {

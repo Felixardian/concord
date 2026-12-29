@@ -9,17 +9,7 @@ pub const UDP_BUFFER: usize = 7 << 20;
 fn force(socket: &Socket, option: c_int, size: c_int) -> bool {
     use std::os::fd::AsRawFd;
 
-    // SAFETY: the pointer and length describe `size`, and the descriptor belongs to `socket`.
-    let rc = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            option,
-            std::ptr::from_ref(&size).cast(),
-            std::mem::size_of::<c_int>() as libc::socklen_t,
-        )
-    };
-    rc == 0
+    crate::sockopt::setsockopt_int(socket.as_raw_fd(), libc::SOL_SOCKET, option, size).is_ok()
 }
 
 /// `*FORCE` ignores `rmem_max` but needs CAP_NET_ADMIN; a plain request is clamped to it.

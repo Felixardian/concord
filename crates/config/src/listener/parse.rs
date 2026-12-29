@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use concord_common::http_text::percent_decode;
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -305,7 +306,10 @@ fn global_url(text: &str) -> Result<(String, String, Binds)> {
     let (_, rest) = text.split_once("://").ok_or_else(invalid)?;
     let (userinfo, hosts) = rest.rsplit_once('@').ok_or_else(invalid)?;
     let (user, secret) = userinfo.split_once(':').ok_or_else(invalid)?;
-    let decode = |part: &str| unescape(part).ok_or_else(invalid);
+    let decode = |part: &str| {
+        let decoded = percent_decode(part.as_bytes()).ok_or_else(invalid)?;
+        String::from_utf8(decoded).map_err(|_| invalid())
+    };
     let (user, secret) = (decode(user)?, decode(secret)?);
     let addrs = hosts
         .trim_end_matches('/')
@@ -314,23 +318,6 @@ fn global_url(text: &str) -> Result<(String, String, Binds)> {
         .collect::<Result<Vec<SocketAddr>>>()
         .map_err(|_| invalid())?;
     Ok((user, secret, Binds::Addrs(addrs)))
-}
-
-fn unescape(part: &str) -> Option<String> {
-    let bytes = part.as_bytes();
-    let escapes_whole = bytes.iter().enumerate().all(|(at, byte)| {
-        *byte != b'%'
-            || bytes
-                .get(at + 1..at + 3)
-                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-    });
-    if !escapes_whole {
-        return None;
-    }
-    let decoded = percent_encoding::percent_decode_str(part)
-        .decode_utf8()
-        .ok()?;
-    Some(decoded.into_owned())
 }
 
 fn parse_listener(map: &Map, platform: Platform) -> R<(ListenerDef, Vec<Ignored>)> {

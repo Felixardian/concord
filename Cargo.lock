@@ -1337,6 +1337,7 @@ dependencies = [
  "futures-util",
  "httparse",
  "libc",
+ "percent-encoding",
  "socket2",
  "thiserror 2.0.21",
  "tokio",

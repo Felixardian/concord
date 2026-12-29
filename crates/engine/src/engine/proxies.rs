@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -40,12 +39,6 @@ impl From<Failure> for SelectFailure {
 }
 
 impl Engine {
-    pub fn selections(&self) -> BTreeMap<String, String> {
-        self.outbounds()
-            .map(|outbounds| outbounds.selections().into_iter().collect())
-            .unwrap_or_default()
-    }
-
     pub fn node_states(&self, names: Option<&[String]>) -> Vec<NodeStateView> {
         self.outbounds()
             .map(|outbounds| outbounds.node_states(names))
@@ -60,14 +53,6 @@ impl Engine {
         self.outbounds()
             .map(|outbounds| outbounds.views(of, only))
             .unwrap_or_default()
-    }
-
-    pub async fn select(
-        self: &Arc<Self>,
-        group: &str,
-        proxy: &str,
-    ) -> Result<Selected, SelectFailure> {
-        self.select_as(Origin::Host, group, proxy).await
     }
 
     /// Under a host, the pick is saved with the config it was made on before it is in force,

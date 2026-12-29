@@ -9,14 +9,15 @@ use std::collections::HashSet;
 use serde_json::{Map, Value};
 
 use super::arguments::{ArgumentDef, ArgumentKind, Arguments};
-use super::network::{Refused, dns_server};
+use super::network::dns_server;
 use super::rule::{Refusal, RuleReader};
-use super::source::{ListMark, numbered, section_name, unquote};
+use super::source::{ListMark, numbered, section_name};
 use super::surge::Reader;
 use super::{
     IgnoreReason, IgnoredLine, ModuleDef, ModuleFormat, ModuleInput, ModuleMeta, Unreadable,
 };
 use crate::mitm::module::{DomainEntry, InlineRule, ListEdit, ProviderKind, RuleSetSource};
+use crate::mitm::text::unquote;
 use crate::yaml::{KeyLines, parse_override};
 
 /// Keys at the top of an override that no Surge module or Quantumult X snippet read as YAML has.
@@ -404,16 +405,10 @@ fn read_hosts(reader: &mut Reader<'_>, hosts: &Map<String, Value>, lines: Option
             Value::Array(items) => items.iter().map(text_of).collect::<Vec<_>>().join(", "),
             other => text_of(other),
         };
-        match reader
+        let read = reader
             .network
-            .read_host(&format!("{host} = {targets}"), line)
-        {
-            Ok(()) => {}
-            Err(Refused::Setting) => reader.ignore(line, IgnoreReason::Setting, None),
-            Err(Refused::Unreadable(detail)) => {
-                reader.ignore(line, IgnoreReason::Unreadable, Some(detail))
-            }
-        }
+            .read_host(&format!("{host} = {targets}"), line);
+        reader.note_refused(line, read, None);
     }
 }
 

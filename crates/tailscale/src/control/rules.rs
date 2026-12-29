@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use concord_common::cidr::{self, IpCidr};
 use concord_common::domain::has_suffix;
 
 use super::providers;
@@ -132,51 +133,19 @@ fn address_set(text: &str) -> Option<AddressSet<'_>> {
 }
 
 pub(super) fn host(addr: IpAddr) -> Prefix {
-    let bits = if addr.is_ipv4() { 32 } else { 128 };
-    Prefix { addr, bits }
+    IpCidr::host(addr).into()
 }
 
 fn overlaps(a: Prefix, b: Prefix) -> bool {
-    let shorter = Prefix {
-        addr: a.addr,
-        bits: a.bits.min(b.bits),
-    };
-    shorter.contains(b.addr)
+    cidr::same_net(a.addr, b.addr, a.bits.min(b.bits))
 }
 
 /// The fewest prefixes that cover `first` to `last`.
 fn range(first: IpAddr, last: IpAddr) -> Option<Vec<Prefix>> {
-    let (mut low, high, width) = match (first, last) {
-        (IpAddr::V4(a), IpAddr::V4(b)) => (u128::from(a.to_bits()), u128::from(b.to_bits()), 32u8),
-        (IpAddr::V6(a), IpAddr::V6(b)) => (a.to_bits(), b.to_bits(), 128),
-        _ => return None,
-    };
-    if low > high {
-        return None;
-    }
-    let ones = |count: u8| u128::MAX.checked_shr(128 - u32::from(count)).unwrap_or(0);
-    let mut nets = Vec::new();
-    loop {
-        let aligned = u8::try_from(low.trailing_zeros()).unwrap_or(width);
-        let mut free = aligned.min(width);
-        while low | ones(free) > high {
-            free -= 1;
-        }
-        let addr = if width == 32 {
-            Ipv4Addr::from_bits(u32::try_from(low).ok()?).into()
-        } else {
-            Ipv6Addr::from_bits(low).into()
-        };
-        nets.push(Prefix {
-            addr,
-            bits: width - free,
-        });
-        let end = low | ones(free);
-        if end >= high {
-            return Some(nets);
-        }
-        low = end + 1;
-    }
+    let v4 = first.is_ipv4();
+    let (low, high) = (cidr::to_bits(first), cidr::to_bits(last));
+    let one_family = v4 == last.is_ipv4();
+    (one_family && low <= high).then(|| cidr::cover(v4, low, high).map(Prefix::from).collect())
 }
 
 pub(super) fn relay_map(map: &DerpMap) -> RelayMap {

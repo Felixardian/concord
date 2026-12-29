@@ -546,7 +546,6 @@ pub struct ShadowQuicServer {
     pub users: Vec<JlsUser>,
     pub jls_upstream: ShadowQuicJlsUpstream,
     pub alpn: Vec<String>,
-    pub zero_rtt: bool,
     pub congestion: Congestion,
     pub up: String,
     pub down: String,

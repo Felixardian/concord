@@ -39,7 +39,6 @@ pub const COMING_SOON: &str = "coming-soon";
 pub const TIMEOUT: &str = "timeout";
 pub const FAILED: &str = "failed";
 
-/// A blank status means a rule has yet to judge the answer.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ServiceItem {
     pub name: String,
@@ -309,9 +308,10 @@ fn status_of(error: ProbeError) -> &'static str {
     }
 }
 
+/// What the request itself shows: `failed` for an answer until a rule reads more in it.
 pub fn item_from(result: &ProbeResult) -> ServiceItem {
     ServiceItem {
-        status: result.error.map_or("", status_of),
+        status: result.error.map_or(FAILED, status_of),
         delay: result.delay,
         chains: result.chains.clone(),
         ..ServiceItem::default()
@@ -327,8 +327,8 @@ pub fn status_from_code(code: u16) -> &'static str {
 }
 
 /// The result a rule goes on to judge, when the request got an answer.
-pub fn answered<'r>(item: &ServiceItem, result: &'r ProbeResult) -> Option<&'r ProbeResult> {
-    item.status.is_empty().then_some(result)
+pub fn answered(result: &ProbeResult) -> Option<&ProbeResult> {
+    result.error.is_none().then_some(result)
 }
 
 pub fn trace_value(body: &str, key: &str) -> String {

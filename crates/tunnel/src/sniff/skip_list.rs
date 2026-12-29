@@ -1,7 +1,7 @@
-use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use concord_dns::LruCache;
 use tokio::time::Instant;
 
 pub(super) type SkipKey = (Option<IpAddr>, u16);
@@ -10,67 +10,32 @@ const CAPACITY: usize = 128;
 const MAX_AGE: Duration = Duration::from_secs(600);
 pub(super) const FAILURES_BEFORE_SKIP: u8 = 5;
 
-struct Entry {
-    key: SkipKey,
-    failures: u8,
-    expires: Instant,
-}
+/// Destinations whose sniffing failed: how often, and until when that counts.
+pub(super) struct SkipList(LruCache<SkipKey, (u8, Instant)>);
 
-/// Destinations whose sniffing failed, as an LRU: 128 entries, 600 s age, the
-/// least recently used at the front.
-#[derive(Default)]
-pub(super) struct SkipList {
-    entries: VecDeque<Entry>,
+impl Default for SkipList {
+    fn default() -> Self {
+        SkipList(LruCache::new(CAPACITY))
+    }
 }
 
 impl SkipList {
     pub(super) fn get(&mut self, key: &SkipKey) -> Option<u8> {
-        let now = Instant::now();
-        let position = self.entries.iter().position(|e| e.key == *key)?;
-        if self.entries.get(position)?.expires <= now {
-            self.entries.remove(position);
-            self.purge_expired(now);
+        let (failures, expires) = *self.0.get(key)?;
+        if expires <= Instant::now() {
+            self.0.remove(key);
             return None;
         }
-        let entry = self.entries.remove(position)?;
-        let failures = entry.failures;
-        self.entries.push_back(entry);
         Some(failures)
     }
 
     pub(super) fn record_failure(&mut self, key: SkipKey) {
-        let failures = self.get(&key).unwrap_or(0);
-        let failures = if failures <= FAILURES_BEFORE_SKIP {
-            failures + 1
-        } else {
-            failures
-        };
-        let now = Instant::now();
-        let entry = Entry {
-            key,
-            failures,
-            expires: now + MAX_AGE,
-        };
-        if let Some(position) = self.entries.iter().position(|e| e.key == entry.key) {
-            self.entries.remove(position);
-        }
-        self.entries.push_back(entry);
-        if self.entries.len() > CAPACITY {
-            self.entries.pop_front();
-        }
-        self.purge_expired(now);
+        let failures = self.get(&key).unwrap_or(0).min(FAILURES_BEFORE_SKIP) + 1;
+        self.0.insert(key, (failures, Instant::now() + MAX_AGE));
     }
 
     pub(super) fn delete(&mut self, key: &SkipKey) {
-        if let Some(position) = self.entries.iter().position(|e| e.key == *key) {
-            self.entries.remove(position);
-        }
-    }
-
-    fn purge_expired(&mut self, now: Instant) {
-        while self.entries.front().is_some_and(|e| e.expires <= now) {
-            self.entries.pop_front();
-        }
+        self.0.remove(key);
     }
 }
 

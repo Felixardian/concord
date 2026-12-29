@@ -7,13 +7,14 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use concord_common::dns_relay::{framed, read_framed};
 use concord_common::{
     Address, BoxStream, IpVersion, PacketBuf, PacketSession, recv_packet, send_packet,
 };
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use hickory_proto::op::ResponseCode;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncWriteExt as _;
 use tokio::time::{sleep, timeout};
 
 use super::doh::{Doh, endpoint};
@@ -263,13 +264,11 @@ async fn tcp(
 ) -> Result<Vec<u8>, Failure> {
     let exchange = async {
         let mut stream = connect(env, in_tailnet, &to.ip().to_string(), to.port()).await?;
-        let len = u16::try_from(query.len()).map_err(|_| DnsError::Query)?;
-        let mut framed = len.to_be_bytes().to_vec();
-        framed.extend_from_slice(query);
-        stream.write_all(&framed).await?;
+        stream
+            .write_all(&framed(query).ok_or(DnsError::Query)?)
+            .await?;
         stream.flush().await?;
-        let mut reply = vec![0; usize::from(stream.read_u16().await?)];
-        stream.read_exact(&mut reply).await?;
+        let reply = read_framed(&mut stream).await?;
         if !answers(&reply, query) {
             return Err(DnsError::Reply);
         }

@@ -404,6 +404,6 @@ impl Resolver {
     }
 
     pub(crate) fn fake_ip_host(&self, ip: IpAddr) -> Option<Host> {
-        self.enhancer.pools().find_map(|pool| pool.name_of(ip))
+        self.enhancer.pools().find_map(|pool| pool.look_back(ip))
     }
 }

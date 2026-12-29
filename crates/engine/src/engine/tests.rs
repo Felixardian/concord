@@ -970,7 +970,9 @@ fn look_back_in_each_pool(
     ips: &[std::net::IpAddr],
 ) -> Vec<Option<String>> {
     let pools = dns.fake_ip_pools().zip(ips);
-    pools.map(|((_, pool), &ip)| pool.look_back(ip)).collect()
+    pools
+        .map(|((_, pool), &ip)| pool.look_back(ip).map(String::from))
+        .collect()
 }
 
 #[tokio::test]
@@ -1468,7 +1470,6 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         },
         interval: 0,
         fallback: Vec::new(),
-        path_in_bundle: String::new(),
         from_module: false,
         raw: Default::default(),
     };
@@ -1805,7 +1806,7 @@ fn fake_ip_of(runtime: &concord_tunnel::Runtime, host: &str) -> std::net::IpAddr
 
 fn fake_host_of(runtime: &concord_tunnel::Runtime, ip: std::net::IpAddr) -> Option<String> {
     let (_, pool) = runtime.dns.fake_ip_pools().next().unwrap();
-    pool.look_back(ip)
+    pool.look_back(ip).map(String::from)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

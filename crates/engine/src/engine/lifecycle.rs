@@ -6,6 +6,7 @@ use concord_tunnel::TunnelStatus;
 use tokio::sync::watch;
 
 use super::life::{Claim, Teardown};
+use super::mitm::HostSettings;
 use super::{Engine, SHUTDOWN_GRACE, Standing};
 use crate::error::Failure;
 
@@ -68,6 +69,12 @@ impl Engine {
             }
             _ => {
                 let home = Arc::new(home);
+                let options = self.env.options.current.load_full();
+                let settings = HostSettings {
+                    running: self.is_running(),
+                    capture: options.mitm_capture,
+                    trusted_ca: options.mitm_trusted_ca.clone(),
+                };
                 self.mitm
                     .start(
                         &home,
@@ -75,7 +82,7 @@ impl Engine {
                         self.env.proxy_tasks.tasks(),
                         self.memory.pressure(),
                         &self.env.host.resources,
-                        self.is_running(),
+                        settings,
                     )
                     .await;
                 if let Some(hooks) = self.mitm.script_hooks() {

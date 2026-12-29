@@ -1,3 +1,6 @@
+use concord_common::addr::bracketed;
+use percent_encoding::percent_decode_str;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Authority {
     pub(crate) host: String,
@@ -22,14 +25,10 @@ impl Authority {
     }
 
     pub(crate) fn host_header(&self) -> String {
-        let bracketed = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
+        let host = bracketed(&self.host);
         match &self.port {
-            Some(raw) => format!("{bracketed}:{raw}"),
-            None => bracketed,
+            Some(raw) => format!("{host}:{raw}"),
+            None => host.to_string(),
         }
     }
 }
@@ -95,9 +94,9 @@ pub(crate) fn parse_absolute(target: &str) -> Option<Target> {
     let authority = parse_authority(raw_authority)?;
     let userinfo = raw_authority.rsplit_once('@').map(|(info, _)| {
         let (user, password) = info.split_once(':').unwrap_or((info, ""));
-        let mut out = unescape(user);
+        let mut out: Vec<u8> = percent_decode_str(user).collect();
         out.push(b':');
-        out.extend(unescape(password));
+        out.extend(percent_decode_str(password));
         out
     });
     let path = if tail.starts_with('/') {
@@ -111,29 +110,6 @@ pub(crate) fn parse_absolute(target: &str) -> Option<Target> {
         path,
         userinfo,
     })
-}
-
-fn unescape(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while let Some(&byte) = bytes.get(i) {
-        let hex = bytes
-            .get(i + 1..i + 3)
-            .and_then(|pair| std::str::from_utf8(pair).ok())
-            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
-        match (byte, hex) {
-            (b'%', Some(decoded)) => {
-                out.push(decoded);
-                i += 3;
-            }
-            _ => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

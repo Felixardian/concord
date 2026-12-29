@@ -64,13 +64,16 @@ pub use icmp::{IcmpSocket, icmp_echo_socket};
 pub use identity::{SocketIdentity, with_same_socket};
 pub use limits::{FdPressure, fd_pressure_ceiling, raise_fd_limit};
 pub use listen::{
-    LISTEN_BACKLOG, accept_loop, bind_wildcard, is_lost_datagram, listen_wildcard, next_backoff,
+    LISTEN_BACKLOG, accept_loop, bind_wildcard, is_lost_datagram, listen_wildcard, listener_socket,
+    next_backoff,
 };
 pub use mem::{
     ProcessMemory, available_memory, disable_thp, process_memory, process_memory_footprint,
     process_memory_reach, release_free_memory, resident_memory,
 };
 pub use native::NativePlatform;
+#[cfg(windows)]
+pub use netinfo::NetworkChanges;
 pub use netinfo::{HostGateway, default_interface, interface_addrs, interface_by_name};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use nosplice::SplicePipe;
@@ -85,9 +88,9 @@ pub use sigmask::unblock_control_signals;
 pub use sigpipe::ignore_sigpipe;
 pub use sockopt::{
     BATCH_TCP_COPY, KEEP_ALIVE, KEEP_ALIVE_IDLE, KEEP_ALIVE_INTERVAL, SEND_TCP_VECTORED,
-    TRY_SEND_VECTORED, bind_to_interface, enable_tfo, is_global_unicast, mptcp_protocol,
-    preconnect, prepare_udp_socket, raw_socket_of, send_space, send_tcp_vectored, set_brutal,
-    set_routing_mark, try_send_vectored,
+    TRY_SEND_VECTORED, bind_to_interface, enable_tfo, is_global_unicast, keep_alive_or,
+    mptcp_protocol, preconnect, prepare_udp_socket, raw_socket_of, send_space, send_tcp_vectored,
+    set_brutal, set_routing_mark, try_send_vectored,
 };
 pub use sparse::SparseBuf;
 #[cfg(any(target_os = "linux", target_os = "android"))]

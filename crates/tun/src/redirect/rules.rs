@@ -5,7 +5,7 @@ pub(crate) mod iptables;
 
 use std::net::{IpAddr, SocketAddr};
 
-use concord_common::cidr::IpCidrSet;
+use concord_common::cidr::{IpCidrSet, width};
 use concord_platform::is_global_unicast;
 
 use super::{AddressSets, Marks};
@@ -181,7 +181,7 @@ pub(crate) fn local_addresses(
     }
     for (index, address, bits) in addresses {
         if index == device_index {
-            set.add_prefix(address, if address.is_ipv4() { 32 } else { 128 });
+            set.add_prefix(address, width(address));
         } else if address.is_loopback() || is_global_unicast(address) {
             set.add_prefix(address, bits);
         }
@@ -203,15 +203,8 @@ pub(crate) struct Inputs<'a> {
 }
 
 impl Inputs<'_> {
-    fn addresses(&self, family: Family) -> &[crate::Prefix] {
-        match family {
-            Family::V4 => &self.options.inet4_address,
-            Family::V6 => &self.options.inet6_address,
-        }
-    }
-
     fn carries(&self, family: Family) -> bool {
-        !self.addresses(family).is_empty()
+        !self.options.addresses(family).is_empty()
     }
 
     pub(crate) fn carried(&self) -> Vec<Family> {
@@ -219,10 +212,6 @@ impl Inputs<'_> {
             .into_iter()
             .filter(|&family| self.carries(family))
             .collect()
-    }
-
-    fn resolver(&self, family: Family) -> Option<IpAddr> {
-        self.addresses(family).first()?.next_host()
     }
 
     /// The port 53 destinations `dns-hijack` names; `None` stands for every address. An entry on
@@ -247,7 +236,7 @@ impl Inputs<'_> {
         self.narrowed().then(|| {
             let mut routed = IpCidrSet::default();
             for prefix in auto_route_ranges(self.options, Os::Linux) {
-                routed.add_prefix(prefix.addr(), prefix.len());
+                routed.add_prefix(prefix.addr, prefix.prefix);
             }
             routed.merge();
             routed
@@ -376,7 +365,7 @@ impl Inputs<'_> {
 
     fn dns(&self, rules: &mut Vec<Vec<Term>>, from: Hook, action: impl Fn(IpAddr) -> Term) {
         for family in FAMILIES {
-            let Some(resolver) = self.resolver(family) else {
+            let Some(resolver) = self.options.resolver(family) else {
                 continue;
             };
             let origin = if from == Hook::Output {
@@ -1104,7 +1093,7 @@ mod tests {
         );
         let holds = |text: &str| {
             let address = ip(text);
-            let value = crate::options::to_bits(address);
+            let value = concord_common::cidr::to_bits(address);
             let family = if address.is_ipv4() {
                 Family::V4
             } else {

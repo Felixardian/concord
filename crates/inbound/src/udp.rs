@@ -6,7 +6,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use concord_common::Tasks;
-use concord_common::addr::unmap_socket;
+use concord_common::addr::{destination_for, unmap_socket};
 use concord_common::serve::{DatagramSeal, DatagramService, HeldUdp};
 use concord_common::waiters::{Ticket, Waiters};
 use concord_common::{Address, InboundInfo, InboundKind, PacketBuf, UdpFlow, UdpPayload, UdpReply};
@@ -64,12 +64,7 @@ impl UdpOut {
         data: &[u8],
         target: SocketAddr,
     ) -> Poll<io::Result<()>> {
-        let target = match (self.v6, target) {
-            (true, SocketAddr::V4(v4)) => {
-                SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port())
-            }
-            (_, target) => target,
-        };
+        let target = destination_for(self.v6, target);
         poll_try_send(self.socket.socket().try_send_to(data, target), || {
             self.park(ticket, cx.waker());
         })

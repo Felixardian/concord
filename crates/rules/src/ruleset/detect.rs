@@ -10,7 +10,7 @@ use super::{
     convert, insert_domain, lines,
 };
 use crate::domain_set::DomainSetBuilder;
-use crate::mrs::{self, MrsPayload};
+use crate::mrs;
 use crate::program::CompileEnv;
 
 /// The format of the content, with the entries when telling it took reading them all.
@@ -203,7 +203,7 @@ impl RuleSet {
         let Body::Domain(Some(set)) = &self.body else {
             return None;
         };
-        let compiled = mrs::encode(self.count as u64, &MrsPayload::Domain(set.clone()));
+        let compiled = mrs::encode_domains(self.count as u64, set);
         mrs::decode_bounded(&compiled, mrs::MrsBehavior::Domain, mrs_inflate_limit).ok()?;
         Some(compiled)
     }

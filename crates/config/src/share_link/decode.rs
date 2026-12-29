@@ -2,9 +2,11 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
+use concord_common::addr::bracketed;
+
 use super::plain_url;
 use super::shadowsocks::{decode_ss, decode_ssr};
-use super::urlx::{Link, bracketed, decode_base64_std, decode_base64_url, unique_name};
+use super::urlx::{Link, decode_base64_std, decode_base64_url, unique_name};
 use super::v2ray::{decode_trojan, decode_vless, decode_vmess};
 use crate::Map;
 use crate::error::{ConfigError, Result};
@@ -205,7 +207,7 @@ fn decode_hysteria2(
     if realm {
         let realm_id = super::urlx::unescape(link.path.strip_prefix('/').unwrap_or(&link.path));
         let host = if link.port.is_empty() {
-            bracketed(&link.host)
+            bracketed(&link.host).to_string()
         } else {
             format!("{}:{}", bracketed(&link.host), link.port)
         };

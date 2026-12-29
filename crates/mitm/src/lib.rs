@@ -69,8 +69,7 @@ pub use concord_config::mitm::{IssueKind, LineError};
 pub use config::{Issue, LineEntry, RawConfig, SectionError, Validation};
 pub use cron::{LocalClock, UtcClock};
 pub use facade::{
-    CommitOutcome, MemoryUsage, Mitm, MitmEnv, PoolBudgets, PrepareError, PrepareTarget,
-    PreparedMitm,
+    MemoryUsage, Mitm, MitmEnv, PoolBudgets, PrepareError, PrepareTarget, PreparedMitm,
 };
 pub use limits::{
     HostCeilings, LimitError, Limits, Lowered, PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS,

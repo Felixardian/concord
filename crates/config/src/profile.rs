@@ -168,7 +168,6 @@ fn validate_mesh_dialer(mesh: &MeshConfig, names: &Names) -> Result<()> {
 fn parse_provider_proxies(
     providers: &[ProxyProviderDef],
     options: &LoadOptions,
-    quarantined: &mut Vec<Quarantined>,
     report: &mut LoadReport,
 ) -> Result<()> {
     for provider in providers {
@@ -188,15 +187,8 @@ fn parse_provider_proxies(
                 parse_proxy(mapping, &options.capabilities).map_err(|err| err.prefixed(&prefix))?;
             match parsed {
                 ProxyParse::Ok(def) => report.provider_node_options(&provider.name, index, &def),
-                ProxyParse::Quarantined { name, kind, reason } => {
+                ProxyParse::Quarantined { name, reason, .. } => {
                     report.quarantined_node(Some((&provider.name, index)), &name, &reason);
-                    quarantined.push(Quarantined {
-                        index: Some(index),
-                        provider: Some(provider.name.clone()),
-                        name,
-                        kind,
-                        reason,
-                    });
                 }
             }
         }
@@ -265,8 +257,6 @@ fn quarantine_dependents(
         names.known.remove(&def.name);
         names.quarantined.insert(def.name.clone());
         quarantined.push(Quarantined {
-            index: None,
-            provider: None,
             name: def.name.clone(),
             kind: def.kind.type_name().to_string(),
             reason,
@@ -547,13 +537,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
             ProxyParse::Quarantined { name, kind, reason } => {
                 report.quarantined_node(None, &name, &reason);
                 names.quarantined.insert(name.clone());
-                quarantined.push(Quarantined {
-                    index: Some(index),
-                    provider: None,
-                    name,
-                    kind,
-                    reason,
-                });
+                quarantined.push(Quarantined { name, kind, reason });
             }
         }
     }
@@ -582,7 +566,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         }
         proxy_providers.push(provider);
     }
-    parse_provider_proxies(&proxy_providers, options, &mut quarantined, &mut report)?;
+    parse_provider_proxies(&proxy_providers, options, &mut report)?;
     let mut rule_providers = take_rule_providers(&mut raw.rule_providers, &mut report)?;
     for provider in &mut rule_providers {
         provider.from_module = modules.rule_sets.contains(&provider.name);
@@ -1507,7 +1491,12 @@ proxy-groups:
 ";
         let profile = load_text(text).unwrap();
         assert_eq!(profile.proxy_providers.len(), 2);
-        assert_eq!(profile.quarantined[0].provider.as_deref(), Some("inline"));
+        let reported = profile.warnings();
+        let set_aside = reported.iter().find(|w| w.code() == "proxy_quarantined");
+        assert_eq!(
+            set_aside.map(|w| w.path()),
+            Some("proxy-providers.inline[1]")
+        );
         assert!(
             error("proxy-groups:\n  - {name: g, type: select, use: [none]}\n")
                 .contains("'none' not found")

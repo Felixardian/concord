@@ -6,6 +6,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use concord_common::dns_relay::{framed, read_framed};
 use concord_common::sync::lock;
 use concord_common::{CoreError, LookupIps};
 use concord_config::proxy::{DnsTransport, wireguard_dns};
@@ -13,7 +14,7 @@ use futures_util::StreamExt;
 use futures_util::future::maybe_done;
 use futures_util::stream::FuturesUnordered;
 use hickory_proto::rr::RecordType;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Instant, timeout};
 
 use super::Stack;
@@ -67,15 +68,10 @@ async fn over_stream(
     id: u16,
     wire: &[u8],
 ) -> io::Result<Answer> {
-    let len = u16::try_from(wire.len()).map_err(|_| io::Error::other("query too long"))?;
-    let mut framed = len.to_be_bytes().to_vec();
-    framed.extend_from_slice(wire);
-    conn.write_all(&framed).await?;
+    let query = framed(wire).ok_or_else(|| io::Error::other("query too long"))?;
+    conn.write_all(&query).await?;
     conn.flush().await?;
-    let mut size = [0u8; 2];
-    conn.read_exact(&mut size).await?;
-    let mut reply = vec![0u8; usize::from(u16::from_be_bytes(size))];
-    conn.read_exact(&mut reply).await?;
+    let reply = read_framed(conn).await?;
     parse(&reply, id).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
 }
 
@@ -233,6 +229,7 @@ mod tests {
     use hickory_proto::op::Message;
     use hickory_proto::rr::rdata::{A, AAAA};
     use hickory_proto::rr::{RData, Record};
+    use tokio::io::AsyncReadExt;
 
     use super::*;
 

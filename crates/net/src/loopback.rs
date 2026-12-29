@@ -30,10 +30,6 @@ impl LoopbackGuard {
         })
     }
 
-    pub fn enabled(&self) -> bool {
-        self.enabled
-    }
-
     /// Pass an inbound flow's source and the address it arrived at. Linux hands two sockets
     /// the same local port when their peers differ, so the source alone would refuse an
     /// unrelated client. Without an arrival address the source alone decides.

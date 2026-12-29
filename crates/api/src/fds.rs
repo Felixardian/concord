@@ -37,12 +37,4 @@ impl AdoptedFds {
     pub fn clear(&self) {
         lock(&self.held).clear();
     }
-
-    pub fn len(&self) -> usize {
-        lock(&self.held).len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
