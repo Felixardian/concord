@@ -1,18 +1,17 @@
 use std::io;
 use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use concord_common::waiters::Ticket;
 use concord_common::{Address, PacketBuf, PacketSession, Tasks};
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
-use tokio_util::sync::{CancellationToken, PollSender};
+use tokio_util::sync::CancellationToken;
 
 use super::conn::{Counted, Live};
 use super::wire::{self, Fragment, Version};
-use crate::quic::InboxSlot;
+use crate::quic::{InboxSlot, poll_enqueue};
 
 const WRITER_QUEUE: usize = 64;
 
@@ -29,10 +28,6 @@ pub(crate) struct Relay {
     pub(crate) version: Version,
     pub(crate) mode: UdpMode,
     pub(crate) max_packet: usize,
-}
-
-fn closed_pipe() -> io::Error {
-    io::Error::from(io::ErrorKind::BrokenPipe)
 }
 
 /// How one association sends, for a client and a server alike: a single bounded writer
@@ -108,31 +103,7 @@ impl Sender {
                 "datagram larger than max-udp-relay-packet-size",
             )));
         }
-        if let Some(ticket) = ticket {
-            return ticket.with_held(
-                || PollSender::new(self.queue.clone()),
-                |place| {
-                    ready!(place.poll_reserve(cx)).map_err(|_| closed_pipe())?;
-                    let job = (data.to_vec(), dst.clone());
-                    Poll::Ready(place.send_item(job).map_err(|_| closed_pipe()))
-                },
-            );
-        }
-        match self.queue.try_reserve() {
-            Ok(place) => {
-                place.send((data.to_vec(), dst.clone()));
-                Poll::Ready(Ok(()))
-            }
-            Err(TrySendError::Full(())) => {
-                // By its null data: `will_wake` misses a no-op waker another crate made.
-                debug_assert!(
-                    cx.waker().data().is_null(),
-                    "a send that waits for a place holds a ticket"
-                );
-                Poll::Pending
-            }
-            Err(TrySendError::Closed(())) => Poll::Ready(Err(closed_pipe())),
-        }
+        poll_enqueue(&self.queue, cx, ticket, || Ok((data.to_vec(), dst.clone())))
     }
 
     /// Refuses further packets and wakes parked senders.
@@ -339,7 +310,7 @@ impl PacketSession for TuicPackets {
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         if self.incoming.is_closed() {
-            return Poll::Ready(Err(closed_pipe()));
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         self.sender.poll_send_with(cx, ticket, pkt.as_slice(), dst)
     }

@@ -1,10 +1,11 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use concord_common::session_slot::SessionSlot;
+use concord_common::waiters::Ticket;
 use concord_common::{
     Address, ConnStep, DialCx, Initiator, PacketBuf, SockOpts, SocketFactory, Tasks,
 };
@@ -12,6 +13,9 @@ use quinn::congestion::ControllerFactory;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime};
 use rand::seq::IndexedRandom;
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio_util::sync::PollSender;
 
 use concord_config::congestion::{self, Congestion};
 use concord_config::proxy::TlsOpts;
@@ -29,6 +33,41 @@ use concord_net::dial_each;
 
 use crate::node::{Egress, resolve_server};
 use crate::util::lock;
+
+/// Puts what `job` makes into `queue` once it has a place there, which `ticket` keeps in line
+/// for one. `job` runs only with the place in hand.
+pub(crate) fn poll_enqueue<T: Send + 'static>(
+    queue: &mpsc::Sender<T>,
+    cx: &mut Context<'_>,
+    ticket: Option<&mut Ticket>,
+    job: impl FnOnce() -> io::Result<T>,
+) -> Poll<io::Result<()>> {
+    let closed = || io::Error::from(io::ErrorKind::BrokenPipe);
+    if let Some(ticket) = ticket {
+        return ticket.with_held(
+            || PollSender::new(queue.clone()),
+            |place| {
+                ready!(place.poll_reserve(cx)).map_err(|_| closed())?;
+                Poll::Ready(place.send_item(job()?).map_err(|_| closed()))
+            },
+        );
+    }
+    match queue.try_reserve() {
+        Ok(place) => {
+            place.send(job()?);
+            Poll::Ready(Ok(()))
+        }
+        Err(TrySendError::Full(())) => {
+            // By its null data: `will_wake` misses a no-op waker another crate made.
+            debug_assert!(
+                cx.waker().data().is_null(),
+                "a send that waits for a place holds a ticket"
+            );
+            Poll::Pending
+        }
+        Err(TrySendError::Closed(())) => Poll::Ready(Err(closed())),
+    }
+}
 
 /// Single-owner open/closed state around a QUIC session [`Inbox`].
 pub(crate) struct InboxSlot(Mutex<Option<Inbox>>);

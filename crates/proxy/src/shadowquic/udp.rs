@@ -3,15 +3,17 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
+use concord_common::waiters::Ticket;
 use concord_common::{Address, PacketBuf, PacketSession, Stream, Tasks};
 use concord_quic::{DatagramHub, QuicStream};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc};
 
 use super::wire::{control_entry, datagram, read_control_entry, split_datagram};
+use crate::quic::poll_enqueue;
 use crate::util::lock;
 
 const MAX_PENDING_PER_ID: usize = 32;
@@ -159,13 +161,16 @@ impl DatagramHub for Shared {
     }
 }
 
-enum Job {
-    Control(Vec<u8>),
-    Stream { id: u16, payload: Vec<u8> },
+/// What one send leaves to the writer: the entry that introduces a new `id`, and the packet
+/// itself when packets go over streams.
+struct Job {
+    id: u16,
+    entry: Option<Vec<u8>>,
+    packet: Option<Vec<u8>>,
 }
 
-/// One UDP association. Control entries and stream packets go through a writer
-/// task so that `poll_send` never waits.
+/// One UDP association. Control entries and stream packets go through a writer task, and a
+/// send waits for a place in its queue.
 pub(crate) struct ShadowPackets {
     conn: quinn::Connection,
     shared: Arc<Shared>,
@@ -201,13 +206,16 @@ impl ShadowPackets {
                 let write = async {
                     let mut streams: HashMap<u16, quinn::SendStream> = HashMap::new();
                     while let Some(job) = queued.recv().await {
-                        let result = match job {
-                            Job::Control(entry) => control_write.write_all(&entry).await,
-                            Job::Stream { id, payload } => {
-                                write_stream_packet(&conn, &mut streams, id, &payload).await
-                            }
-                        };
-                        if result.is_err() {
+                        if let Some(entry) = job.entry
+                            && control_write.write_all(&entry).await.is_err()
+                        {
+                            break;
+                        }
+                        if let Some(packet) = job.packet
+                            && write_stream_packet(&conn, &mut streams, job.id, &packet)
+                                .await
+                                .is_err()
+                        {
                             break;
                         }
                     }
@@ -249,28 +257,54 @@ impl ShadowPackets {
         }
     }
 
-    fn id_for(&self, dst: &Address) -> io::Result<u16> {
+    /// The id `dst` is sent under. Whatever the writer has to put on the wire for this packet
+    /// is in its queue once this is `Ready`; until then no id is taken.
+    fn poll_id(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        dst: &Address,
+        payload: &[u8],
+    ) -> Poll<io::Result<u16>> {
         let mut sends = lock(&self.sends);
-        if let Some(id) = sends.get(dst) {
-            return Ok(*id);
+        let known = sends.get(dst).copied();
+        if let Some(id) = known
+            && !self.over_stream
+        {
+            return Poll::Ready(Ok(id));
         }
+        let mut id = known.unwrap_or_default();
+        ready!(poll_enqueue(&self.jobs, cx, ticket, || {
+            let mut entry = None;
+            if known.is_none() {
+                let (fresh, introduction) = self.introduction(dst)?;
+                id = fresh;
+                entry = Some(introduction);
+            }
+            Ok(Job {
+                id,
+                entry,
+                packet: self.over_stream.then(|| payload.to_vec()),
+            })
+        }))?;
+        if known.is_none() {
+            sends.insert(dst.clone(), id);
+        }
+        Poll::Ready(Ok(id))
+    }
+
+    fn introduction(&self, dst: &Address) -> io::Result<(u16, Vec<u8>)> {
         let id = self
             .shared
             .allocate()
             .ok_or_else(|| io::Error::other("shadowquic: too many udp contexts"))?;
-        let entry = match control_entry(dst, id) {
-            Ok(entry) => entry,
+        match control_entry(dst, id) {
+            Ok(entry) => Ok((id, entry)),
             Err(err) => {
                 self.shared.release(&HashSet::from([id]));
-                return Err(err);
+                Err(err)
             }
-        };
-        if self.jobs.try_send(Job::Control(entry)).is_err() {
-            self.shared.release(&HashSet::from([id]));
-            return Err(io::ErrorKind::BrokenPipe.into());
         }
-        sends.insert(dst.clone(), id);
-        Ok(id)
     }
 
     fn release(&self) {
@@ -305,8 +339,8 @@ async fn write_stream_packet(
 impl PacketSession for ShadowPackets {
     fn poll_send_with(
         &self,
-        _cx: &mut Context<'_>,
-        _ticket: Option<&mut concord_common::waiters::Ticket>,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
@@ -320,25 +354,17 @@ impl PacketSession for ShadowPackets {
                 "shadowquic: packet too large",
             )));
         }
-        let sent = self.id_for(dst).and_then(|id| {
-            if self.over_stream {
-                let job = Job::Stream {
-                    id,
-                    payload: payload.to_vec(),
-                };
-                let _ = self.jobs.try_send(job);
-                return Ok(());
+        let id = ready!(self.poll_id(cx, ticket, dst, payload))?;
+        if self.over_stream {
+            return Poll::Ready(Ok(()));
+        }
+        let sent = self.conn.send_datagram(Bytes::from(datagram(id, payload)));
+        Poll::Ready(sent.map_err(|err| match err {
+            quinn::SendDatagramError::TooLarge => {
+                io::Error::new(io::ErrorKind::InvalidInput, "datagram too large")
             }
-            self.conn
-                .send_datagram(Bytes::from(datagram(id, payload)))
-                .map_err(|err| match err {
-                    quinn::SendDatagramError::TooLarge => {
-                        io::Error::new(io::ErrorKind::InvalidInput, "datagram too large")
-                    }
-                    other => io::Error::other(other),
-                })
-        });
-        Poll::Ready(sent)
+            other => io::Error::other(other),
+        }))
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {

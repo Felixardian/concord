@@ -25,7 +25,7 @@ const SCRIPT_CACHE_SIZE: usize = 4096;
 /// with a `ttl` is kept that long, as Surge adds it to its cache; any other is not kept.
 /// The reply of the servers a script names is kept for the shortest TTL among its records,
 /// so the script is not run again for that domain until then. Everything kept goes when the
-/// scripts in force change.
+/// scripts in force change or the resolver's cache is cleared.
 pub(crate) struct ScriptAnswers {
     hooks: Arc<dyn ScriptHooks>,
     kept: Mutex<Kept>,
@@ -36,8 +36,16 @@ struct RunningSlot {
     waiters: usize,
 }
 
-struct Kept {
+/// What an answer was asked under: the scripts in force, and how often what was asked before
+/// had been given up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Era {
     generation: u64,
+    resets: u64,
+}
+
+struct Kept {
+    era: Era,
     running: HashMap<(Arc<str>, String), RunningSlot>,
     answers: LruCache<(Arc<str>, String), (DnsScriptAnswer, Instant)>,
     replies: LruCache<(Arc<str>, String, RecordType), (Message, Instant)>,
@@ -46,7 +54,10 @@ struct Kept {
 impl Kept {
     fn new(generation: u64) -> Self {
         Kept {
-            generation,
+            era: Era {
+                generation,
+                resets: 0,
+            },
             running: HashMap::new(),
             answers: LruCache::new(SCRIPT_CACHE_SIZE),
             replies: LruCache::new(SCRIPT_CACHE_SIZE),
@@ -55,9 +66,15 @@ impl Kept {
 
     /// Forgets everything once the scripts are no longer `generation`.
     fn follow(&mut self, generation: u64) {
-        if self.generation != generation {
+        if self.era.generation != generation {
             *self = Kept::new(generation);
         }
+    }
+
+    /// Lets no later query join a run already under way, nor what was asked before be kept.
+    fn forget_running(&mut self) {
+        self.era.resets += 1;
+        self.running.clear();
     }
 
     fn finish_running(
@@ -121,8 +138,21 @@ impl ScriptAnswers {
         }
     }
 
-    pub(crate) fn generation(&self) -> u64 {
-        self.hooks.generation()
+    pub(crate) fn era(&self) -> Era {
+        let mut kept = lock(&self.kept);
+        kept.follow(self.hooks.generation());
+        kept.era
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut kept = lock(&self.kept);
+        kept.forget_running();
+        kept.answers.clear();
+        kept.replies.clear();
+    }
+
+    pub(crate) fn forget_running(&self) {
+        lock(&self.kept).forget_running();
     }
 
     #[cfg(test)]
@@ -161,14 +191,8 @@ impl ScriptAnswers {
     }
 
     /// Keeps `reply` to a question about `domain` from `script`'s servers, unless it is an
-    /// error, has no record with a TTL to keep it by, or the scripts changed since `generation`.
-    pub(crate) fn keep_reply(
-        &self,
-        script: &Arc<str>,
-        domain: &str,
-        generation: u64,
-        reply: &Message,
-    ) {
+    /// error, has no record with a TTL to keep it by, or `era` is over.
+    pub(crate) fn keep_reply(&self, script: &Arc<str>, domain: &str, era: Era, reply: &Message) {
         let Some(qtype) = reply.queries.first().map(|query| query.query_type) else {
             return;
         };
@@ -178,7 +202,7 @@ impl ScriptAnswers {
         }
         let mut kept = lock(&self.kept);
         kept.follow(self.hooks.generation());
-        if kept.generation != generation {
+        if kept.era != era {
             return;
         }
         let until = Instant::now() + Duration::from_secs(u64::from(ttl));
@@ -251,7 +275,7 @@ impl Resolver {
             .iter()
             .map(|qtype| self.scripts.kept_reply(script, host, *qtype))
             .collect();
-        let generation = self.scripts.generation();
+        let era = self.scripts.era();
         let ips = match kept {
             Some(replies) => replies.iter().flat_map(msg::answer_ips).collect(),
             None => match self.scripts.answer(script, host).await {
@@ -263,9 +287,7 @@ impl Resolver {
                             continue;
                         };
                         let asked = self
-                            .ask_script_servers(
-                                script, host, generation, &servers, &query, initiator,
-                            )
+                            .ask_script_servers(script, host, era, &servers, &query, initiator)
                             .await;
                         if let Ok(answer) = asked {
                             ips.extend(msg::answer_ips(&answer));
@@ -286,19 +308,19 @@ impl Resolver {
         })
     }
 
-    /// As [Resolver::ask_servers] for the servers `script` named for `host` under the scripts
-    /// of `generation`, keeping the reply for [ScriptAnswers::kept_reply].
+    /// As [Resolver::ask_servers] for the servers `script` named for `host` in `era`, keeping
+    /// the reply for [ScriptAnswers::kept_reply].
     pub(crate) async fn ask_script_servers(
         &self,
         script: &Arc<str>,
         host: &str,
-        generation: u64,
+        era: Era,
         servers: &[SocketAddr],
         req: &Message,
         initiator: Initiator,
     ) -> io::Result<Message> {
         let reply = self.ask_servers(servers, req, initiator).await?;
-        self.scripts.keep_reply(script, host, generation, &reply);
+        self.scripts.keep_reply(script, host, era, &reply);
         Ok(reply)
     }
 

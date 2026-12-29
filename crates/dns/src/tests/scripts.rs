@@ -392,7 +392,9 @@ async fn scripted_answers_and_replies_are_bounded_at_4096_distinct_domains() {
         let _ = resolver.scripts.answer(&script, &host).await;
         let query = crate::msg::build_query(&host, RecordType::A).unwrap();
         let reply = answer_with(Ipv4Addr::new(10, 0, 0, 2))(&query).unwrap();
-        resolver.scripts.keep_reply(&script, &host, 0, &reply);
+        resolver
+            .scripts
+            .keep_reply(&script, &host, resolver.scripts.era(), &reply);
     }
     let (running, answers, replies) = resolver.scripts.counts();
     assert_eq!(running, 0);

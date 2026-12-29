@@ -234,7 +234,7 @@ impl Resolver {
 
     pub fn clear_cache(&self) {
         self.system.flush();
-        self.clear_groups();
+        self.clear_answers();
     }
 
     /// Queries still in flight went out on the old network, so no later one may join them.
@@ -247,18 +247,20 @@ impl Resolver {
     pub fn reset_connections_and_clear_cache(&self) {
         self.system.flush();
         self.reset_clients();
-        self.clear_groups();
+        self.clear_answers();
     }
 
-    fn clear_groups(&self) {
-        for group in self.with_own().flat_map(Self::groups) {
-            group.clear_cache();
+    fn clear_answers(&self) {
+        for resolver in self.with_own() {
+            resolver.groups().for_each(|group| group.clear_cache());
+            resolver.scripts.clear();
         }
     }
 
     fn forget_flights(&self) {
-        for group in self.with_own().flat_map(Self::groups) {
-            group.forget_flights();
+        for resolver in self.with_own() {
+            resolver.groups().for_each(|group| group.forget_flights());
+            resolver.scripts.forget_running();
         }
     }
 
