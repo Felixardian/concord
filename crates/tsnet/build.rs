@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use build_plan::Refusal;
-use sha2::{Digest, Sha256};
 
 struct Cargo {
     target: String,
@@ -90,6 +89,7 @@ fn watch(cargo: &Cargo) {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_plan.rs");
     println!("cargo:rerun-if-changed=go");
+    println!("cargo:rerun-if-changed=ohos");
     for name in build_plan::watched_variables(&cargo.target) {
         println!("cargo:rerun-if-env-changed={name}");
     }
@@ -153,7 +153,12 @@ fn build(cargo: &Cargo, required: bool) -> Result<Built, Refusal> {
     }
 
     let tags = fs::read_to_string(cargo.sources.join("omit-tags.txt"))?;
-    let tags = tags.split_whitespace().collect::<Vec<_>>().join(" ");
+    let ohos = target.ohos.then_some("ohos");
+    let tags = tags
+        .split_whitespace()
+        .chain(ohos)
+        .collect::<Vec<_>>()
+        .join(" ");
     let staged = work.join(name);
     // Go links no c-shared library for iOS, so the C compiler links its c-archive.
     let (mode, built) = if target.os == "ios" {
@@ -161,16 +166,29 @@ fn build(cargo: &Cargo, required: bool) -> Result<Built, Refusal> {
     } else {
         ("-buildmode=c-shared", staged.clone())
     };
+    let mut command = build_plan::go_command(&go, &cargo.sources, &environment);
+    command.args(["build", mode, "-trimpath", "-buildvcs=false"]);
+    if target.ohos {
+        command.arg("-overlay").arg(ohos_overlay(
+            &go,
+            cargo,
+            &environment,
+            &module.local_replacements,
+            &work,
+        )?);
+    }
     run(
         "go build",
-        build_plan::go_command(&go, &cargo.sources, &environment)
-            .args(["build", mode, "-trimpath", "-buildvcs=false"])
+        command
             .args(["-tags", &tags, "-ldflags", "-s -w -buildid=", "-o"])
             .arg(&built)
             .arg("."),
     )?;
     if target.os == "ios" {
         link_framework(&compiler, &link, &built, &staged, &work)?;
+    }
+    if target.ohos {
+        build_plan::dlopen_tls(&fs::read(&staged)?)?;
     }
     // The Core pins these bytes, so a host copies them without signing again.
     if target.os == "darwin" {
@@ -182,13 +200,8 @@ fn build(cargo: &Cargo, required: bool) -> Result<Built, Refusal> {
                 .envs(build_plan::TEMPORARY.iter().map(|name| (name, &work))),
         )?;
     }
-    let pin = if build_plan::pins(required, &cargo.os) {
-        Some(
-            Sha256::digest(fs::read(&staged)?)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-        )
+    let pin = if build_plan::pins(required, &cargo.os, &cargo.env) {
+        Some(build_plan::sha256(&fs::read(&staged)?))
     } else {
         None
     };
@@ -271,6 +284,58 @@ fn link_framework(
             .envs(build_plan::TEMPORARY.iter().map(|name| (name, work))),
     )?;
     Ok(())
+}
+
+/// Names the file from which `go build` learns of `OHOS_OVERLAY` and `OHOS_TAILSCALE`.
+fn ohos_overlay(
+    go: &Path,
+    cargo: &Cargo,
+    environment: &[(String, std::ffi::OsString)],
+    vendored: &[PathBuf],
+    work: &Path,
+) -> Result<PathBuf, Refusal> {
+    let goroot = run(
+        "go env",
+        build_plan::go_command(go, &cargo.sources, environment).args(["env", "GOROOT"]),
+    )?;
+    let shipped = Path::new(goroot.trim()).join("src");
+    let ours = cargo.sources.with_file_name("ohos");
+    let mut replace = serde_json::Map::new();
+    for (file, checked) in build_plan::OHOS_OVERLAY {
+        let original = shipped.join(file);
+        watch_file(&original);
+        let source = match fs::read(&original) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            read => Some(read?),
+        };
+        build_plan::replaceable(file, source.as_deref(), *checked)?;
+        replace.insert(
+            build_plan::cargo_path(&original)?.to_string(),
+            build_plan::cargo_path(&ours.join(file))?.into(),
+        );
+    }
+    let [tailscale] = vendored else {
+        return Err(Refusal(
+            "go.mod replaces more than Tailscale with a local module".to_string(),
+        ));
+    };
+    for (index, (file, checked, from, to)) in build_plan::OHOS_TAILSCALE.iter().enumerate() {
+        let original = tailscale.join(file);
+        let source = fs::read_to_string(&original)?;
+        build_plan::replaceable(file, Some(source.as_bytes()), Some(checked))?;
+        let ours = work.join(format!("tailscale-{index}.go"));
+        fs::write(&ours, build_plan::edited(file, &source, from, to)?)?;
+        replace.insert(
+            build_plan::cargo_path(&original)?.to_string(),
+            build_plan::cargo_path(&ours)?.into(),
+        );
+    }
+    let overlay = work.join("overlay.json");
+    fs::write(
+        &overlay,
+        serde_json::json!({ "Replace": replace }).to_string(),
+    )?;
+    Ok(overlay)
 }
 
 fn fetch_settings(

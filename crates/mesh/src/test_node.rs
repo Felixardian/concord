@@ -132,7 +132,7 @@ pub type ControlHook = Box<dyn Fn(u64, &str) -> bool + Send + Sync>;
 
 #[derive(Default)]
 pub struct TestState {
-    pub link_changes: AtomicUsize,
+    pub link_changes: Arc<AtomicUsize>,
     pub dropped: AtomicBool,
     pub drop_count: AtomicUsize,
     pub handover: Arc<HandoverLog>,

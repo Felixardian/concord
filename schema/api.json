@@ -4633,6 +4633,13 @@
           "type": "boolean",
           "description": "The default network changed: connections over the old one are closed.",
           "default": false
+        },
+        "defaultInterface": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The name of the default network's interface, empty when there is none. Only a HarmonyOS\nhost gives it: Tailscale cannot look it up there."
         }
       }
     },

@@ -13,9 +13,10 @@ use std::io;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use concord_common::sync::lock;
 use concord_common::{IpVersion, RawSocket};
 
 mod dylib;
@@ -109,6 +110,7 @@ type StopFn = unsafe extern "C" fn(i64);
 type RuntimeBytesFn = extern "C" fn() -> i64;
 type ReleaseMemoryFn = extern "C" fn();
 type ReadyFn = unsafe extern "C" fn(i64, i32);
+type DefaultInterfaceFn = unsafe extern "C" fn(*const c_char, usize);
 
 /// The loaded library. A Go runtime cannot be unloaded, so it stays for the life of the process
 /// once a node needed it; with no node running it holds only idle Go threads and its heap.
@@ -126,10 +128,13 @@ pub struct Library {
     conn_ready: ReadyFn,
     runtime_bytes: Option<RuntimeBytesFn>,
     release_memory: Option<ReleaseMemoryFn>,
+    default_interface: Option<DefaultInterfaceFn>,
     _lib: Option<dylib::Dylib>,
 }
 
 static LOADED: OnceLock<Result<Library, LoadError>> = OnceLock::new();
+
+static DEFAULT_INTERFACE: Mutex<String> = Mutex::new(String::new());
 
 /// `CONCORD_TSNET_SHA256` when Concord was built: `build.rs` sets it for a `CONCORD_TSNET_REQUIRED`
 /// build, to nothing where the library cannot be swapped; else the host, whose empty value
@@ -181,7 +186,23 @@ pub fn release_memory() {
     }
 }
 
+/// Process-wide, and kept for a library loaded later; only HarmonyOS's takes it.
+pub fn set_default_interface(name: &str) {
+    let mut held = lock(&DEFAULT_INTERFACE);
+    name.clone_into(&mut held);
+    if let Some(Ok(lib)) = Library::loaded() {
+        lib.tell_default_interface(&held);
+    }
+}
+
 impl Library {
+    fn tell_default_interface(&self, name: &str) {
+        if let Some(tell) = self.default_interface {
+            // SAFETY: `name` is valid for the call, which copies it.
+            unsafe { tell(name.as_ptr().cast(), name.len()) };
+        }
+    }
+
     /// Loads the library on first use, which blocks; later calls return the same result.
     pub fn get() -> Result<&'static Library, &'static LoadError> {
         LOADED.get_or_init(Library::load).as_ref()
@@ -289,6 +310,9 @@ impl Library {
                 release_memory: get_ptr("cts_release_memory")
                     .ok()
                     .map(|ptr| std::mem::transmute::<*const c_void, ReleaseMemoryFn>(ptr)),
+                default_interface: get_ptr("cts_default_interface")
+                    .ok()
+                    .map(|ptr| std::mem::transmute::<*const c_void, DefaultInterfaceFn>(ptr)),
                 start: std::mem::transmute::<*const c_void, StartFn>(start_ptr),
                 rx_ring_acquire: std::mem::transmute::<*const c_void, RxRingAcquireFn>(acquire_ptr),
                 rx_ring_release: std::mem::transmute::<*const c_void, RxRingReleaseFn>(release_ptr),
@@ -374,6 +398,7 @@ impl Node {
             conn_close: on_conn_close,
             control_reply: on_control_reply,
         }));
+        lib.tell_default_interface(&lock(&DEFAULT_INTERFACE));
         let mut why = [0u8; 512];
         let mut why_len = why.len();
         // SAFETY: `config` is valid for the call and copied by Go, as is `why`, which Go writes

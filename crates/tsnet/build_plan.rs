@@ -4,6 +4,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use sha2::{Digest, Sha256};
+
 /// The caller's variables go reads as the caller set them. The first three shape the library, so
 /// the script also declares them to cargo.
 const OUTPUT: &[&str] = &[
@@ -127,12 +129,12 @@ pub struct GoTarget {
     pub os: &'static str,
     pub arch: &'static str,
     pub arm: Option<&'static str>,
+    pub ohos: bool,
 }
 
 pub fn go_target(os: &str, env: &str, arch: &str) -> Option<GoTarget> {
+    let ohos = env == "ohos";
     let os = match os {
-        // Go has no HarmonyOS port, and its Linux one assumes glibc or musl's ABI.
-        _ if env == "ohos" => return None,
         "macos" => "darwin",
         "windows" => "windows",
         "linux" => "linux",
@@ -142,12 +144,111 @@ pub fn go_target(os: &str, env: &str, arch: &str) -> Option<GoTarget> {
     };
     let (arch, arm) = match (arch, os) {
         ("aarch64", _) => ("arm64", None),
-        _ if os == "ios" => return None,
+        _ if ohos || os == "ios" => return None,
         ("x86_64", _) => ("amd64", None),
         ("arm", "android") => ("arm", Some("7")),
         _ => return None,
     };
-    Some(GoTarget { os, arch, arm })
+    Some(GoTarget {
+        os,
+        arch,
+        arm,
+        ohos,
+    })
+}
+
+/// Files of `ohos/` for Go's `src`, with the SHA-256 of the one each replaces: `.agents/commands.md`,
+/// The Tailscale Library, has the reasons and what a new Go release rechecks.
+pub const OHOS_OVERLAY: &[(&str, Option<&str>)] = &[
+    (
+        "runtime/tls_arm64.s",
+        Some("b710ccbed6a02b80cd44a6289fedc6adced85b91ca67fb7893bcfa57a99b4b0e"),
+    ),
+    (
+        "runtime/rt0_linux_arm64.s",
+        Some("0a25385a273553caac35617f06e62ae6c33dd9f2cdf579af3be666022137edfc"),
+    ),
+    ("runtime/cgo/gcc_ohos_arm64.S", None),
+    ("runtime/cgo/ohos_arm64.go", None),
+];
+
+/// Vendored file, its SHA-256, the text that gives way and what takes its place. Edited in the
+/// vendored tree itself, they would change the bytes of every other platform's library.
+pub const OHOS_TAILSCALE: &[(&str, &str, &str, &str)] = &[
+    (
+        "net/netmon/polling.go",
+        "7dd937e28e7ee7b89c2f2f3876bd61004bd0c3fc5667aab2d690be147e577031",
+        "d := 10 * time.Second",
+        "d := 10 * time.Minute",
+    ),
+    (
+        "net/netmon/netmon.go",
+        "2dd93f724136f626a4ab9f6574acadbbe312f12e384faa730a66b8863dc55573",
+        r#"runtime.GOOS != "android""#,
+        r#"runtime.GOOS != "linux""#,
+    ),
+];
+
+pub fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub fn replaceable(
+    file: &str,
+    original: Option<&[u8]>,
+    checked: Option<&str>,
+) -> Result<(), Refusal> {
+    if original.map(sha256).as_deref() == checked {
+        return Ok(());
+    }
+    Err(Refusal(format!(
+        "{file} is not the one the HarmonyOS build changes: recheck it, as \
+         .agents/commands.md, The Tailscale Library, says"
+    )))
+}
+
+pub fn edited(file: &str, source: &str, from: &str, to: &str) -> Result<String, Refusal> {
+    match source.matches(from).count() {
+        1 => Ok(source.replace(from, to)),
+        found => Err(Refusal(format!(
+            "{file} holds {from:?} {found} times, not once"
+        ))),
+    }
+}
+
+pub fn dlopen_tls(library: &[u8]) -> Result<(), Refusal> {
+    const SHT_RELA: usize = 4;
+    const R_AARCH64_TLSDESC: usize = 1031;
+    const DTPMOD_DTPREL_TPREL: std::ops::RangeInclusive<usize> = 1028..=1030;
+    let number = |at: usize, len: usize| {
+        let mut value = [0; 8];
+        value[..len].copy_from_slice(library.get(at..at + len)?);
+        usize::try_from(u64::from_le_bytes(value)).ok()
+    };
+    let relocations = || {
+        let (table, entry, count) = (number(0x28, 8)?, number(0x3a, 2)?, number(0x3c, 2)?);
+        let mut kinds = Vec::new();
+        for header in (0..count).map(|index| table + index * entry) {
+            if number(header + 4, 4)? == SHT_RELA {
+                let (start, size) = (number(header + 0x18, 8)?, number(header + 0x20, 8)?);
+                for relocation in (start..start + size).step_by(24) {
+                    kinds.push(number(relocation + 8, 4)?);
+                }
+            }
+        }
+        Some(kinds)
+    };
+    let kinds = relocations().ok_or("the Tailscale library is not a whole ELF file")?;
+    if kinds.contains(&R_AARCH64_TLSDESC)
+        && !kinds.iter().any(|kind| DTPMOD_DTPREL_TPREL.contains(kind))
+    {
+        Ok(())
+    } else {
+        Err("the Tailscale library reaches its thread-local storage in a way musl refuses".into())
+    }
 }
 
 pub fn ios_compiler(
@@ -458,6 +559,6 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// A release build pins the library it ships beside. A phone's is inside the signed package,
 /// where nothing can be swapped beside it.
-pub fn pins(required: bool, os: &str) -> bool {
-    required && !matches!(os, "android" | "ios")
+pub fn pins(required: bool, os: &str, env: &str) -> bool {
+    required && !matches!(os, "android" | "ios") && env != "ohos"
 }

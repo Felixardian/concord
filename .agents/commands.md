@@ -26,7 +26,31 @@ rest. A changed `PATH` alone does not rerun a successful build: name another com
 Windows, where cgo's MinGW compiler is fixed: after changing it, `touch crates/tsnet/build.rs`).
 
 For iOS and the simulator (arm64), Go links no shared library, so its c-archive is linked by `clang` with the SDK
-`xcrun` names, for `IPHONEOS_DEPLOYMENT_TARGET`, into what a framework named `ConcordTSNet` holds.
+`xcrun` names, for `IPHONEOS_DEPLOYMENT_TARGET`, into what a framework named `ConcordTSNet` holds. HarmonyOS (arm64,
+`CC_aarch64_unknown_linux_ohos` the SDK's clang) takes Go's Linux port with the files of `crates/tsnet/ohos` laid over
+Go's `src` by `-overlay` (`OHOS_OVERLAY` in `build_plan.rs`), and the `ohos` build tag, since `GOOS` is `linux` there.
+The same overlay gives it two files of the vendored Tailscale with one expression changed in each (`OHOS_TAILSCALE`):
+the build script checks the file's SHA-256 and writes the edited copy under `OUT_DIR`, so the vendored tree and every
+other platform's library stay as they are. A Tailscale upgrade rechecks both and their digests.
+
+Go has no HarmonyOS port, and a c-shared library of its Linux one needs glibc (golang/go#13492): HarmonyOS's musl
+refuses to `dlopen` initial-exec TLS and gives a library's constructors no arguments. golang/go#75048 or an equivalent
+ends the overlay:
+
+- `tls_arm64.s` and `cgo/`: Go's `g` lives in a thread-local variable that C assembly defines and reaches through
+  TLSDESC. No word near the thread pointer is free for it: on a phone 36 of 37 threads held another value at thread
+  pointer + 8, which musl's source leaves unused.
+- `rt0_linux_arm64.s`: the library's entry gives its own `argv`, with no environment, so `os.Getenv` finds nothing in
+  the Go runtime.
+
+The build refuses a Go release whose own two files differ from the ones checked, by their SHA-256, and a library that
+holds any TLS relocation but `R_AARCH64_TLSDESC`. A new Go release rechecks:
+
+- that `load_g` and `save_g` are still the only code that reaches `runtime·tls_g`, and that their callers still expect
+  R0 and R27 alone to change;
+- that the deepest nosplit chain down to either (`-ldflags=-debugnosplit`) and the helpers' 48 bytes, which it does not
+  count, stay within 792: 560 and 48 in Go 1.27.5;
+- in the disassembly, that both helpers move the stack pointer before they store.
 
 Cargo asks a build script to write only under `OUT_DIR`. This one also lets go use the user's own caches and
 telemetry files: `GOCACHE` and `GOMODCACHE`, which are content addressed (go.sum verifies modules), safe to share

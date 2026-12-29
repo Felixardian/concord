@@ -583,6 +583,23 @@ impl Engine {
         self.mitm.network_changed();
     }
 
+    /// A node reads the interface's name only when told of a link change, so a new name tells it,
+    /// also where no connection has to close.
+    pub fn network_updated(&self, interface_changed: bool, default_interface: Option<&str>) {
+        if let Some(name) = default_interface {
+            concord_mesh::set_tailscale_default_interface(name);
+        }
+        if interface_changed {
+            return self.reset_network();
+        }
+        self.network_changed();
+        if default_interface.is_some()
+            && let Some(outbounds) = self.outbounds()
+        {
+            outbounds.link_changed();
+        }
+    }
+
     /// `handleResetNetwork`: connections over a network the device has left would
     /// hang until TCP gives up on them, the probes among them, so the epoch moves.
     pub fn reset_network(&self) {

@@ -41,7 +41,10 @@ fn each_platform_concord_ships_has_a_go_target() {
     }
     assert_eq!(build_plan::go_target("ios", "", "x86_64"), None);
     assert_eq!(build_plan::go_target("linux", "", "arm"), None);
-    assert_eq!(build_plan::go_target("linux", "ohos", "aarch64"), None);
+    assert_eq!(build_plan::go_target("linux", "ohos", "x86_64"), None);
+    let harmony = build_plan::go_target("linux", "ohos", "aarch64").unwrap();
+    assert_eq!((harmony.os, harmony.ohos), ("linux", true));
+    assert!(!target("linux", "aarch64").ohos);
 }
 
 /// Programs a build looks for, each a file made to be run, in a directory on a `PATH`.
@@ -615,11 +618,13 @@ fn a_path_cargo_cannot_carry_on_one_line_is_refused() {
 
 #[test]
 fn only_a_required_build_outside_a_phone_pins() {
-    assert!(build_plan::pins(true, "macos"));
-    assert!(build_plan::pins(true, "windows"));
-    assert!(!build_plan::pins(true, "android"));
-    assert!(!build_plan::pins(true, "ios"));
-    assert!(!build_plan::pins(false, "linux"));
+    assert!(build_plan::pins(true, "macos", ""));
+    assert!(build_plan::pins(true, "windows", "msvc"));
+    assert!(build_plan::pins(true, "linux", "gnu"));
+    for (os, env) in [("android", ""), ("ios", ""), ("linux", "ohos")] {
+        assert!(!build_plan::pins(true, os, env));
+    }
+    assert!(!build_plan::pins(false, "linux", "gnu"));
 }
 
 #[test]
@@ -668,4 +673,62 @@ fn an_iphones_compiler_names_its_platform_to_cgo_and_the_link() {
     }
     let (folder, binary) = build_plan::IOS_FRAMEWORK.split_once('/').unwrap();
     assert_eq!(folder, format!("{binary}.framework"));
+}
+
+#[test]
+fn a_runtime_file_is_replaced_only_when_it_is_the_one_checked() {
+    let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("ohos");
+    for (file, _) in build_plan::OHOS_OVERLAY {
+        assert!(ours.join(file).is_file(), "{file}");
+    }
+    let checked = build_plan::sha256(b"checked");
+    let refused = |original: Option<&[u8]>, checked: Option<&str>| {
+        build_plan::replaceable("runtime/a.s", original, checked).is_err()
+    };
+    assert!(!refused(Some(b"checked"), Some(&checked)));
+    assert!(refused(Some(b"changed"), Some(&checked)));
+    assert!(refused(None, Some(&checked)));
+    assert!(!refused(None, None));
+    assert!(refused(Some(b"new in Go"), None));
+}
+
+#[test]
+fn the_vendored_tailscale_is_the_one_the_harmonyos_edits_were_written_for() {
+    let vendored = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/tailscale");
+    for (file, checked, from, to) in build_plan::OHOS_TAILSCALE {
+        let source = std::fs::read_to_string(vendored.join(file)).unwrap();
+        build_plan::replaceable(file, Some(source.as_bytes()), Some(checked)).unwrap();
+        let edited = build_plan::edited(file, &source, from, to).unwrap();
+        assert!(edited.contains(to) && !edited.contains(from), "{file}");
+    }
+    assert!(build_plan::edited("a.go", "any", "one", "two").is_err());
+    assert!(build_plan::edited("a.go", "one one", "one", "two").is_err());
+}
+
+#[test]
+fn a_library_musl_would_not_load_is_refused() {
+    /// An ELF header, one `SHT_RELA` section header, and its relocations.
+    fn library(kinds: &[u32]) -> Vec<u8> {
+        let mut file = vec![0; 128];
+        file[0x28] = 64;
+        file[0x3a] = 64;
+        file[0x3c] = 1;
+        file[64 + 4] = 4;
+        file[64 + 0x18] = 128;
+        file[64 + 0x20] = u8::try_from(kinds.len() * 24).unwrap();
+        for kind in kinds {
+            file.extend([0; 8]);
+            file.extend(u64::from(*kind).to_le_bytes());
+            file.extend([0; 8]);
+        }
+        file
+    }
+    const RELATIVE: u32 = 1027;
+    const TPREL: u32 = 1030;
+    const TLSDESC: u32 = 1031;
+    assert!(build_plan::dlopen_tls(&library(&[RELATIVE, TLSDESC])).is_ok());
+    assert!(build_plan::dlopen_tls(&library(&[RELATIVE, TLSDESC, TPREL])).is_err());
+    assert!(build_plan::dlopen_tls(&library(&[RELATIVE])).is_err());
+    let whole = library(&[TLSDESC]);
+    assert!(build_plan::dlopen_tls(&whole[..whole.len() - 24]).is_err());
 }

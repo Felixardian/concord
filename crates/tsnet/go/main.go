@@ -577,6 +577,7 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 		Dialer:           hostDialer(dial),
 		ControlFunc:      n.socketControl,
 		ListenPacketFunc: n.listenPacket,
+		DefaultRouteFunc: defaultRoute,
 		PortMapDialer:    portMapDial,
 		TailnetDial:      n.via.dialTailnet,
 		WithholdAuthKey:  n.withholdAuthKey,

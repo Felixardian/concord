@@ -31,6 +31,7 @@ mod via;
 
 pub use concord_tsnet::{
     release_memory as release_tailscale_memory, runtime_bytes as tailscale_runtime_bytes,
+    set_default_interface as set_tailscale_default_interface,
 };
 pub use remembered::SUFFIXES_FILE;
 pub use service::{

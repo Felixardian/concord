@@ -5864,3 +5864,49 @@ async fn mesh_self_dns_reload_keeps_ordinary_and_node_answers_separate() {
     server.abort();
     other.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_is_told_once_of_each_new_default_interface() {
+    use concord_mesh::test_support::{StubBridge, TestNodeStarter, spawn_stub};
+
+    let node: Arc<StdMutex<Option<StubBridge>>> = Arc::default();
+    let started = node.clone();
+    let starter: TestNodeStarter = Arc::new(move |start, tasks, _| {
+        let started = started.clone();
+        Box::pin(async move {
+            let (node, bridge) = spawn_stub(start, &tasks, None, None, Box::new(()));
+            *lock(&started) = Some(bridge);
+            Ok(node)
+        })
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config =
+        "mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\nrules: ['MATCH,DIRECT']\n";
+    std::fs::write(dir.path().join("config.yaml"), config).unwrap();
+    let engine = engine_with_mesh_starter(quiet_config(), starter);
+    let home = dir.path().to_str().unwrap();
+    engine.init_async(home, 0).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
+    engine.start_listeners().await;
+    until("the node starts", || lock(&node).is_some()).await;
+    // The slot takes the node just after its starter returns.
+    let told = || lock(&node).as_ref().unwrap().link_changes();
+    until("the node is reached", || {
+        engine.network_updated(false, Some("wlan0"));
+        told() > 0
+    })
+    .await;
+
+    for (what, interface_changed, name, notices) in [
+        ("other resolvers", false, None, 0),
+        ("a loss", false, Some(""), 1),
+        ("the same network again", true, Some("wlan0"), 1),
+        ("another name on the same network", false, Some("wlan1"), 1),
+        ("another network, unnamed", true, None, 1),
+    ] {
+        let before = told();
+        engine.network_updated(interface_changed, name);
+        assert_eq!(told() - before, notices, "{what}");
+    }
+    engine.shutdown().await;
+}

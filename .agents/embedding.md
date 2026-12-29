@@ -51,8 +51,8 @@ file `libconcord_ohos.so`, its soname is `libconcord.so`, and a host packages it
 | `concord_start()` | Build the core, once per process. Its own log lines go to hilog |
 | `concord_set_platform_host(host)` | Register the `ConcordOhosHost`, before listeners or TUN start; null clears it. With `protect` null the VPN itself must exclude the app's sockets (`blockedApplications`). With `protect` set the core calls it for every outbound socket and waits for the answer: it cannot interrupt the call, so a host that answers from its JS thread bounds its own wait and returns `false` past it. While no host is registered, and for a socket whose `protect` returns `false`, the core does not use the socket and the dial or listen fails |
 
-The core does not create the interface, change routes, bind to interfaces, look up the process behind a connection or
-load the Tailscale library here.
+The core does not create the interface, change routes, bind to interfaces or look up the process behind a connection
+here. `mesh.tailscale` loads `libconcord_tsnet.so` by name, which the host packages beside the library (`commands.md`).
 
 ## In-Process (iOS)
 

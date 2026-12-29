@@ -35,11 +35,15 @@ pub struct StartedNode(Arc<Launch>);
 
 /// Controllable `Bridge` handle for stub nodes in `concord-engine` tests.
 #[derive(Clone)]
-pub struct StubBridge(Arc<Bridge>);
+pub struct StubBridge(Arc<Bridge>, Arc<AtomicUsize>);
 
 impl StubBridge {
     pub fn lookup(&self, host: &str) -> Option<Vec<std::net::IpAddr>> {
         self.0.lookup(host, concord_common::IpVersion::Dual)
+    }
+
+    pub fn link_changes(&self) -> usize {
+        self.1.load(Ordering::SeqCst)
     }
 
     pub fn emit_addrs(&self, json: &str) {
@@ -73,21 +77,22 @@ pub fn spawn_stub(
     dns: Option<StubDnsHandler>,
     guard: Box<dyn Send + 'static>,
 ) -> (StartedNode, StubBridge) {
+    let state = Arc::new(TestState::default());
+    let changes = state.link_changes.clone();
     let (launch, bridge) = Launch::spawn_with(start.0, tasks, |bridge| {
-        let state = Arc::new(TestState::default());
         if let Some(sent) = sent_packets {
             *lock(&state.on_send) = Some(Box::new(move |_| {
                 sent.fetch_add(1, Ordering::SeqCst);
             }));
         }
         if let Some(handler) = dns {
-            let bridge = StubBridge(bridge.clone());
+            let bridge = StubBridge(bridge.clone(), changes.clone());
             *lock(&state.on_dns) = Some(Box::new(move |id, query| handler(id, query, &bridge)));
         }
         Ok(ManagedNode::Test(TestNode::holding(state, guard)))
     })
     .expect("spawn_stub called on already-revoked attempt");
-    (StartedNode(launch), StubBridge(bridge))
+    (StartedNode(launch), StubBridge(bridge, changes))
 }
 
 /// Test-loaded FFI library handle (leaked for process lifetime so the Go runtime never unloads).

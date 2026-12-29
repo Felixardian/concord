@@ -101,11 +101,10 @@ impl Control {
         if let Some(servers) = params.dns_servers {
             self.engine.update_system_dns(servers.join(","));
         }
-        if params.interface_changed {
-            self.engine.reset_network();
-        } else {
-            self.engine.network_changed();
-        }
+        self.engine.network_updated(
+            params.interface_changed,
+            params.default_interface.as_deref(),
+        );
         Ok(Empty {})
     }
 
