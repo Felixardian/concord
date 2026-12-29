@@ -39,7 +39,6 @@ pub(super) enum Link {
     Tcp(tokio::sync::Mutex<BoxWrite>),
 }
 
-/// The receiving side, held by the handshake and then by the data path.
 pub(super) struct Reader {
     source: Source,
     /// Data the server sent before the handshake was over.
@@ -232,7 +231,6 @@ impl Reader {
         self.source.recv(each).await
     }
 
-    /// Hands `each` the data the handshake kept, then what [`Source::recv`] brings.
     pub(super) async fn recv(&mut self, mut each: impl FnMut(&[u8])) -> io::Result<()> {
         if self.early.is_empty() {
             return self.source.recv(each).await;

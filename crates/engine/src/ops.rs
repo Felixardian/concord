@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use concord_config::mitm::module::ModuleLimit;
 use concord_config::proxy::ProxyParse;
-use concord_config::{
-    Capabilities, Map, Platform, crypt, filter, parse_proxy, parse_raw, share_link,
-};
+use concord_config::{Capabilities, Map, Platform, filter, parse_proxy, parse_raw, share_link};
 use concord_platform::{CallerScope, HomeDir};
 use concord_proxy::{BuildCtx, build_outbound};
 use serde_json::Value;
@@ -200,20 +198,6 @@ pub(crate) fn proxy_named(bytes: &[u8], name: &str) -> Result<Option<Map>, Failu
         .proxies
         .into_iter()
         .find(|proxy| proxy.get("name").and_then(Value::as_str) == Some(name)))
-}
-
-pub async fn decrypt_config(
-    scope: CallerScope,
-    path: String,
-    key: String,
-) -> Result<String, Failure> {
-    on_parse_stack(move || {
-        // Armour makes an encrypted file longer than the profile inside it.
-        let bytes = read_within(&scope, &path, u64::MAX)?;
-        let plain = crypt::decrypt_bytes(&bytes, &[key.as_str()]).map_err(Failure::Config)?;
-        Ok(String::from_utf8_lossy(&plain).into_owned())
-    })
-    .await?
 }
 
 pub async fn dump_rule_set(scope: CallerScope, path: String) -> Result<String, Failure> {
@@ -503,7 +487,7 @@ mod tests {
 
         // Embedded elevated core fails closed before core.init (home == None).
         assert!(
-            decrypt_config(uninit_elevated, s(&ok_yaml), String::new())
+            check_config(uninit_elevated, s(&ok_yaml), LoadContext::default())
                 .await
                 .is_err()
         );
@@ -517,11 +501,6 @@ mod tests {
         );
         assert!(
             check_config(elevated.clone(), s(&ok_yaml), LoadContext::default())
-                .await
-                .is_ok()
-        );
-        assert!(
-            decrypt_config(elevated.clone(), s(&ok_yaml), String::new())
                 .await
                 .is_ok()
         );
@@ -562,11 +541,6 @@ mod tests {
             );
             assert!(
                 check_config(elevated.clone(), p.clone(), LoadContext::default())
-                    .await
-                    .is_err()
-            );
-            assert!(
-                decrypt_config(elevated.clone(), p.clone(), String::new())
                     .await
                     .is_err()
             );

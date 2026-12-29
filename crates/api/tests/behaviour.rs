@@ -503,35 +503,49 @@ async fn a_profile_with_a_wrongly_typed_key_is_rejected_when_it_is_read() {
     rig.finish().await;
 }
 
+/// An address rule set of `count` separate /24 networks, stored in one uncompressed zstd block.
+fn address_mrs(count: u32) -> Vec<u8> {
+    let mut body = b"MRS\x01\x01".to_vec();
+    body.extend(i64::from(count).to_be_bytes());
+    body.extend(0i64.to_be_bytes());
+    body.push(1);
+    body.extend(i64::from(count).to_be_bytes());
+    for index in 0..count {
+        let first = 0x0a00_0000 + index * 512;
+        for address in [first, first + 255] {
+            body.extend(Ipv4Addr::from(address).to_ipv6_mapped().octets());
+        }
+    }
+    let size = u32::try_from(body.len()).unwrap();
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+    frame.extend(size.to_le_bytes());
+    frame.extend(&(size << 3 | 1).to_le_bytes()[..3]);
+    frame.extend(body);
+    frame
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_large_result_goes_to_the_file_the_caller_names_and_only_inside_the_home() {
     let rig = Rig::new().await;
-    let mut text = String::from("mode: rule\nrules:\n");
-    for index in 0..40_000 {
-        text.push_str(&format!(
-            "  - DOMAIN-SUFFIX,host-{index}.example.com,DIRECT\n"
-        ));
-    }
-    text.push_str("  - MATCH,DIRECT\n");
-    std::fs::write(rig.home.join("big.yaml"), &text).unwrap();
-    let read = |output| ConfigDecryptParams {
-        profile: rig.profile("big.yaml"),
-        key: String::new(),
+    std::fs::write(rig.home.join("big.mrs"), address_mrs(4000)).unwrap();
+    let read = |output| RuleSetDumpParams {
+        profile: rig.profile("big.mrs"),
         output,
     };
 
     let inline = rig
         .control
-        .config_decrypt(read(Output::default()))
+        .rule_set_dump(read(Output::default()))
         .await
         .unwrap();
-    assert_eq!(inline.text.as_deref(), Some(text.as_str()));
+    let text = inline.text.unwrap();
+    assert_eq!(text.lines().count(), 4000);
     assert!(inline.file.is_none() && inline.size.is_none());
 
-    let target = rig.home.join("out").join("big.yaml");
+    let target = rig.home.join("out").join("big.txt");
     let written = rig
         .control
-        .config_decrypt(read(Output::File {
+        .rule_set_dump(read(Output::File {
             file: target.to_str().unwrap().into(),
         }))
         .await
@@ -544,9 +558,9 @@ async fn a_large_result_goes_to_the_file_the_caller_names_and_only_inside_the_ho
 
     let outside = rig
         .control
-        .config_decrypt(read(Output::File {
+        .rule_set_dump(read(Output::File {
             file: std::env::temp_dir()
-                .join("concord-outside.yaml")
+                .join("concord-outside.txt")
                 .to_str()
                 .unwrap()
                 .into(),
@@ -590,9 +604,8 @@ async fn a_missing_file_is_not_found_and_not_a_bare_message() {
     let rig = Rig::new().await;
     let error = rig
         .control
-        .config_decrypt(ConfigDecryptParams {
-            profile: rig.profile("absent.yaml"),
-            key: String::new(),
+        .rule_set_dump(RuleSetDumpParams {
+            profile: rig.profile("absent.mrs"),
             output: Output::Inline { inline: true },
         })
         .await

@@ -352,16 +352,6 @@ impl Control {
             issues: message.into_iter().map(Issue::message).collect(),
         })
     }
-
-    pub(super) async fn config_decrypt(
-        &self,
-        params: ConfigDecryptParams,
-    ) -> Result<TextResult, ApiError> {
-        let text = ops::decrypt_config(self.read_scope(), params.profile.path, params.key)
-            .await
-            .map_err(data_error)?;
-        self.text_result(params.output, text)
-    }
 }
 
 fn controller_patch(host: HostSettings) -> ControllerPatch {

@@ -41,17 +41,6 @@ async fn elevated_uninit_embedded_control_fails_closed_while_standalone_reads_ou
             .is_empty(),
         "uninitialized elevated embedded Control must reject config.validate"
     );
-    assert!(
-        embedded
-            .config_decrypt(ConfigDecryptParams {
-                profile: pref.clone(),
-                key: String::new(),
-                output: Output::Inline { inline: true },
-            })
-            .await
-            .is_err(),
-        "uninitialized elevated embedded Control must reject config.decrypt"
-    );
     embedded.shutdown().await;
 
     // On Windows SYSTEM/Admin (where process_is_elevated() is true even with default options),
@@ -66,14 +55,14 @@ async fn elevated_uninit_embedded_control_fails_closed_while_standalone_reads_ou
         });
         let win_embedded = Control::new(engine, bus, ControlOptions::default());
         assert!(
-            win_embedded
-                .config_decrypt(ConfigDecryptParams {
+            !win_embedded
+                .config_validate(ConfigValidateParams {
                     profile: pref.clone(),
-                    key: String::new(),
-                    output: Output::Inline { inline: true },
                 })
                 .await
-                .is_err(),
+                .unwrap()
+                .issues
+                .is_empty(),
             "elevated Windows process must fail closed before core.init even with default options"
         );
         win_embedded.shutdown().await;
@@ -289,16 +278,6 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
     );
     assert!(
         control
-            .config_decrypt(ConfigDecryptParams {
-                profile: pref(&ok_yaml),
-                key: String::new(),
-                output: Output::Inline { inline: true },
-            })
-            .await
-            .is_ok()
-    );
-    assert!(
-        control
             .rule_set_dump(RuleSetDumpParams {
                 profile: pref(&ok_mrs),
                 output: Output::Inline { inline: true },
@@ -320,18 +299,6 @@ async fn elevated_control_rpcs_reject_outside_home_hard_links_and_symlink_parent
         assert!(
             !issues.is_empty(),
             "config.validate must reject {}",
-            bad.display()
-        );
-        assert!(
-            control
-                .config_decrypt(ConfigDecryptParams {
-                    profile: pref(bad),
-                    key: String::new(),
-                    output: Output::Inline { inline: true },
-                })
-                .await
-                .is_err(),
-            "config.decrypt must reject {}",
             bad.display()
         );
     }

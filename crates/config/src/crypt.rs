@@ -39,12 +39,6 @@ pub fn verify_secret_key(secret_key: &str) -> Result<()> {
     identities(&[secret_key]).map(|_| ())
 }
 
-/// For a profile, the user's own file, which has no size limit; a downloaded resource takes
-/// [`decrypt_bytes_bounded`].
-pub fn decrypt_bytes<'a>(data: &'a [u8], secret_keys: &[&str]) -> Result<Cow<'a, [u8]>> {
-    decrypt_bytes_bounded(data, secret_keys, u64::MAX)
-}
-
 pub fn decrypt_bytes_bounded<'a>(
     data: &'a [u8],
     secret_keys: &[&str],
@@ -81,6 +75,8 @@ pub fn decrypt_bytes_bounded<'a>(
     Ok(Cow::Owned(plain))
 }
 
+/// For a profile, the user's own file, which has no size limit; a downloaded resource takes
+/// [`decrypt_config_bounded`].
 pub fn decrypt_config<'a>(data: &'a [u8], secret_keys: &[&str]) -> Result<Cow<'a, [u8]>> {
     decrypt_config_bounded(data, secret_keys, u64::MAX)
 }
@@ -126,11 +122,11 @@ mod tests {
         let secret = identity.to_string();
         let armored = age::encrypt_and_armor(&identity.to_public(), b"proxies: []\n").unwrap();
         assert!(is_armored(armored.as_bytes()));
-        let plain = decrypt_bytes(armored.as_bytes(), &[secret.expose_secret()]).unwrap();
+        let plain = decrypt_config(armored.as_bytes(), &[secret.expose_secret()]).unwrap();
         assert_eq!(&*plain, b"proxies: []\n");
-        let untouched = decrypt_bytes(b"mode: rule\n", &[]).unwrap();
+        let untouched = decrypt_config(b"mode: rule\n", &[]).unwrap();
         assert!(matches!(untouched, Cow::Borrowed(_)));
-        assert!(decrypt_bytes(armored.as_bytes(), &[]).is_err());
+        assert!(decrypt_config(armored.as_bytes(), &[]).is_err());
         assert!(verify_secret_key("not a key").is_err());
     }
 
@@ -138,7 +134,6 @@ mod tests {
     fn a_profile_has_no_size_limit() {
         let profile = vec![b'#'; concord_common::budget::DEFAULT_RESOURCE_LIMIT as usize + 1];
         assert_eq!(decrypt_config(&profile, &[]).unwrap().len(), profile.len());
-        assert_eq!(decrypt_bytes(&profile, &[]).unwrap().len(), profile.len());
     }
 
     #[test]
