@@ -266,7 +266,8 @@ impl Resolver {
         let wanted: &[RecordType] = match version {
             IpVersion::Ipv4 => &BOTH[..1],
             IpVersion::Ipv6 => &BOTH[1..],
-            _ => &BOTH,
+            _ if self.dial.ipv6() => &BOTH,
+            _ => &BOTH[..1],
         };
         let kept: Option<Vec<Message>> = wanted
             .iter()
@@ -278,19 +279,20 @@ impl Resolver {
             None => match self.scripts.answer(script, host).await {
                 DnsScriptAnswer::Addresses { ips, .. } => ips,
                 DnsScriptAnswer::Servers(servers) => {
-                    let mut ips = Vec::new();
-                    for qtype in BOTH {
-                        let Some(query) = msg::build_query(host, qtype) else {
-                            continue;
-                        };
-                        let asked = self
-                            .ask_script_servers(script, host, era, &servers, &query, initiator)
-                            .await;
-                        if let Ok(answer) = asked {
-                            ips.extend(msg::answer_ips(&answer));
+                    let servers = servers.as_slice();
+                    let ask = |qtype| async move {
+                        if !wanted.contains(&qtype) {
+                            return Vec::new();
                         }
-                    }
-                    ips
+                        let Some(query) = msg::build_query(host, qtype) else {
+                            return Vec::new();
+                        };
+                        self.ask_script_servers(script, host, era, servers, &query, initiator)
+                            .await
+                            .map_or_else(|_| Vec::new(), |answer| msg::answer_ips(&answer))
+                    };
+                    let (v4, v6) = tokio::join!(ask(RecordType::A), ask(RecordType::AAAA));
+                    [v4, v6].concat()
                 }
                 DnsScriptAnswer::Resolve => return Ok(None),
             },

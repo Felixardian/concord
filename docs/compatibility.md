@@ -421,6 +421,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   and its servers refuse the request. A node or listener with an unknown `x-padding-placement`, `session-placement`,
   `seq-placement` or `uplink-data-placement` is refused, as in Xray, even where its mode does not use the value; mihomo
   ignores it.
+  A node whose `xhttp-opts` `session-length` reaches above 65534, the longest URL Concord sends, is set aside wherever
+  the ID is placed; mihomo takes any length.
   Listeners that support TLS client authentication require and verify client certificates when
   `client-auth-cert` is nonempty and `client-auth-type` is omitted, set to `none` or unrecognized. A type that is not
   recognized is warned of, where mihomo says nothing.

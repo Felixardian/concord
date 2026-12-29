@@ -46,10 +46,8 @@ impl<'a> Providers<'a> {
     }
 
     pub fn get(&self, name: &str) -> Option<ProviderView> {
-        if let Some(rules) = self.rule_providers()
-            && let Some(provider) = rules.get(name)
-        {
-            return provider.is_listed().then(|| rule_provider_view(provider));
+        if let Some((_, provider)) = self.rule_first(name) {
+            return provider.is_listed().then(|| rule_provider_view(&provider));
         }
         let provider = self.outbounds()?.provider(name)?;
         provider
@@ -69,9 +67,10 @@ impl<'a> Providers<'a> {
         })
     }
 
-    /// The rule provider of the name, else the proxy provider.
+    /// The rule provider of the name, else the proxy provider; an inline rule provider comes
+    /// after a proxy provider that is not inline.
     pub async fn update(&self, name: &str) -> Result<(), Failure> {
-        match self.rule(name) {
+        match self.rule_first(name) {
             Some((rules, provider)) => self.pull_rule(&rules, &provider).await,
             None => self.update_proxy(name).await,
         }
@@ -90,6 +89,11 @@ impl<'a> Providers<'a> {
         let rules = self.rule_providers()?;
         let provider = rules.get(name)?.clone();
         Some((rules, provider))
+    }
+
+    fn rule_first(&self, name: &str) -> Option<(Arc<RuleProviders>, Arc<RuleProvider>)> {
+        self.rule(name)
+            .filter(|(_, rule)| rule.is_listed() || self.listed_proxy(name).is_none())
     }
 
     async fn pull_rule(
@@ -119,13 +123,10 @@ impl<'a> Providers<'a> {
     }
 
     pub async fn side_load(&self, name: &str, data: String) -> Result<(), Failure> {
-        if let Some(rules) = self.rule_providers()
-            && let Some(provider) = rules.get(name)
-        {
+        if let Some((rules, provider)) = self.rule_first(name) {
             if !provider.is_listed() {
                 return Err(update_failure(name, "not external provider"));
             }
-            let provider: Arc<RuleProvider> = provider.clone();
             let _claim = rules
                 .claim(&provider)
                 .ok_or_else(|| updating_failure(name))?;

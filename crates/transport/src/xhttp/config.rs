@@ -215,6 +215,9 @@ const PREDEFINED_TABLES: [(&str, &str); 9] = [
     ("number", "0123456789"),
 ];
 
+/// The longest `http::Uri`; an ID in the path or query cannot be longer.
+const MAX_SESSION_LENGTH: usize = 65534;
+
 /// Builds `GetGenerateSessionID`: 32 hex characters, a UUID, or characters drawn
 /// from a table.
 pub(crate) fn session_id_generator(opts: &XhttpOptions) -> io::Result<SessionIds> {
@@ -228,6 +231,11 @@ pub(crate) fn session_id_generator(opts: &XhttpOptions) -> io::Result<SessionIds
                 .map_or(table, |(_, chars)| chars);
             let length = Range::parse(&opts.session_length, Range::new(16, 32))
                 .map_err(|e| invalid(format!("invalid session-length: {e}")))?;
+            if length.max() > MAX_SESSION_LENGTH {
+                return Err(invalid(format!(
+                    "session-length must be at most {MAX_SESSION_LENGTH}"
+                )));
+            }
             let base = table.len() as u128;
             let mut room: u128 = 0;
             for k in length.min()..=length.max() {

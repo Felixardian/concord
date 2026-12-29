@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use concord_common::{Address, DnsMode};
@@ -435,7 +434,6 @@ impl Resolver {
                 direct: None,
                 hosts,
                 enhancer,
-                ipv6: AtomicBool::new(deps.ipv6),
                 clients: builder.all,
                 system,
                 dial: builder.shared,
@@ -500,7 +498,6 @@ impl Resolver {
             default,
             hosts,
             enhancer,
-            ipv6: AtomicBool::new(deps.ipv6),
             clients: builder.all,
             system,
             dial: builder.shared,

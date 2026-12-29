@@ -424,10 +424,7 @@ impl Session {
             }
             let answered = match &mut conn.sender {
                 Sender::H1(sender) => sender.try_send_request(request).await,
-                Sender::H2(sender) => {
-                    sender.ready().await.map_err(io::Error::other)?;
-                    sender.try_send_request(request).await
-                }
+                Sender::H2(sender) => sender.try_send_request(request).await,
             };
             match answered {
                 Ok(mut response) => {
