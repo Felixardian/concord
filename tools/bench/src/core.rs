@@ -13,8 +13,10 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 
+use crate::RunArgs;
 use crate::control::{self, Control, Endpoint};
 use crate::isolate::{self, Placement};
+use crate::singbox;
 use crate::socks::{self, Entry};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,33 +44,12 @@ pub enum Kind {
     Ssrust,
 }
 
-/// What a core's figures stand for in a comparison.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    Subject,
-    Reference,
-    /// Measured, but not what the run is judged against.
-    Diagnostic,
-}
-
-impl Role {
-    /// On the TUN path the reference is sing-box's Go stack, so a mihomo TUN arm decides nothing.
-    pub fn of(kind: Kind, tun: bool) -> Role {
-        match kind {
-            Kind::Concord => Role::Subject,
-            Kind::Mihomo if tun => Role::Diagnostic,
-            Kind::Mihomo | Kind::Singbox | Kind::Ssrust => Role::Reference,
-        }
-    }
-}
-
 /// A mihomo core takes the TUN entry only when asked for by name.
 pub fn check_tun_cores(cores: &[CoreSpec], tun: bool, mihomo_allowed: bool) -> Result<(), String> {
     match cores.iter().find(|core| core.kind == Kind::Mihomo) {
         Some(core) if tun && !mihomo_allowed => Err(format!(
             "--tun is judged against sing-box's Go stack: give the Go arm as NAME=singbox:PATH, \
-             or pass --tun-mihomo to keep `{}` as a diagnostic arm",
+             or pass --tun-mihomo to run `{}` as well",
             core.name
         )),
         _ => Ok(()),
@@ -79,7 +60,6 @@ pub fn check_tun_cores(cores: &[CoreSpec], tun: bool, mihomo_allowed: bool) -> R
 pub struct CoreSpec {
     pub name: String,
     pub kind: Kind,
-    pub role: Role,
     pub source: String,
     pub binary: PathBuf,
     pub sha256: String,
@@ -89,10 +69,28 @@ pub struct CoreSpec {
     pub server: Option<Box<CoreSpec>>,
 }
 
+/// The arms of a run. One that names none, or asks for these too, has the release build and the Go cores it was given.
+pub(crate) fn specs(args: &RunArgs) -> Vec<String> {
+    let go = |arm: &str, path: Option<&PathBuf>| path.map(|p| format!("{arm}:{}", p.display()));
+    let mihomo = args.mihomo.as_ref();
+    let defaults = [
+        Some("concord=concord:target/release/concord".into()),
+        go("sing-box=singbox", args.sing_box.as_ref()),
+        go("go=mihomo", mihomo.filter(|_| !args.tun || args.tun_mihomo)),
+    ];
+    let mut specs = args.cores.clone();
+    if !args.attach.is_empty() {
+        specs.clear();
+    } else if specs.is_empty() || args.default_cores {
+        specs.splice(0..0, defaults.into_iter().flatten());
+    }
+    specs
+}
+
 impl CoreSpec {
     /// `NAME=concord:PATH`, `NAME=mihomo:PATH`, `NAME=singbox:PATH`, `NAME=ssrust:PATH`, or
     /// `NAME=rev:GITREV` for Concord built from that commit.
-    pub fn parse(text: &str, snapshot_dir: &Path, tun: bool) -> Result<CoreSpec, String> {
+    pub fn parse(text: &str, snapshot_dir: &Path) -> Result<CoreSpec, String> {
         let (name, spec) = text
             .split_once('=')
             .ok_or(format!("--core {text}: expected NAME=KIND:PATH"))?;
@@ -153,7 +151,6 @@ impl CoreSpec {
         Ok(CoreSpec {
             name: name.to_string(),
             kind,
-            role: Role::of(kind, tun),
             source: spec.to_string(),
             binary,
             sha256: hex::encode(Sha256::digest(&bytes)),
@@ -190,93 +187,6 @@ fn ssrust_profile(proxy: Option<&Value>, mixed: u16) -> Result<Value, String> {
         "protocol": "socks",
         "mode": "tcp_and_udp",
         "no_delay": true,
-    }))
-}
-
-/// The case's node as a sing-box client: a mixed inbound for the readiness probe and the SOCKS entry, and
-/// with `tun` a TUN inbound. That inbound names no `stack`, so sing-box runs sing-tun's default, its Go stack.
-fn singbox_profile(launch: &Launch<'_>) -> Result<Value, String> {
-    let (proxy, tun, trust) = (
-        launch.proxy.as_ref(),
-        launch.tun.as_ref(),
-        launch.trust.as_deref(),
-    );
-    let outbound = match proxy {
-        None => json!({"type": "direct", "tag": "out"}),
-        Some(node)
-            if node["type"].as_str() == Some("trojan")
-                && node.get("client-fingerprint").is_none() =>
-        {
-            json!({
-                "type": "trojan",
-                "tag": "out",
-                "server": node["server"],
-                "server_port": node["port"],
-                "password": node["password"],
-                "tls": {
-                    "enabled": true,
-                    "server_name": node["sni"],
-                    "insecure": node["skip-cert-verify"],
-                },
-            })
-        }
-        Some(node)
-            if node["type"].as_str() == Some("ss")
-                && node.get("smux").is_none()
-                && node.get("plugin").is_none() =>
-        {
-            json!({
-                "type": "shadowsocks",
-                "tag": "out",
-                "server": node["server"],
-                "server_port": node["port"],
-                "method": node["cipher"],
-                "password": node["password"],
-            })
-        }
-        Some(node) if node["type"].as_str() == Some("naive") => {
-            let trust =
-                trust.ok_or("sing-box's naive client needs the bench server's certificate")?;
-            json!({
-                "type": "naive",
-                "tag": "out",
-                "server": node["server"],
-                "server_port": node["port"],
-                "username": node["username"],
-                "password": node["password"],
-                "quic": node["quic"],
-                "udp_over_tcp": node["udp-over-tcp"],
-                // cronet dials its TLS name, not `server`: `localhost` would go to ::1 first,
-                // and its QUIC does not fall back to the server's 127.0.0.1.
-                "tls": {"enabled": true, "server_name": node["server"], "certificate_path": trust},
-            })
-        }
-        Some(_) => {
-            return Err(
-                "a sing-box core runs the direct, trojan-tls, plain Shadowsocks and naive cases only"
-                    .into(),
-            );
-        }
-    };
-    let mut inbounds = vec![json!({
-        "type": "mixed", "tag": "mixed", "listen": "127.0.0.1", "listen_port": launch.mixed,
-    })];
-    if let Some(tun) = tun {
-        inbounds.push(json!({
-            "type": "tun",
-            "tag": "tun",
-            "interface_name": tun["device"],
-            "mtu": tun["mtu"],
-            "address": ["172.19.0.1/30"],
-            "auto_route": true,
-            "strict_route": false,
-        }));
-    }
-    Ok(json!({
-        "log": {"level": "error"},
-        "inbounds": inbounds,
-        "outbounds": [outbound],
-        "route": {"auto_detect_interface": true, "final": "out"},
     }))
 }
 
@@ -389,7 +299,7 @@ impl Running {
                 )
             }
             Kind::Singbox => {
-                let config = singbox_profile(&launch)?;
+                let config = singbox::profile(&launch).map_err(|gap| gap.to_string())?;
                 let path = launch.home.join("sing-box.json");
                 std::fs::write(&path, config.to_string()).map_err(|e| e.to_string())?;
                 let mut command = isolate::command(&launch.spec.binary, &launch.placement);
@@ -600,49 +510,11 @@ mod tests {
 
     use super::*;
 
-    fn singbox(
-        proxy: Option<Value>,
-        tun: Option<Value>,
-        trust: Option<&str>,
-    ) -> Result<Value, String> {
-        let spec = CoreSpec {
-            name: "sing-box".into(),
-            kind: Kind::Singbox,
-            role: Role::of(Kind::Singbox, tun.is_some()),
-            source: String::new(),
-            binary: PathBuf::new(),
-            sha256: String::new(),
-            size: 0,
-            version: None,
-            server: None,
-        };
-        singbox_profile(&Launch {
-            spec: &spec,
-            home: PathBuf::new(),
-            profile: String::new(),
-            proxy,
-            tun,
-            mitm: None,
-            mesh: None,
-            trust: trust.map(PathBuf::from),
-            mixed: 4321,
-            placement: Placement {
-                cpus: None,
-                netns: None,
-            },
-            log: PathBuf::new(),
-            log_level: "warning",
-            probe: SocketAddr::from(([127, 0, 0, 1], 1)),
-            entry: Entry::Tun,
-        })
-    }
-
     #[test]
     fn the_tailscale_case_reaches_config_apply_as_an_enabled_mesh_overlay() {
         let spec = CoreSpec {
             name: "arm".into(),
             kind: Kind::Concord,
-            role: Role::of(Kind::Concord, false),
             source: String::new(),
             binary: PathBuf::new(),
             sha256: String::new(),
@@ -720,70 +592,10 @@ mod tests {
     }
 
     #[test]
-    fn singbox_takes_the_tun_entry_on_its_default_stack() {
-        let tun = json!({"device": "cbtun0", "mtu": 1500, "stack": "system"});
-        let config = singbox(None, Some(tun.clone()), None).unwrap();
-        assert_eq!(config["inbounds"][0]["type"], "mixed");
-        assert_eq!(config["inbounds"][0]["listen_port"], 4321);
-        let inbound = &config["inbounds"][1];
-        assert_eq!(inbound["type"], "tun");
-        assert_eq!(inbound["interface_name"], "cbtun0");
-        assert_eq!(inbound["mtu"], 1500);
-        assert_eq!(inbound["auto_route"], true);
-        assert!(inbound.get("stack").is_none());
-        assert_eq!(config["outbounds"][0]["type"], "direct");
-        assert_eq!(config["route"]["final"], config["outbounds"][0]["tag"]);
-        let socks_only = singbox(None, None, None).unwrap();
-        assert_eq!(socks_only["inbounds"].as_array().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn singbox_translates_trojan_and_shadowsocks_and_rejects_what_it_cannot_represent() {
-        let mut proxy = json!({"name": "trojan-tls", "type": "trojan", "server": "peer.test",
-                               "port": 1234, "password": "secret", "sni": "localhost",
-                               "skip-cert-verify": true});
-        let config = singbox(Some(proxy.clone()), None, None).unwrap();
-        let outbound = &config["outbounds"][0];
-        assert_eq!(outbound["type"], "trojan");
-        assert_eq!(outbound["server"], "peer.test");
-        assert_eq!(outbound["server_port"], 1234);
-        assert_eq!(outbound["password"], "secret");
-        assert_eq!(outbound["tls"]["enabled"], true);
-        assert_eq!(outbound["tls"]["server_name"], "localhost");
-        assert_eq!(outbound["tls"]["insecure"], true);
-        proxy["client-fingerprint"] = json!("chrome");
-        assert!(singbox(Some(proxy.clone()), None, None).is_err());
-        let mut proxy = json!({"name": "ss-aes128", "type": "ss", "server": "peer.test", "port": 1234,
-                               "cipher": "aes-128-gcm", "password": "pw"});
-        let config = singbox(Some(proxy.clone()), None, None).unwrap();
-        let outbound = &config["outbounds"][0];
-        assert_eq!(outbound["type"], "shadowsocks");
-        assert_eq!(outbound["server_port"], 1234);
-        assert_eq!(outbound["method"], "aes-128-gcm");
-        assert_eq!(outbound["password"], "pw");
-        proxy["smux"] = json!({"enabled": true});
-        assert!(singbox(Some(proxy.clone()), None, None).is_err());
-        assert!(singbox(Some(json!({"type": "vmess"})), None, None).is_err());
-        let proxy = json!({"name": "naive-quic", "type": "naive", "server": "peer.test", "port": 1234,
-                           "quic": true, "username": "u", "password": "p", "udp-over-tcp": true,
-                           "sni": "localhost", "skip-cert-verify": true});
-        assert!(singbox(Some(proxy.clone()), None, None).is_err());
-        let config = singbox(Some(proxy.clone()), None, Some("/certs/cert.pem")).unwrap();
-        let outbound = &config["outbounds"][0];
-        assert_eq!(outbound["type"], "naive");
-        assert_eq!(outbound["quic"], true);
-        assert_eq!(outbound["udp_over_tcp"], true);
-        assert_eq!(outbound["tls"]["certificate_path"], "/certs/cert.pem");
-        assert_eq!(outbound["tls"]["server_name"], "peer.test");
-        assert!(outbound["tls"].get("insecure").is_none());
-    }
-
-    #[test]
-    fn a_mihomo_core_on_the_tun_entry_is_refused_unless_named_and_then_decides_nothing() {
-        let core = |kind, tun| CoreSpec {
+    fn a_mihomo_core_on_the_tun_entry_is_refused_unless_named() {
+        let core = |kind| CoreSpec {
             name: "arm".into(),
             kind,
-            role: Role::of(kind, tun),
             source: String::new(),
             binary: PathBuf::new(),
             sha256: String::new(),
@@ -791,16 +603,12 @@ mod tests {
             version: None,
             server: None,
         };
-        let on_tun = [core(Kind::Concord, true), core(Kind::Mihomo, true)];
+        let on_tun = [core(Kind::Concord), core(Kind::Mihomo)];
         assert!(check_tun_cores(&on_tun, true, false).is_err());
         assert!(check_tun_cores(&on_tun, true, true).is_ok());
         assert!(check_tun_cores(&on_tun, false, false).is_ok());
-        let reference = [core(Kind::Concord, true), core(Kind::Singbox, true)];
+        let reference = [core(Kind::Concord), core(Kind::Singbox)];
         assert!(check_tun_cores(&reference, true, false).is_ok());
-        assert_eq!(on_tun[0].role, Role::Subject);
-        assert_eq!(on_tun[1].role, Role::Diagnostic);
-        assert_eq!(reference[1].role, Role::Reference);
-        assert_eq!(core(Kind::Mihomo, false).role, Role::Reference);
     }
 
     #[test]
@@ -856,7 +664,7 @@ mod snapshot_tests {
         std::fs::write(from.join(concord_tsnet::LIBRARY_NAME), b"library").unwrap();
         let text = format!("tsn=concord:{}", from.join("concord").display());
 
-        let spec = CoreSpec::parse(&text, &to, false).unwrap();
+        let spec = CoreSpec::parse(&text, &to).unwrap();
         let library = spec.binary.with_file_name(concord_tsnet::LIBRARY_NAME);
         assert_eq!(std::fs::read(&library).unwrap(), b"library");
         std::fs::remove_dir_all(&dir).unwrap();

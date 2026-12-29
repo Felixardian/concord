@@ -223,17 +223,18 @@ platform whose code the change touches.
 ## Benchmarks
 
 ```sh
-cargo xtask bench --quick --base <ref before the change> --mihomo <mihomo>   # while changing code
-cargo xtask bench --full  --base <ref before the change> --mihomo <mihomo>   # only when the user asks
+cargo xtask bench --quick --base <ref before the change> --mihomo <mihomo> --sing-box <sing-box>   # while changing code
+cargo xtask bench --full  --base <ref before the change> --mihomo <mihomo> --sing-box <sing-box>   # only when the user asks
 ```
 
 The quick tier is the SOCKS part of the representative set (`direct`, `ss-aes128`, `trojan-tls`, `vmess-grpc-tls`,
-`hysteria2`; `performance.md` has the rest); the full tier covers every case and workload. The tier lists live in
-`tools/bench/src/plan.rs` so a tier always measures the same thing. `--only`, `--workloads`, `--rounds` and `--secs`
+`hysteria2`; `performance.md` has the rest); `concord-bench list` prints what the full tier covers. The tier lists live
+in `tools/bench/src/plan.rs` so a tier always measures the same thing. `--only`, `--workloads`, `--rounds` and `--secs`
 narrow or tighten a run; `concord-bench list` prints cases, workloads and tiers;
-`concord-bench compare <base.json> <new.json>` compares two runs. `--mihomo` gives the server, and a mihomo arm beside
-Concord. Use an upstream build; a fork that leaves listeners to its host app cannot serve. Running it, Windows and
-Android, and which cases the tool can run on sing-box: `.agents/benchmarking.md`. The core a result is judged against,
+`concord-bench compare <base.json> <new.json>` compares two runs. `--sing-box` gives the arm most cases are judged
+against; `--mihomo` gives the server, and the arm for the cases sing-box cannot run. Use an upstream mihomo; a fork that
+leaves listeners to its host app cannot serve. Running it, Windows and Android, and how the two sides' settings match:
+`.agents/benchmarking.md`. The core a result is judged against,
 what it must show and the pitfalls: `.agents/performance.md`.
 
 Run nothing else on the machine while a bench measures, and a full run only on a quiet host.

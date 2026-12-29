@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::load::{Metrics, Workload};
+use crate::reference::Reference;
 use crate::stats::{self, Verdict};
 
 pub const SCHEMA: u32 = 1;
@@ -34,16 +35,33 @@ pub struct Results {
     /// The order cores were given in; the first is the subject the others are compared to.
     pub core_order: Vec<String>,
     pub cells: Vec<Cell>,
+    /// The arm each case is judged against.
+    #[serde(default)]
+    pub references: BTreeMap<String, Reference>,
 }
 
 impl Results {
-    /// Whether `core` was measured without being what the run is judged against.
-    fn is_diagnostic(&self, core: &str) -> bool {
-        self.cores.as_array().is_some_and(|cores| {
+    /// `ratio` against `core`, marked where that core is not what the figure is judged against. Every
+    /// comparison goes through here.
+    fn marked(&self, case: &str, workload: &str, core: &str, ratio: String) -> String {
+        let item = if workload == Workload::Large.name() {
+            workload
+        } else {
+            case
+        };
+        let foreign = self.cores.as_array().is_some_and(|cores| {
             cores
                 .iter()
-                .any(|c| c["name"] == core && c["role"] == "diagnostic")
-        })
+                .any(|c| c["name"] == core && c["kind"] != "concord")
+        });
+        match self.references.get(item) {
+            Some(reference)
+                if foreign && ratio != "–" && reference.core.as_deref() != Some(core) =>
+            {
+                ratio + " †"
+            }
+            _ => ratio,
+        }
     }
 
     pub fn verdict(&self) -> bool {
@@ -364,27 +382,18 @@ fn row(results: &Results, case: &str, workload: &str, metric: &str) -> Option<St
     let base = results.samples(case, workload, subject, metric);
     for other in order.iter().skip(1) {
         let reference = results.samples(case, workload, other, metric);
-        if base.is_empty() || reference.is_empty() || meta.better == Better::Neither {
-            cells.push(if base.is_empty() || reference.is_empty() {
-                "–".into()
-            } else {
-                ratio_text(
-                    &base,
-                    &reference,
-                    true,
-                    seed(&[case, workload, metric, other]),
-                    false,
-                )
-            });
-            continue;
-        }
-        cells.push(ratio_text(
-            &base,
-            &reference,
-            meta.better == Better::Higher,
-            seed(&[case, workload, metric, other]),
-            true,
-        ));
+        let ratio = if base.is_empty() || reference.is_empty() {
+            "–".into()
+        } else {
+            ratio_text(
+                &base,
+                &reference,
+                meta.better != Better::Lower,
+                seed(&[case, workload, metric, other]),
+                meta.better != Better::Neither,
+            )
+        };
+        cells.push(results.marked(case, workload, other, ratio));
     }
     let name = if meta.label.is_empty() {
         metric.to_string()
@@ -485,6 +494,21 @@ pub fn markdown(results: &Results) -> String {
          or under {:.0}%).\n",
         stats::NOISE_FLOOR * 100.0
     );
+    if !results.references.is_empty() {
+        let _ = writeln!(
+            out,
+            "## Reference arms\n\n† marks a comparison with an arm that is not the case's reference; it decides \
+             nothing.\n\n| case | reference | why |\n|---|---|---|"
+        );
+        for (case, Reference { core, why }) in &results.references {
+            let _ = writeln!(
+                out,
+                "| {case} | {} | {why} |",
+                core.as_deref().unwrap_or("none")
+            );
+        }
+        out.push('\n');
+    }
     let mut header = String::from("| case | metric |");
     let mut rule = String::from("|---|---|");
     for core in &results.core_order {
@@ -492,12 +516,7 @@ pub fn markdown(results: &Results) -> String {
         rule.push_str("---:|");
     }
     for other in results.core_order.iter().skip(1) {
-        let note = if results.is_diagnostic(other) {
-            ", not the reference"
-        } else {
-            ""
-        };
-        let _ = write!(header, " {subject} vs {other}{note} |");
+        let _ = write!(header, " {subject} vs {other} |");
         rule.push_str("---:|");
     }
     for workload in Workload::ALL {
@@ -627,12 +646,21 @@ pub fn terminal(results: &Results) -> String {
                     } else {
                         "–".to_string()
                     };
+                    let cell = results.marked(&case, name, other, cell);
                     let _ = write!(out, " {cell:>18}");
                 }
             }
         }
     }
     out.push('\n');
+    let mut judged: BTreeMap<&Reference, Vec<&str>> = BTreeMap::new();
+    for (case, reference) in &results.references {
+        judged.entry(reference).or_default().push(case);
+    }
+    for (Reference { core, why }, cases) in judged {
+        let core = core.as_deref().unwrap_or("none");
+        let _ = writeln!(out, "reference {core} ({why}): {}", cases.join(", "));
+    }
     out
 }
 
@@ -741,5 +769,62 @@ mod tests {
         assert!(far_states(&results).contains("| trojan-tls | main | small | 1 |"));
         results.env = serde_json::json!({"link": {"rtt_ms": 0.0, "usec_ts": true}});
         assert!(far_states(&results).is_empty());
+    }
+
+    fn measured(references: serde_json::Value) -> Results {
+        let cell = |workload: &str, core: &str| {
+            serde_json::json!({"case": "direct", "workload": workload, "core": core, "errors": [],
+                "trials": vec![serde_json::json!({"gbps": 1.0, "server_cpu_s_per_gb": 2.0, "ready_ms": 3.0}); 5]})
+        };
+        let mut old = serde_json::to_value(Results::default()).unwrap();
+        old.as_object_mut().unwrap().remove("references");
+        old["cores"] = serde_json::json!([
+            {"name": "concord", "kind": "concord", "role": "subject"},
+            {"name": "sing-box", "kind": "singbox", "role": "reference"},
+            {"name": "go", "kind": "mihomo", "role": "reference"},
+            {"name": "base", "kind": "concord", "role": "subject"},
+        ]);
+        old["core_order"] = serde_json::json!(["concord", "sing-box", "go", "base"]);
+        old["cells"] = ["concord", "sing-box", "go", "base"]
+            .iter()
+            .map(|core| cell("tcp-down", core))
+            .chain(["concord", "go"].iter().map(|core| cell("large", core)))
+            .collect();
+        if !references.is_null() {
+            old["references"] = references;
+        }
+        serde_json::from_value(old).unwrap()
+    }
+
+    fn marks(results: &Results, workload: &str, metric: &str) -> Vec<bool> {
+        let row = row(results, "direct", workload, metric).unwrap();
+        let columns: Vec<&str> = row.trim_matches(['|', ' ']).split(" | ").collect();
+        columns[6..]
+            .iter()
+            .map(|ratio| ratio.contains('†'))
+            .collect()
+    }
+
+    #[test]
+    fn a_figure_is_marked_where_its_core_is_not_what_the_item_is_judged_against() {
+        let results = measured(serde_json::json!({
+            "direct": {"core": "sing-box", "why": ""}, "large": {"core": "go", "why": ""},
+        }));
+        for metric in ["gbps", "server_cpu_s_per_gb"] {
+            assert_eq!(marks(&results, "tcp-down", metric), [false, true, false]);
+        }
+        assert_eq!(marks(&results, "large", "ready_ms"), [false, false, false]);
+        let owed = measured(serde_json::json!({"direct": {"core": null, "why": ""}}));
+        assert_eq!(marks(&owed, "tcp-down", "gbps"), [true, true, false]);
+        assert!(terminal(&results).contains('†'));
+    }
+
+    #[test]
+    fn results_from_before_the_references_still_read() {
+        let results = measured(serde_json::Value::Null);
+        assert!(results.references.is_empty());
+        assert!(!markdown(&results).contains('†'));
+        assert!(!markdown(&results).contains("## Reference arms"));
+        assert!(!terminal(&results).contains('†'));
     }
 }

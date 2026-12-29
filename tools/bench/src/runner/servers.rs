@@ -39,7 +39,7 @@ pub fn arms(
     plan.fresh_cores = true;
     let mut arms = Vec::new();
     for text in servers {
-        let server = CoreSpec::parse(text, &out.join("bin/servers"), false);
+        let server = CoreSpec::parse(text, &out.join("bin/servers"));
         let server = server.map_err(io::Error::other)?;
         if !matches!(server.kind, Kind::Concord | Kind::Mihomo) {
             return Err(io::Error::other(format!(
@@ -48,7 +48,6 @@ pub fn arms(
         }
         arms.push(CoreSpec {
             name: server.name.clone(),
-            role: server.role,
             server: Some(Box::new(server)),
             ..client.clone()
         });
@@ -130,14 +129,12 @@ pub(super) async fn attach<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::Role;
     use crate::plan::Tier;
 
     fn core(name: &str) -> CoreSpec {
         CoreSpec {
             name: name.into(),
             kind: Kind::Concord,
-            role: Role::Subject,
             source: String::new(),
             binary: name.into(),
             sha256: name.into(),

@@ -346,6 +346,103 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
     }
 }
 
+#[cfg(all(test, unix))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::disallowed_methods,
+    reason = "a test helper"
+)]
+pub(super) mod refused {
+    use std::future::poll_fn;
+    use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Mutex;
+    use std::task::Waker;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::util::lock;
+
+    struct Recorded<C>(C, Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl<C: Encoder> Encoder for Recorded<C> {
+        fn headroom(&self) -> usize {
+            self.0.headroom()
+        }
+
+        fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
+            self.0.encode(pkt, dst)?;
+            lock(&self.1).push(pkt.as_slice().to_vec());
+            Ok(())
+        }
+
+        fn unframe(&self) -> Option<Unframe<Self>> {
+            self.0.unframe()?;
+            Some(|codec, pkt| codec.0.unframe().unwrap()(&codec.0, pkt))
+        }
+    }
+
+    impl<C: Opener> Opener for Recorded<C> {
+        fn open(&self, pkt: &mut PacketBuf) -> io::Result<Address> {
+            self.0.open(pkt)
+        }
+    }
+
+    /// Sends through a socket that is full although it was last seen writable, then again once
+    /// it has room. The first `nonce` bytes of the two attempts must differ.
+    pub(crate) async fn assert_sealed_anew_in_place<C: Encoder + Opener>(codec: C, nonce: usize) {
+        // A stream refuses a write by `WouldBlock` on every Unix; macOS drops a full
+        // datagram socket's write with `ENOBUFS`.
+        let (near, mut far) = UnixStream::pair().unwrap();
+        near.set_nonblocking(true).unwrap();
+        far.set_nonblocking(true).unwrap();
+        let mut filler = near.try_clone().unwrap();
+        let socket = UdpSocket::from_std(OwnedFd::from(near).into()).unwrap();
+        socket.writable().await.unwrap();
+        for piece in [&[0; 1024][..], &[0]] {
+            while filler.write(piece).is_ok() {}
+        }
+
+        let sealed = Arc::new(Mutex::new(Vec::new()));
+        let relay = UdpRelay::with_carrier(
+            Carrier::Socket(socket, UdpBatch::default()),
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            Recorded(codec, sealed.clone()),
+            None,
+        );
+        let payload: Vec<u8> = (0..100).collect();
+        let dst = Address::new("203.0.113.9", 443);
+        let mut pkt = PacketBuf::from_slice(&payload);
+        let at = pkt.as_slice().as_ptr();
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert!(relay.poll_send_with(cx, None, &mut pkt, &dst).is_pending());
+        assert_eq!(lock(&sealed).len(), 1, "refused before it was sealed");
+        assert_eq!(pkt.as_slice(), payload);
+        assert_eq!(pkt.as_slice().as_ptr(), at);
+
+        let mut wire = [0; 4096];
+        while far.read(&mut wire).is_ok() {}
+        let send = poll_fn(|cx| relay.poll_send_with(cx, None, &mut pkt, &dst));
+        tokio::time::timeout(Duration::from_secs(5), send)
+            .await
+            .expect("the refused send was not woken")
+            .unwrap();
+        let len = far.read(&mut wire).unwrap();
+        assert_eq!(pkt.as_slice(), &wire[..len], "sent from another buffer");
+        assert!(pkt.as_slice().as_ptr_range().contains(&at));
+        let sealed = lock(&sealed);
+        assert_eq!(sealed.len(), 2);
+        if nonce > 0 {
+            assert_ne!(sealed[0][..nonce], sealed[1][..nonce]);
+        }
+        relay.codec.unframe().unwrap()(&relay.codec, &mut pkt).unwrap();
+        assert_eq!(pkt.as_slice(), payload);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;

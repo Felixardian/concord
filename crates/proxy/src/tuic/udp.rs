@@ -474,6 +474,18 @@ mod tests {
         }
     }
 
+    fn framed(data: &[u8]) -> Vec<u8> {
+        let whole = Fragment {
+            assoc: 1,
+            packet: 0,
+            total: 1,
+            id: 0,
+            addr: Some(&Address::new("1.1.1.1", 53)),
+            data,
+        };
+        wire::packet(Version::V5, &whole).unwrap()
+    }
+
     #[derive(Default)]
     struct Woken(std::sync::atomic::AtomicBool);
 
@@ -497,7 +509,7 @@ mod tests {
         assert!(first.as_mut().poll(waits).is_pending());
         assert!(second.as_mut().poll(waits).is_pending());
 
-        assert_eq!(jobs.try_recv().unwrap().0, b"fills");
+        assert_eq!(jobs.try_recv().unwrap().0, framed(b"fills"));
         assert!(
             second.as_mut().poll(waits).is_pending(),
             "the later sender took the place"
@@ -507,9 +519,9 @@ mod tests {
             "a single attempt took the place"
         );
         assert!(matches!(first.as_mut().poll(waits), Poll::Ready(Ok(()))));
-        assert_eq!(jobs.try_recv().unwrap().0, b"first");
+        assert_eq!(jobs.try_recv().unwrap().0, framed(b"first"));
         assert!(matches!(second.as_mut().poll(waits), Poll::Ready(Ok(()))));
-        assert_eq!(jobs.try_recv().unwrap().0, b"second");
+        assert_eq!(jobs.try_recv().unwrap().0, framed(b"second"));
     }
 
     #[tokio::test]
@@ -533,7 +545,7 @@ mod tests {
         );
         assert!(second.as_mut().poll(waits).is_pending());
 
-        assert_eq!(jobs.try_recv().unwrap().0, b"fills");
+        assert_eq!(jobs.try_recv().unwrap().0, framed(b"fills"));
         woken.0.store(false, std::sync::atomic::Ordering::Relaxed);
         drop(first);
         assert!(
@@ -541,7 +553,7 @@ mod tests {
             "the place stayed with the dropped sender"
         );
         assert!(matches!(second.as_mut().poll(waits), Poll::Ready(Ok(()))));
-        assert_eq!(jobs.try_recv().unwrap().0, b"second");
+        assert_eq!(jobs.try_recv().unwrap().0, framed(b"second"));
     }
 
     #[tokio::test]
@@ -714,6 +726,7 @@ mod tests {
             .unwrap();
 
         let mut pieces = Vec::new();
+        let mut first;
         loop {
             let dgram = tokio::time::timeout(Duration::from_secs(5), server_conn.read_datagram())
                 .await
@@ -722,6 +735,7 @@ mod tests {
             let Command::Packet(relayed) = wire::parse_command(Version::V5, &dgram).unwrap() else {
                 panic!("unexpected command");
             };
+            first = relayed.part.packet;
             pieces.push((relayed.part.index, relayed.part.data.to_vec()));
             if pieces.len() == usize::from(relayed.part.total) {
                 break;
@@ -742,6 +756,11 @@ mod tests {
             panic!("unexpected command");
         };
         assert_eq!(&relayed.part.data[..], b"next");
+        assert_eq!(
+            relayed.part.packet,
+            first.wrapping_add(2),
+            "not numbered by its turn"
+        );
     }
 
     /// The payloads the server gets of one association, in order, up to its dissociate.

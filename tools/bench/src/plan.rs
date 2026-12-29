@@ -120,6 +120,7 @@ impl Plan {
                                 | "tailscale"
                                 | "easytier"
                                 | "easytier-udp"
+                                | "wireguard"
                         ) && !cases::is_mitm(**case)
                     })
                     .copied()

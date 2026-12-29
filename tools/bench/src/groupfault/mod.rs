@@ -299,7 +299,6 @@ async fn measure(
     let spec = CoreSpec::parse(
         &format!("subject=concord:{}", args.concord.display()),
         &work.join("bin"),
-        false,
     )?;
     let proxy = SocketAddr::from((Ipv4Addr::LOCALHOST, MIXED_PORT));
     let core = Running::start(Launch {

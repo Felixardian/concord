@@ -197,6 +197,7 @@ pub const ALL: &[Spec] = &[
     ),
     spec("tuic", true, "tuic v5 over QUIC"),
     spec("tuic-bbr", false, "tuic v5 over QUIC with BBR"),
+    spec("wireguard", true, "WireGuard (needs --sing-box and --link)"),
     spec("trusttunnel", true, "TrustTunnel over HTTP/2"),
     spec("trusttunnel-quic", true, "TrustTunnel over HTTP/3"),
     spec(
@@ -276,7 +277,7 @@ const KEY32: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 
 pub struct Case {
     pub spec: Spec,
-    /// The mihomo `listeners:` entry; absent for DIRECT, rematch and sing-box-served Hysteria v1.
+    /// The mihomo `listeners:` entry; absent for DIRECT, rematch and the cases another server serves.
     pub listener: Option<String>,
     pub singbox_listener: Option<Value>,
     pub xray_listener: Option<Value>,
@@ -327,23 +328,19 @@ pub fn needs_mihomo(spec: Spec) -> bool {
         spec.name,
         "direct"
             | "rematch"
-            | "hysteria-brutal"
-            | "naive"
-            | "naive-quic"
-            | "vless-h2-tls"
             | "masque-l4"
             | "openvpn"
             | "openvpn-tcp"
             | "tailscale"
             | "easytier"
             | "easytier-udp"
-    ) && !is_mitm(spec)
+    ) && !(needs_singbox(spec) || is_mitm(spec))
 }
 
 pub fn needs_singbox(spec: Spec) -> bool {
     matches!(
         spec.name,
-        "hysteria-brutal" | "naive" | "naive-quic" | "vless-h2-tls"
+        "hysteria-brutal" | "naive" | "naive-quic" | "vless-h2-tls" | "wireguard"
     )
 }
 

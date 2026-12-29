@@ -274,9 +274,8 @@ pub trait PacketSession: Send + Sync {
         self.poll_send_with(cx, ticket, pkt, &Address::Socket(target.addr))
     }
 
-    /// [`poll_send_with`](Self::poll_send_with) for a payload the caller keeps. A session that
-    /// frames into a buffer of its own reads `payload` from where it is; any other keeps what it
-    /// copied in `copy`, which the caller passes again with the same payload after `Pending`.
+    /// [`poll_send_with`](Self::poll_send_with) for a payload the caller keeps. After `Pending`
+    /// the caller passes the same `payload` and `copy` again.
     fn poll_send_slice(
         &self,
         cx: &mut Context<'_>,
@@ -558,6 +557,48 @@ pub async fn recv_packet(session: &dyn PacketSession) -> io::Result<(PacketBuf, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Second(Mutex<Vec<(usize, Vec<u8>)>>);
+
+    impl PacketSession for Second {
+        fn poll_send_with(
+            &self,
+            _cx: &mut Context<'_>,
+            _ticket: Option<&mut Ticket>,
+            pkt: &mut PacketBuf,
+            _dst: &Address,
+        ) -> Poll<io::Result<()>> {
+            let mut seen = lock(&self.0);
+            seen.push((pkt.as_slice().as_ptr().addr(), pkt.as_slice().to_vec()));
+            if seen.len() < 2 {
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _buf: &mut PacketBuf,
+        ) -> Poll<io::Result<Address>> {
+            Poll::Pending
+        }
+    }
+
+    #[test]
+    fn a_slice_that_waits_is_copied_once() {
+        let session = Second::default();
+        let dst = Address::new("203.0.113.9", 53);
+        let cx = &mut Context::from_waker(std::task::Waker::noop());
+        let mut copy = None;
+        let mut send = || session.poll_send_slice(cx, None, &mut copy, b"reply", &dst);
+        assert!(send().is_pending());
+        assert!(matches!(send(), Poll::Ready(Ok(()))));
+        let seen = lock(&session.0);
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(seen[0].1, b"reply");
+    }
 
     #[test]
     fn storage_past_a_full_slab_reaches_a_shared_pool_a_holder_poisoned() {

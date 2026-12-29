@@ -316,6 +316,29 @@ pub(super) mod tests {
 
     use super::*;
 
+    fn assert_slice_framed_alike(codec: &impl Encoder) {
+        let dst = Address::new("203.0.113.9", 53);
+        for len in [0, 1200, 20_000] {
+            let payload = vec![7; len];
+            let (mut whole, mut sliced) = (b"queued".to_vec(), b"queued".to_vec());
+            codec
+                .encode_into(&mut PacketBuf::from_slice(&payload), &dst, &mut whole)
+                .unwrap();
+            codec
+                .encode_slice_into(&payload, &dst, &mut sliced)
+                .unwrap();
+            assert!(sliced == whole, "{len}");
+        }
+    }
+
+    #[test]
+    fn a_reply_is_framed_from_a_slice_as_from_a_packet() {
+        assert_slice_framed_alike(&crate::mieru::udp::Frames);
+        assert_slice_framed_alike(&crate::trojan::TrojanFrames);
+        assert_slice_framed_alike(&crate::uot::AddrFrames(crate::addr_codec::UOT));
+        assert_slice_framed_alike(&crate::vless::PacketAddrFrames);
+    }
+
     struct LenPrefix;
 
     impl Encoder for LenPrefix {

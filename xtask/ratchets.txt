@@ -10,7 +10,7 @@ fn-lines crates/dns/src/build.rs::Resolver::assemble 128
 fn-lines crates/rules/src/compile.rs::node_for_cond 148
 fn-lines crates/rules/src/eval.rs::Ev::eval 129
 fn-lines tools/bench/src/cases.rs::build 273
-fn-lines tools/bench/src/main.rs::run 275
+fn-lines tools/bench/src/main.rs::run 270
 string-errors bins/desktop 3
 string-errors crates/group 3
 string-errors crates/mitm 8
@@ -18,7 +18,7 @@ string-errors crates/proxy 15
 string-errors crates/rules 3
 string-errors crates/tls 1
 string-errors crates/tunnel 1
-string-errors tools/bench 88
+string-errors tools/bench 87
 test-only crates/common 6
 test-only crates/config 2
 test-only crates/dns 2

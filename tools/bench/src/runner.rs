@@ -20,6 +20,7 @@ use crate::load::{self, Ctx, Metrics, Pids, Workload};
 use crate::mitm::{self, Authority, Clients};
 use crate::origin::Ports;
 use crate::plan::Plan;
+use crate::reference;
 use crate::report::{Cell, Results};
 use crate::socks::Entry;
 
@@ -184,7 +185,7 @@ impl Rig {
                 .as_ref()
                 .ok_or("a case served by sing-box needs --sing-box")?;
             let config = self.dir.join("server/singbox.json");
-            std::fs::write(&config, cases::singbox::config(&built).to_string())
+            std::fs::write(&config, cases::singbox::config(&built, ip)?.to_string())
                 .map_err(|e| e.to_string())?;
             let log = std::fs::File::create(self.dir.join("logs/singbox.log"))
                 .map_err(|e| e.to_string())?;
@@ -373,15 +374,16 @@ impl Rig {
         let started = Instant::now();
         for index in 0..far.cases.len() {
             let case = &far.cases[index];
+            let arms = reference::arms(&self.cores, case, None);
             if let Some((_, reason)) = far.refused.iter().find(|(n, _)| n == case.name()) {
                 eprintln!(
                     "  {}: the server refused its listener: {reason}",
                     case.name()
                 );
                 for w in self.plan.workloads.iter().filter(|w| w.per_case()) {
-                    for core in &self.cores {
+                    for &core in &arms {
                         results
-                            .cell(case.name(), *w, &core.name)
+                            .cell(case.name(), *w, &self.cores[core].name)
                             .errors
                             .push(format!("server listener: {reason}"));
                     }
@@ -407,11 +409,8 @@ impl Rig {
                 .copied()
                 .filter(|w| w.fresh_core())
                 .collect();
-            let groups: Vec<Vec<usize>> = if tun.is_some() || self.compares_servers() {
-                (0..self.cores.len()).map(|core| vec![core]).collect()
-            } else {
-                vec![(0..self.cores.len()).collect()]
-            };
+            let apart = tun.is_some() || self.compares_servers();
+            let groups = reference::groups(arms, case, apart);
             let per_process = if self.plan.fresh_cores {
                 1
             } else {
@@ -718,11 +717,12 @@ impl Rig {
     ) {
         let profile = (workload == Workload::Large)
             .then(|| cases::large_profile(0, self.plan.large_proxies, self.plan.large_rules));
+        let arms = reference::arms(&self.cores, case, Some(workload));
         for round in 0..self.plan.rounds {
-            for slot in rotation(self.cores.len(), round) {
-                let name = self.cores[slot].name.clone();
+            for core in rotation(arms.len(), round).map(|slot| arms[slot]) {
+                let name = self.cores[core].name.clone();
                 let outcome = self
-                    .fresh_trial(far, case, slot, workload, profile.clone(), tun)
+                    .fresh_trial(far, case, core, workload, profile.clone(), tun)
                     .await;
                 record(results, case.name(), workload, &name, round, outcome);
             }

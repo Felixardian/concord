@@ -333,6 +333,27 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_datagram_the_socket_refuses_is_sealed_again_in_place() {
+        for (kind, ipsks, nonce) in [
+            (CipherKind::NONE, 0, 0),
+            (CipherKind::AES_128_GCM, 0, 16),
+            (CipherKind::AES_256_CTR, 0, 16),
+            (AES, 0, 16),
+            (AES, 1, 16),
+            (AES, 2, 16),
+            (CipherKind::AEAD2022_BLAKE3_CHACHA20_POLY1305, 0, NONCE_2022),
+            (CipherKind::AEAD2022_BLAKE3_CHACHA8_POLY1305, 0, NONCE_2022),
+        ] {
+            let keys: Vec<_> = (1..=ipsks)
+                .map(|n| bytes::Bytes::from(vec![n; kind.key_len()]))
+                .collect();
+            let codec = SsUdp::new(kind, &key_for(kind), &keys, clock()).unwrap();
+            crate::dgram::assert_sealed_anew_in_place(codec, nonce).await;
+        }
+    }
+
     fn open(codec: &SsUdp, bytes: &[u8]) -> io::Result<Address> {
         codec.open(&mut PacketBuf::from_slice(bytes))
     }

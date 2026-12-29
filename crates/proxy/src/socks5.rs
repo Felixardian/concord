@@ -251,6 +251,12 @@ mod tests {
     use concord_common::PacketSessionExt as _;
     use concord_common::{RecvBatch, recv_packet};
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_datagram_the_socket_refuses_is_framed_again_in_place() {
+        crate::dgram::assert_sealed_anew_in_place(Socks5Udp, 0).await;
+    }
+
     async fn fake_server(mut io: tokio::io::DuplexStream, expect_auth: bool) -> Vec<u8> {
         let mut head = [0u8; 2];
         io.read_exact(&mut head).await.unwrap();

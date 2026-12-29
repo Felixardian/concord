@@ -6,6 +6,8 @@ use concord_common::{Address, PacketBuf};
 mod relay;
 mod stream;
 
+#[cfg(all(test, unix))]
+pub(crate) use self::relay::refused::assert_sealed_anew_in_place;
 pub(crate) use self::relay::{UdpRelay, Watch};
 #[cfg(feature = "server")]
 pub(crate) use self::stream::INITIAL_READ_BUFFER;

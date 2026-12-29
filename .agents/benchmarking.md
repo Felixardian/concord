@@ -2,12 +2,12 @@
 
 `tools/bench` (`concord-bench`) measures Concord's data path against other cores and against Concord built from another
 commit. Every protocol case runs the same one-node profile with a `MATCH` rule on every core. A mihomo process
-serves its protocol listeners; sing-box serves Hysteria v1.
+serves its protocol listeners; sing-box serves Hysteria v1, NaiveProxy, VLESS over HTTP/2 and WireGuard.
 
 ## Running
 
 ```sh
-cargo xtask bench --quick --base <ref> --mihomo /path/to/mihomo   # while you change code
+cargo xtask bench --quick --base <ref> --mihomo /path/to/mihomo --sing-box /path/to/sing-box   # while you change code
 cargo xtask bench --full --base <ref> --mihomo /path/to/mihomo --sing-box /path/to/sing-box
 ```
 
@@ -16,14 +16,31 @@ cargo xtask bench --full --base <ref> --mihomo /path/to/mihomo --sing-box /path/
 - `base`: the tree at `--base <ref>`, built in a scratch worktree into `target/bench/rev-target`, so the first one is a
   full build. Without `--base` it is `HEAD` when the tree has uncommitted changes, and is skipped when it has none;
   `--no-baseline` skips it. A clean tree against its own `HEAD` measures the noise floor.
+- `sing-box`: the sing-box binary as a client, from `--sing-box`. This arm and `go` are the ones `concord-bench run`
+  has without `--core`; a `--core` given to `xtask bench` joins them.
 - `go`: the mihomo binary as a client, from `--mihomo`, `CONCORD_BENCH_MIHOMO` or `MIHOMO`. Without one only the
-  `direct` case runs.
+  `direct` case runs, unless `--only` names cases another server serves.
 
-`performance.md` (The Standard) gives the reference core a case is judged against; the `go` arm above is mihomo. A
-sing-box client arm (`NAME=singbox:PATH`) runs the `direct`, `trojan-tls`, plain Shadowsocks (no plugin, no mux) and
-`naive` cases. That the tool cannot run the others on sing-box is a limit of the tool and does not change the reference
-core: where that is sing-box, a mihomo arm is a diagnostic and the comparison stays owed. The labels in a report do not
-know the rule: it calls a mihomo arm through SOCKS a reference.
+The report applies the reference rule of `performance.md` (The Standard) to each case. `references` in `results.json`
+and the first table of `report.md` name the arm a case is judged against and why: the sing-box arm where sing-box has
+what the case uses, the mihomo arm where it does not, and none where that arm is missing from the run or the tool
+writes no sing-box client for a feature sing-box has (`openvpn`, `openvpn-tcp`, `tailscale`). With none, the comparison
+stays owed. `large` has its own line, because sing-box does not read that profile. A comparison with any other Go
+core carries `†` and decides nothing. The tool cannot tell when two models
+differ too far to compare; that call, and its `file:line`, is the review entry's.
+
+`concord-bench list` marks each case without a sing-box client and says what is missing. A sing-box arm
+(`NAME=singbox:PATH`) sits those cases out. Its configuration is the case's node translated field by field
+(`tools/bench/src/singbox.rs`), and a field without a counterpart is refused, not dropped. The two sides then differ
+only in what each core chooses for itself:
+
+- Ciphers, SNI, ALPN, uTLS fingerprint, Brutal rates and TUIC's congestion controller come from the case. Snell runs
+  without connection reuse and Shadowsocks UDP without UDP over TCP on both.
+- Left to each core, with the same default: VMess UDP in plain VMess packets, VLESS UDP in XUDP, AnyTLS UDP over TCP,
+  TUIC UDP in datagrams, BBR for Hysteria2 without rates and an MTU of 1408 for WireGuard.
+- `ss-smux-*` names 8 streams per connection for sing-box, which is Concord's default. sing-box's own default opens a
+  connection for each concurrent stream.
+- QUIC and HTTP/2 windows and socket buffers are each core's own, as they are what a comparison measures.
 
 `--only a,b` picks cases and `--secs S` sets the measurement window. Any other argument goes through to `concord-bench
 run`: `--only hysteria2 --workloads tcp-up` measures one cell, and `--rounds 8` tightens the intervals. `concord-bench
@@ -65,7 +82,7 @@ Four roles take part, and each one is measured:
 | Role | Process |
 |---|---|
 | core | the core under test: `concord` driven over its control connection (`core.hello`, `core.init`, `config.apply`, `engine.start`), or mihomo with `-d -f` |
-| server | mihomo, or sing-box for Hysteria v1; the serving process is measured for each case |
+| server | mihomo, or sing-box for the cases mihomo cannot serve; the serving process is measured for each case |
 | origin | `concord-bench origin`: TCP source, sink, echo, close-first and duplex, UDP echo, and HTTPS and plain HTTP answering 64 bytes |
 | client | the harness, generating load through the core's SOCKS5 mixed port, or through its TUN device with `--tun` |
 
@@ -115,12 +132,10 @@ shaping: `veth`, `lan` (0.5 ms, 1 Gbit/s), `wan` (40 ms, 300 Mbit/s), `lossy` (8
 `rtt=..,rate=..,loss=..`. A preset may be followed by settings (`wan,ts=usec`), and `ts=usec` alone is a plain veth
 with them. The harness and the core run in a second namespace whose default route is the veth. `--tun` sends the load
 through the core's TUN device with `auto-route`. Use a disposable container or VM for these modes. Give the reference
-arm of a `--tun` run as `--core go=singbox:/path/to/sing-box`. The harness writes that core a sing-box configuration
-with a `tun` inbound that names no `stack`, which is sing-tun's Go stack, and translates the `direct`, `trojan-tls` and
-plain Shadowsocks cases (no plugin, no mux); the server stays mihomo for every arm. A mihomo core is refused with
-`--tun` unless `--tun-mihomo` is given, and then it is a diagnostic arm: its entry in `cores` of `results.json` has
-`"role": "diagnostic"` where a reference has `"reference"` and Concord `"subject"`, and the report marks its
-comparison column as not the reference.
+arm of a `--tun` run as `--core sing-box=singbox:/path/to/sing-box`. The harness writes that core a sing-box
+configuration with a `tun` inbound that names no `stack`, which is sing-tun's Go stack; the server is the case's own
+for every arm. A mihomo core is refused with `--tun` unless `--tun-mihomo` is given; it is then the reference only in
+the cases sing-box cannot run, as through SOCKS.
 
 `ts=usec` gives both namespaces' default routes microsecond TCP timestamps (`ip route ... features tcp_usec_ts`, Linux
 6.7 and later), so only the far leg between the core and the server changes. Use `--link ts=usec` for `trojan-tls` and
@@ -169,7 +184,12 @@ UDP-over-TCP. Their reference is a sing-box client arm (`NAME=singbox:PATH`, a r
 verification, so it trusts the bench server's certificate; Concord skips verification as it does for the other cases.
 
 `vless-h2-tls` is served by sing-box's VLESS inbound over its HTTP transport, since mihomo's VLESS listener has no
-HTTP/2 transport, so it needs `--sing-box` as well; the clients are Concord and mihomo.
+HTTP/2 transport, so it needs `--sing-box` as well.
+
+`wireguard` is served by a sing-box WireGuard endpoint, since mihomo has no WireGuard listener. It needs `--sing-box`
+and `--link`, because the origin has to have an address a tunnel can carry, and is in no tier. The server knows one
+client key and answers whichever core used it last, so the cores run one after another as with `--tun`; add
+`--fresh-cores` to start each afresh for every round.
 
 A second Linux machine on the same host may take the link-bound runs while the main VM measures: a plan whose
 `--link` sets a rate (`lossy`, `wan`, or `rate=` of at most 300 Mbit/s) and that runs only `tcp-down`, `tcp-up`,

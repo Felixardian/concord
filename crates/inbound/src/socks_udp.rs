@@ -646,7 +646,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let (packet, _) = timeout(TEST_TIMEOUT, receive_packet(&udp)).await.unwrap();
-        assert!(packet.as_slice().ends_with(b"reply"));
+        assert_eq!(packet.as_slice(), b"\0\0\0\x01\xc0\0\x02\x01\0\x35reply");
 
         drop(control);
         timeout(TEST_TIMEOUT, &mut task).await.unwrap().unwrap();
