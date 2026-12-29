@@ -2,7 +2,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::mesh::{CONTROL_TIMEOUT, MeshControl, timeout_ms};
+use concord_common::mesh::{CONTROL_TIMEOUT, MeshControl};
 use concord_proto::types::*;
 use concord_proto::{ApiError, ErrorData};
 
@@ -92,7 +92,10 @@ impl Control {
             .ping(peer, deadline)
             .await
             .map(convert::mesh_ping)
-            .map_err(|err| map_control_err(params.addr, Some(timeout_ms(patience)), err))
+            .map_err(|err| {
+                let after = u64::try_from(patience.as_millis()).ok();
+                map_control_err(params.addr, after, err)
+            })
     }
 }
 

@@ -64,6 +64,7 @@ concord-common = { workspace = true, features = ["io", "testing"] }
 concord-mesh = { workspace = true, features = ["test-support"] }
 concord-mitm = { workspace = true, default-features = false, features = ["testing"] }
 concord-proxy = { workspace = true, features = ["testing"] }
+concord-tailscale = { workspace = true }
 concord-test-support = { workspace = true }
 concord-tun = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }

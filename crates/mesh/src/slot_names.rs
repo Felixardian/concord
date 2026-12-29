@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::LookupIps;
-use concord_common::mesh::{MeshClaims, NameClaim, Placed};
+use concord_common::mesh::{MeshClaims, MeshState, NameClaim, Placed};
 
 use super::{HeldName, PublishedView, TailnetSlot};
 use crate::probe::Point;
@@ -32,10 +32,9 @@ impl From<io::Error> for NameErr {
 impl PublishedView {
     /// Never while an earlier network's claims are guarded or frozen, or an exit node is asked for.
     fn outside(&self, ip: IpAddr) -> bool {
-        let digest = &self.snapshot.digest;
         matches!(self.authority, Authority::Own)
             && self.ready_stack_id.is_some()
-            && digest.running()
+            && self.snapshot.state() == MeshState::Running
             && !self.uses_exit()
             && self.snapshot.claims.outside(ip)
     }

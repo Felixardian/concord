@@ -14,10 +14,6 @@ pub enum Point {
     Drained,
     NameWaits,
     BeforeHandOut,
-    /// Inline RX borrowed the stack and has not entered it.
-    InlineBorrowed,
-    DetachWaits,
-    DetachTimedOut,
     /// Tells the send task's `AbortHandle`.
     SendSpawned,
     SendBlocked,
@@ -90,8 +86,6 @@ mod scripted {
     impl Default for Probes {
         fn default() -> Self {
             let scripts = Mutex::new(std::array::from_fn(|_| Script::default()));
-            // The first lock allocates on macOS, which inline RX is tested not to do.
-            drop(lock(&scripts));
             Self(Arc::new(Shared {
                 scripts,
                 hit: Notify::new(),

@@ -10,13 +10,11 @@ use concord_common::mesh::{MeshLogin, MeshPath, MeshPing, PEERAPI_PORT};
 use concord_common::{BoxStream, Tasks};
 use concord_proxy::stack::{DirectRx, Stack};
 use concord_tailscale::{
-    Digest as NodeDigest, Env, IdentityEpoch, Inbound, LoginPhase, Node, NodeConfig, NodeError,
-    NodeView, Outbound, PingPath, Traffic,
+    Digest, Env, IdentityEpoch, Inbound, LoginPhase, Node, NodeConfig, NodeError, NodeView,
+    PingPath, Started, Traffic,
 };
 use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
-
-use crate::digest::Digest;
 
 /// The stack the mesh is to have.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -51,7 +49,7 @@ impl Wanted {
 
 /// Where a node's news goes. Each call is made for a change only, from one task.
 pub(crate) trait Sink: Send + Sync + 'static {
-    fn digest(&self, digest: Digest);
+    fn digest(&self, digest: Arc<Digest>);
     fn complaint(&self, complaint: Option<String>);
     fn wanted(&self, wanted: Wanted);
     /// A node nobody stopped has ended. Called once at most, and last.
@@ -64,32 +62,32 @@ pub(crate) struct TailnetNode {
     node: Node,
     /// The identity of the stack that opens the receive side next.
     stack_epoch: watch::Sender<IdentityEpoch>,
-    stop: CancellationToken,
 }
 
 impl TailnetNode {
+    /// `sink` is told what the node shows until it stops.
     pub(crate) fn start(
+        name: Arc<str>,
         config: NodeConfig,
         env: Arc<dyn Env>,
         tasks: &Tasks,
         stop: &CancellationToken,
-    ) -> Self {
+        sink: Arc<dyn Sink>,
+    ) -> (Self, Box<dyn DirectRx>) {
         let stop = stop.child_token();
-        Self {
-            node: Node::start(config, env, tasks, stop.clone()),
-            stack_epoch: watch::Sender::new(IdentityEpoch::default()),
-            stop,
-        }
-    }
-
-    /// Tells `sink` what the node shows until it stops. `false` if something already does.
-    pub(crate) fn follow(&mut self, name: Arc<str>, tasks: &Tasks, sink: Arc<dyn Sink>) -> bool {
-        let Some(ended) = self.node.take_ended() else {
-            return false;
+        let Started {
+            node,
+            inbound,
+            ended,
+        } = Node::start(config, env, tasks, stop.clone());
+        tasks.spawn(follow(name, node.view(), ended, stop, sink));
+        let stack_epoch = watch::Sender::new(IdentityEpoch::default());
+        let rx = NodeRx {
+            inbound,
+            epoch: stack_epoch.subscribe(),
         };
-        let (view, stop) = (self.node.view(), self.stop.clone());
-        tasks.spawn(follow(name, view, ended, stop, sink));
-        true
+        let node = Self { node, stack_epoch };
+        (node, Box::new(rx))
     }
 
     /// Names the identity of the stack about to be wired, before it takes the receive side.
@@ -97,26 +95,19 @@ impl TailnetNode {
         self.stack_epoch.send_replace(epoch);
     }
 
-    /// The receive side, once; stacks then hand it on to one another.
-    pub(crate) fn take_rx(&mut self) -> Option<Box<dyn DirectRx>> {
-        let inbound = self.node.take_inbound()?;
-        Some(Box::new(NodeRx {
-            inbound,
-            epoch: self.stack_epoch.subscribe(),
-        }))
-    }
-
+    /// Under the identity of the stack that is wired: none is before the last one has ended.
     pub(crate) fn send_gso<'p>(
         &self,
-        epoch: IdentityEpoch,
         packets: impl IntoIterator<Item = (&'p [u8], u16)>,
     ) -> Option<usize> {
+        let epoch = *self.stack_epoch.borrow();
         self.node.outbound().send(epoch, packets)
     }
 
-    /// For a send loop, which waits on `writable` and so keeps its own handle.
-    pub(crate) fn outbound(&self) -> Outbound {
-        self.node.outbound().clone()
+    /// Ends once the node takes packets again.
+    pub(crate) fn room(&self) -> impl Future<Output = ()> + Send + use<> {
+        let queue = self.node.outbound().clone();
+        async move { queue.writable().await }
     }
 
     pub(crate) fn query_dns(
@@ -126,8 +117,8 @@ impl TailnetNode {
         self.node.query_dns(query.to_vec())
     }
 
-    pub(crate) fn serve_peerapi(&self, conn: BoxStream, remote: SocketAddr) -> bool {
-        self.node.serve_peerapi(conn, remote.ip())
+    pub(crate) fn serve_peerapi(&self, conn: BoxStream, remote: SocketAddr) {
+        self.node.serve_peerapi(conn, remote.ip());
     }
 
     pub(crate) fn login(&self) -> impl Future<Output = io::Result<()>> + Send + use<> {
@@ -218,10 +209,6 @@ impl DirectRx for NodeRx {
         self.inbound.drain(visit);
     }
 
-    fn try_drain_single(&mut self, visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-        self.inbound.drain_single(visit)
-    }
-
     fn wake(&self) -> Arc<Notify> {
         self.inbound.wake()
     }
@@ -234,7 +221,7 @@ impl DirectRx for NodeRx {
 /// What the sink was last told.
 #[derive(Default)]
 struct Shown {
-    digest: Arc<NodeDigest>,
+    digest: Arc<Digest>,
     complaint: Option<String>,
     wanted: Wanted,
 }
@@ -244,11 +231,10 @@ impl Shown {
     fn tell(&mut self, name: &str, view: &NodeView, sink: &dyn Sink) {
         if view.digest != self.digest {
             if view.digest.state != self.digest.state {
-                let state = super::state_name(view.digest.state);
-                tracing::info!("[Tailscale]({name}) state: {state}");
+                tracing::info!("[Tailscale]({name}) state: {:?}", view.digest.state);
             }
             self.digest = view.digest.clone();
-            sink.digest(super::digest(&view.digest));
+            sink.digest(view.digest.clone());
         }
         if view.complaint != self.complaint {
             if let Some(why) = &view.complaint {
@@ -320,17 +306,16 @@ mod tests {
     use super::*;
     use crate::slot::GenerationEnv;
     use crate::tailnet::NodeEnv;
-    use crate::testing::{Tracked, test_env};
+    use crate::testing::{Tracked, test_env, test_host};
 
     /// A node that reaches nothing and keeps nothing on disk.
-    fn cut_off_node(tasks: &Tasks, stop: &CancellationToken) -> TailnetNode {
+    fn cut_off_node(tasks: &Tasks, stop: &CancellationToken) -> (TailnetNode, Box<dyn DirectRx>) {
         let env = NodeEnv::new(
             None,
             GenerationEnv::new(test_env(), SockOpts::default()),
             TrustStore::new(&[], Vec::new()),
-            None,
-        )
-        .unwrap();
+            test_host().sockets,
+        );
         let config = NodeConfig {
             hostname: "test".into(),
             auth_key: Secret::default(),
@@ -342,27 +327,25 @@ mod tests {
             exit_node: String::new(),
             exit_node_allow_lan_access: false,
         };
-        TailnetNode::start(config, Arc::new(env), tasks, stop)
+        let sink = Arc::new(Told::default());
+        TailnetNode::start("ts".into(), config, Arc::new(env), tasks, stop, sink)
     }
 
     #[tokio::test]
     async fn the_receive_side_opens_the_queues_for_the_stack_that_takes_it() {
         let tracked = Tracked::new();
-        let mut node = cut_off_node(&tracked.tasks, &tracked.token);
+        let (node, mut rx) = cut_off_node(&tracked.tasks, &tracked.token);
         let epoch = IdentityEpoch::default();
         let packet = [0u8; 20];
-        let send = |node: &TailnetNode| node.send_gso(epoch, [(&packet[..], 0)]);
+        let send = |node: &TailnetNode| node.send_gso([(&packet[..], 0)]);
         assert_eq!(send(&node), Some(0));
 
         node.attach_for(epoch);
-        let mut rx = node.take_rx().unwrap();
-        assert!(node.take_rx().is_none());
         rx.open();
         assert_eq!(send(&node), Some(1));
         assert!(!rx.prepare_park());
         let mut seen = 0;
         rx.drain_batches(&mut |batch| seen += batch.len());
-        assert!(!rx.try_drain_single(&mut |_| true));
         assert_eq!(seen, 0);
         assert!(Arc::ptr_eq(&rx.wake(), &rx.wake()));
         rx.close();
@@ -378,8 +361,8 @@ mod tests {
     struct Told(Mutex<Vec<String>>, Mutex<Vec<Wanted>>);
 
     impl Sink for Told {
-        fn digest(&self, digest: Digest) {
-            lock(&self.0).push(format!("digest {}", digest.state));
+        fn digest(&self, digest: Arc<Digest>) {
+            lock(&self.0).push(format!("digest {:?}", digest.state));
         }
 
         fn complaint(&self, complaint: Option<String>) {
@@ -404,9 +387,9 @@ mod tests {
         assert!(lock(&told.0).is_empty());
 
         let running = NodeView {
-            digest: Arc::new(NodeDigest {
+            digest: Arc::new(Digest {
                 state: BackendState::Running,
-                ..NodeDigest::default()
+                ..Digest::default()
             }),
             addrs: vec![[100, 64, 0, 2].into()],
             complaint: Some("slow".into()),

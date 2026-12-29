@@ -12,14 +12,6 @@ const REO_PERSIST: u32 = 16;
 const MAX_REO_MULT: u32 = 255;
 
 impl Tcb {
-    /// Whether `ack` acknowledges data never sent; such a segment is dropped whole after an ACK
-    /// (RFC 793 p.72), and must not reach the socket inline either.
-    pub fn acks_unsent(&self, ack: u32) -> bool {
-        // Both offsets from SND.UNA, as sing-tun counts them (`stack_go_tcp_ack.go:100-102`).
-        let offset = |seq: u32| seq.wrapping_sub(self.snd_una.0) as i32;
-        offset(ack) > offset(self.snd_nxt.0)
-    }
-
     fn update_window(&mut self, seq: Seq, ack: Seq, window: u32) -> bool {
         // The window counts from SEG.ACK, so an ACK that moves SND.UNA always brings its
         // window, even on a retransmission whose sequence is behind SND.WL1.
@@ -38,20 +30,18 @@ impl Tcb {
         changed
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "input's arguments plus receive payload fact"
-    )]
     pub(super) fn process_ack(
         &mut self,
         seg: &TcpSegment<'_>,
-        payload: super::RecvPayload<'_>,
         now: u64,
         state: &mut SharedState,
         pool: &ChunkPool,
         wakes: &mut Wakes,
     ) -> AckOutcome {
-        if self.acks_unsent(seg.ack) {
+        // An ACK of data never sent drops the segment whole after an ACK (RFC 793 p.72). Both
+        // offsets from SND.UNA, as sing-tun counts them (`stack_go_tcp_ack.go:100-102`).
+        let offset = |seq: u32| seq.wrapping_sub(self.snd_una.0) as i32;
+        if offset(seg.ack) > offset(self.snd_nxt.0) {
             self.ack_now = true;
             return AckOutcome::DropSegment;
         }
@@ -102,7 +92,7 @@ impl Tcb {
             self.backoff = 0;
             self.retries = 0;
             self.dupacks = 0;
-        } else if payload.is_empty()
+        } else if seg.payload.is_empty()
             && !window_changed
             && self.snd_una != self.snd_nxt
             && !seg.has(FLAG_FIN)

@@ -37,9 +37,15 @@ pub struct Node {
     peer_api: Arc<PeerApi>,
     tasks: Tasks,
     outbound: Outbound,
-    inbound: Option<Inbound>,
-    ended: Option<oneshot::Receiver<NodeError>>,
     stop: CancellationToken,
+}
+
+pub struct Started {
+    pub node: Node,
+    pub inbound: Inbound,
+    /// Resolves, once, with why a node nobody stopped has ended. A sender gone without a reason
+    /// is a stop, or a task that panicked.
+    pub ended: oneshot::Receiver<NodeError>,
 }
 
 impl Node {
@@ -48,7 +54,7 @@ impl Node {
         env: Arc<dyn Env>,
         tasks: &Tasks,
         stop: CancellationToken,
-    ) -> Node {
+    ) -> Started {
         let config = Arc::new(config);
         let (control_tx, control_rx) = mpsc::channel(COMMANDS);
         let (data_tx, data_rx) = mpsc::channel(COMMANDS);
@@ -89,7 +95,7 @@ impl Node {
             stop.clone(),
             ended_tx,
         ));
-        Node {
+        let node = Node {
             control: control_tx,
             data: data_tx,
             view,
@@ -99,9 +105,12 @@ impl Node {
             peer_api: Arc::new(PeerApi::new()),
             tasks: tasks.clone(),
             outbound,
-            inbound: Some(inbound),
-            ended: Some(ended),
             stop,
+        };
+        Started {
+            node,
+            inbound,
+            ended,
         }
     }
 
@@ -111,16 +120,6 @@ impl Node {
 
     pub fn outbound(&self) -> &Outbound {
         &self.outbound
-    }
-
-    pub fn take_inbound(&mut self) -> Option<Inbound> {
-        self.inbound.take()
-    }
-
-    /// Resolves, once, with why a node nobody stopped has ended. A sender gone without a reason
-    /// is a stop, or a task that panicked.
-    pub fn take_ended(&mut self) -> Option<oneshot::Receiver<NodeError>> {
-        self.ended.take()
     }
 
     pub fn link_changed(&self) {
@@ -164,14 +163,14 @@ impl Node {
     }
 
     /// Serves `PeerAPI` to the peer at `remote` until either end closes or the node stops.
-    /// `false`: no peer has that address, and the connection is dropped.
-    pub fn serve_peerapi(&self, conn: BoxStream, remote: IpAddr) -> bool {
+    /// An address no peer has is not served, and the connection is dropped.
+    pub fn serve_peerapi(&self, conn: BoxStream, remote: IpAddr) {
         let Some(map) = self.install.borrow().map.clone() else {
-            return false;
+            return;
         };
         let holds = |peer: &Peer| peer.addrs.iter().any(|net| net.contains(remote));
         let Some(peer) = map.peers.iter().find(|peer| holds(peer)).cloned() else {
-            return false;
+            return;
         };
         let (env, api, stop) = (self.env.clone(), self.peer_api.clone(), self.stop.clone());
         let install = self.install.clone();
@@ -192,7 +191,6 @@ impl Node {
                 tracing::debug!("[Tailscale] a peer's PeerAPI connection failed: {err}");
             }
         });
-        true
     }
 
     pub fn traffic(&self) -> impl Future<Output = Result<Vec<Traffic>, NodeError>> + Send + use<> {

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use concord_common::sync::lock;
 
 use super::Mesh;
+use crate::probe::{Point, Probes};
 use crate::tailnet::Snapshot;
 
 impl Mesh {
@@ -22,5 +23,22 @@ impl Mesh {
 
     pub fn running(&self) -> bool {
         self.inner.active.load().is_running()
+    }
+
+    pub async fn wait_for_settled_waiters(&self, target: usize) {
+        self.inner
+            .active
+            .load_full()
+            .probes()
+            .reached(Point::NameWaits, target)
+            .await;
+    }
+
+    pub fn stage_probes(&self) -> &Probes {
+        self.probes()
+    }
+
+    pub fn active_starting_receipt(&self) -> Option<tokio_util::task::TaskTracker> {
+        self.inner.active.load().starting_receipt()
     }
 }

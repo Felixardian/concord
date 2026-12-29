@@ -30,7 +30,7 @@ The exact edges are in `xtask/src/layers.rs`. From the bottom up:
 | OS | `platform` | The `Platform` trait a host implements (`protect`, process lookup, default interface) and native system calls (sockopts, splice, tproxy, rlimits, owned mmap buffers) |
 | Sockets and crypto | `net`, `tls`, `netstack` | Socket factory, dialing, loopback guard, the relay; rustls and BoringSSL backends, fingerprints, REALITY, ECH; the user-space TCP/IP stack shared by TUN and WireGuard |
 | Links | `transport`, `quic`, `proxy` | ws, gRPC, h2, xhttp, obfs, ShadowTLS, sing-mux; QUIC for the outbounds and DNS: the quinn runtime on the engine's tasks, QUIC over a `PacketSession`, socket obfuscation and port hopping, congestion controllers, shared connections and streams; the outbound protocols and how a node's link is composed; behind `server`, the protocol servers a listener runs |
-| Mesh | `tsnet`, `mesh` | The Tailscale library, which `dylib` loads where it ships beside the core, and its C interface; the networks a device joins, their names, addresses and dials, over `proxy`'s stack |
+| Mesh | `tailscale`, `mesh` | A Tailscale node on the caller's packet stack and sockets: its control client, its paths to peers and its packet filter; the networks a device joins, their names, addresses and dials, over `proxy`'s stack |
 | Services | `download`, `dns`, `group` | HTTP client and bounded resource downloads; resolver, upstreams, fake-ip, cache; groups, providers, health checks |
 | Pipeline | `tunnel` | Pre-handle, sniff, route, dial, track, relay; UDP NAT; connection table |
 | Edges | `inbound`, `tun`, `mitm` | mixed/http/socks/redir/tproxy listeners, a profile's named listeners and tunnels, and the sockets protocol servers run on; TUN device, routes and stack driver; MITM, scripts, capture |
@@ -200,8 +200,8 @@ it. The engine's own work runs on its `Tasks` too. xtask's `task_owner` test kee
 tracker and have ended before `serve` moves the listener or returns. No tracker holds a `std::thread`, and shutdown does not
 wait for one. Those there are, each for its stack size or because it blocks: a profile's parse (`engine/src/ops.rs`);
 in MITM a script's run, the modules' compile, the script store's flush and a jq body rewrite, which owns its body
-budget and jq slot until it exits, so a rewrite that times out only stops being waited for; the Tailscale library's
-stop; the first load of the system roots; the network watch; and on Windows the watch over the TUN's binding.
+budget and jq slot until it exits, so a rewrite that times out only stops being waited for; the first load of the
+system roots; the network watch; and on Windows the watch over the TUN's binding.
 
 What the engine runs has one of three lifetimes, and a new service picks one:
 

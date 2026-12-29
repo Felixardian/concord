@@ -58,13 +58,25 @@ async fn plain(
 ) -> Result<Response<Reply>, Infallible> {
     state.gate().await;
     Ok(match (request.method(), request.uri().path()) {
-        (&Method::GET, "/key") => json_reply(&json!({
-            "legacyPublicKey": format!("mkey:{}", "0".repeat(64)),
-            "publicKey": state.key.public.to_string(),
-        })),
+        (&Method::GET, "/key") => key(&state),
         (&Method::POST, "/ts2021") => upgrade(&state, &scope, &mut request),
         _ => text(StatusCode::NOT_FOUND, "no such page"),
     })
+}
+
+fn key(state: &State) -> Response<Reply> {
+    let inner = state.inner.borrow();
+    if let Some(location) = &inner.key_moved {
+        let mut answer = text(StatusCode::MOVED_PERMANENTLY, "moved");
+        let location = HeaderValue::from_str(location).expect("a location");
+        answer.headers_mut().insert(header::LOCATION, location);
+        return answer;
+    }
+    let own = || state.key.public.to_string();
+    json_reply(&json!({
+        "legacyPublicKey": format!("mkey:{}", "0".repeat(64)),
+        "publicKey": inner.key_told.clone().unwrap_or_else(own),
+    }))
 }
 
 fn upgrade(state: &Arc<State>, scope: &Scope, request: &mut Request<Incoming>) -> Response<Reply> {

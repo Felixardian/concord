@@ -1,32 +1,29 @@
 //! Test-only node injection for integration tests in `concord-engine`.
 
-use std::io;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use concord_common::Tasks;
 use concord_common::sync::lock;
 use concord_platform::Platform;
-use concord_tsnet::{Event, Host, Library};
-use tokio_util::sync::CancellationToken;
+use concord_tailscale::NodeConfig;
 
-use crate::launch::{Attempt, Launch, ManagedNode};
+use crate::launch::{Attempt, Launch};
 use crate::service::{Mesh, NodeStarter};
+use crate::service_start::StartConfig;
 use crate::slot::{DirReceipts, GenerationEnv, SlotEvent, StartLease, StartRequest, TailnetSlot};
-use crate::tailnet::Tailnet;
+use crate::tailnet::{Sink, Tailnet};
 use crate::tunnel::{Bridge, Start};
 
 pub use crate::probe::{Hold, Point, Probes, Stall, Told};
-pub use crate::test_node::{HandoverLog, ReleaseOnDrop, TestNode, TestState};
+pub use crate::test_node::{HandoverLog, ReleaseOnDrop, Reply, TestNode, TestState};
 
 /// Opaque startup arguments passed by `Mesh` into a test starter.
-pub struct StartArgs(Start);
+pub struct StartArgs(Start, StartConfig);
 
 impl StartArgs {
-    /// The JSON node configuration `Mesh` built for Go's `cts_start`.
-    pub fn config(&self) -> &str {
-        &self.0.config
+    pub fn config(&self) -> &NodeConfig {
+        &self.1.node
     }
 }
 
@@ -38,36 +35,26 @@ pub struct StartedNode(Arc<Launch>);
 pub struct StubBridge(Arc<Bridge>, Arc<AtomicUsize>);
 
 impl StubBridge {
-    pub fn lookup(&self, host: &str) -> Option<Vec<std::net::IpAddr>> {
-        self.0.lookup(host, concord_common::IpVersion::Dual)
-    }
-
     pub fn link_changes(&self) -> usize {
         self.1.load(Ordering::SeqCst)
     }
 
-    pub fn emit_addrs(&self, json: &str) {
-        self.0.event(Event::Addrs(json));
+    pub fn runs_on(&self, addrs: &[&str]) {
+        self.0.runs_on(addrs);
     }
 
-    pub fn emit_netmap(&self, json: &str) {
-        self.0.event(Event::Netmap(json));
+    pub fn shows(&self, json: &str) {
+        self.0.shows(json);
     }
 
-    pub fn emit_failed(&self, why: &str) {
-        self.0.event(Event::Failed(why));
-    }
-
-    pub fn dns_answer(&self, id: u64, answer: Result<&[u8], &str>) {
-        self.0.dns_answer(id, answer);
+    pub fn ends(&self, why: &str) {
+        self.0.ended(why.into());
     }
 }
 
-pub type StubDnsHandler = Arc<dyn Fn(u64, &[u8], &StubBridge) -> bool + Send + Sync>;
+pub type StubDnsHandler = Arc<dyn Fn(&[u8], Reply<Vec<u8>>, &StubBridge) + Send + Sync>;
 
-pub type TestStartFuture = Pin<Box<dyn Future<Output = io::Result<StartedNode>> + Send>>;
-pub type TestNodeStarter =
-    Arc<dyn Fn(StartArgs, Tasks, CancellationToken) -> TestStartFuture + Send + Sync>;
+pub type TestNodeStarter = Arc<dyn Fn(StartArgs, Tasks) -> StartedNode + Send + Sync>;
 
 /// Spawns a controllable stub node through the production `Bridge` and `Launch` supervisor.
 pub fn spawn_stub(
@@ -79,7 +66,7 @@ pub fn spawn_stub(
 ) -> (StartedNode, StubBridge) {
     let state = Arc::new(TestState::default());
     let changes = state.link_changes.clone();
-    let (launch, bridge) = Launch::spawn_with(start.0, tasks, |bridge| {
+    let launch = Launch::spawn_with(start.0, tasks, |bridge| {
         if let Some(sent) = sent_packets {
             *lock(&state.on_send) = Some(Box::new(move |_| {
                 sent.fetch_add(1, Ordering::SeqCst);
@@ -87,29 +74,14 @@ pub fn spawn_stub(
         }
         if let Some(handler) = dns {
             let bridge = StubBridge(bridge.clone(), changes.clone());
-            *lock(&state.on_dns) = Some(Box::new(move |id, query| handler(id, query, &bridge)));
+            *lock(&state.on_dns) =
+                Some(Box::new(move |query, reply| handler(query, reply, &bridge)));
         }
-        Ok(ManagedNode::Test(TestNode::holding(state, guard)))
+        TestNode::holding(state, tasks, guard).ready()
     })
     .expect("spawn_stub called on already-revoked attempt");
-    (StartedNode(launch), StubBridge(bridge, changes))
-}
-
-/// Test-loaded FFI library handle (leaked for process lifetime so the Go runtime never unloads).
-#[derive(Clone, Copy)]
-pub struct TestLibrary(&'static Library);
-
-/// Builds `crates/tsnet/go` with `-tags ctstest` into an exclusive `TempDir` and loads it
-/// without touching the production `LOADED` singleton.
-pub fn build_and_load_ctstest_library() -> io::Result<TestLibrary> {
-    Library::build_and_load_ctstest()
-        .map(TestLibrary)
-        .map_err(|err| io::Error::other(err.to_string()))
-}
-
-/// Spawns a real FFI `Node` against a test-loaded `Library` through the production `Launch::spawn`.
-pub fn spawn_library(start: StartArgs, lib: TestLibrary, tasks: &Tasks) -> io::Result<StartedNode> {
-    Launch::spawn(start.0, lib.0, tasks).map(StartedNode)
+    let bridge = StubBridge(launch.bridge.clone(), changes);
+    (StartedNode(launch), bridge)
 }
 
 /// Builds a `Mesh` backed by a test starter.
@@ -118,10 +90,8 @@ pub fn mesh_with_starter(
     tasks: Tasks,
     starter: TestNodeStarter,
 ) -> Arc<Mesh> {
-    let wrapped: NodeStarter = Arc::new(move |start, tasks, cancel| {
-        let starter = starter.clone();
-        Box::pin(async move { starter(StartArgs(start), tasks, cancel).await.map(|n| n.0) })
-    });
+    let wrapped: NodeStarter =
+        Arc::new(move |start, config, tasks| Some(starter(StartArgs(start, config), tasks).0));
     Mesh::with_starter(platform, tasks, wrapped)
 }
 
@@ -141,7 +111,7 @@ impl TestSlotClaims {
             DirReceipts::default(),
             tasks.clone(),
         );
-        let (attempt, _node_tasks) = Attempt::new_for_unit(1, &tasks);
+        let (attempt, _node_tasks) = Attempt::new(1, &tasks);
         let env = crate::testing::test_env();
         let generation = match slot.apply(SlotEvent::Start(StartRequest {
             attempt,
@@ -155,9 +125,9 @@ impl TestSlotClaims {
     }
 
     pub fn apply_netmap(&self, json: &str, links: &[(std::net::IpAddr, u8)]) {
-        let res = self.slot.apply(SlotEvent::Netmap {
+        let res = self.slot.apply(SlotEvent::Digest {
             generation: self.generation,
-            json,
+            digest: crate::testing::digest(json),
             links,
         });
         assert!(

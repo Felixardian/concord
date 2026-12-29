@@ -528,7 +528,6 @@ async fn a_change_of_network_around_a_stop_is_harmless() {
     let machine = net.machine("alice");
     for started in [false, true] {
         let mut a = machine.start();
-        let mut ended = a.node.take_ended().unwrap();
         a.node.link_changed();
         if started {
             a.running().await;
@@ -540,7 +539,10 @@ async fn a_change_of_network_around_a_stop_is_harmless() {
         a.tracker.close();
         within("the node to stop", a.tracker.wait()).await;
         a.node.link_changed();
-        assert!(ended.try_recv().is_err(), "a stopped node gives no reason");
+        assert!(
+            a.ended.try_recv().is_err(),
+            "a stopped node gives no reason"
+        );
     }
 }
 
@@ -559,7 +561,6 @@ async fn a_node_stopped_while_starting_reports_nothing_more() {
         let polls = control.polls().len();
         control.set_silent(stage == "at a silent server");
         let mut a = machine.start();
-        let mut ended = a.node.take_ended().unwrap();
         match stage {
             "at a silent server" => {
                 let dialed = machine.env.until(|| !machine.env.dialed().is_empty());
@@ -583,7 +584,7 @@ async fn a_node_stopped_while_starting_reports_nothing_more() {
             a.view.has_changed().is_err(),
             "{stage}: it can still report"
         );
-        assert!(ended.try_recv().is_err(), "{stage}: it gave a reason");
+        assert!(a.ended.try_recv().is_err(), "{stage}: it gave a reason");
     }
 }
 
@@ -753,7 +754,7 @@ async fn a_peers_peerapi_request_is_served_on_the_connection_handed_in() {
 
     let (mut near, far) = tokio::io::duplex(1 << 16);
     let from: IpAddr = "100.64.0.2".parse().unwrap();
-    assert!(a.node.serve_peerapi(Box::new(far), from));
+    a.node.serve_peerapi(Box::new(far), from);
     let request = b"GET / HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\r\n";
     near.write_all(request).await.unwrap();
     let mut response = String::new();
@@ -763,9 +764,12 @@ async fn a_peers_peerapi_request_is_served_on_the_connection_handed_in() {
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.contains("This is a Tailscale node."), "{response}");
 
-    let (_near, far) = tokio::io::duplex(64);
+    let (mut near, far) = tokio::io::duplex(64);
     let stranger: IpAddr = "100.64.0.99".parse().unwrap();
-    assert!(!a.node.serve_peerapi(Box::new(far), stranger));
+    a.node.serve_peerapi(Box::new(far), stranger);
+    let mut nothing = Vec::new();
+    let read = near.read_to_end(&mut nothing);
+    assert_eq!(within("the refusal", read).await.unwrap(), 0);
     a.stop().await;
     b.stop().await;
 }
@@ -832,10 +836,8 @@ async fn a_peerapi_connection_goes_by_the_map_in_force_at_each_query() {
     let (alice, bob) = (net.machine("alice"), net.machine("bob"));
     let (a, b) = net.connect(&alice, &bob).await;
     let (mut near, far) = tokio::io::duplex(1 << 16);
-    assert!(
-        a.node
-            .serve_peerapi(Box::new(far), "100.64.0.2".parse().unwrap())
-    );
+    a.node
+        .serve_peerapi(Box::new(far), "100.64.0.2".parse().unwrap());
     let mut query = Message::new(7, MessageType::Query, OpCode::Query);
     let name = Name::from_ascii("db.corp.example").unwrap();
     query.add_query(Query::query(name, RecordType::A));

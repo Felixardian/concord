@@ -498,21 +498,19 @@ impl Direct {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use futures_util::FutureExt as _;
-    use tokio::sync::watch;
     use tokio_util::sync::CancellationToken;
     use tokio_util::task::TaskTracker;
 
-    use super::super::portmap;
     use super::*;
     use crate::testing::TestEnv;
     use crate::types::{Region, RelayNode};
 
-    /// The endpoints of the next check that ends.
-    async fn endpoints(direct: &mut Direct) -> Vec<LocalEndpoint> {
+    /// The next check that ends.
+    pub(in crate::magic) async fn checked(direct: &mut Direct) -> Checked {
         loop {
             let ready = timeout(Duration::from_secs(30), direct.ready()).await;
             ready.expect("a check that ends");
@@ -520,54 +518,10 @@ mod tests {
             direct.take(&mut packets, &mut events, Instant::now());
             for event in events {
                 if let Event::Checked(checked) = event {
-                    return checked.endpoints;
+                    return checked;
                 }
             }
         }
-    }
-
-    #[tokio::test]
-    async fn the_routers_mapping_is_the_first_endpoint_while_it_lasts() {
-        let tasks = Tasks::current(TaskTracker::new(), CancellationToken::new());
-        let mut direct = Direct::new(Arc::new(TestEnv::new()), tasks);
-        let addr = "203.0.113.9:5000".parse().unwrap();
-        let until = |secs| Some((addr, Instant::now() + Duration::from_secs(secs)));
-        let mappers = Mappers::default();
-        let mapped = until(3600);
-        let (router, state) = watch::channel(portmap::State { mappers, mapped });
-        let (wanted, asked) = watch::channel(Wanted::default());
-        direct.mapper = Some(Mapper { wanted, state });
-        direct.install(
-            Some(&Arc::default()),
-            Transport::WithoutUpnp,
-            Instant::now(),
-        );
-        let expected = LocalEndpoint {
-            addr,
-            kind: EndpointKind::PortMapped,
-        };
-        assert_eq!(endpoints(&mut direct).await.first(), Some(&expected));
-        let port = direct.sockets.v4.as_ref().map(Socket::port);
-        assert_eq!(
-            *asked.borrow(),
-            Wanted {
-                port,
-                transport: Transport::WithoutUpnp
-            }
-        );
-
-        // A new address is told at once, and so is the loss of one.
-        let mapped = None;
-        router.send_replace(portmap::State { mappers, mapped });
-        assert!(!endpoints(&mut direct).await.contains(&expected));
-        let mapped = until(3600);
-        router.send_replace(portmap::State { mappers, mapped });
-        assert_eq!(endpoints(&mut direct).await.first(), Some(&expected));
-
-        let mapped = until(0);
-        router.send_replace(portmap::State { mappers, mapped });
-        direct.check(Instant::now());
-        assert!(!endpoints(&mut direct).await.contains(&expected));
     }
 
     #[tokio::test]
@@ -598,7 +552,7 @@ mod tests {
         let mut direct = Direct::new(env, tasks);
         let mut buf = [0; 1500];
         let mut quiet = async |direct: &mut Direct| {
-            assert_eq!(endpoints(direct).await, []);
+            assert_eq!(checked(direct).await.endpoints, []);
             assert!(direct.sockets.v4.is_none() && direct.sockets.v6.is_none());
             assert!(direct.send(to, vec![PacketMut::from(&[1])]).1.is_err());
             let heard = server.try_recv_from(&mut buf);

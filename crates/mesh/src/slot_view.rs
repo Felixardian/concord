@@ -6,14 +6,13 @@ use arc_swap::ArcSwap;
 use concord_common::mesh::{MeshLogin, MeshState, NameClaim};
 use concord_common::{DialEnv, SockOpts};
 use concord_proxy::stack::{Retired, TcpBufferCeilings};
+use concord_tailscale::Digest;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::attempt::Teardown;
 use crate::claims::{Claims, under_any};
 use crate::launch::{Attempt, Launch};
-#[cfg(test)]
-pub(crate) use crate::receipts::wait_stopped;
 pub(crate) use crate::receipts::{
     AdmitResult, DirReceipts, LifecycleReceipt, NodeIdentity, canonical_dir_key,
 };
@@ -339,36 +338,33 @@ pub(crate) enum TunnelUpdate {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExitReason {
-    StartFailed(String),
     StartCancelled,
     StopTimedOut,
     Halted,
-    GoFailed(String),
+    NodeFailed(String),
     StackDriverEnded,
     SendLoopFailed(String),
     HandoverLost(&'static str),
     Refused(&'static str),
-    RxRingUnavailable,
     SupervisorDropped,
 }
 
 impl ExitReason {
     pub(crate) fn as_str(&self) -> &str {
         match self {
-            Self::StartFailed(why) | Self::GoFailed(why) | Self::SendLoopFailed(why) => why,
+            Self::NodeFailed(why) | Self::SendLoopFailed(why) => why,
             Self::StartCancelled => "tailscale start cancelled",
             Self::StopTimedOut => "tailscale previous node stop timed out",
             Self::Halted => "tailscale mesh halted",
             Self::StackDriverEnded => "tailscale stack driver exited unexpectedly",
             Self::HandoverLost(why) | Self::Refused(why) => why,
-            Self::RxRingUnavailable => "RX ring unavailable",
             Self::SupervisorDropped => "tailscale supervisor stopped",
         }
     }
 
     pub(crate) fn into_message(self) -> String {
         match self {
-            Self::StartFailed(why) | Self::GoFailed(why) | Self::SendLoopFailed(why) => why,
+            Self::NodeFailed(why) | Self::SendLoopFailed(why) => why,
             other => other.as_str().into(),
         }
     }
@@ -401,9 +397,9 @@ pub(crate) enum SlotEvent<'a> {
         target_ver: u64,
         update: TunnelUpdate,
     },
-    Netmap {
+    Digest {
         generation: u64,
-        json: &'a str,
+        digest: Arc<Digest>,
         links: &'a [(IpAddr, u8)],
     },
     RefreshLinks {
@@ -433,7 +429,6 @@ pub(crate) enum ApplyResult {
     Rejected,
     /// A commit asked for it, and this is the fault the commit reports.
     Refused(&'static str),
-    BadDigest(serde_json::Error),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -622,7 +617,7 @@ pub(crate) enum TeardownEvent {
         target: ClosingTarget,
         reason: Option<ExitReason>,
     },
-    /// Attempt-scoped failure (`Bridge` Go Failed, `supervise` RX/stack exit, `AttemptExit`).
+    /// Attempt-scoped failure (the end of the node, `supervise` RX/stack exit, `AttemptExit`).
     AttemptFail {
         attempt_id: u64,
         generation: u64,

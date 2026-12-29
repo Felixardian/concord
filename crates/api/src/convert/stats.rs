@@ -30,9 +30,6 @@ pub fn core_stats(stats: MemoryStats) -> CoreStats {
             site_estimated_bytes: g.sites.map(|(_, bytes)| bytes),
         }),
         shared_idle_bytes: stats.shared_idle_bytes,
-        tailscale: stats
-            .tailscale_bytes
-            .map(|go_bytes| TailscaleStats { go_bytes }),
         rules: stats.main_table_bytes.map(|bytes| RuleStats {
             main_table_bytes: bytes as u64,
             program_estimated_bytes: stats.program_estimated_bytes.map(|n| n as u64),

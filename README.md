@@ -61,20 +61,19 @@ phone's link-bound rates are left out. Figures, method and
 ## Download And Verify
 
 From [Releases](https://github.com/concord-net/concord/releases), download `SHA256SUMS` and the build for your system
-and CPU (x86_64 or aarch64). Each build comes as the executable on its own, which is all a profile needs unless it
-turns on `mesh.tailscale`, and as an archive that adds the Tailscale library. Choose `linux-gnu` for glibc or `linux-musl` for musl. macOS builds require macOS 13 or later. The binaries are
-unsigned and macOS builds are not notarized. A rebuild number in the release tag uses a dot in the file names: for `v0.1.0+1`, the Linux x86_64 executable is
-`concord-v0.1.0.1-x86_64-unknown-linux-gnu` and its archive `concord-v0.1.0.1-x86_64-unknown-linux-gnu.tar.gz`. The
-Windows executable ends in `.exe` and its archive in `.zip`. [CHANGELOG.md](CHANGELOG.md) lists what each release
-changes.
+and CPU (x86_64 or aarch64). Each build comes as the executable on its own, and as an archive that adds the license
+notices. Choose `linux-gnu` for glibc or `linux-musl` for musl. macOS builds require macOS 13 or later. The binaries
+are unsigned and macOS builds are not notarized. A rebuild number in the release tag uses a dot in the file names: for
+`v0.1.0+1`, the Linux x86_64 executable is `concord-v0.1.0.1-x86_64-unknown-linux-gnu` and its archive
+`concord-v0.1.0.1-x86_64-unknown-linux-gnu.tar.gz`. The Windows executable ends in `.exe` and its archive in `.zip`.
+[CHANGELOG.md](CHANGELOG.md) lists what each release changes.
 
 On Linux or macOS, run `shasum -a 256 <file>` and compare the digest with the line for that filename in `SHA256SUMS`.
 On Windows, use `Get-FileHash <file> -Algorithm SHA256` in PowerShell. Use the file only if the digests match.
 
 On Linux and macOS, make a downloaded executable runnable with `chmod +x <file>`. On macOS, a file downloaded in a
 browser, and anything extracted from such an archive, is quarantined, and Gatekeeper stops the executable when it first
-runs; remove the quarantine before that with `xattr -d com.apple.quarantine <file>`. From the archive, keep the
-Tailscale library beside the executable, which checks the library's hash.
+runs; remove the quarantine before that with `xattr -d com.apple.quarantine <file>`.
 
 ## Build And Run
 

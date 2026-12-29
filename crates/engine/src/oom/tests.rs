@@ -197,21 +197,12 @@ impl EngineFixture {
     }
 
     fn watchdog(&self, source: Arc<dyn MemorySource>) -> (Memory, TaskTracker) {
-        self.watchdog_releasing(source, None)
-    }
-
-    fn watchdog_releasing(
-        &self,
-        source: Arc<dyn MemorySource>,
-        release_tailscale: Option<fn()>,
-    ) -> (Memory, TaskTracker) {
         let tracker = TaskTracker::new();
         let host = EngineWatchdogHost {
             table: self.engine.table.clone(),
             tunnel: self.engine.env.tunnel.clone(),
             pressure: self.engine.memory.pressure().clone(),
             tasks: Tasks::current(tracker.clone(), CancellationToken::new()),
-            release_tailscale,
         };
         (Memory::new(host, source), tracker)
     }

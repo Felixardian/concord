@@ -15,7 +15,7 @@ use concord_common::{
 use concord_net::Sockets;
 use concord_proxy::stack::{Congestion, SessionTunnel, StackSession};
 use concord_tailscale::{DeviceDns, Env};
-use concord_tls::{TlsConnector, TlsOptions, TrustStore};
+use concord_tls::TrustStore;
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout};
 
@@ -33,8 +33,8 @@ pub(crate) struct NodeEnv {
     proxy: Option<Arc<str>>,
     gen_env: GenerationEnv,
     /// The device itself, which `SocketFactory` does not show: its DNS servers and its echoes.
-    sockets: Option<Arc<Sockets>>,
-    tls: TlsConnector,
+    sockets: Arc<Sockets>,
+    trust: Arc<TrustStore>,
     /// The stack on the node's addresses, while there is one.
     stack: Mutex<Weak<Tunnel>>,
 }
@@ -45,15 +45,15 @@ impl NodeEnv {
         proxy: Option<Arc<str>>,
         gen_env: GenerationEnv,
         trust: Arc<TrustStore>,
-        sockets: Option<Arc<Sockets>>,
-    ) -> io::Result<Self> {
-        Ok(Self {
+        sockets: Arc<Sockets>,
+    ) -> Self {
+        Self {
             proxy,
             gen_env,
             sockets,
-            tls: TlsConnector::new(TlsOptions::default(), trust)?,
+            trust,
             stack: Mutex::new(Weak::new()),
-        })
+        }
     }
 
     /// Makes later connections to the tailnet on `tunnel`.
@@ -150,7 +150,7 @@ impl Env for NodeEnv {
     }
 
     fn gateway(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
-        self.sockets.as_ref()?.platform().gateway()
+        self.sockets.platform().gateway()
     }
 
     async fn dial_gateway(&self, to: SocketAddr) -> io::Result<BoxStream> {
@@ -170,24 +170,23 @@ impl Env for NodeEnv {
         Ok(Box::new(connect.await?))
     }
 
-    async fn udp_tailnet(&self, _to: SocketAddr) -> io::Result<Arc<dyn PacketSession>> {
+    async fn udp_tailnet(&self) -> io::Result<Arc<dyn PacketSession>> {
         let tunnel = self.tunnel()?;
         let port = tunnel.stack.bind_udp()?;
         Ok(Arc::new(StackSession::new(port, ByAddress(tunnel))))
     }
 
     async fn ping(&self, to: IpAddr) -> io::Result<Duration> {
-        let Some(sockets) = &self.sockets else {
-            return Err(io::ErrorKind::Unsupported.into());
-        };
         let message = echo_request(to.is_ipv6(), NEXT_ECHO.fetch_add(1, Ordering::Relaxed));
         let sent = Instant::now();
-        sockets.ping(to, &message, &self.opts(), PING_WAIT).await?;
+        self.sockets
+            .ping(to, &message, &self.opts(), PING_WAIT)
+            .await?;
         Ok(sent.elapsed())
     }
 
-    fn tls(&self) -> &TlsConnector {
-        &self.tls
+    fn trust(&self) -> &Arc<TrustStore> {
+        &self.trust
     }
 
     /// An app on Android is named no server; one on iOS has none to ask, as in Go. Go looks the
@@ -196,11 +195,7 @@ impl Env for NodeEnv {
         if cfg!(target_os = "android") {
             return DeviceDns::Lookup;
         }
-        let servers = self
-            .sockets
-            .as_ref()
-            .and_then(|sockets| sockets.platform().system_dns());
-        let mut servers = servers.unwrap_or_default();
+        let mut servers = self.sockets.platform().system_dns().unwrap_or_default();
         if !cfg!(windows) {
             servers.truncate(1);
         }
@@ -244,7 +239,7 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::*;
-    use crate::testing::test_env;
+    use crate::testing::{test_env, test_host};
 
     #[derive(Default)]
     struct Device {
@@ -344,9 +339,8 @@ mod tests {
             proxy.map(Arc::from),
             GenerationEnv::new(dial, SockOpts::default()),
             TrustStore::new(&[], Vec::new()),
-            None,
+            test_host().sockets,
         )
-        .unwrap()
     }
 
     #[tokio::test]
@@ -398,14 +392,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_is_not_there_is_refused_by_kind() {
+    async fn a_tailnet_dial_without_a_stack_is_not_connected() {
         let (device, hop) = (Arc::default(), Arc::default());
         let env = env(None, &device, &hop);
         let to = SocketAddr::from(([100, 64, 0, 2], 53));
         let err = env.dial_tailnet(to).await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
-        let err = env.ping(to.ip()).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
@@ -455,14 +447,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_address_families_are_asked_for_and_ipv4_comes_first() {
+    async fn the_families_a_dial_wants_are_asked_for_and_ipv4_comes_first() {
         let (device, hop) = (Arc::default(), Arc::default());
         let env = env(None, &device, &hop);
         let found = env.lookup("dual.test").await.unwrap();
         let both: [IpAddr; 2] = ["192.0.2.2".parse().unwrap(), "2001:db8::2".parse().unwrap()];
         assert_eq!(found, both);
         assert!(env.dial("dual.test", 443, IpVersion::Dual).await.is_ok());
-        assert_eq!(*lock(&device.families), [IpVersion::Dual, IpVersion::Dual]);
+        let _ = env.dial("dual.test", 443, IpVersion::Ipv6).await;
+        assert_eq!(
+            *lock(&device.families),
+            [IpVersion::Dual, IpVersion::Dual, IpVersion::Ipv6]
+        );
     }
 
     #[tokio::test(start_paused = true)]

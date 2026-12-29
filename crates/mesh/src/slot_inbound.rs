@@ -14,8 +14,6 @@ use crate::tunnel::Tunnel;
 #[path = "slot_inbound_tests.rs"]
 mod tests;
 
-const _: () = assert!(concord_tsnet::PEERAPI_PORT == concord_common::mesh::PEERAPI_PORT);
-
 /// A port table and the handler that takes what it admits.
 #[derive(Clone)]
 pub struct Inbound {

@@ -229,8 +229,9 @@ async fn a_lock_directory_that_cannot_be_read_ends_the_node() {
     }
     let mut node = machine.start();
 
-    let ended = node.node.take_ended().unwrap();
-    let why = within("the node to end", ended).await.expect("a reason");
+    let why = within("the node to end", &mut node.ended)
+        .await
+        .expect("a reason");
 
     assert!(
         matches!(&why, NodeError::Fatal(text) if text.contains("Tailnet Lock state")),

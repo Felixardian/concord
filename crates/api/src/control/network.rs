@@ -112,10 +112,8 @@ impl Control {
         if let Some(gateway) = gateway {
             self.engine.set_gateway(gateway);
         }
-        self.engine.network_updated(
-            params.interface_changed,
-            params.default_interface.as_deref(),
-        );
+        self.engine
+            .network_updated(params.interface_changed, params.default_interface.is_some());
         Ok(Empty {})
     }
 

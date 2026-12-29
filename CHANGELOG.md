@@ -24,6 +24,9 @@
 - `ConcordIosOptions` no longer has `in_app`.
 - EasyTier is part of every build, which makes the core larger. The separate EasyTier library and
   `cargo xtask dist --easytier` are gone, and a library left beside the core is not read.
+- Tailscale is built into the core. The separate Tailscale library is gone, and one left beside the core is not read.
+- `core.stats` no longer returns `tailscale`, and `mesh.ping` no longer answers with the path `peer`: Concord does not
+  reach a Tailscale peer through a peer relay.
 - On iOS and HarmonyOS, Concord ignores routing marks and does not open redirect or TProxy ports and listeners.
   HarmonyOS also ignores `interface-name`. Each is reported with a warning, and the rest of the profile applies.
 - A module requirement no longer reads `SYSTEM_VERSION`, `DEVICE_MODEL` or `DEVICE_NAME` as empty text when Concord does

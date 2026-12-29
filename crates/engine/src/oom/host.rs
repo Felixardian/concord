@@ -20,8 +20,6 @@ pub(super) struct EngineWatchdogHost {
     pub(super) tunnel: Tunnel,
     pub(super) pressure: Arc<PressureArbiter>,
     pub(super) tasks: Tasks,
-    /// Has the Tailscale library collect its garbage, on a host that limits it.
-    pub(super) release_tailscale: Option<fn()>,
 }
 
 impl EngineWatchdogHost {
@@ -44,15 +42,6 @@ impl EngineWatchdogHost {
             self.tasks
                 .spawn_blocking(concord_platform::release_free_memory);
         }
-        if purge || armed {
-            self.collect_tailscale();
-        }
-    }
-
-    pub(super) fn collect_tailscale(&self) {
-        if let Some(release) = self.release_tailscale {
-            self.tasks.spawn_blocking(release);
-        }
     }
 }
 
@@ -66,7 +55,6 @@ impl Drop for Engine {
 impl Engine {
     pub fn release_memory(&self) {
         release_shared_pools();
-        self.memory.collect_tailscale();
         concord_platform::release_free_memory();
     }
 

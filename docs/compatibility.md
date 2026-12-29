@@ -536,14 +536,12 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   `mesh.tailscale:` empty, or setting `enable: false` leaves the tailnet off without claiming tailnet names or routes
   or touching `state-dir`, so profiles that previously wrote `mesh.tailscale` without `enable` no longer join until
   `enable: true` is added. When `mesh.tailscale.enable` is `true`, Concord reserves the built-in `TAILSCALE` outbound
-  (excluded from `include-all`, included in `GLOBAL`, and rejected as a user proxy or group name). The node is tsnet
-  from the sagernet/tailscale module sing-box 1.15 uses, a newer Tailscale than mihomo's: its WireGuard handshakes with
-  peers that support it are hybrid post-quantum (X25519 with ML-KEM-768), with no setting, and classic with the rest.
-  It is built as a separate library (`libconcord_tsnet.so`, `libconcord_tsnet.dylib`, `concord_tsnet.dll` or, on iOS,
-  `ConcordTSNet.framework`) that
-  Concord loads only when `mesh.tailscale` runs, so a profile without one never loads it; without the library, startup
-  records the failure and dials through `TAILSCALE` fail and say why. Its connections run on Concord's own IP stack,
-  as WireGuard's do, which answers a peer's ping of the node.
+  (excluded from `include-all`, included in `GLOBAL`, and rejected as a user proxy or group name). The node is
+  part of the core, and takes over the login that a node of an earlier Concord left in `state-dir`. Its WireGuard
+  handshakes are classic (X25519), where sing-box 1.15's are hybrid post-quantum with the peers that support it, and it
+  does not reach a peer through another device that serves as a peer relay. With Tailnet Lock on, it refuses to start
+  on a local record of the lock that it cannot read, rather than run without the lock. Its connections run on
+  Concord's own IP stack, as WireGuard's do, which answers a peer's ping of the node.
   MagicDNS names, split-DNS suffixes, tailnet IPs (those of Tailscale Services too, whatever `accept-routes`
   says) and accepted subnet routes (excluding routes that overlap the device's own local interface subnets;
   `accept-routes` defaults to `false`) are claimed ahead of routing mode (`rule`, `global`, `direct`) and rules.
@@ -576,13 +574,13 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   without falling back to the tailnet's default resolvers. Tailscale's service addresses `100.100.100.100` and
   `fd7a:115c:a1e0::53` are not served: the `TAILSCALE` outbound refuses them, with or without an exit node, so a DNS
   server written as `100.100.100.100#TAILSCALE` does not answer. A node answers at most 256 of its peers' DNS
-  queries (exit-node and PeerAPI `/dns-query`) at once, across all peers, and fails the rest at once. The device's own
+  queries (PeerAPI `/dns-query`) at once, across all peers, and fails the rest at once. The device's own
   DNS server answers them; on iOS, and where that server is another Tailscale client's `100.100.100.100` or
   `fd7a:115c:a1e0::53`, they fail. A node without `hostname` uses the device's system
   hostname (matching the official Tailscale client) rather than the executable name. A node that needs a login (no
   `auth-key` and no saved login, a logout, or an expired key) asks the control server for a login URL; dials wait for
-  it and then fail with it, or with the reason none came within 30 seconds, both logged at warning level. A failed
-  request is not repeated until the host calls `mesh.login`, which asks for a new URL without the configured
+  it and then fail with it, or with the reason none came within 30 seconds, both logged at warning level. The node
+  goes on asking, so a URL that comes later still shows; `mesh.login` asks for a new one without the configured
   `auth-key`, also after the control server refused that key. After `mesh.logout`, or once a login URL has brought the
   node in, that `auth-key` is not sent again, across reloads and restarts, until the profile names another (only the
   last key set aside this way is remembered, so going back to an earlier one sends it); mihomo and sing-box send
@@ -601,8 +599,7 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   carriers) so the node never loops through itself. It does not carry the node's UDP: STUN, direct connections to peers
   and port mapping leave from the device as they do without a `dialer-proxy`, and the proxy needs no UDP support. STUN
   servers and peers therefore see the device's public address, and on a network that blocks direct UDP peers are reached
-  through DERP, even when the proxy could carry UDP. A build that pins the library's SHA-256 refuses
-  any other library, so a library swapped in beside a core started with privileges does not run in it. Known limits: a
+  through DERP, even when the proxy could carry UDP. Known limits: a
   proxy whose `server` is a domain outside the tailnet that resolves into an accepted subnet route still dials from a
   local socket, for TCP and UDP alike, and UDP through `DIRECT` as another proxy's `dialer-proxy` is sent from the
   device; in both cases, route the target to `TAILSCALE` with a rule or set `dialer-proxy: TAILSCALE` on the node. A WireGuard outbound whose peers
@@ -972,8 +969,6 @@ HTTP/3 connections are closed with a CONNECTION_CLOSE.
 ## `linux-musl` Builds
 
 Official releases for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` enable jemalloc.
-They link musl dynamically so the core can load the Tailscale library from the release archive.
-Install the musl versions of `libstdc++.so.6` and `libgcc_s.so.1` (on Alpine, `apk add libstdc++ libgcc`).
 
 Direct Cargo builds keep the platform libc allocator by default.
 On `linux-musl`, `musl`'s `mallocng` provides no `malloc_trim` equivalent, so after config reloads and rule or geo

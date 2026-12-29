@@ -14,7 +14,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::util::lock;
 
-/// The MTU tsnet gives its TUN device (`tstun.DefaultTUNMTU`), the one path that takes GSO frames.
+/// The MTU Tailscale gives its TUN device (`tstun.DefaultTUNMTU`), the one path that takes GSO frames.
 pub const TAILSCALE_MTU: usize = 1280;
 pub const OUTBOUND_QUEUE: usize = 1024;
 pub const GSO_MAX_SEGMENTS: usize = 128;

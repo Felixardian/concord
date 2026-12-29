@@ -54,7 +54,7 @@ FlClash, the main host, or another. A method goes in with its first caller and o
 | Concord engine | Engine state (`created → initialized → configured → running`, or `failed`) and the route counters; the Core is the source of truth for both |
 | The FlClash host | What the user wants: whether the engine is to run, the settings, and making the config it is given. On the desktop also the Core's process: who starts it, who stops it, leases, session generations. `engine.start` and `engine.stop` are requests to the engine, not the user's intent |
 | FlClash's Android service and VPN extensions | What only they hold: the TUN's descriptor, `protect`, the network under the tunnel and the memory left |
-| FlClash build hooks | `plugins/setup/` and the `:core` Gradle module's `cargoCore` task run `cargo xtask dist` and package what it returns: `concord` as `FlClashCore` on desktop, `libconcord.so` beside FlClash's own JNI glue over its C ABI on Android, and the Tailscale library; both set `CONCORD_PRODUCT_NAME` |
+| FlClash build hooks | `plugins/setup/` and the `:core` Gradle module's `cargoCore` task run `cargo xtask dist` and package what it returns: `concord` as `FlClashCore` on desktop, `libconcord.so` beside FlClash's own JNI glue over its C ABI on Android; both set `CONCORD_PRODUCT_NAME` |
 | FlClash `test/core/api/contract_test.dart` | Checks every Dart call and DTO against `schema/api.json` |
 
 The Core keeps no record of intent. Latest-intent arbitration for start, stop and restart happens in the host before

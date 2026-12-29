@@ -110,7 +110,6 @@ pub(crate) struct Node {
     /// The FQDN, with its trailing dot.
     pub(crate) name: String,
     pub(crate) user: i64,
-    pub(crate) sharer: i64,
     #[serde(with = "keys::optional")]
     pub(crate) key: Option<NodePublicKey>,
     /// `None`: it does not expire.
@@ -135,8 +134,6 @@ pub(crate) struct Node {
     pub(crate) home_derp: i64,
     #[serde(deserialize_with = "nullable::or_default")]
     pub(crate) hostinfo: Hostinfo,
-    #[serde(deserialize_with = "nullable::timestamp::deserialize")]
-    pub(crate) created: Option<OffsetDateTime>,
     pub(crate) cap: i64,
     #[serde(deserialize_with = "nullable::or_default")]
     pub(crate) tags: Vec<String>,

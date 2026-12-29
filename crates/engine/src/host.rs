@@ -1,8 +1,7 @@
-use std::num::{NonZeroU8, NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 pub use concord_common::{H2WindowLimit, QuicWindowLimit};
 pub use concord_config::Platform;
-pub use concord_mesh::NodeLimits;
 pub use concord_mitm::{HostCeilings, Limits as MitmLimits};
 pub use concord_tun::TcpBufferCeilings;
 
@@ -39,8 +38,6 @@ pub struct ResourceProfile {
     pub h2_windows: Option<H2WindowLimit>,
     /// On what decryption and scripts take.
     pub mitm: Option<HostCeilings>,
-    /// On the Tailscale library, which has a memory of its own.
-    pub tailscale: Option<NodeLimits>,
     /// Set where the system kills the process at a memory limit.
     pub memory: Option<MemoryBudget>,
 }
@@ -67,10 +64,6 @@ const IOS_DNS_CAPACITY: NonZeroUsize = NonZeroUsize::new(512).unwrap();
 const IOS_CONN_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 const IOS_STREAM_WINDOW: NonZeroU32 = NonZeroU32::new(1 << 20).unwrap();
 const IOS_CONNECTION_WINDOW: NonZeroU32 = NonZeroU32::new(4 << 20).unwrap();
-const IOS_TAILSCALE_READ_BATCH: NonZeroU8 = NonZeroU8::new(1).unwrap();
-const IOS_TAILSCALE_SEND_SLOTS: NonZeroU8 = NonZeroU8::new(2).unwrap();
-const IOS_TAILSCALE_GC_PERCENT: NonZeroU8 = NonZeroU8::new(50).unwrap();
-const IOS_TAILSCALE_PROCESSORS: NonZeroU8 = NonZeroU8::new(2).unwrap();
 const IOS_MITM_BODY: i64 = 1 << 20;
 const IOS_MITM_BODIES: i64 = 2 * IOS_MITM_BODY;
 const IOS_MITM_CERTIFICATES: usize = 128;
@@ -190,12 +183,6 @@ impl HostProfile {
                 quic_windows: Some(QuicWindowLimit { stream, connection }),
                 h2_windows: H2WindowLimit::new(stream.get(), connection.get()),
                 mitm: ios_mitm(),
-                tailscale: Some(NodeLimits {
-                    read_batch: IOS_TAILSCALE_READ_BATCH,
-                    send_slots: IOS_TAILSCALE_SEND_SLOTS,
-                    gc_percent: IOS_TAILSCALE_GC_PERCENT,
-                    processors: IOS_TAILSCALE_PROCESSORS,
-                }),
                 memory: Some(MemoryBudget {
                     limit: IOS_MEMORY_LIMIT,
                     safety_margin: IOS_SAFETY_MARGIN,
@@ -276,7 +263,6 @@ mod tests {
                 connections: IOS_CONN_CAPACITY,
             })
         );
-        assert!(resources.tailscale.is_some());
         assert!(resources.memory.is_some());
         assert_eq!(resources.mitm, ios_mitm());
         assert!(resources.mitm.is_some());
@@ -294,7 +280,6 @@ mod tests {
             quic_windows: None,
             h2_windows: None,
             mitm: None,
-            tailscale: None,
             memory: None,
             ..resources.clone()
         };

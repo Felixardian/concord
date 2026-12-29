@@ -142,6 +142,7 @@ pub(crate) fn tls_options(
         alpn: spec.alpn,
         tasks: Some(ctx.tasks.clone()),
         skip_cert_verify: tls.skip_cert_verify,
+        tls13_only: false,
         name_cert_verify: non_empty(&tls.name_cert_verify),
         fingerprint: non_empty(&tls.fingerprint),
         certificate: client_identity(

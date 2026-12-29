@@ -48,10 +48,7 @@ impl Toolchain {
     }
 }
 
-/// What an unset `MACOSX_DEPLOYMENT_TARGET` becomes. Without it the core keeps rustc's default
-/// and cgo's clang takes the building machine's SDK, so the Tailscale library would refuse to
-/// load on any older macOS. It is the oldest macOS the Go release in `crates/tsnet/go/go.mod`
-/// supports, which its linker also defaults to.
+/// What an unset `MACOSX_DEPLOYMENT_TARGET` becomes: the oldest macOS a release runs on.
 const MACOS_MINIMUM: &str = "13.0";
 
 const DEPLOYMENT_TARGET: &str = "MACOSX_DEPLOYMENT_TARGET";
@@ -107,8 +104,8 @@ pub fn release(
             "{from:?}={to:?} cannot be told to the compiler: it holds U+001F"
         ));
     }
-    // The two build scripts read this and not the host's `CONCORD_TSNET_REQUIRED` and
-    // `CONCORD_MACOS_INFO_PLIST`, which a cargo config may set in forms no override can match.
+    // The desktop build script reads this and not the host's `CONCORD_MACOS_INFO_PLIST`, which a
+    // cargo config may set in forms no override can match.
     let release = request.plist.map_or_else(OsString::new, Into::into);
     let triple = request.target.replace('-', "_");
     let (name, value) = rustflags(
@@ -452,7 +449,6 @@ mod tests {
             value(&found, "CONCORD_DIST_RELEASE"),
             Some("/a b/Info.plist")
         );
-        assert!(value(&found, "CONCORD_TSNET_REQUIRED").is_none());
         assert!(value(&found, "CONCORD_MACOS_INFO_PLIST").is_none());
     }
 

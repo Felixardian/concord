@@ -233,12 +233,9 @@ pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 impl Engine {
     /// Call inside the runtime that should carry the flows.
     pub fn new(config: EngineConfig) -> Arc<Self> {
-        let limits = concord_mesh::MeshLimits {
-            node: config.host.resources.tailscale,
-            tcp_buffers: config.host.resources.tcp_buffers,
-        };
+        let tcp_buffers = config.host.resources.tcp_buffers;
         Self::build_with(config, None, |platform, tasks| {
-            concord_mesh::Mesh::with_limits(platform, tasks, limits)
+            concord_mesh::Mesh::with_tcp_buffers(platform, tasks, tcp_buffers)
         })
     }
 
@@ -588,19 +585,12 @@ impl Engine {
         self.env.platform.set_gateway(gateway);
     }
 
-    /// A node reads the interface's name only when told of a link change, so a new name tells it,
-    /// also where no connection has to close.
-    pub fn network_updated(&self, interface_changed: bool, default_interface: Option<&str>) {
-        if let Some(name) = default_interface {
-            concord_mesh::set_tailscale_default_interface(name);
-        }
+    pub fn network_updated(&self, interface_changed: bool, link_changed: bool) {
         if interface_changed {
             return self.reset_network();
         }
         self.network_changed();
-        if default_interface.is_some()
-            && let Some(outbounds) = self.outbounds()
-        {
+        if link_changed && let Some(outbounds) = self.outbounds() {
             outbounds.link_changed();
         }
     }

@@ -24,7 +24,6 @@ const ANSWER_TIMEOUT: Duration = Duration::from_millis(250);
 const TRUSTED_FOR: Duration = Duration::from_secs(10 * 60);
 const MAP_TIMEOUT: Duration = Duration::from_secs(5);
 const WITHDRAW_TIMEOUT: Duration = Duration::from_secs(5);
-/// Seconds, the RFCs' recommendation.
 const LIFETIME: u32 = 7200;
 const MAX_OFFERS: usize = 11;
 const MAX_PACKET_BYTES: usize = 1500;
@@ -45,8 +44,8 @@ pub(super) struct State {
 
 /// Withdraws the mapping when dropped, in a task the node's stop waits for.
 pub(super) struct Mapper {
-    pub(super) wanted: watch::Sender<Wanted>,
-    pub(super) state: watch::Receiver<State>,
+    wanted: watch::Sender<Wanted>,
+    state: watch::Receiver<State>,
 }
 
 impl Mapper {
@@ -183,12 +182,11 @@ impl Client {
             Some(Network { gateway, own, port })
         });
         if network != self.network {
+            // Not left to be told to peers while the router is slow to answer.
+            self.show(State::default());
             self.withdraw().await;
             self.forget();
             self.network = network;
-        }
-        if network.is_none() {
-            self.tell(Mappers::default());
         }
         network
     }
@@ -457,7 +455,7 @@ impl Client {
                     Ok(services) => services,
                     Err(offer) => gateway.services(offer).await?,
                 };
-                let mapped = gateway.map(&services, own, wanted, LIFETIME).await;
+                let mapped = gateway.map(&services, own, wanted).await;
                 mapped.map(|(external, used)| (external, How::Upnp { services, used }))
             };
             match made.await {

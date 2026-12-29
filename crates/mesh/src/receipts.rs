@@ -11,8 +11,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::probe::{Point, Probes};
 
-/// Upper bound for a replaced or halted tsnet node to finish `cts_stop` and drain its per-attempt
-/// task scope (matches sing-box `FatalStopTimeout = 10 s`, `824dbcf` `constant/timeout.go:18`).
+/// Upper bound for a replaced or halted node to drain its per-attempt task scope (matches sing-box `FatalStopTimeout = 10 s`, `824dbcf` `constant/timeout.go:18`).
 pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,17 +27,9 @@ struct ReceiptEntry {
     deadline: Instant,
 }
 
-/// An attempt's closed task scope. It empties once Go has stopped (the `CloseTicket` holds a
-/// token until `cts_stop` returns) and `supervise`, `tunnel::send`, `stack::driver`/`DirectRx`
-/// have exited.
+/// An attempt's closed task scope. It empties once the attempt is over and the tasks of its node,
+/// `supervise`, `tunnel::send` and `stack::driver`/`DirectRx` have exited.
 pub(crate) type LifecycleReceipt = TaskTracker;
-
-#[cfg(test)]
-pub(crate) async fn wait_stopped(draining: Vec<LifecycleReceipt>) {
-    for receipt in draining {
-        receipt.wait().await;
-    }
-}
 
 /// Shared per-`state-dir` shutdown receipt ledger keyed by canonical directory identity.
 ///
@@ -84,7 +75,7 @@ impl DirReceipts {
         out
     }
 
-    /// Sole directory admission gate for starting a new Go node on `canonical_dir`: `Ready` once
+    /// Sole directory admission gate for starting a new node on `canonical_dir`: `Ready` once
     /// every recorded predecessor (including ones recorded while waiting) has stopped,
     /// `StopTimedOut` as soon as one is past its recorded deadline.
     pub(crate) async fn admit(

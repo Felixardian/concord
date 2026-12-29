@@ -26,10 +26,7 @@ pub(crate) struct HomeParams {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub(crate) struct DerpRegion {
-    #[serde(rename = "RegionID")]
-    pub(crate) region_id: i64,
     pub(crate) region_code: String,
-    pub(crate) region_name: String,
     pub(crate) avoid: bool,
     pub(crate) no_measure_no_home: bool,
     #[serde(deserialize_with = "nullable::or_default")]
@@ -40,8 +37,6 @@ pub(crate) struct DerpRegion {
 #[serde(default, rename_all = "PascalCase")]
 pub(crate) struct DerpNode {
     pub(crate) name: String,
-    #[serde(rename = "RegionID")]
-    pub(crate) region_id: i64,
     pub(crate) host_name: String,
     pub(crate) cert_name: String,
     #[serde(rename = "IPv4")]
@@ -54,8 +49,4 @@ pub(crate) struct DerpNode {
     pub(crate) stun_only: bool,
     #[serde(rename = "DERPPort")]
     pub(crate) derp_port: u16,
-    pub(crate) insecure_for_tests: bool,
-    #[serde(rename = "STUNTestIP")]
-    pub(crate) stun_test_ip: String,
-    pub(crate) can_port80: bool,
 }

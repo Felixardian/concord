@@ -9,6 +9,7 @@ use concord_common::mesh::MeshState;
 use concord_common::sync::lock;
 use concord_common::{DialEnv, SockOpts, Tasks};
 use concord_proxy::stack::Retired;
+use concord_tailscale::Digest;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -61,8 +62,7 @@ impl SlotState {
         let snapshot = self.tailnet.snapshot();
         let authority = self.phase.authority();
         let login = self.phase.tunnel_login();
-        let needs_login =
-            login.is_some() || snapshot.digest.effective_state() == MeshState::NeedsLogin;
+        let needs_login = login.is_some() || snapshot.state() == MeshState::NeedsLogin;
         let status = match (self.phase.view_status(), login) {
             (ViewStatus::Digest, Some(login)) => ViewStatus::Login(login.clone()),
             (status, _) => status,
@@ -135,7 +135,7 @@ impl SlotState {
             ..
         } = &mut self.phase
             && t.usable()
-            && self.tailnet.snapshot().digest.running()
+            && self.tailnet.snapshot().state() == MeshState::Running
         {
             *authority = Authority::Own;
             true
@@ -520,17 +520,19 @@ impl SlotState {
             .with_revoked(revoked)
     }
 
-    fn apply_netmap(&mut self, generation: u64, json: &str, links: &[(IpAddr, u8)]) -> StepOutcome {
+    fn apply_digest(
+        &mut self,
+        generation: u64,
+        digest: Arc<Digest>,
+        links: &[(IpAddr, u8)],
+    ) -> StepOutcome {
         if !self.is_active_gen(generation) {
             return StepOutcome::rejected();
         }
-        let persist = match self.tailnet.plan_update(json, links) {
-            Ok(persist) => persist,
-            Err(err) => return StepOutcome::plain(ApplyResult::BadDigest(err), SlotEffect::None),
-        };
+        let persist = self.tailnet.plan_update(digest, links);
         let snapshot = self.tailnet.snapshot();
         let confirmed = self.maybe_confirm();
-        let effect = if confirmed || snapshot.digest.effective_state() == MeshState::NeedsLogin {
+        let effect = if confirmed || snapshot.state() == MeshState::NeedsLogin {
             SlotEffect::RepublishAndNotify
         } else {
             SlotEffect::Republish
@@ -640,11 +642,11 @@ impl SlotState {
                 target_ver,
                 update,
             } => self.apply_tunnel(generation, target_ver, update),
-            SlotEvent::Netmap {
+            SlotEvent::Digest {
                 generation,
-                json,
+                digest,
                 links,
-            } => self.apply_netmap(generation, json, links),
+            } => self.apply_digest(generation, digest, links),
             SlotEvent::RefreshLinks { links } => {
                 if !self.phase.is_active() {
                     return StepOutcome::rejected();
@@ -670,7 +672,7 @@ struct SlotInner {
     store: Arc<crate::remembered::SuffixStore>,
     notify: Notify,
     events: watch::Sender<u64>,
-    traffic: ArcSwap<(u64, Vec<crate::control::Traffic>)>,
+    traffic: ArcSwap<(u64, Vec<concord_tailscale::Traffic>)>,
     traffic_sampling: Arc<Semaphore>,
     tasks: Tasks,
     probes: Probes,

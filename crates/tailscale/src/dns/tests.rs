@@ -3,15 +3,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
+use bytes::Bytes;
 use concord_common::sync::lock;
 use concord_common::waiters::Ticket;
-use concord_common::{Address, BoxStream, PacketBuf, PacketSession};
+use concord_common::{Address, BoxStream, PacketBuf, PacketSession, Tasks};
 use concord_tls::server::{Certs, ClientAuth, ServerOptions, TlsServer};
 use hickory_proto::op::{Message, OpCode};
+use http::header::{CONTENT_TYPE, HOST};
+use http::{Request, Response, Version};
+use http_body_util::{BodyExt as _, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::{http1, http2};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use super::*;
 use crate::testing::TestEnv;
@@ -223,7 +233,7 @@ async fn a_tailnet_resolver_is_asked_through_the_tailnet() {
     let env = TestEnv::new();
     let asked = Arc::new(tokio::sync::Notify::new());
     let heard = asked.clone();
-    env.on_udp_tailnet(move |_| {
+    env.on_udp_tailnet(move || {
         heard.notify_one();
         async { Err(io::ErrorKind::NetworkUnreachable.into()) }
     });
@@ -397,7 +407,8 @@ fn over_a_stream() -> BoxStream {
 async fn a_tailnet_resolver_answers_over_datagrams_or_a_stream() {
     for datagrams in [true, false] {
         let env = TestEnv::new();
-        env.on_udp_tailnet(move |to| {
+        let to: SocketAddr = "100.64.0.9:53".parse().unwrap();
+        env.on_udp_tailnet(move || {
             let (sent, replies) = mpsc::unbounded_channel();
             let session: Arc<dyn PacketSession> = Arc::new(Datagrams {
                 to,
@@ -411,7 +422,6 @@ async fn a_tailnet_resolver_answers_over_datagrams_or_a_stream() {
             let stream = (!datagrams).then(over_a_stream);
             async move { stream.ok_or_else(|| io::ErrorKind::ConnectionRefused.into()) }
         });
-        let to = "100.64.0.9:53".parse().unwrap();
         let plan = plan(vec![("corp.example", vec![Resolver::Plain(to)])]);
         let in_tailnet = &|_| true;
         let query = query("db.corp.example", RecordType::A);
@@ -421,57 +431,82 @@ async fn a_tailnet_resolver_answers_over_datagrams_or_a_stream() {
     }
 }
 
-/// One DNS over HTTPS exchange under a certificate for `doh.test`: the server's port, its
-/// certificate and the head of the request.
-async fn doh_server() -> (u16, String, oneshot::Receiver<String>) {
+/// What the server saw: the start of the TLS hello, and the request's version and host.
+type Heard = (Vec<u8>, Version, String);
+
+/// Answers one query. Gives its port and certificate.
+async fn doh_server(alpn: &str) -> (u16, String, oneshot::Receiver<Heard>) {
     let made = rcgen::generate_simple_self_signed(vec!["doh.test".to_owned()]).unwrap();
     let (pem, key) = (made.cert.pem(), made.signing_key.serialize_pem());
     let tls = TlsServer::new(&ServerOptions {
         certs: Arc::new(Certs::new(pem.as_bytes(), key.as_bytes()).unwrap()),
         client_auth: ClientAuth::None,
         client_ca_pem: None,
-        alpn: Vec::new(),
+        alpn: vec![alpn.as_bytes().to_vec()],
     })
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (heard, head) = oneshot::channel();
+    let (heard, seen) = oneshot::channel();
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let mut stream = tls.accept(stream).await.unwrap();
-        let query = query("a.corp.example", RecordType::A);
-        let mut request = Vec::new();
-        while !request.ends_with(&query) {
-            assert!(stream.read_buf(&mut request).await.unwrap() > 0);
-        }
-        let _ = heard.send(String::from_utf8_lossy(&request).into_owned());
-        let body = answer(&query, "192.0.2.1");
-        let length = body.len();
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {length}\r\n\r\n"
-        );
-        stream.write_all(head.as_bytes()).await.unwrap();
-        stream.write_all(&body).await.unwrap();
-        stream.flush().await.unwrap();
+        let mut hello = vec![0; 4096];
+        let len = stream.peek(&mut hello).await.unwrap();
+        hello.truncate(len);
+        let stream = tls.accept(stream).await.unwrap();
+        let by_h2 = stream.alpn() == Some(b"h2");
+        let heard = Arc::new(Mutex::new(Some((heard, hello))));
+        let service = service_fn(move |request: Request<Incoming>| {
+            let heard = heard.clone();
+            async move {
+                let host = match request.uri().authority() {
+                    Some(authority) => authority.to_string(),
+                    None => request.headers()[HOST].to_str().unwrap().to_owned(),
+                };
+                let (tx, hello) = lock(&heard).take().unwrap();
+                tx.send((hello, request.version(), host)).unwrap();
+                let query = request.into_body().collect().await.unwrap().to_bytes();
+                let response = Response::builder().header(CONTENT_TYPE, "application/dns-message");
+                response.body(Full::new(Bytes::from(answer(&query, "192.0.2.1"))))
+            }
+        });
+        let io = TokioIo::new(stream);
+        let _ = if by_h2 {
+            let tasks = Tasks::current(TaskTracker::new(), CancellationToken::new());
+            http2::Builder::new(tasks)
+                .serve_connection(io, service)
+                .await
+        } else {
+            http1::Builder::new().serve_connection(io, service).await
+        };
     });
-    (port, pem, head)
+    (port, pem, seen)
 }
 
 #[tokio::test]
 async fn an_http_resolver_is_dialed_at_its_addresses_and_verified_by_its_name() {
-    let (port, pem, head) = doh_server().await;
-    let env = TestEnv::trusting(&pem);
-    env.refuse("127.0.0.2");
-    let resolver = Resolver::Http {
-        url: format!("https://doh.test:{port}/dns-query"),
-        addrs: vec!["127.0.0.2".parse().unwrap(), "127.0.0.1".parse().unwrap()],
-    };
-    let plan = plan(vec![("corp.example", vec![resolver])]);
-    let query = query("a.corp.example", RecordType::A);
-    let reply = resolve(&plan, &env, &query, &|_| false).await.unwrap();
-    assert_eq!(data(&reply), ok(&["192.0.2.1"]));
-    let dialed = ["127.0.0.2", "127.0.0.1"].map(|addr| (addr.to_owned(), port));
-    assert_eq!(env.dialed(), dialed);
-    let host = format!("host: doh.test:{port}\r\n");
-    assert!(head.await.unwrap().contains(&host));
+    for (alpn, version) in [("h2", Version::HTTP_2), ("http/1.1", Version::HTTP_11)] {
+        let (port, pem, seen) = doh_server(alpn).await;
+        let env = TestEnv::trusting(&pem);
+        env.refuse("127.0.0.2");
+        let resolver = Resolver::Http {
+            url: format!("https://doh.test:{port}/dns-query"),
+            addrs: vec!["127.0.0.2".parse().unwrap(), "127.0.0.1".parse().unwrap()],
+        };
+        let plan = plan(vec![("corp.example", vec![resolver])]);
+        let query = query("a.corp.example", RecordType::A);
+        let reply = resolve(&plan, &env, &query, &|_| false).await.unwrap();
+        assert_eq!(data(&reply), ok(&["192.0.2.1"]));
+        let dialed = ["127.0.0.2", "127.0.0.1"].map(|addr| (addr.to_owned(), port));
+        assert_eq!(env.dialed(), dialed);
+        let (hello, used, host) = seen.await.unwrap();
+        assert_eq!((used, host), (version, format!("doh.test:{port}")));
+        // `supported_versions` with TLS 1.3 alone.
+        let only_tls13 = [0, 0x2b, 0, 3, 2, 3, 4];
+        assert!(
+            hello
+                .windows(only_tls13.len())
+                .any(|part| part == only_tls13)
+        );
+    }
 }

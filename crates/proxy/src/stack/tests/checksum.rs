@@ -23,9 +23,6 @@ impl DirectRx for Feed {
             visit(&slices);
         }
     }
-    fn try_drain_single(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-        false
-    }
     fn wake(&self) -> Arc<Notify> {
         self.wake.clone()
     }

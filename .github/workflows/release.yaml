@@ -59,7 +59,6 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: python3 -I tool/publish.py --build-version >> "$GITHUB_ENV"
 
-      - uses: ./.github/actions/go
       - uses: ./.github/actions/ca-bundle
 
       - name: Install musl toolchain
@@ -81,27 +80,12 @@ jobs:
             echo "AR_$key=$TARGET-ar"
             echo "BINDGEN_EXTRA_CLANG_ARGS_$key=--sysroot=$PWD/$TARGET/$TARGET/sysroot"
             echo "CARGO_TARGET_${key^^}_LINKER=$TARGET-gcc"
-            # Static musl cannot load the Tailscale shared library.
-            echo "CARGO_TARGET_${key^^}_RUSTFLAGS=-Ctarget-feature=-crt-static"
           } >> "$GITHUB_ENV"
 
       - name: Install NASM
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: choco install nasm --no-progress -y
-
-      - name: Install LLVM-MinGW for cgo
-        if: matrix.os == 'windows-11-arm'
-        shell: pwsh
-        run: |
-          $name = "llvm-mingw-20261202-ucrt-aarch64"
-          $zip = "$env:RUNNER_TEMP\$name.zip"
-          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/$name.zip" -OutFile $zip
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'cd0f47fbc4ce22b9b584fc57e0b9a0107fca4230c462c26302415834fa880d0a') {
-            throw "LLVM-MinGW checksum mismatch"
-          }
-          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
-          "MINGW_BIN=$env:RUNNER_TEMP\$name\bin" >> $env:GITHUB_ENV
 
       - name: Build native release on Windows
         if: runner.os == 'Windows'
@@ -112,11 +96,11 @@ jobs:
           if ((rustc -vV) -cnotcontains "host: $env:TARGET") { throw "Unexpected Rust host" }
           $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
           if ($arch -eq 'arm64') {
-            $env:Path = "$env:LIBCLANG_PATH;$env:MINGW_BIN;$env:Path"
-            $tools = 'aarch64-w64-mingw32-clang', 'clang-cl', 'ninja'
+            $env:Path = "$env:LIBCLANG_PATH;$env:Path"
+            $tools = 'clang-cl', 'ninja'
           } else {
             $env:Path = "C:\Program Files\NASM;$env:Path"
-            $tools = 'gcc', 'nasm'
+            $tools = @('nasm')
           }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" $arch && set" | ForEach-Object {
@@ -125,7 +109,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $link = (Get-Command link.exe).Source
           if ((Split-Path $link) -ne (Split-Path (Get-Command cl.exe).Source)) { throw "Unexpected linker: $link" }
-          Get-Command ($tools + 'link.exe' + 'cl.exe' + 'cargo' + 'rustc' + 'go') | Select-Object -ExpandProperty Source
+          Get-Command ($tools + 'link.exe' + 'cl.exe' + 'cargo' + 'rustc') | Select-Object -ExpandProperty Source
           cargo run --locked -p xtask -- dist --target "$env:TARGET" --out dist
 
       - name: Build release on Unix
@@ -148,10 +132,6 @@ jobs:
             apt-get install -qq -y qemu-user-static > /dev/null
             printf "rules:\n  - MATCH,DIRECT\n" > /tmp/config.yaml
             qemu-x86_64-static -cpu Westmere /dist/concord -t -c /tmp/config.yaml
-            # ld.so only warns about a library it cannot preload.
-            said=$(qemu-x86_64-static -cpu Westmere -E LD_PRELOAD=/dist/libconcord_tsnet.so /usr/bin/sleep 2 2>&1) ||
-              { echo "$said"; exit 1; }
-            if [ -n "$said" ]; then echo "$said"; exit 1; fi
           '
 
       - name: Package
@@ -159,8 +139,7 @@ jobs:
         run: |
           jq -e --arg version "$CONCORD_VERSION" '.version == $version' dist/dist.json
           core=$(jq -er '.core.file' dist/dist.json | tr -d '\r')
-          tsnet=$(jq -er '.tsnet.file' dist/dist.json | tr -d '\r')
-          members=("$core" "$tsnet" dist.json LICENSE THIRD_PARTY_NOTICES.md)
+          members=("$core" dist.json LICENSE THIRD_PARTY_NOTICES.md)
           cp LICENSE THIRD_PARTY_NOTICES.md dist/
           diff <(printf '%s\n' "${members[@]}" | LC_ALL=C sort) <(find dist -mindepth 1 -maxdepth 1 | sed 's|^dist/||' | LC_ALL=C sort)
           mkdir archives

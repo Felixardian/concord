@@ -11,6 +11,10 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+# The fake control server, relay and environment, for the tests of a crate that runs a node.
+testing = ["dep:rcgen", "dep:ruzstd", "dep:ts_noise", "tokio-util/codec", "tokio-util/io"]
+
 [dependencies]
 concord-common = { workspace = true, features = ["hyper", "io", "zstd"] }
 concord-platform = { workspace = true }
@@ -33,6 +37,8 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 quick-xml = { workspace = true }
 rand = { workspace = true }
+rcgen = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -44,6 +50,7 @@ tracing = { workspace = true }
 ts_capabilityversion = { workspace = true }
 ts_control_noise = { workspace = true }
 ts_keys = { workspace = true }
+ts_noise = { workspace = true, optional = true }
 ts_packet = { workspace = true }
 ts_tunnel = { workspace = true }
 url = { workspace = true }

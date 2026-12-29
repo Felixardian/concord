@@ -22,6 +22,7 @@ behaviour closely enough for its licence to matter, the project is listed here w
 | Xray-core XTLS Vision, via mihomo | MPL-2.0 | The Vision framing in `crates/proxy/src/vless/stream.rs`. Source for the MPL-covered work is this repository. |
 | meow-rs | MIT, Copyright (c) 2026 Max Lv | Leaf code and design, ported across crates. |
 | shoes (cfal) | MIT, Copyright (c) 2021-2023 Alex Lau | Protocol code, ported across `crates/proxy` and `crates/transport`. |
+| Tailscale (tailscale.com, as released in sagernet/tailscale v1.106.3-sing-box-1.15-mod.1) | BSD-3-Clause, Copyright (c) 2020 Tailscale Inc & contributors | The behaviour, wire formats and state file of the Tailscale node in `crates/tailscale`; the table of public DNS services in `crates/tailscale/src/control/providers.rs` follows `net/dns/publicdns`. |
 | sing-tun (SagerNet / MetaCubeX fork v0.4.28) | GPL-3.0-or-later | Policy-routing plan in `crates/tun/src/route/linux.rs` and forwarding rules in `crates/tun/src/stack/driver.rs` and `crates/netstack/src/wire.rs`. |
 | sing, sing-vmess, sing-shadowsocks2, sing-quic, sing-mux (MetaCubeX forks) | GPL-3.0-or-later | Behavioural reference for VMess, Shadowsocks 2022, QUIC-based protocols and sing-mux. The Hysteria2 realm client in `crates/proxy/src/hysteria2/realm` follows sing-quic `hysteria2/realm` (control API calls, STUN discovery, the punch packet format and the port-prediction rule) and is checked against mihomo's `hysteria2-realm` listener. |
 | shadowsocks-rust | MIT, Copyright (c) 2017 Y. T. Chung | Shadowsocks stream and AEAD behaviour in `crates/proxy`. |
@@ -68,19 +69,10 @@ Dependencies that need a note:
   `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`), under WireGuard LLC's Prebuilt Binaries
   License in `assets/wintun/LICENSE.txt`. It allows redistribution alongside software that uses the DLL only through
   the `wintun.h` API, which is all tun-rs does; the licence text has to ship with the core.
-- **The Tailscale library** (`crates/tsnet/go`, built into `libconcord_tsnet` and shipped beside the core) links Go
-  modules under their own licences, read from the module cache for the versions `go.sum` pins:
-  - BSD-3-Clause: the Go standard library, sagernet/tailscale (Tailscale Inc & contributors), filippo.io/edwards25519,
-    alexbrainman/sspi, dblohm7/wingoes, go-json-experiment/json, hdevalence/ed25519consensus,
-    tailscale/web-client-prebuilt, go4.org/netipx (The Inet.af AUTHORS), klauspost/compress, and the
-    Go Authors' golang.org/x/{crypto,exp,net,oauth2,sync,sys,term,text,time};
-  - BSD-2-Clause: godbus/dbus, huin/goupnp;
-  - ISC: coder/websocket;
-  - MIT: sagernet/wireguard-go (WireGuard LLC), gaissmai/bart, fxamacker/cbor, x448/float16, jsimonetti/rtnetlink,
-    mdlayher/netlink, mdlayher/socket, tailscale/certstore, tailscale/go-winio, golang.zx2c4.com/wintun,
-    golang.zx2c4.com/wireguard/windows;
-  - Apache-2.0: golang/groupcache, pires/go-proxyproto, safchain/ethtool, go4.org/mem;
-  - GPL-3.0: sagernet/sing.
+- **Tailscale's Rust crates** (`ts_capabilityversion`, `ts_control_noise`, `ts_keys`, `ts_noise`, `ts_packet`,
+  `ts_time`, `ts_tunnel` and `ts_util` 0.8.1, from https://github.com/tailscale/tailscale-rs): BSD-3-Clause, Copyright
+  (c) 2026 Tailscale Inc & contributors. The crates.io packages carry no licence file; `vendor/ts_tunnel` holds the
+  repository's `LICENSE` and its patent grant, `PATENTS`.
 - **EasyTier**: the core links `easytier-core` and `easytier-proto` from https://github.com/EasyTier/EasyTier at
   `2abb1676b475947e46c527b57acc5f296cb48482`, LGPL-3.0, Copyright (c) the EasyTier authors. `easytier-proto` is built
   from the changed copy in `vendor/easytier-proto/`, described in `vendor/PATCHES.md`.
@@ -104,6 +96,7 @@ These crates.io releases are copied into `vendor/` with changes and replace the 
 | quinn-proto | 0.11.19 | MIT OR Apache-2.0 |
 | rustls | 0.23.46 | Apache-2.0 OR ISC OR MIT |
 | shadowsocks | 1.25.0 | MIT |
+| ts_tunnel | 0.8.1 | BSD-3-Clause |
 | tun-rs | 2.8.16 | Apache-2.0 |
 
 `vendor/h2-tests/` copies `tests/h2-support` and `tests/h2-tests` from `hyperium/h2` tag `v0.4.20`
@@ -142,7 +135,11 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-### BSD-3-Clause (Cloudflare, Inc., in gotatun; and Iglou.eu and Adrien Kara, in go-wildcard)
+### BSD-3-Clause (Tailscale; Cloudflare, Inc., in gotatun; and Iglou.eu and Adrien Kara, in go-wildcard)
+
+Copyright (c) 2020 Tailscale Inc & contributors.
+
+Copyright (c) 2026 Tailscale Inc & contributors.
 
 Copyright (c) 2019 Cloudflare, Inc. All rights reserved.
 

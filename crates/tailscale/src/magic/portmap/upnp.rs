@@ -18,6 +18,7 @@ use quick_xml::{Reader, escape};
 use tokio::time::timeout;
 use url::{Host, Position, Url};
 
+use super::LIFETIME;
 use crate::types::Env;
 
 pub(super) const DISCOVERY_PORT: u16 = 1900;
@@ -133,14 +134,14 @@ impl Gateway<'_> {
         if answer.status() != StatusCode::OK {
             return Err(Failure::Status(answer.status()).into());
         }
-        Ok(self.listed(&place, answer.body()))
+        self.listed(&place, answer.body())
     }
 
-    fn listed(&self, described_at: &Url, description: &[u8]) -> Vec<Service> {
+    fn listed(&self, described_at: &Url, description: &[u8]) -> io::Result<Vec<Service>> {
         let (mut kind, mut control) = (None, String::new());
         let mut base = Some(described_at.clone());
         let mut found = Vec::new();
-        for (name, text) in elements(description) {
+        for (name, text) in elements(description)? {
             match name.as_str() {
                 "URLBase" if !text.is_empty() => base = self.resolve(described_at, &text),
                 "serviceType" => kind = SERVICES.into_iter().find(|known| *known == text),
@@ -159,7 +160,7 @@ impl Gateway<'_> {
                 Some(Service { kind, control })
             })
         });
-        known.collect()
+        Ok(known.collect())
     }
 
     /// `None` for a place that is not on the gateway.
@@ -176,7 +177,6 @@ impl Gateway<'_> {
         services: &[Service],
         own: SocketAddr,
         wanted: u16,
-        lifetime: u32,
     ) -> io::Result<(SocketAddr, Service)> {
         let (service, address) = self
             .choose(services)
@@ -191,7 +191,7 @@ impl Gateway<'_> {
             let why = format!("the router gives {address} as its external address");
             return Err(io::Error::other(why));
         }
-        let port = match self.add(service, own, wanted, lifetime).await {
+        let port = match self.add(service, own, wanted, LIFETIME).await {
             Err(Failure::Refused(INVALID_ARGS | ONLY_PERMANENT_LEASES)) => {
                 self.add(service, own, wanted, 0).await
             }
@@ -293,8 +293,15 @@ impl Gateway<'_> {
             .follow(&service.control, Method::POST, headers, body)
             .await?;
         let status = answer.status();
+        let answered = match elements(answer.body()) {
+            Ok(elements) if elements.last().is_some_and(|(name, _)| name == "Envelope") => elements,
+            Ok(_) => return Err(io::Error::other("the router did not answer in SOAP").into()),
+            Err(_) if status != StatusCode::OK => return Err(Failure::Status(status)),
+            Err(err) => return Err(err.into()),
+        };
+        let fault = answered.iter().any(|(name, _)| name == "Fault");
         let mut value = String::new();
-        for (name, text) in elements(answer.body()) {
+        for (name, text) in answered {
             if name == "errorCode"
                 && let Ok(code) = text.parse()
             {
@@ -304,10 +311,12 @@ impl Gateway<'_> {
                 value = text;
             }
         }
-        if status == StatusCode::OK {
-            Ok(value)
-        } else {
+        if status != StatusCode::OK {
             Err(Failure::Status(status))
+        } else if fault {
+            Err(io::Error::other("the router answered with a SOAP fault").into())
+        } else {
+            Ok(value)
         }
     }
 
@@ -387,10 +396,11 @@ fn no_place(url: &str) -> io::Error {
 }
 
 /// Each element by its local name, with the text in it since the tag before its end. They come as
-/// they end, up to where the document is malformed.
-fn elements(document: &[u8]) -> Vec<(String, String)> {
+/// they end, the root last. What follows the root is not read, as by Go's decoder.
+fn elements(document: &[u8]) -> io::Result<Vec<(String, String)>> {
     let mut reader = Reader::from_reader(document);
-    let (mut found, mut text) = (Vec::new(), String::new());
+    reader.config_mut().expand_empty_elements = true;
+    let (mut found, mut text, mut depth) = (Vec::new(), String::new(), 0);
     loop {
         match reader.read_event() {
             Ok(Event::Text(part)) => text.push_str(&part.decode().unwrap_or_default()),
@@ -402,13 +412,21 @@ fn elements(document: &[u8]) -> Vec<(String, String)> {
                     text.push_str(escape::resolve_xml_entity(&name).unwrap_or_default());
                 }
             }
-            Ok(Event::Start(_) | Event::Empty(_)) => text.clear(),
+            Ok(Event::Start(_)) => {
+                depth += 1;
+                text.clear();
+            }
             Ok(Event::End(tag)) => {
                 let name = String::from_utf8_lossy(tag.local_name().into_inner()).into_owned();
                 found.push((name, text.trim().to_owned()));
                 text.clear();
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(found);
+                }
             }
-            Ok(Event::Eof) | Err(_) => return found,
+            Ok(Event::Eof) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Err(err) => return Err(io::Error::other(err)),
             Ok(_) => {}
         }
     }

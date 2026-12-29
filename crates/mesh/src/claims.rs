@@ -10,9 +10,10 @@ use std::sync::Arc;
 use concord_common::addr::unmap;
 use concord_common::cidr::parse_prefix;
 use concord_common::domain::has_suffix;
-use concord_common::mesh::name_key;
+use concord_common::mesh::{MeshState, name_key};
+use concord_tailscale::{Digest, DigestPeer};
 
-use crate::digest::{Digest, Peer};
+use crate::tailnet;
 
 #[derive(Debug, Default)]
 pub struct Claims {
@@ -96,7 +97,7 @@ fn canonical(name: &str) -> String {
     name_key(name).into_owned()
 }
 
-fn display_name(peer: &Peer) -> Arc<str> {
+fn display_name(peer: &DigestPeer) -> Arc<str> {
     let name = if peer.name.is_empty() {
         peer.dns_name.as_str()
     } else {
@@ -110,7 +111,7 @@ impl Claims {
     /// prefix length: a subnet route that shares addresses with one would take what the device
     /// reaches without the tailnet, so it is left out.
     pub fn new(digest: &Digest, links: &[(IpAddr, u8)]) -> Claims {
-        if !digest.running() {
+        if tailnet::state(digest) != MeshState::Running {
             return Claims::default();
         }
         let dns = &digest.dns;
@@ -301,12 +302,14 @@ pub fn under_any(host: &str, suffixes: &[String]) -> bool {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use concord_tailscale::{BackendState, DigestRecord};
 
-    fn digest() -> Digest {
-        serde_json::from_value(json!({
+    use super::*;
+    use crate::testing::digest;
+
+    fn sample() -> Digest {
+        let sample = json!({
             "state": "Running",
-            "magic_dns_suffix": "tail.example",
             "self": {"id": "s", "name": "laptop", "dns_name": "laptop.tail.example",
                      "addrs": ["100.64.0.1", "fd7a::1"]},
             "peers": [
@@ -322,8 +325,8 @@ mod tests {
                 "forward": ["corp.example"],
                 "extra": [{"name": "db.other.example.", "value": "10.1.0.9"}],
             },
-        }))
-        .unwrap()
+        });
+        Arc::unwrap_or_clone(digest(&sample.to_string()))
     }
 
     fn ip(text: &str) -> IpAddr {
@@ -332,7 +335,7 @@ mod tests {
 
     #[test]
     fn names_under_a_route_host_records_and_completed_labels_are_the_tailnets() {
-        let claims = Claims::new(&digest(), &[]);
+        let claims = Claims::new(&sample(), &[]);
         for name in [
             "phone.tail.example",
             "Phone.Tail.Example.",
@@ -363,7 +366,7 @@ mod tests {
 
     #[test]
     fn the_magicdns_suffix_is_the_tailnets_only_while_its_resolver_answers_for_it() {
-        let mut digest = digest();
+        let mut digest = sample();
         digest.dns.local.clear();
         let claims = Claims::new(&digest, &[]);
         for name in ["phone.tail.example", "phone", "git.corp.example"] {
@@ -377,7 +380,7 @@ mod tests {
 
     #[test]
     fn a_search_domain_that_is_forwarded_takes_every_single_label() {
-        let mut digest = digest();
+        let mut digest = sample();
         digest.dns.search.push("corp.example".into());
         let claims = Claims::new(&digest, &[]);
         assert!(claims.name("printer"));
@@ -386,7 +389,7 @@ mod tests {
 
     #[test]
     fn a_single_label_stands_only_for_the_names_the_tailnet_holds() {
-        let mut digest = digest();
+        let mut digest = sample();
         digest.dns.search = vec![
             "lan.example".into(),
             "tail.example".into(),
@@ -415,7 +418,7 @@ mod tests {
 
     #[test]
     fn peers_and_accepted_routes_are_the_tailnets_but_not_this_device() {
-        let claims = Claims::new(&digest(), &[]);
+        let claims = Claims::new(&sample(), &[]);
         assert_eq!(owner(&claims, "100.64.0.2"), Some("phone"));
         assert_eq!(owner(&claims, "fd7a::2"), Some("phone"));
         assert_eq!(owner(&claims, "::ffff:100.64.0.3"), Some("router"));
@@ -442,13 +445,13 @@ mod tests {
             (ip("100.64.0.1"), 32),
             (ip("127.0.0.1"), 8),
         ];
-        let claims = Claims::new(&digest(), &links);
+        let claims = Claims::new(&sample(), &links);
         assert_eq!(claims.addr(ip("192.168.1.7")), None);
         assert_eq!(owner(&claims, "10.1.9.9"), Some("10.1.0.0/16"));
         assert_eq!(claims.left_out().len(), 1, "{:?}", claims.left_out());
         assert_eq!(claims.left_out()[0].route, "192.168.1.0/24 of router");
 
-        let mut narrower = digest();
+        let mut narrower = sample();
         narrower.peers[1].routes = vec!["192.168.1.128/25".into(), "fd00:1:0:0:8000::/65".into()];
         let links = [(ip("192.168.1.20"), 24), (ip("fd00:1::20"), 64)];
         let claims = Claims::new(&narrower, &links);
@@ -462,7 +465,7 @@ mod tests {
 
     #[test]
     fn a_service_address_is_the_tailnets_also_on_a_network_it_overlaps() {
-        let mut digest = digest();
+        let mut digest = sample();
         digest.peers[1].routes.clear();
         digest.peers[1].hosted_addrs = vec![ip("100.100.20.5")];
         let claims = Claims::new(&digest, &[(ip("100.100.0.9"), 10)]);
@@ -473,7 +476,7 @@ mod tests {
 
     #[test]
     fn an_ipv4_mapped_prefix_is_the_ipv4_network_it_names() {
-        let mut digest = digest();
+        let mut digest = sample();
         digest.peers[1].routes = vec!["::ffff:10.1.0.0/112".into(), "::ffff:0.0.0.0/64".into()];
         let claims = Claims::new(&digest, &[]);
         assert_eq!(owner(&claims, "10.1.9.9"), Some("::ffff:10.1.0.0/112"));
@@ -488,7 +491,7 @@ mod tests {
 
     #[test]
     fn this_devices_own_tailnet_address_is_never_a_peer_or_inside_a_route() {
-        let mut digest = digest();
+        let mut digest = sample();
         digest.peers[1].routes = vec!["100.64.0.0/24".into()];
         digest.peers[0].addrs.push(ip("100.64.0.1"));
         let claims = Claims::new(&digest, &[(ip("100.64.0.1"), 32)]);
@@ -499,7 +502,7 @@ mod tests {
 
     #[test]
     fn a_single_label_is_completed_the_way_the_tailnets_resolver_would_answer_it() {
-        let mut digest = digest();
+        let mut digest = sample();
         digest.dns.search = vec!["tail.example".into(), "corp.example".into()];
         let claims = Claims::new(&digest, &[]);
         assert_eq!(
@@ -512,7 +515,7 @@ mod tests {
         digest.dns.local.push("dev.corp.example".into());
         let shadowed = Claims::new(&digest, &[]);
         assert!(!shadowed.name("printer"));
-        digest.dns.extra.push(crate::digest::Record {
+        digest.dns.extra.push(DigestRecord {
             name: "printer.dev.corp.example".into(),
             ..Default::default()
         });
@@ -521,9 +524,13 @@ mod tests {
 
     #[test]
     fn a_node_that_is_not_running_holds_nothing() {
-        for state in ["NeedsLogin", "Starting", "Stopped", ""] {
-            let mut digest = digest();
-            digest.state = state.into();
+        for state in [
+            BackendState::NeedsLogin,
+            BackendState::NeedsApproval,
+            BackendState::Starting,
+        ] {
+            let mut digest = sample();
+            digest.state = state;
             let claims = Claims::new(&digest, &[]);
             assert!(!claims.name("phone.tail.example") && claims.addr(ip("100.64.0.2")).is_none());
             assert!(!claims.has_subnets());

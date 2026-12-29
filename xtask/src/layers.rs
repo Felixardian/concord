@@ -51,11 +51,6 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
         &["concord-common", "concord-platform", "concord-tls"],
     ),
     (
-        "concord-tsnet",
-        Opt::Inherit,
-        &["concord-common", "concord-platform"],
-    ),
-    (
         "concord-net",
         Opt::Speed,
         &["concord-common", "concord-platform"],
@@ -82,7 +77,6 @@ const LAYERS: &[(&str, Opt, &[&str])] = &[
             "concord-proxy",
             "concord-tailscale",
             "concord-tls",
-            "concord-tsnet",
         ],
     ),
     (

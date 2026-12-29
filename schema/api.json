@@ -1327,16 +1327,6 @@
           "format": "uint64",
           "minimum": 0
         },
-        "tailscale": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TailscaleStats"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "tun": {
           "anyOf": [
             {
@@ -1682,19 +1672,6 @@
       },
       "required": [
         "mainTableBytes"
-      ]
-    },
-    "TailscaleStats": {
-      "type": "object",
-      "properties": {
-        "goBytes": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "goBytes"
       ]
     },
     "TunStats": {
@@ -4656,7 +4633,7 @@
             "string",
             "null"
           ],
-          "description": "The name of the default network's interface, empty when there is none. Only an Android or\nHarmonyOS host gives it: Tailscale cannot look it up there."
+          "description": "The name of the default network's interface, empty when there is none. Only an Android or\nHarmonyOS host gives it. The joined networks take its presence for a change of link, also\nwithout `interfaceChanged`; the name itself is not read."
         },
         "gateway": {
           "type": [
@@ -5755,7 +5732,7 @@
         },
         "via": {
           "type": "string",
-          "description": "The peer's endpoint for `direct`, the relay's region for `relay`, the peer relay's\nendpoint (`ip:port:vni:<id>`) for `peer`."
+          "description": "The peer's endpoint for `direct`, the relay's region for `relay`."
         }
       },
       "required": [
@@ -5768,8 +5745,7 @@
       "type": "string",
       "enum": [
         "direct",
-        "relay",
-        "peer"
+        "relay"
       ],
       "description": "How a ping reached its peer."
     },

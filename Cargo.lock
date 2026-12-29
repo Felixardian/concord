@@ -488,7 +488,6 @@ dependencies = [
  "concord-ipc",
  "concord-proto",
  "concord-test-support",
- "concord-tsnet",
  "h3",
  "h3-quinn",
  "hex",
@@ -1240,6 +1239,7 @@ dependencies = [
  "concord-platform",
  "concord-proxy",
  "concord-rules",
+ "concord-tailscale",
  "concord-test-support",
  "concord-tls",
  "concord-tun",
@@ -1387,7 +1387,6 @@ version = "0.1.1"
 dependencies = [
  "arc-swap",
  "async-trait",
- "base64 0.23.1",
  "concord-common",
  "concord-config",
  "concord-net",
@@ -1396,11 +1395,10 @@ dependencies = [
  "concord-proxy",
  "concord-tailscale",
  "concord-tls",
- "concord-tsnet",
  "gotatun",
  "hickory-proto 0.26.3",
- "serde",
  "serde_json",
+ "tempfile",
  "time",
  "tokio",
  "tokio-util",
@@ -1495,7 +1493,6 @@ name = "concord-netstack"
 version = "0.1.1"
 dependencies = [
  "concord-common",
- "concord-netstack",
  "concord-platform",
  "concord-test-support",
  "futures-util",
@@ -1813,23 +1810,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
-]
-
-[[package]]
-name = "concord-tsnet"
-version = "0.1.1"
-dependencies = [
- "concord-common",
- "concord-platform",
- "libc",
- "libloading 0.9.0",
- "rustix",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

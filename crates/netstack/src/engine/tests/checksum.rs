@@ -105,10 +105,6 @@ fn establish(stack: &mut TcpStack, out: &mut Sent, peer: &mut Peer) -> NetStream
     stack.take_accepted().unwrap().stream
 }
 
-fn rcv_nxt(stack: &TcpStack) -> u32 {
-    stack.slots[0].conn.as_deref().unwrap().tcb.rcv_nxt().0
-}
-
 async fn read(stream: &mut NetStream, len: usize) -> Vec<u8> {
     let mut got = vec![0; len];
     tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut got))
@@ -134,7 +130,6 @@ async fn segments_with_a_valid_checksum_are_delivered_as_sent() {
             stack.poll(&mut out);
             assert_eq!(read(&mut stream, len).await, payload);
             seq += len as u32;
-            assert_eq!(rcv_nxt(&stack), seq);
         }
     }
 }
@@ -156,7 +151,6 @@ async fn a_segment_with_a_bad_checksum_is_neither_delivered_nor_acknowledged() {
             tokio::time::advance(Duration::from_millis(300)).await;
             stack.poll(&mut out);
             assert!(out.0.is_empty(), "a dropped segment drew a reply");
-            assert_eq!(rcv_nxt(&stack), DATA);
             let mut byte = [0];
             tokio::select! {
                 biased;
@@ -170,7 +164,6 @@ async fn a_segment_with_a_bad_checksum_is_neither_delivered_nor_acknowledged() {
             );
             stack.poll(&mut out);
             assert_eq!(read(&mut stream, 7).await, b"payload");
-            assert_eq!(rcv_nxt(&stack), DATA + 7);
         }
     }
 }

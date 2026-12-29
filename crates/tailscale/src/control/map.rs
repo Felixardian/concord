@@ -19,7 +19,7 @@ use crate::wire::derp::DerpMap;
 use crate::wire::dns::DnsConfig;
 use crate::wire::filter::FilterRule;
 use crate::wire::hostinfo::Hostinfo;
-use crate::wire::map::{DisplayMessage, MapRequest, MapResponse, TkaInfo};
+use crate::wire::map::{MapRequest, MapResponse, TkaInfo};
 use crate::wire::node::{Node, PeerChange};
 use crate::wire::register::UserProfile;
 
@@ -48,8 +48,6 @@ pub(crate) struct Tailnet {
     /// By name; the rules of all of them count. A name without rules allows nothing.
     pub(crate) filters: BTreeMap<String, Vec<FilterRule>>,
     pub(crate) lock: Option<TkaInfo>,
-    pub(crate) health: Vec<String>,
-    pub(crate) messages: BTreeMap<String, DisplayMessage>,
     /// How far the server's clock is ahead of this one's.
     pub(crate) clock_ahead: time::Duration,
 }
@@ -198,10 +196,6 @@ impl Tailnet {
         if let Some(info) = response.tka_info {
             changed |= replace(&mut self.lock, Some(info));
         }
-        if let Some(health) = response.health {
-            changed |= replace(&mut self.health, health);
-        }
-        changed |= patch_named(&mut self.messages, response.display_messages);
         changed
     }
 }
@@ -479,9 +473,9 @@ mod tests {
         let mut tailnet = Tailnet::default();
         let first = format!(
             r#"{{"Node":{{"ID":9,"Capabilities":["a-cap"]}},"Peers":[{},{}],"Domain":"d",
-            "PacketFilter":[{{"SrcIPs":["*"]}}],"Health":["sick"],
+            "PacketFilter":[{{"SrcIPs":["*"]}}],
             "DERPMap":{{"HomeParams":{{"RegionScore":{{"1":0.5}}}},
-            "Regions":{{"1":{{"RegionID":1}},"2":null}}}}}}"#,
+            "Regions":{{"1":{{}},"2":null}}}}}}"#,
             peer(1, 1),
             peer(2, 2),
         );
@@ -569,14 +563,13 @@ mod tests {
         let mut tailnet = start();
         assert!(!apply(
             &mut tailnet,
-            r#"{"PacketFilter":null,"Health":null,"Peers":null,"Domain":""}"#
+            r#"{"PacketFilter":null,"Peers":null,"Domain":""}"#
         ));
         assert_eq!(tailnet.filters["base"].len(), 1);
-        assert_eq!((tailnet.health.len(), tailnet.peers.len()), (1, 2));
+        assert_eq!(tailnet.peers.len(), 2);
 
-        assert!(apply(&mut tailnet, r#"{"PacketFilter":[],"Health":[]}"#));
+        assert!(apply(&mut tailnet, r#"{"PacketFilter":[]}"#));
         assert!(tailnet.filters["base"].is_empty());
-        assert!(tailnet.health.is_empty());
 
         apply(&mut tailnet, r#"{"PacketFilters":{"x":[{}],"y":[]}}"#);
         assert_eq!(tailnet.filters.len(), 3);
@@ -587,10 +580,6 @@ mod tests {
             r#"{"PacketFilter":[{}],"PacketFilters":{"*":null,"z":[]}}"#,
         );
         assert_eq!(tailnet.filters.keys().collect::<Vec<_>>(), ["z"]);
-
-        apply(&mut tailnet, r#"{"DisplayMessages":{"a":{},"b":{}}}"#);
-        apply(&mut tailnet, r#"{"DisplayMessages":{"*":null,"c":{}}}"#);
-        assert_eq!(tailnet.messages.keys().collect::<Vec<_>>(), ["c"]);
     }
 
     #[test]

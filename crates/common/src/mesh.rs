@@ -52,7 +52,6 @@ pub use claims::{
 #[cfg(feature = "io")]
 pub use control::{
     CONTROL_TIMEOUT, MeshControl, MeshLogin, MeshPath, MeshPeer, MeshPing, MeshState, MeshStatus,
-    timeout_ms,
 };
 
 /// A file a network keeps what it remembers in. The engine gives one that reads and replaces
@@ -221,13 +220,6 @@ mod control {
     /// Upper bound on a single runtime control call (`logout`, `ping`, `traffic`).
     pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
-    /// Converts a duration to non-zero milliseconds for wire `timeout_ms` fields.
-    pub fn timeout_ms(wait: Duration) -> u64 {
-        u64::try_from(wait.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(u64::from(!wait.is_zero()))
-    }
-
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub enum MeshState {
         #[default]
@@ -287,7 +279,6 @@ mod control {
     pub enum MeshPath {
         Direct(String),
         Relay(String),
-        Peer(String),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]

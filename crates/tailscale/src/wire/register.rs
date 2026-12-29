@@ -12,8 +12,6 @@ use crate::types::Secret;
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct OverTlsPublicKeyResponse {
     #[serde(with = "keys::optional")]
-    pub(crate) legacy_public_key: Option<MachinePublicKey>,
-    #[serde(with = "keys::optional")]
     pub(crate) public_key: Option<MachinePublicKey>,
 }
 

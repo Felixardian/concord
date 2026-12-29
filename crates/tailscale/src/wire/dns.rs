@@ -15,8 +15,6 @@ pub(crate) struct DnsConfig {
     pub(crate) domains: Vec<String>,
     pub(crate) proxied: bool,
     #[serde(deserialize_with = "nullable::or_default")]
-    pub(crate) cert_domains: Vec<String>,
-    #[serde(deserialize_with = "nullable::or_default")]
     pub(crate) extra_records: Vec<DnsRecord>,
     #[serde(deserialize_with = "nullable::or_default")]
     pub(crate) exit_node_filtered_set: Vec<String>,

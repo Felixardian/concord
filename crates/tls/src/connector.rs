@@ -187,7 +187,7 @@ impl TlsConnector {
             policy,
             alpn,
             client_auth,
-            false,
+            options.tls13_only,
             options.ech_config_list.as_deref(),
         )?;
         Ok(Self {

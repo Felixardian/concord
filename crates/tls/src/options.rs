@@ -53,6 +53,8 @@ pub struct TlsOptions {
     pub server_name: Option<String>,
     pub alpn: Vec<String>,
     pub skip_cert_verify: bool,
+    /// Read by the plain rustls hello alone: a fingerprint, REALITY and JLS bring their own.
+    pub tls13_only: bool,
     pub name_cert_verify: Option<String>,
     /// SHA-256 certificate pin, hex with optional colons.
     pub fingerprint: Option<String>,

@@ -1,6 +1,5 @@
 //! Whole nodes against the fake control server and relay, over loopback.
 
-mod interop;
 mod lock;
 mod login;
 mod network;
@@ -18,10 +17,10 @@ use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use concord_common::{BoxStream, IpVersion, PacketSession, Tasks};
 use concord_platform::HomeDir;
-use concord_tls::TlsConnector;
+use concord_tls::TrustStore;
 use serde_json::{Value, json};
 use tokio::net::UdpSocket;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -29,7 +28,8 @@ use ts_keys::{MachineKeyPair, NodeKeyPair};
 
 use crate::testing::{Device, FakeControl, FakeRelay, TestEnv};
 use crate::{
-    BackendState, DeviceDns, Env, Inbound, LoginPhase, Node, NodeConfig, NodeView, Secret,
+    BackendState, DeviceDns, Env, Inbound, LoginPhase, Node, NodeConfig, NodeError, NodeView,
+    Secret, Started,
 };
 
 /// The key the recorded Go states were signed in with.
@@ -82,16 +82,16 @@ impl Env for DeafUdp {
         self.0.dial_tailnet(to).await
     }
 
-    async fn udp_tailnet(&self, to: SocketAddr) -> io::Result<Arc<dyn PacketSession>> {
-        self.0.udp_tailnet(to).await
+    async fn udp_tailnet(&self) -> io::Result<Arc<dyn PacketSession>> {
+        self.0.udp_tailnet().await
     }
 
     async fn ping(&self, to: IpAddr) -> io::Result<Duration> {
         self.0.ping(to).await
     }
 
-    fn tls(&self) -> &TlsConnector {
-        self.0.tls()
+    fn trust(&self) -> &Arc<TrustStore> {
+        self.0.trust()
     }
 
     fn device_dns(&self) -> DeviceDns {
@@ -149,9 +149,12 @@ impl Machine {
         let tasks = Tasks::current(tracker.clone(), CancellationToken::new());
         let env = Arc::new(DeafUdp(self.env.clone()));
         let stop = CancellationToken::new();
-        let mut node = Node::start(self.config(), env, &tasks, stop.clone());
+        let Started {
+            node,
+            inbound,
+            ended,
+        } = Node::start(self.config(), env, &tasks, stop.clone());
         let view = node.view();
-        let inbound = node.take_inbound().unwrap();
         let epoch = view.borrow().epoch;
         Running {
             node,
@@ -159,6 +162,7 @@ impl Machine {
             tracker,
             stop,
             inbound,
+            ended,
             epoch,
             waiting: VecDeque::new(),
             seen: HashSet::new(),
@@ -244,6 +248,7 @@ struct Running {
     tracker: TaskTracker,
     stop: CancellationToken,
     inbound: Inbound,
+    ended: oneshot::Receiver<NodeError>,
     /// The identity [`Self::attach`] opened the queues for.
     epoch: crate::IdentityEpoch,
     waiting: VecDeque<Vec<u8>>,

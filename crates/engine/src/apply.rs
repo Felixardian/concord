@@ -524,7 +524,7 @@ pub(crate) async fn build(
     )
     .await?;
     let nodes = outbounds.env().nodes.clone();
-    let mesh_spec = tailscale_spec(env, home, &profile, staged_mesh, &dns, nodes)?;
+    let mesh_spec = tailscale_spec(env, home, &profile, staged_mesh, &dns, nodes, &trust)?;
 
     let warnings = ConfigWarnings::new(&profile, &outbounds);
     log_warnings(&warnings.read());

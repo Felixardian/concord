@@ -1,3 +1,4 @@
+#[cfg(target_os = "macos")]
 use std::mem::offset_of;
 use std::net::Ipv4Addr;
 
@@ -15,6 +16,19 @@ const RTF_BLACKHOLE: i32 = 0x1000;
 const RTF_IFSCOPE: i32 = 0x100_0000;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 30;
+const HEADER: usize = 92;
+const INDEX_AT: usize = 4;
+const FLAGS_AT: usize = 8;
+const ADDRS_AT: usize = 12;
+
+/// `libc` has the header for macOS alone; iOS has the same.
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(HEADER == size_of::<libc::rt_msghdr>());
+    assert!(INDEX_AT == offset_of!(libc::rt_msghdr, rtm_index));
+    assert!(FLAGS_AT == offset_of!(libc::rt_msghdr, rtm_flags));
+    assert!(ADDRS_AT == offset_of!(libc::rt_msghdr, rtm_addrs));
+};
 
 fn read<const N: usize>(buf: &[u8], at: usize) -> Option<[u8; N]> {
     buf.get(at..at.checked_add(N)?)?.try_into().ok()
@@ -51,18 +65,17 @@ pub struct Route {
 }
 
 pub fn parse_dump(buf: &[u8]) -> Vec<Route> {
-    let header = std::mem::size_of::<libc::rt_msghdr>();
     let mut routes = Vec::new();
     let mut at = 0;
     while let Some(length) = read::<2>(buf, at).map(u16::from_ne_bytes) {
         let length = usize::from(length);
-        let Some(message) = buf.get(at..at + length).filter(|_| length >= header) else {
+        let Some(message) = buf.get(at..at + length).filter(|_| length >= HEADER) else {
             break;
         };
         at += length;
-        let index = read::<2>(message, offset_of!(libc::rt_msghdr, rtm_index));
-        let flags = read::<4>(message, offset_of!(libc::rt_msghdr, rtm_flags));
-        let addrs = read::<4>(message, offset_of!(libc::rt_msghdr, rtm_addrs));
+        let index = read::<2>(message, INDEX_AT);
+        let flags = read::<4>(message, FLAGS_AT);
+        let addrs = read::<4>(message, ADDRS_AT);
         let (Some(index), Some(flags), Some(addrs)) = (index, flags, addrs) else {
             continue;
         };
@@ -70,7 +83,7 @@ pub fn parse_dump(buf: &[u8]) -> Vec<Route> {
         if flags & RTF_UP == 0 || flags & (RTF_HOST | RTF_REJECT | RTF_BLACKHOLE) != 0 {
             continue;
         }
-        let [destination, gateway, netmask] = sockaddr_slots(message, header, addrs);
+        let [destination, gateway, netmask] = sockaddr_slots(message, HEADER, addrs);
         let mask_is_zero = netmask.is_none_or(|mask| mask.iter().skip(4).all(|byte| *byte == 0));
         if destination.is_some_and(is_default_destination) && mask_is_zero {
             let gateway = gateway.filter(|gateway| gateway.get(1) == Some(&AF_INET));
@@ -162,26 +175,13 @@ mod tests {
     }
 
     fn message(index: u16, flags: i32, addrs: &[Vec<u8>], bits: i32) -> Vec<u8> {
-        let header = std::mem::size_of::<libc::rt_msghdr>();
-        let mut bytes = vec![0u8; header];
+        let mut bytes = vec![0u8; HEADER];
         let put = |bytes: &mut Vec<u8>, at: usize, value: &[u8]| {
             bytes[at..at + value.len()].copy_from_slice(value)
         };
-        put(
-            &mut bytes,
-            offset_of!(libc::rt_msghdr, rtm_index),
-            &index.to_ne_bytes(),
-        );
-        put(
-            &mut bytes,
-            offset_of!(libc::rt_msghdr, rtm_flags),
-            &flags.to_ne_bytes(),
-        );
-        put(
-            &mut bytes,
-            offset_of!(libc::rt_msghdr, rtm_addrs),
-            &bits.to_ne_bytes(),
-        );
+        put(&mut bytes, INDEX_AT, &index.to_ne_bytes());
+        put(&mut bytes, FLAGS_AT, &flags.to_ne_bytes());
+        put(&mut bytes, ADDRS_AT, &bits.to_ne_bytes());
         for addr in addrs {
             bytes.extend_from_slice(addr);
             bytes.resize(bytes.len().next_multiple_of(4), 0);

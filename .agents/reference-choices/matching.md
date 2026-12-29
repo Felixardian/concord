@@ -121,7 +121,7 @@ Concord already takes these from the references; keep them unless the reference 
   are joined (`:619-624`, `:645`); one with no payload taken is kept in order or strictly inside the window
   (`:604-616`). An ACK beyond what was
   sent is answered with an ACK and the rest of the segment is dropped in the synchronized states, established and
-  closing (`stack_go_tcp_ack.go:102-109`), before any payload reaches a socket, the inline receive path included. An
+  closing (`stack_go_tcp_ack.go:102-109`), before any payload reaches a socket. An
   ACK is ahead or behind by its signed distance from SND.UNA, so one half the sequence space off is behind
   (`:100-102`, `stack_go_tcp_input.go:384-387`). In the passive handshake an ACK past ISS+1 is answered with a bare
   ACK, and one short of it resets and closes the connection (`stack_go_tcp_ack.go:111-123`). In the active handshake
@@ -145,11 +145,9 @@ Concord already takes these from the references; keep them unless the reference 
   `a_bare_fin_on_the_right_edge_behind_a_hole_is_not_kept`, `an_in_order_fin_is_taken_before_held_segments_join`,
   `an_ack_for_unsent_data_in_fin_wait_1_drops_the_whole_segment`,
   `an_ack_for_unsent_data_in_established_drops_the_payload_too`,
-  `a_segment_acknowledging_unsent_data_is_not_written_inline`,
   `a_handshake_ack_past_the_syn_ack_is_only_acknowledged`,
   `a_handshake_ack_short_of_the_syn_ack_resets_the_connection`,
   `a_segment_with_an_older_timestamp_is_refused_and_echo_follows_the_acked_edge`,
-  `a_segment_with_an_older_timestamp_is_not_written_inline`,
   `a_handshake_ack_half_the_sequence_space_off_is_behind`, `an_ack_half_the_sequence_space_off_is_an_old_one`,
   `a_segment_received_before_is_reported_whatever_refuses_it`, `time_wait_answers_only_a_fin_and_goes_on_any_reset`,
   `a_timestamp_is_taken_from_a_segment_without_an_ack`, `data_right_behind_a_syn_ack_gives_its_timestamp` and
@@ -160,15 +158,15 @@ Concord already takes these from the references; keep them unless the reference 
   (`stack_go.go:75-77`) and drops a segment that fails it before demultiplexing (`stack_go_engine.go:700`,
   `:751-783`). The user-space stack WireGuard, OpenVPN, MASQUE, EasyTier and Tailscale run sets
   `netstack::StackConfig::verify_tcp_checksum`, which drops such a segment before it opens, resets or feeds a
-  connection, the inline receive path included; the TUN driver leaves it off.
+  connection; the TUN driver leaves it off.
   `a_tunnel_stack_drops_a_segment_with_a_bad_checksum`, `a_direct_receive_stack_drops_a_segment_with_a_bad_checksum`,
-  `a_reassembled_segment_is_checked_against_its_checksum`, `a_segment_with_a_bad_checksum_is_not_written_inline` and
+  `a_reassembled_segment_is_checked_against_its_checksum` and
   `a_tcp_segment_from_the_device_is_taken_without_verifying_its_checksum` hold it.
 
 - [language-neutral] **Tunnel stack ICMP errors** follow sing-tun `611d83b7`'s Go stack, which hands an ICMP error to
   the connection whose segment it quotes (`stack_go_engine.go:791-793`); the user-space stack WireGuard, OpenVPN,
   MASQUE and Tailscale run does the same for errors addressed to it (`crates/netstack/src/engine.rs`
-  (`TcpStack::icmp_error`)), whether they arrive on its channel or Tailscale's direct receive ring, and the TUN driver
+  (`TcpStack::icmp_error`)), whether they arrive on its channel or Tailscale's direct receive queue, and the TUN driver
   hands it every ICMP message from the device but an echo request (`crates/tun/src/stack/driver/dispatch.rs`
   (`on_icmp`)). sing-tun reads an
   error by the packet's protocol number (`stack_go_engine.go:771-782`, `stack_go_dial.go:226-229`); Concord's IPv4 and

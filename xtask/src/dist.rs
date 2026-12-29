@@ -1,13 +1,10 @@
-//! `xtask dist --target <triple> --out <dir>`: a release core for `<triple>` with the Tailscale
-//! library it pins, both put in `<dir>` with `dist.json` naming them and what they were built
-//! from. A host takes the manifest only from a run that succeeded: once the old one is removed,
-//! a run that fails before the new one is renamed into place leaves none.
+//! `xtask dist`: a release core for a target, with the `dist.json` a host reads. A run that fails leaves no `dist.json`.
 
 mod environment;
 mod inputs;
 
 use std::collections::BTreeSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -31,9 +28,6 @@ struct Options {
 #[derive(Debug)]
 struct Built {
     core: PathBuf,
-    library: PathBuf,
-    /// The hash the core was built to demand of the library.
-    pin: Option<String>,
     version: String,
     inputs: inputs::Inputs,
 }
@@ -89,10 +83,6 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
     })
 }
 
-fn android(target: &str) -> bool {
-    target.contains("-android")
-}
-
 fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
     let deployment =
         environment::deployment_target(&options.target, |name| std::env::var(name).ok());
@@ -108,7 +98,7 @@ fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
     let toolchain = environment::Toolchain::of(workspace, deployment)?;
     let changes = environment::release(&request, &toolchain, |name| std::env::var(name).ok())?;
 
-    let package = if android(&options.target) {
+    let package = if options.target.contains("-android") {
         "android"
     } else {
         "desktop"
@@ -142,8 +132,6 @@ fn build(workspace: &Path, options: &Options) -> Result<Built, String> {
         .map_err(|err| format!("collecting inputs: {err}"))?;
     Ok(Built {
         core: artifacts.core,
-        library: artifacts.library,
-        pin: artifacts.pin,
         version: artifacts.version,
         inputs,
     })
@@ -189,13 +177,11 @@ fn macos_sdk(target: &str) -> Result<Option<OsString>, String> {
 #[derive(Debug)]
 struct Artifacts {
     core: PathBuf,
-    library: PathBuf,
-    pin: Option<String>,
     version: String,
 }
 
 fn artifacts(messages: &str, manifest: &Path) -> Result<Artifacts, String> {
-    let (mut core, mut library, mut version) = (None, None, None);
+    let (mut core, mut version) = (None, None);
     for line in messages.lines() {
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -227,25 +213,12 @@ fn artifacts(messages: &str, manifest: &Path) -> Result<Artifacts, String> {
             Some("build-script-executed") if id.contains("#concord-common@") => {
                 version = value("CONCORD_VERSION");
             }
-            Some("build-script-executed") if id.contains("#concord-tsnet@") => {
-                if let Some(file) = value("CONCORD_TSNET_LIBRARY") {
-                    let path = Path::new(&text(&message["out_dir"])).join(file);
-                    library = Some((path, value("CONCORD_TSNET_SHA256")));
-                }
-            }
             _ => {}
         }
     }
     let core = core.ok_or("cargo reported no core")?;
     let version = version.ok_or("the build script of concord-common reported no version")?;
-    let (library, pin) = library.ok_or("cargo reported no Tailscale library")?;
-    let pin = pin.ok_or("the Tailscale build script reported no pin")?;
-    Ok(Artifacts {
-        core,
-        library,
-        pin: Some(pin).filter(|pin| !pin.is_empty()),
-        version,
-    })
+    Ok(Artifacts { core, version })
 }
 
 /// What dep-info lists, with what cargo reads besides: its configuration and the manifests of
@@ -329,42 +302,24 @@ fn publish(options: &Options, built: &Built) -> Result<(), String> {
     let staging = out.join(".staging");
     absent(fs::remove_dir_all(&staging)).map_err(at(&staging))?;
     fs::create_dir_all(&staging).map_err(at(&staging))?;
-    let stage = |source: &Path| {
-        let name = source.file_name().ok_or("an artifact without a name")?;
-        let staged = staging.join(name);
-        fs::copy(source, &staged).map_err(at(source))?;
-        let bytes = fs::read(&staged).map_err(at(&staged))?;
-        let hash: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        Ok::<_, String>((name.to_os_string(), bytes, hash))
-    };
-    let core = stage(&built.core)?;
-    let library = stage(&built.library)?;
-    let android = android(&options.target);
-    check_pin(android, built.pin.as_deref(), &library.2, &core.1)?;
-    for (name, bytes, _) in [&core, &library] {
-        let destination = out.join(name);
-        let staged = staging.join(name);
-        // An unchanged file keeps its modification time, so the host sees nothing new.
-        if published(&destination, &staged, bytes) {
-            continue;
-        }
+    let name = built.core.file_name().ok_or("an artifact without a name")?;
+    let staged = staging.join(name);
+    fs::copy(&built.core, &staged).map_err(at(&built.core))?;
+    let bytes = fs::read(&staged).map_err(at(&staged))?;
+    let hash: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let destination = out.join(name);
+    if !published(&destination, &staged, &bytes) {
         fs::rename(&staged, &destination).map_err(at(&destination))?;
     }
 
-    let name = |name: &OsStr| name.to_string_lossy().into_owned();
     let content = json!({
         "schema": 1,
         "target": options.target,
         "version": built.version,
-        "core": { "file": name(&core.0), "sha256": core.2 },
-        "tsnet": {
-            "file": name(&library.0),
-            "sha256": library.2,
-            "pinned": built.pin.is_some(),
-        },
+        "core": { "file": name.to_string_lossy(), "sha256": hash },
         "inputs": {
             "files": listed(&built.inputs.files)?,
             "directories": listed(&built.inputs.directories)?,
@@ -377,22 +332,6 @@ fn publish(options: &Options, built: &Built) -> Result<(), String> {
     let _ = fs::remove_dir_all(&staging);
     println!("{}", manifest.display());
     Ok(())
-}
-
-/// The pin is what the core demands of the file at run time, so it is looked for in the core's
-/// bytes and not taken from what the build was told.
-fn check_pin(android: bool, pin: Option<&str>, hash: &str, core: &[u8]) -> Result<(), String> {
-    match (android, pin) {
-        (true, Some(_)) => Err("an Android build pins no library".to_string()),
-        (false, None) => Err("the core does not pin the Tailscale library".to_string()),
-        (false, Some(pin)) if pin != hash => Err(format!(
-            "the core pins {pin}, not the Tailscale library's {hash}"
-        )),
-        (false, Some(pin)) if !core.windows(pin.len()).any(|found| found == pin.as_bytes()) => {
-            Err(format!("the core does not hold the Tailscale pin {pin}"))
-        }
-        _ => Ok(()),
-    }
 }
 
 /// What is there already is the staged file: a regular file, not a link to one, with its bytes

@@ -44,7 +44,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::util::{bounded, lock};
 
-pub use concord_netstack::{Congestion, INLINE_RX_SUPPORTED, NetStream};
+pub use concord_netstack::{Congestion, NetStream};
 
 #[cfg(test)]
 mod serve;
@@ -84,7 +84,6 @@ struct Inner {
     v4: Option<IpAddr>,
     v6: Option<IpAddr>,
     rx: VecDeque<Packet>,
-    direct: Option<Direct>,
     tx: TxState,
     next_port: u16,
     send_wakers: Waiters,
@@ -146,18 +145,18 @@ impl Inner {
         self.tcp.flush(&mut gather);
     }
 
-    fn handle_rx(&mut self) {
+    fn handle_rx(&mut self, direct: &mut Option<Direct>) {
         if !self.rx.is_empty() {
             let mut packets = std::mem::take(&mut self.rx);
             self.feed_packets(packets.iter().map(Packet::as_ref));
             packets.clear();
             self.rx = packets;
         }
-        if let Some(mut direct) = self.direct.take() {
-            direct.source.drain_batches(&mut |slices| {
+        if let Some(mut taken) = direct.take() {
+            taken.source.drain_batches(&mut |slices| {
                 self.feed_packets(slices.iter().copied());
             });
-            self.direct = Some(direct);
+            *direct = Some(taken);
         }
     }
 
@@ -322,7 +321,7 @@ pub struct Wired {
     pub recv: StackRecv,
     pub driver: StackDriver,
     /// Delivers the owned `DirectRx` back once `drive_loop` exits and closes it, guaranteeing no
-    /// old consumer can still borrow ring slots when a replacement stack takes ownership. Only
+    /// old consumer can still borrow its buffers when a replacement stack takes ownership. Only
     /// this reports a lost source, by erring; `driver` says no more than that it has finished.
     pub rx_return: RxReturn,
 }
@@ -365,7 +364,7 @@ impl Stack {
     ) -> Wired {
         let (to_wg, from_stack) = mpsc::channel(OUTBOUND_QUEUE);
         let (to_stack, from_wg) = mpsc::channel(OUTBOUND_QUEUE);
-        let mut tcp = TcpStack::new(concord_netstack::StackConfig {
+        let tcp = TcpStack::new(concord_netstack::StackConfig {
             tcp: tcp_config(config, buffers),
             verify_tcp_checksum: true,
             ..concord_netstack::StackConfig::default()
@@ -377,7 +376,6 @@ impl Stack {
         let (wake, direct, rx_source) = match direct_rx {
             Some(mut source) => {
                 let wake = source.wake();
-                tcp.enable_inline_rx();
                 source.open();
                 (
                     wake,
@@ -400,7 +398,6 @@ impl Stack {
                 v4: config.addrs.iter().copied().find(IpAddr::is_ipv4),
                 v6: config.addrs.iter().copied().find(IpAddr::is_ipv6),
                 rx: VecDeque::new(),
-                direct,
                 tx: TxState::new(gso_pool.clone(), config.mtu, config.gso, headroom),
                 next_port: rand::random_range(EPHEMERAL_START..=EPHEMERAL_END),
                 send_wakers: Waiters::default(),
@@ -416,6 +413,7 @@ impl Stack {
         let stopped = Stopped {
             stack: stack.clone(),
             done: done_tx,
+            direct,
         };
         let task = drive(stopped, to_wg, rx_source, stop.clone());
         tasks.spawn_to_end(task);
@@ -450,24 +448,6 @@ impl Stack {
 
     pub(crate) fn active(&self) -> usize {
         self.active.load(Ordering::Relaxed)
-    }
-
-    /// Attempts non-blocking single-packet inline TCP write via `try_lock`; defers to `drive_loop`
-    /// if locked, queued, batched, or already closed.
-    pub fn try_inline_rx(&self) -> bool {
-        let Ok(mut inner) = self.inner.try_lock() else {
-            return false;
-        };
-        let Inner {
-            tcp, rx, direct, ..
-        } = &mut *inner;
-        if !rx.is_empty() {
-            return false;
-        }
-        let Some(Direct { source, .. }) = direct else {
-            return false;
-        };
-        source.try_drain_single(&mut |pkt| tcp.try_inline_packet(pkt))
     }
 
     fn poke(&self) {
@@ -560,6 +540,7 @@ impl Egress for Unsent {
 struct Stopped {
     stack: Arc<Stack>,
     done: watch::Sender<bool>,
+    direct: Option<Direct>,
 }
 
 impl Drop for Stopped {
@@ -570,7 +551,7 @@ impl Drop for Stopped {
             let mut inner = lock(&self.stack.inner);
             admitted = inner.inbound.stop();
             senders = inner.send_wakers.take();
-            if let Some(direct) = inner.direct.take() {
+            if let Some(direct) = self.direct.take() {
                 direct.close_and_return();
             }
             inner.tcp.shutdown(&mut Unsent);
@@ -588,13 +569,19 @@ impl Drop for Stopped {
 }
 
 async fn drive(
-    stopped: Stopped,
+    mut stopped: Stopped,
     out: mpsc::Sender<Outbound>,
     mut rx_source: RxSource,
     stop: CancellationToken,
 ) {
     let disconnected = stop
-        .run_until_cancelled(drive_loop(&stopped.stack, &out, &mut rx_source, &stop))
+        .run_until_cancelled(drive_loop(
+            &stopped.stack,
+            &out,
+            &mut rx_source,
+            &mut stopped.direct,
+            &stop,
+        ))
         .await
         .is_some();
     drop(stopped);
@@ -610,17 +597,15 @@ async fn drive_loop(
     stack: &Arc<Stack>,
     out: &mpsc::Sender<Outbound>,
     rx_source: &mut RxSource,
+    direct: &mut Option<Direct>,
     stop: &CancellationToken,
 ) {
     let waker = Waker::from(Arc::new(NotifyWake(stack.wake.clone())));
     loop {
         let (deadline, backlog, blocked, need_drain, arrivals) = {
             let mut inner = lock(&stack.inner);
-            if let Some(direct) = &mut inner.direct {
-                direct.source.unpark();
-            }
             inner.tcp.register_waker(&waker);
-            inner.handle_rx();
+            inner.handle_rx(direct);
             if stop.is_cancelled() {
                 break;
             }
@@ -629,8 +614,7 @@ async fn drive_loop(
             let backlog = !inner.tx.queue.is_empty();
             let blocked = inner.tcp.has_blocked() && inner.tx.has_room();
             let need_drain = !blocked
-                && inner
-                    .direct
+                && direct
                     .as_mut()
                     .is_some_and(|direct| direct.source.prepare_park());
             let arrivals = inner.inbound.take_arrivals();

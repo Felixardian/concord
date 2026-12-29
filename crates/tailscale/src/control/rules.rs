@@ -33,8 +33,8 @@ const ULA_REVERSE: &str = "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa";
 /// Why no rule of the set counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum Voided {
-    #[error("access rules refused: they use the obsolete SrcBits")]
-    SourceBits,
+    #[error("access rules refused: they use the obsolete SrcBits or DstPorts Bits")]
+    ObsoleteBits,
     #[error("access rules refused: they grant access to a peer without a Tailnet Lock signature")]
     Unsigned,
 }
@@ -49,10 +49,13 @@ pub(super) fn packet_filter(
     let mut rules = Vec::new();
     for rule in filters.values().flatten() {
         if !rule.src_bits.is_empty() {
-            return Err(Voided::SourceBits);
+            return Err(Voided::ObsoleteBits);
         }
         let mut targets = Vec::new();
         for to in &rule.dst_ports {
+            if to.bits.is_some() {
+                return Err(Voided::ObsoleteBits);
+            }
             if let Some(AddressSet::Nets(nets)) = address_set(&to.ip) {
                 targets.extend(nets.into_iter().map(|net| Target {
                     net,
@@ -440,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_entry_is_left_out_alone_and_src_bits_voids_everything() {
+    fn a_bad_entry_is_left_out_alone_and_obsolete_bits_void_everything() {
         let rules = filtered(
             r#"[{"SrcIPs":["10.0.0.1/8","nonsense","cap:c","10.0.0.2"],"IPProto":[6,0,300,-1],
             "DstPorts":[{"IP":"cap:c","Ports":{"First":1,"Last":2}},
@@ -454,8 +457,19 @@ mod tests {
         assert_eq!(rules[0].sources, [net("10.0.0.2/32"), net("100.64.0.7/32")]);
         assert_eq!(rules[0].targets.len(), 1);
 
-        let bits = r#"[{"SrcIPs":["*"]},{"SrcBits":[8]}]"#;
-        assert_eq!(filtered(bits, &[]).unwrap_err(), Voided::SourceBits);
+        for obsolete in [
+            r#"{"SrcBits":[8]}"#,
+            r#"{"DstPorts":[{"IP":"10.0.0.1","Bits":0,"Ports":{"Last":65535}}]}"#,
+        ] {
+            let rules = format!(r#"[{{"SrcIPs":["*"]}},{obsolete}]"#);
+            assert_eq!(
+                filtered(&rules, &[]).unwrap_err(),
+                Voided::ObsoleteBits,
+                "{obsolete}"
+            );
+        }
+        let absent = r#"[{"SrcIPs":["*"],"DstPorts":[{"IP":"*","Bits":null}]}]"#;
+        assert_eq!(filtered(absent, &[]).unwrap().len(), 1);
     }
 
     #[test]

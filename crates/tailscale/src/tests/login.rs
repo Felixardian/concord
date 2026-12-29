@@ -344,12 +344,13 @@ async fn a_login_the_server_gives_to_another_node_ends_the_node() {
     let machine = Machine::new(&control, "alice").with_key(KEY);
     let mut node = machine.start();
     node.running().await;
-    let mut ended = node.node.take_ended().unwrap();
     let before = machine.state();
 
     control.set_node_id(1, 7);
 
-    let why = within("the end of the node", &mut ended).await.unwrap();
+    let why = within("the end of the node", &mut node.ended)
+        .await
+        .unwrap();
     assert!(matches!(&why, NodeError::Fatal(why) if why.contains("n7")));
     assert_eq!(machine.state(), before);
     node.stop().await;
@@ -602,7 +603,7 @@ async fn a_login_that_cannot_be_saved_says_why_and_is_saved_with_the_next_map() 
 
     fs::remove_dir_all(machine.state_path()).unwrap();
     // A map that says nothing new is not looked at again.
-    control.set_field("Health", json!(["changed"]));
+    control.set_field("Domain", json!("changed.test"));
     control.refresh();
     node.running().await;
     node.stop().await;
@@ -703,6 +704,24 @@ async fn a_node_trusts_the_root_it_is_given_for_its_control_server() {
     node.running().await;
 
     assert_eq!(control.devices().len(), 1);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_control_url_whose_key_is_redirected_to_https_logs_in() {
+    let control = server().await;
+    let (secure, root) = FakeControl::start_tls(&[]).await;
+    secure.tell_key_of(&control);
+    control.redirect_key(&format!("{}/key?v=1", secure.url()));
+    let mut machine = Machine::new(&control, "alice").with_key(KEY);
+    machine.env = Arc::new(TestEnv::trusting(&root));
+    let mut node = machine.start();
+
+    node.running().await;
+
+    assert!(machine.env.dials("localhost") >= 1);
+    assert_eq!(control.devices().len(), 1);
+    assert!(secure.registrations().is_empty());
     node.stop().await;
 }
 

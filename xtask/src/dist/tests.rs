@@ -1,34 +1,23 @@
+use std::ffi::OsStr;
+
 use super::*;
 
-const OTHER_PIN: &str = "d2fc4bcc4b1b24ee4ad6b4a35ac1e4d9d3d6a4b4a0a8b7a9c0fbd6b0a9c0a111";
-
-fn options(out: &Path, target: &str) -> Options {
+fn options(out: &Path) -> Options {
     Options {
-        target: target.to_string(),
+        target: "x86_64-unknown-linux-gnu".to_string(),
         out: out.to_path_buf(),
         plist: None,
         remaps: Vec::new(),
     }
 }
 
-fn built(dir: &Path, pin: Option<String>) -> Built {
-    built_with(dir, pin, &core_bytes())
-}
-
-fn core_bytes() -> String {
-    format!("core {}", hash("library"))
-}
-
-fn built_with(dir: &Path, pin: Option<String>, core: &str) -> Built {
-    fs::write(dir.join("concord"), core).unwrap();
-    fs::write(dir.join("libconcord_tsnet.so"), "library").unwrap();
+fn built(dir: &Path) -> Built {
+    fs::write(dir.join("concord"), "core").unwrap();
     let mut inputs = inputs::Inputs::default();
     inputs.files.insert(dir.join("main.rs"));
     inputs.directories.insert(dir.to_path_buf());
     Built {
         core: dir.join("concord"),
-        library: dir.join("libconcord_tsnet.so"),
-        pin,
         version: "0.1.0".to_string(),
         inputs,
     }
@@ -50,8 +39,8 @@ fn the_manifest_describes_what_was_put_beside_it() {
     let temp = tempfile::tempdir().unwrap();
     let out = temp.path().join("out");
     fs::create_dir_all(&out).unwrap();
-    let options = options(&out, "x86_64-unknown-linux-gnu");
-    let run = || publish(&options, &built(temp.path(), Some(hash("library"))));
+    let options = options(&out);
+    let run = || publish(&options, &built(temp.path()));
     run().unwrap();
     let found = manifest(&out);
     assert_eq!(found["schema"], 1);
@@ -59,18 +48,13 @@ fn the_manifest_describes_what_was_put_beside_it() {
     assert_eq!(found["version"], "0.1.0");
     assert_eq!(
         found["core"],
-        json!({ "file": "concord", "sha256": hash(&core_bytes()) })
+        json!({ "file": "concord", "sha256": hash("core") })
     );
-    assert_eq!(found["tsnet"]["sha256"], hash("library"));
-    assert_eq!(found["tsnet"]["pinned"], true);
     assert_eq!(
         found["inputs"]["directories"],
         json!([temp.path().to_str().unwrap()])
     );
-    assert_eq!(
-        fs::read_to_string(out.join("concord")).unwrap(),
-        core_bytes()
-    );
+    assert_eq!(fs::read_to_string(out.join("concord")).unwrap(), "core");
     assert!(!out.join(".staging").exists());
 
     let first = fs::metadata(out.join("concord"))
@@ -92,9 +76,8 @@ fn a_published_file_is_kept_only_if_it_is_the_staged_one() {
     let temp = tempfile::tempdir().unwrap();
     let out = temp.path().join("out");
     fs::create_dir_all(&out).unwrap();
-    let options = options(&out, "x86_64-unknown-linux-gnu");
-    let pin = Some(hash("library"));
-    let made = built(temp.path(), pin.clone());
+    let options = options(&out);
+    let made = built(temp.path());
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     let set = |path: &Path, bits| {
         fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
@@ -140,8 +123,8 @@ fn a_link_to_the_staged_bytes_is_not_a_published_file() {
     let temp = tempfile::tempdir().unwrap();
     let out = temp.path().join("out");
     fs::create_dir_all(&out).unwrap();
-    let options = options(&out, "x86_64-unknown-linux-gnu");
-    let made = built(temp.path(), Some(hash("library")));
+    let options = options(&out);
+    let made = built(temp.path());
     match std::os::windows::fs::symlink_file(&made.core, out.join("concord")) {
         Ok(()) => {}
         Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
@@ -162,41 +145,6 @@ fn a_link_to_the_staged_bytes_is_not_a_published_file() {
 }
 
 #[test]
-fn a_pin_that_does_not_fit_the_target_is_refused() {
-    let temp = tempfile::tempdir().unwrap();
-    let out = temp.path().join("out");
-    fs::create_dir_all(&out).unwrap();
-    let publish_to = |target: &str, pin: Option<String>| {
-        publish(&options(&out, target), &built(temp.path(), pin))
-    };
-    let library = Some(hash("library"));
-    publish_to("aarch64-apple-darwin", library.clone()).unwrap();
-    publish_to("armv7-linux-androideabi", None).unwrap();
-    assert_eq!(manifest(&out)["tsnet"]["pinned"], false);
-    for (target, pin) in [
-        ("aarch64-apple-darwin", Some(OTHER_PIN.to_string())),
-        ("aarch64-apple-darwin", None),
-        ("armv7-linux-androideabi", library),
-    ] {
-        assert!(publish_to(target, pin.clone()).is_err(), "{target} {pin:?}");
-    }
-}
-
-#[test]
-fn a_core_that_does_not_hold_its_pin_is_refused() {
-    let temp = tempfile::tempdir().unwrap();
-    let out = temp.path().join("out");
-    fs::create_dir_all(&out).unwrap();
-    let options = options(&out, "x86_64-unknown-linux-gnu");
-    let publish_with = |core: &str| {
-        let made = built_with(temp.path(), Some(hash("library")), core);
-        publish(&options, &made)
-    };
-    publish_with(&core_bytes()).unwrap();
-    assert!(publish_with("core").is_err());
-}
-
-#[test]
 fn a_build_that_fails_leaves_no_manifest() {
     let temp = tempfile::tempdir().unwrap();
     let out = temp.path().join("out");
@@ -212,58 +160,27 @@ fn a_build_that_fails_leaves_no_manifest() {
 }
 
 #[test]
-fn the_core_and_library_are_taken_from_cargo_messages() {
-    let message = |value: Value| value.to_string();
-    let script = |pin: &str| {
-        message(json!({
-            "reason": "build-script-executed",
-            "package_id": "path+file:///w/crates/tsnet#concord-tsnet@0.1.0",
-            "out_dir": "/t/build/tsnet/out",
-            "env": [
-                ["CONCORD_TSNET_LIBRARY", "libconcord_tsnet.so"],
-                ["CONCORD_TSNET_SHA256", pin],
-            ],
-        }))
-    };
-    let core = message(json!({
+fn the_core_and_version_are_taken_from_cargo_messages() {
+    let core = json!({
         "reason": "compiler-artifact",
         "package_id": "path+file:///w/bins/android#concord-android@0.2.0",
         "manifest_path": "/w/bins/android/Cargo.toml",
         "target": { "name": "concord" },
         "filenames": ["/t/release/libconcord.rlib", "/t/release/libconcord.so"],
         "executable": null,
-    }));
-    let manifest = Path::new("/w/bins/android/Cargo.toml");
-    assert!(artifacts(&[script(""), core.clone()].join("\n"), manifest).is_err());
-    let common = message(json!({
+    })
+    .to_string();
+    let common = json!({
         "reason": "build-script-executed",
         "package_id": "path+file:///w/crates/common#concord-common@0.2.0",
         "env": [["CONCORD_VERSION", "1.2.3"]],
-    }));
-    let found = artifacts(
-        &[common.clone(), script(""), core.clone()].join("\n"),
-        manifest,
-    )
-    .unwrap();
+    })
+    .to_string();
+    let manifest = Path::new("/w/bins/android/Cargo.toml");
+    assert!(artifacts(&core, manifest).is_err());
+    let found = artifacts(&[common, core].join("\n"), manifest).unwrap();
     assert_eq!(found.core, Path::new("/t/release/libconcord.so"));
-    assert_eq!(
-        found.library,
-        Path::new("/t/build/tsnet/out/libconcord_tsnet.so")
-    );
-    assert_eq!((found.version.as_str(), found.pin), ("1.2.3", None));
-    let pinned = artifacts(
-        &[common.clone(), script("ab12"), core.clone()].join("\n"),
-        manifest,
-    )
-    .unwrap();
-    assert_eq!(pinned.pin.as_deref(), Some("ab12"));
-    let silent = json!({
-        "reason": "build-script-executed",
-        "package_id": "path+file:///w/crates/tsnet#concord-tsnet@0.1.0",
-        "out_dir": "/t/build/tsnet/out",
-        "env": [["CONCORD_TSNET_LIBRARY", "libconcord_tsnet.so"]],
-    });
-    assert!(artifacts(&[common, silent.to_string(), core].join("\n"), manifest).is_err());
+    assert_eq!(found.version, "1.2.3");
     assert!(artifacts("", manifest).is_err());
 }
 

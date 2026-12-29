@@ -40,9 +40,9 @@ glue, its class names and attaching core threads to the JVM are the host's. `bin
 Callbacks may run on any core thread; a `release` callback runs once the core lets go of its context. The doc comments
 on the exported functions are the contract.
 
-A host with a `mesh.tailscale` node, here and on HarmonyOS, names the default network's interface in `network.update`
-(`defaultInterface`): the node opens its UDP sockets again at a network change only when it knows that interface. It
-also names that network's IPv4 router (`gateway`), which the node asks to map its port (NAT-PMP, PCP, UPnP).
+A host with a `mesh.tailscale` node, here and on HarmonyOS, reports a network change with `network.update`: with
+`interfaceChanged`, or naming the default network's interface (`defaultInterface`), the node opens its UDP sockets
+again. It also names that network's IPv4 router (`gateway`), which the node asks to map its port (NAT-PMP, PCP, UPnP).
 
 ## In-Process (HarmonyOS)
 
@@ -56,7 +56,7 @@ file `libconcord_ohos.so`, its soname is `libconcord.so`, and a host packages it
 | `concord_set_platform_host(host)` | Register the `ConcordOhosHost`, before listeners or TUN start; null clears it. With `protect` null the VPN itself must exclude the app's sockets (`blockedApplications`). With `protect` set the core calls it for every outbound socket and waits for the answer: it cannot interrupt the call, so a host that answers from its JS thread bounds its own wait and returns `false` past it. While no host is registered, and for a socket whose `protect` returns `false`, the core does not use the socket and the dial or listen fails |
 
 The core does not create the interface, change routes, bind to interfaces or look up the process behind a connection
-here. `mesh.tailscale` loads `libconcord_tsnet.so` by name, which the host packages beside the library (`commands.md`).
+here.
 
 ## In-Process (iOS)
 
@@ -78,9 +78,6 @@ Tunnel). Build the library with `cargo build --release --target aarch64-apple-io
 jemalloc, set to give freed pages back at once: those the system allocator keeps for reuse leave the extension's
 footprint, then count again when the system compresses its memory. A build for the simulator keeps the system allocator,
 as jemalloc's configure does not know that target.
-
-`mesh.tailscale` loads `ConcordTSNet.framework` from the app's `Frameworks`, which the host makes of the library the
-build script leaves and embeds in the app (`commands.md`).
 
 ## Settings An Extension Cannot Carry Out
 
@@ -223,7 +220,7 @@ components can span an update.
 - `summary` and `detail` report the same component estimates. Use `rules.programEstimatedBytes` **or** its legacy
   subset `mainTableBytes`. The program estimate includes sub-rules, compiled operations and indexes, estimated
   name storage and currently allocated statistics arrays. The other estimates are `mitm.captureBytes.used`
-  (retained captures), `sharedIdleBytes` (idle shared buffers) and `tailscale.goBytes` (the loaded Go runtime).
+  (retained captures) and `sharedIdleBytes` (idle shared buffers).
   These values can include nonresident memory. The difference from RSS includes unmeasured core allocations.
 - Only `detail` includes `process`. Linux and Android report anonymous, file and shared RSS from the same status
   read. Android reports the allocator's approximate in-use bytes. macOS reports physical footprint and malloc
@@ -309,12 +306,9 @@ events are gone, so the host change lands in the same commit as the core it embe
 | Variable | When | Effect |
 |---|---|---|
 | `CONCORD_PRODUCT_NAME` | Build | The name end users see: the generated MITM CA's subject and organisation (`<name> CA XXXXXXXX`) and the Android TUN device. Default `Concord`. Read with `option_env!`, so changing it rebuilds |
-| `CONCORD_TSNET_REQUIRED` | Build | `1` fails the build when the Tailscale library (`crates/tsnet/go`) cannot be built, and off a phone pins the core to the library built. `cargo xtask dist` asks for the same with `CONCORD_DIST_RELEASE` |
-| `GO`, `CC_<target>` | Build | The go command, and the C compiler cgo uses where it is not fixed by the platform (`commands.md`) |
-| `CONCORD_DIST_RELEASE` | Build | Set by `cargo xtask dist` alone. Present, it makes the build a release one that requires the library, as `CONCORD_TSNET_REQUIRED=1` does, and its value is the `Info.plist` path (empty: none); the two public variables are then not read |
-| `MACOSX_DEPLOYMENT_TARGET` | macOS build | The oldest macOS the core, its C dependencies and the Tailscale library declare. `cargo xtask dist` sets `13.0`, the oldest macOS the pinned Go supports, when it is unset or empty and keeps a host's value |
+| `CONCORD_DIST_RELEASE` | Build | Set by `cargo xtask dist` alone. Present, its value is the `Info.plist` path (empty: none), and `CONCORD_MACOS_INFO_PLIST` is not read |
+| `MACOSX_DEPLOYMENT_TARGET` | macOS build | The oldest macOS the core and its C dependencies declare. `cargo xtask dist` sets `13.0` when it is unset or empty and keeps a host's value |
 | `CONCORD_MACOS_INFO_PLIST` | macOS build | The absolute path of an `Info.plist` linked into the desktop executable (empty: none): a non-root core sees other processes' sockets on macOS 27 only under a dotted `CFBundleIdentifier` |
-| `CONCORD_TSNET_SHA256` | Build | Pins the Tailscale library to this SHA-256. A required build sets it itself, to nothing on a phone; another build takes the host's, and refuses an empty one. A core started with privileges loads the library into that process, so it is pinned: the core checks the bytes and loads them from an anonymous memfd on Linux, elsewhere from a directory it creates for itself (0700, or on Windows a protected DACL for SYSTEM, Administrators and the owner) and clears at the next start. That directory goes in the temporary directory (for the SYSTEM account a Windows Helper runs the core as, `C:\Windows\SystemTemp` whatever the environment says), except in a core running as root for another user (setuid root, FlClash's TUN mode on macOS), whose `TMPDIR` its caller chose: there it goes in root's own temporary directory (on macOS under `/var/folders`), the library does not load unless that directory and every one above it belong to root and nobody else may write them, and only the library beside the executable (on macOS also in `../Frameworks`) is a candidate, not `CONCORD_TSNET_LIB` or the bare name. Those can still be the caller's on macOS, through a writable bundle or a link to the core, so a candidate must be a regular file and a mismatch there does not report the hash found. A library that does not match fails every tailscale dial; no other candidate is tried. Unset, the library loads unchecked |
 | `CONCORD_DEBUG` | Run | Any value also writes errors to standard error |
 | `CONCORD_HOME_OWNER_SID` | Run (Windows) | Interactive user SID (`S-1-5-21-...` or Entra ID `S-1-12-1-...`, never a service or well-known privileged SID) of the host user when an elevated Windows service starts the core. With it set, `HomeDir::validate_root` accepts only a real directory owned by that SID (or owned by `BUILTIN\Administrators` with an explicit Allow ACE naming that SID with directory write and no matching Deny ACE) and refuses foreign-owned files for in-place modification |
 | `DISABLE_NFTABLES` | Run (Linux) | `1`, `t`, `T`, `TRUE`, `true` or `True`, as mihomo reads it: `tun.auto-redirect` installs its rules with iptables even where nftables is available |
@@ -326,10 +320,9 @@ events are gone, so the host change lands in the same commit as the core it embe
 
 An executable that links `c++_static` on Android also needs `-C link-arg=-lc++abi`.
 
-`crates/tsnet/build.rs` passes the same `-march` to cgo when it builds for Linux amd64. A C compiler given no `-march`
-takes its distribution's default, which was x86-64-v3 for the v0.1.0+3 Linux x86_64 core: that core dies of `SIGILL`
-before `main` on a CPU without AVX. The release workflow's x86_64 GNU row starts the core and preloads the Tailscale
-library under qemu on such a CPU.
+A C compiler given no `-march` takes its distribution's default, which was x86-64-v3 for the v0.1.0+3 Linux x86_64
+core: that core dies of `SIGILL` before `main` on a CPU without AVX. The release workflow's x86_64 GNU row starts the
+core under qemu on such a CPU.
 
 A release build defines `NDEBUG` for the C dependencies, as BoringSSL, AWS-LC and quickjs-ng do in their own release
 builds. Nothing does it for the host: AWS-LC (`aws-lc-sys`'s default cc build) and quickjs (`rquickjs-sys`) never

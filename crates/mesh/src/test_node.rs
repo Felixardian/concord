@@ -1,14 +1,18 @@
 //! The node of the tests of this crate and of its hosts.
 
-use std::net::SocketAddr;
+use std::io;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use concord_common::Tasks;
+use concord_common::mesh::MeshPing;
 use concord_common::sync::lock;
 use concord_proxy::stack::DirectRx;
-use tokio::sync::Notify;
+use concord_tailscale::Traffic;
+use tokio::sync::{Notify, oneshot};
 
-use crate::launch::NodeOps;
+use crate::launch::{Answer, ManagedNode};
 
 #[derive(Default)]
 pub struct HandoverLog {
@@ -16,11 +20,11 @@ pub struct HandoverLog {
     pub opens: AtomicUsize,
     pub closes: AtomicUsize,
     pub in_visit: AtomicBool,
-    pub inline_calls: AtomicUsize,
+    /// Wakes the stack that holds the receive side.
+    pub wake: Arc<Notify>,
     pub rx_dropped: AtomicBool,
     pub on_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pause_once: AtomicBool,
-    pause_inline_once: AtomicBool,
     release_visit: (Mutex<bool>, std::sync::Condvar),
 }
 
@@ -28,12 +32,6 @@ impl HandoverLog {
     pub fn arm_pause(&self) {
         *lock(&self.release_visit.0) = false;
         self.pause_once.store(true, Ordering::SeqCst);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub fn arm_inline_pause(&self) {
-        *lock(&self.release_visit.0) = false;
-        self.pause_inline_once.store(true, Ordering::SeqCst);
     }
 
     pub fn release(&self) {
@@ -50,16 +48,13 @@ impl Drop for ReleaseOnDrop {
     }
 }
 
-struct ControlledRx {
-    wake: Arc<Notify>,
-    log: Arc<HandoverLog>,
-}
+struct ControlledRx(Arc<HandoverLog>);
 
 impl DirectRx for ControlledRx {
     fn open(&mut self) {
-        self.log.opens.fetch_add(1, Ordering::SeqCst);
-        lock(&self.log.events).push("open");
-        let hook = lock(&self.log.on_open).take();
+        self.0.opens.fetch_add(1, Ordering::SeqCst);
+        lock(&self.0.events).push("open");
+        let hook = lock(&self.0.on_open).take();
         if let Some(hook) = hook {
             hook();
         }
@@ -67,124 +62,108 @@ impl DirectRx for ControlledRx {
 
     fn close(&mut self) {
         assert!(
-            !self.log.in_visit.load(Ordering::SeqCst),
+            !self.0.in_visit.load(Ordering::SeqCst),
             "ring closed while an earlier visit was still active"
         );
-        self.log.closes.fetch_add(1, Ordering::SeqCst);
-        lock(&self.log.events).push("close");
+        self.0.closes.fetch_add(1, Ordering::SeqCst);
+        lock(&self.0.events).push("close");
     }
 
     fn drain_batches(&mut self, visit: &mut dyn FnMut(&[&[u8]])) {
-        if self.log.pause_once.swap(false, Ordering::SeqCst) {
-            self.log.in_visit.store(true, Ordering::SeqCst);
-            lock(&self.log.events).push("visit_enter");
+        if self.0.pause_once.swap(false, Ordering::SeqCst) {
+            self.0.in_visit.store(true, Ordering::SeqCst);
+            lock(&self.0.events).push("visit_enter");
             visit(&[]);
             tokio::task::block_in_place(|| {
-                let mut released = lock(&self.log.release_visit.0);
+                let mut released = lock(&self.0.release_visit.0);
                 while !*released {
                     released = self
-                        .log
+                        .0
                         .release_visit
                         .1
                         .wait(released)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             });
-            lock(&self.log.events).push("visit_exit");
-            self.log.in_visit.store(false, Ordering::SeqCst);
+            lock(&self.0.events).push("visit_exit");
+            self.0.in_visit.store(false, Ordering::SeqCst);
         }
-    }
-
-    fn try_drain_single(&mut self, _visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-        self.log.inline_calls.fetch_add(1, Ordering::SeqCst);
-        if self.log.pause_inline_once.swap(false, Ordering::SeqCst) {
-            self.log.in_visit.store(true, Ordering::SeqCst);
-            lock(&self.log.events).push("inline_enter");
-            let mut released = lock(&self.log.release_visit.0);
-            while !*released {
-                released = self
-                    .log
-                    .release_visit
-                    .1
-                    .wait(released)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            lock(&self.log.events).push("inline_exit");
-            self.log.in_visit.store(false, Ordering::SeqCst);
-        }
-        false
     }
 
     fn wake(&self) -> Arc<Notify> {
-        self.wake.clone()
+        self.0.wake.clone()
     }
 }
 
 impl Drop for ControlledRx {
     fn drop(&mut self) {
-        self.log.rx_dropped.store(true, Ordering::SeqCst);
+        self.0.rx_dropped.store(true, Ordering::SeqCst);
     }
 }
 
 pub type SendHook = Box<dyn Fn(&[u8]) + Send + Sync>;
-pub type DnsHook = Box<dyn Fn(u64, &[u8]) -> bool + Send + Sync>;
-pub type ControlHook = Box<dyn Fn(u64, &str) -> bool + Send + Sync>;
+pub type Reply<T> = oneshot::Sender<io::Result<T>>;
+pub type DnsHook = Box<dyn Fn(&[u8], Reply<Vec<u8>>) + Send + Sync>;
+pub type AskHook = Box<dyn Fn(Ask) + Send + Sync>;
+
+/// A request the node answers later; one it drops has failed.
+pub enum Ask {
+    Login(Reply<()>),
+    Logout(Reply<()>),
+    Ping(IpAddr, Reply<MeshPing>),
+    Traffic(Reply<Vec<Traffic>>),
+}
 
 #[derive(Default)]
 pub struct TestState {
     pub link_changes: Arc<AtomicUsize>,
     pub dropped: AtomicBool,
-    pub drop_count: AtomicUsize,
     pub handover: Arc<HandoverLog>,
     pub block_send: AtomicBool,
-    pub no_rx: AtomicBool,
     pub on_send: Mutex<Option<SendHook>>,
     pub on_dns: Mutex<Option<DnsHook>>,
-    pub on_control: Mutex<Option<ControlHook>>,
-    pub on_peerapi:
-        Mutex<Option<tokio::sync::mpsc::UnboundedSender<(i64, SocketAddr, SocketAddr)>>>,
+    pub on_ask: Mutex<Option<AskHook>>,
 }
 
 /// The node of a test: silent until its state is given something to do.
 pub struct TestNode {
     state: Arc<TestState>,
-    rx_taken: bool,
-    _guard: Box<dyn Send>,
+    /// What is left of the node once it is dropped: a task of `Tasks` that ends with the guard.
+    guard: Option<(Tasks, Box<dyn Send>)>,
 }
 
 impl TestNode {
     pub fn new(state: Arc<TestState>) -> Self {
-        Self::holding(state, Box::new(()))
+        Self { state, guard: None }
     }
 
     pub fn idle() -> Self {
         Self::new(Arc::default())
     }
 
-    pub fn guarded(guard: impl Send + 'static) -> Self {
-        Self::holding(Arc::default(), Box::new(guard))
+    pub fn guarded(tasks: &Tasks, guard: impl Send + 'static) -> Self {
+        Self::holding(Arc::default(), tasks, Box::new(guard))
     }
 
-    /// Drops `guard` where the real node would stop.
-    pub fn holding(state: Arc<TestState>, guard: Box<dyn Send>) -> Self {
-        Self {
-            state,
-            rx_taken: false,
-            _guard: guard,
-        }
+    /// The node has stopped once `guard` has been dropped.
+    pub fn holding(state: Arc<TestState>, tasks: &Tasks, guard: Box<dyn Send>) -> Self {
+        let mut node = Self::new(state);
+        node.guard = Some((tasks.clone(), guard));
+        node
     }
 
-    pub fn answering(on_dns: impl Fn(u64, &[u8]) -> bool + Send + Sync + 'static) -> Self {
+    pub fn answering(on_dns: impl Fn(&[u8], Reply<Vec<u8>>) + Send + Sync + 'static) -> Self {
         let state = TestState::default();
         *lock(&state.on_dns) = Some(Box::new(on_dns));
         Self::new(Arc::new(state))
     }
-}
 
-impl NodeOps for TestNode {
-    fn send_gso<'p>(&self, packets: impl IntoIterator<Item = (&'p [u8], u16)>) -> usize {
+    pub(crate) fn send_gso<'p>(
+        &self,
+        packets: impl IntoIterator<Item = (&'p [u8], u16)>,
+    ) -> Option<usize> {
         if self.state.block_send.load(Ordering::SeqCst) {
-            return 0;
+            return Some(0);
         }
         let mut n = 0;
         for (pkt, _) in packets {
@@ -193,46 +172,65 @@ impl NodeOps for TestNode {
             }
             n += 1;
         }
-        n
+        Some(n)
     }
 
-    fn take_rx(&mut self, wake: Arc<Notify>) -> Option<Box<dyn DirectRx>> {
-        if self.rx_taken || self.state.no_rx.load(Ordering::SeqCst) {
-            return None;
-        }
-        self.rx_taken = true;
-        Some(Box::new(ControlledRx {
-            wake,
-            log: self.state.handover.clone(),
-        }))
+    pub(crate) fn ready(self) -> (ManagedNode, Box<dyn DirectRx>) {
+        let rx = ControlledRx(self.state.handover.clone());
+        (ManagedNode::Test(self), Box::new(rx))
     }
 
-    fn query_dns(&self, id: u64, query: &[u8]) -> bool {
-        lock(&self.state.on_dns)
-            .as_ref()
-            .is_some_and(|reply| reply(id, query))
-    }
-
-    fn control(&self, id: u64, request: &str) -> bool {
-        lock(&self.state.on_control)
-            .as_ref()
-            .is_some_and(|cb| cb(id, request))
-    }
-
-    fn serve_peerapi(&self, conn: i64, remote: SocketAddr, local: SocketAddr) -> bool {
-        lock(&self.state.on_peerapi)
-            .as_ref()
-            .is_some_and(|tx| tx.send((conn, remote, local)).is_ok())
-    }
-
-    fn link_changed(&self) {
+    pub(crate) fn link_changed(&self) {
         self.state.link_changes.fetch_add(1, Ordering::SeqCst);
     }
+
+    pub(crate) fn query_dns(&self, query: &[u8]) -> Answer<Vec<u8>> {
+        answer(|reply| {
+            if let Some(ask) = lock(&self.state.on_dns).as_ref() {
+                ask(query, reply);
+            }
+        })
+    }
+
+    pub(crate) fn login(&self) -> Answer<()> {
+        self.ask(Ask::Login)
+    }
+
+    pub(crate) fn logout(&self) -> Answer<()> {
+        self.ask(Ask::Logout)
+    }
+
+    pub(crate) fn ping(&self, peer: IpAddr) -> Answer<MeshPing> {
+        self.ask(|reply| Ask::Ping(peer, reply))
+    }
+
+    pub(crate) fn traffic(&self) -> Answer<Vec<Traffic>> {
+        self.ask(Ask::Traffic)
+    }
+
+    fn ask<T: Send + 'static>(&self, request: impl FnOnce(Reply<T>) -> Ask) -> Answer<T> {
+        answer(|reply| {
+            if let Some(ask) = lock(&self.state.on_ask).as_ref() {
+                ask(request(reply));
+            }
+        })
+    }
+}
+
+fn answer<T: Send + 'static>(ask: impl FnOnce(Reply<T>)) -> Answer<T> {
+    let (reply, answer) = oneshot::channel();
+    ask(reply);
+    Box::pin(async move {
+        let gone = |_| Err(io::ErrorKind::BrokenPipe.into());
+        answer.await.unwrap_or_else(gone)
+    })
 }
 
 impl Drop for TestNode {
     fn drop(&mut self) {
         self.state.dropped.store(true, Ordering::SeqCst);
-        self.state.drop_count.fetch_add(1, Ordering::SeqCst);
+        if let Some((tasks, guard)) = self.guard.take() {
+            tasks.spawn_blocking(move || drop(guard));
+        }
     }
 }

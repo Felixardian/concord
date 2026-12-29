@@ -9,18 +9,23 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use concord_common::{
-    Address, BoxStream, IpVersion, PacketBuf, PacketSession, recv_packet, send_packet,
+    Address, BoxStream, IpVersion, PacketBuf, PacketSession, Tasks, recv_packet, send_packet,
 };
-use futures_util::StreamExt as _;
+use concord_tls::{TlsConnector, TlsOptions};
+use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt as _, StreamExt as _};
 use hickory_proto::op::ResponseCode;
 use http::header::{ACCEPT, CONTENT_TYPE, HOST};
-use http::{Request, StatusCode, Uri};
+use http::{Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::client::conn::http1;
+use hyper::body::Incoming;
+use hyper::client::conn::{http1, http2};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use super::{DnsError, InTailnet, Question};
 use crate::types::{Env, Resolver, Upstream};
@@ -221,7 +226,7 @@ async fn udp(
 ) -> Result<Vec<u8>, Failure> {
     let limit = usize::from(MAX_UDP_BYTES);
     let mut reply = if in_tailnet(to.ip()) {
-        let session = Session(env.udp_tailnet(to).await?);
+        let session = Session(env.udp_tailnet().await?);
         let mut packet = PacketBuf::from_slice(query);
         send_packet(&*session.0, &mut packet, &Address::Socket(to)).await?;
         loop {
@@ -317,24 +322,38 @@ async fn over_http(
     query: &[u8],
 ) -> Result<Vec<u8>, DnsError> {
     let uri: Uri = url.parse().map_err(io::Error::other)?;
-    let authority = uri
-        .authority()
-        .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut by_h2 = false;
     if uri.scheme_str() == Some("https") {
         let (host, _) = endpoint(url)?;
-        stream = Box::new(env.tls().connect_unaligned(stream, &host).await?);
+        let options = TlsOptions {
+            alpn: vec!["h2".into(), "http/1.1".into()],
+            tls13_only: true,
+            ..TlsOptions::default()
+        };
+        let tls = TlsConnector::new(options, env.trust().clone()).map_err(io::Error::from)?;
+        let secured = tls.connect_unaligned(stream, &host).await?;
+        by_h2 = secured.negotiated_alpn() == Some(b"h2");
+        stream = Box::new(secured);
     }
-    let request = Request::post(uri.path_and_query().map_or("/", |path| path.as_str()))
-        .header(HOST, authority.as_str())
+    let request = if by_h2 {
+        Request::post(&uri)
+    } else {
+        let authority = uri
+            .authority()
+            .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?;
+        Request::post(uri.path_and_query().map_or("/", |path| path.as_str()))
+            .header(HOST, authority.as_str())
+    };
+    let request = request
         .header(CONTENT_TYPE, DOH_TYPE)
         .header(ACCEPT, DOH_TYPE)
         .body(Full::new(Bytes::copy_from_slice(query)))
         .map_err(io::Error::other)?;
-    let handshake = http1::handshake::<_, Full<Bytes>>(TokioIo::new(stream)).await;
-    let (mut sender, connection) = handshake.map_err(io::Error::other)?;
+    let stop = CancellationToken::new();
+    let _stop = stop.clone().drop_guard();
+    let (mut sender, connection) = Sender::open(stream, by_h2, stop).await?;
     let exchange = async move {
-        let response = sender.send_request(request).await;
-        let response = response.map_err(io::Error::other)?;
+        let response = sender.send(request).await.map_err(io::Error::other)?;
         if response.status() != StatusCode::OK {
             return Err(DnsError::Status(response.status()));
         }
@@ -354,6 +373,38 @@ async fn over_http(
         reply = &mut exchange => reply,
         // What the connection read before it ended is still there to take.
         _ = connection => exchange.await,
+    }
+}
+
+enum Sender {
+    H1(http1::SendRequest<Full<Bytes>>),
+    H2(http2::SendRequest<Full<Bytes>>),
+}
+
+impl Sender {
+    /// Also gives the connection, to be driven until the answer is read. `stop` ends the task
+    /// that HTTP/2 needs beside it.
+    async fn open(
+        stream: BoxStream,
+        by_h2: bool,
+        stop: CancellationToken,
+    ) -> io::Result<(Self, BoxFuture<'static, ()>)> {
+        let io = TokioIo::new(stream);
+        if by_h2 {
+            let tasks = Tasks::current(TaskTracker::new(), stop);
+            let opened = http2::handshake(tasks, io).await;
+            let (sender, connection) = opened.map_err(io::Error::other)?;
+            return Ok((Self::H2(sender), connection.map(drop).boxed()));
+        }
+        let (sender, connection) = http1::handshake(io).await.map_err(io::Error::other)?;
+        Ok((Self::H1(sender), connection.map(drop).boxed()))
+    }
+
+    async fn send(&mut self, request: Request<Full<Bytes>>) -> hyper::Result<Response<Incoming>> {
+        match self {
+            Self::H1(sender) => sender.send_request(request).await,
+            Self::H2(sender) => sender.send_request(request).await,
+        }
     }
 }
 

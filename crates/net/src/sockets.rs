@@ -7,13 +7,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::addr::{unmap, unmap_socket};
-use concord_common::{
-    BoxStream, CoreError, RawSocket, SockOpts, SocketFactory, io_error, ip4p_target,
-};
+use concord_common::{BoxStream, CoreError, SockOpts, SocketFactory, io_error, ip4p_target};
 use concord_platform::{
     IcmpSocket, KEEP_ALIVE_IDLE, KEEP_ALIVE_INTERVAL, Platform, Protection, UDP_BUFFER,
     bind_to_interface, enable_tfo, grow_udp_buffers, icmp_echo_socket, is_global_unicast,
-    mptcp_protocol, prepare_udp_socket, raw_socket_of, set_routing_mark, with_foreign_socket,
+    mptcp_protocol, prepare_udp_socket, raw_socket_of, set_routing_mark,
 };
 use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
@@ -350,17 +348,6 @@ fn bind_within_family(socket: &Socket, local: SocketAddr) -> io::Result<()> {
 
 #[async_trait]
 impl SocketFactory for Sockets {
-    fn prepare_foreign(
-        &self,
-        socket: RawSocket,
-        ipv6: bool,
-        dest: Option<IpAddr>,
-        opts: &SockOpts,
-    ) -> io::Result<()> {
-        let dest = dest.unwrap_or(if ipv6 { ANY_GLOBAL_V6 } else { ANY_GLOBAL_V4 });
-        with_foreign_socket(socket, |socket| self.route(socket, opts, dest))?
-    }
-
     async fn connect_tcp(&self, target: SocketAddr, opts: &SockOpts) -> io::Result<TcpStream> {
         let endpoint = self.ip4p(target);
         let socket = self.open_tcp(endpoint, opts)?;
@@ -524,7 +511,7 @@ mod tests {
 
     use super::*;
 
-    use crate::test_support::{FakePlatform, loopback_listener, loopback_udp};
+    use crate::test_support::{FakePlatform, loopback_listener};
     use concord_common::sync::lock;
 
     fn sockets(platform: &Arc<FakePlatform>) -> Sockets {
@@ -864,7 +851,6 @@ mod tests {
         };
         let (listener, addr) = loopback_listener().await;
         let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let foreign = loopback_udp().await;
         let answers = [
             ("tcp", factory.connect_tcp(addr, &opts).await.err()),
             ("stream", factory.connect_stream(addr, &opts).await.err()),
@@ -872,12 +858,6 @@ mod tests {
             ("udp", factory.bind_udp(addr.ip(), &opts).err()),
             ("udp port", factory.bind_udp_at(local, &opts).err()),
             ("listener", factory.listen_tcp(local, false, &opts).err()),
-            (
-                "foreign",
-                factory
-                    .prepare_foreign(raw_socket_of(&foreign), false, None, &opts)
-                    .err(),
-            ),
         ];
         for (entry, err) in answers {
             let err = err.unwrap_or_else(|| panic!("{entry}: the socket was used"));

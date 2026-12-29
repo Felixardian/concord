@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -69,9 +69,6 @@ pub(crate) struct MapResponse {
     pub(crate) packet_filters: BTreeMap<String, Option<Vec<FilterRule>>>,
     #[serde(deserialize_with = "nullable::or_default")]
     pub(crate) user_profiles: Vec<UserProfile>,
-    pub(crate) health: Option<Vec<String>>,
-    #[serde(deserialize_with = "nullable::or_default")]
-    pub(crate) display_messages: BTreeMap<String, Option<DisplayMessage>>,
     #[serde(deserialize_with = "nullable::timestamp::deserialize")]
     pub(crate) control_time: Option<OffsetDateTime>,
     /// `None` in the first response: Tailnet Lock is off; later: unchanged.
@@ -89,18 +86,8 @@ pub(crate) struct PingRequest {
     pub(crate) url_is_noise: bool,
     pub(crate) log: bool,
     pub(crate) types: String,
-    #[serde(rename = "IP", deserialize_with = "nullable::addr")]
-    pub(crate) ip: Option<IpAddr>,
     #[serde(with = "nullable::go_bytes")]
     pub(crate) payload: Vec<u8>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, rename_all = "PascalCase")]
-pub(crate) struct DisplayMessage {
-    pub(crate) title: String,
-    pub(crate) text: String,
-    pub(crate) severity: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -113,7 +100,6 @@ pub(crate) struct TkaInfo {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub(crate) struct ControlDebug {
-    /// The server's to ask and the client's to cap; Go sleeps five minutes at most.
     pub(crate) sleep_seconds: f64,
     pub(crate) exit: Option<i64>,
 }

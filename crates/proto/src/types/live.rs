@@ -419,7 +419,8 @@ dto! {
         #[serde(default)]
         pub interface_changed: bool,
         /// The name of the default network's interface, empty when there is none. Only an Android or
-        /// HarmonyOS host gives it: Tailscale cannot look it up there.
+        /// HarmonyOS host gives it. The joined networks take its presence for a change of link, also
+        /// without `interfaceChanged`; the name itself is not read.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub default_interface: Option<String>,
         /// The IPv4 address of the default network's router, empty when there is none. Only an

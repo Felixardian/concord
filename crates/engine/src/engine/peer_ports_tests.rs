@@ -15,7 +15,8 @@ struct Rig {
     home: tempfile::TempDir,
 }
 
-const JOINED: &str = "mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\n";
+const JOINED: &str = "mesh:\n  tailscale:\n    enable: true\n    ephemeral: true\n    \
+                      control-url: http://127.0.0.1:9\n";
 
 fn with_table(table: &str, rest: &str) -> String {
     format!("{JOINED}    inbound: {table}\n{rest}")

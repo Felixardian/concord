@@ -2,7 +2,6 @@ mod abort;
 mod arrival;
 #[cfg(any(test, feature = "fuzzing"))]
 mod audit;
-mod inline;
 #[cfg(test)]
 mod tests;
 
@@ -24,10 +23,9 @@ use crate::readiness::SocketOwner;
 use crate::seq::Seq;
 use crate::stream::{ConnId, NetStream, Notifier, Shared};
 use crate::tcp::{Egress, Output, Tcb, TcpConfig, Wakes};
-use crate::wire::{DropReason, IpView, TcpSegment, parse_tcp};
+use crate::wire::{DropReason, IpView, TcpSegment};
 
 pub use arrival::TcpArrival;
-use inline::InlineSlot;
 
 /// What the host decides for a new connection's SYN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +141,6 @@ pub struct TcpStack {
     batch_now: Option<u64>,
     resets_left: u32,
     flow_owner: Option<Arc<dyn FlowOwner>>,
-    inline: InlineSlot,
 }
 
 impl TcpStack {
@@ -169,7 +166,6 @@ impl TcpStack {
             batch_now: None,
             resets_left: RESET_BURST,
             flow_owner: None,
-            inline: InlineSlot::default(),
         }
     }
 
@@ -416,7 +412,6 @@ impl TcpStack {
         let Some((error, quoted)) = crate::icmp::parse_error(view) else {
             return false;
         };
-        self.flush_inline(egress);
         let Some(&index) = self.by_addr.get(&(quoted.local, quoted.remote)) else {
             return true;
         };
@@ -430,19 +425,6 @@ impl TcpStack {
         true
     }
 
-    pub(super) fn lookup_tcp<'a>(
-        &self,
-        src: IpAddr,
-        dst: IpAddr,
-        l4: &'a [u8],
-    ) -> Result<(SocketAddr, SocketAddr, TcpSegment<'a>, Option<u32>), DropReason> {
-        let seg = parse_tcp(l4)?;
-        let remote = SocketAddr::new(src, seg.src_port);
-        let local = SocketAddr::new(dst, seg.dst_port);
-        let index = self.by_addr.get(&(local, remote)).copied();
-        Ok((local, remote, seg, index))
-    }
-
     fn segment<'a>(
         &mut self,
         conn: &mut Conn,
@@ -450,34 +432,11 @@ impl TcpStack {
         now: u64,
         gather: &mut Gather<'a>,
     ) {
-        self.segment_with(
-            conn,
-            seg,
-            crate::tcp::RecvPayload::raw(seg.payload),
-            now,
-            gather,
-        );
-    }
-
-    fn segment_with<'a>(
-        &mut self,
-        conn: &mut Conn,
-        seg: &TcpSegment<'a>,
-        payload: crate::tcp::RecvPayload<'a>,
-        now: u64,
-        gather: &mut Gather<'a>,
-    ) {
         let established = {
             let mut state = conn.shared.lock();
-            let established = conn.tcb.input(
-                seg,
-                payload,
-                now,
-                &mut state,
-                &self.pool,
-                &mut self.wakes,
-                gather,
-            );
+            let established =
+                conn.tcb
+                    .input(seg, now, &mut state, &self.pool, &mut self.wakes, gather);
             if state.recv_eof || state.error.is_some() || conn.tcb.is_closed() {
                 gather.write(&mut state, &self.pool);
             }
@@ -548,7 +507,6 @@ impl TcpStack {
     /// when to call again at the latest, in the stack's clock.
     pub fn poll(&mut self, egress: &mut dyn Egress) -> Option<u64> {
         self.resets_left = RESET_BURST;
-        self.flush_inline(egress);
         let now = self.now();
         self.run_dirty(now, egress);
         self.run_timers(now, egress);
@@ -709,8 +667,6 @@ impl TcpStack {
     /// Closes every connection and resets its peer unless it is in TIME_WAIT; their streams
     /// fail with `ConnectionReset`.
     pub fn shutdown(&mut self, egress: &mut dyn Egress) {
-        self.claim_pending_inline_for_shutdown();
-        self.inline.disable();
         let kind = io::ErrorKind::ConnectionReset;
         for index in 0..self.slots.len() {
             let Some(mut conn) = self.slots.get_mut(index).and_then(|slot| slot.conn.take()) else {

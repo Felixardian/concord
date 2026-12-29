@@ -49,7 +49,7 @@ tunables. `module::*` covers every constant in that module and its submodules th
 | `netstack::wire::*` | IP/TCP/UDP header lengths (RFC 791, 8200, 9293, 768), TCP flag bits (RFC 9293 §3.1), IANA protocol numbers, IPv4 MF bit and IPv6 fragment header (RFC 8200 §4.5), 4 SACK blocks fit 40-byte options (RFC 2018 §3), default TTL 64 (RFC 1700). |
 | `platform::clock::*` | Windows API GetTimeZoneInformation return code TIME_ZONE_ID_DAYLIGHT = 2 (timezoneapi.h); Unit conversion: seconds from the Windows FILETIME epoch 1601-01-01 to the Unix epoch |
 | `platform::limits::DARWIN_OPEN_MAX` | macOS SDK `sys/syslimits.h:100` `OPEN_MAX = 10240`, fallback when `kern.maxfilesperproc` cannot be read |
-| `platform::netinfo::route_macos::*` | macOS routing-socket constants: RTF_UP/HOST/REJECT/BLACKHOLE/IFSCOPE from `net/route.h:94-119` (macOS SDK) and AF_INET 2 / AF_INET6 30 from `sys/socket.h:398`. |
+| `platform::netinfo::route_macos::*` | macOS routing-socket constants: RTF_UP/HOST/REJECT/BLACKHOLE/IFSCOPE and the layout of `rt_msghdr` from `net/route.h` (macOS SDK), and AF_INET 2 / AF_INET6 30 from `sys/socket.h:398`. |
 | `platform::netinfo::route_proc::*` | Linux /proc/net/route flag bits RTF_UP 0x1 and RTF_REJECT 0x200 (linux/route.h). |
 | `platform::netinfo::sockaddr::*` | Windows ABI address families AF_INET 2 and AF_INET6 23 (ws2def.h). |
 | `platform::netinfo::watch::*` | rtnetlink multicast group bits RTMGRP_LINK/IPV4_IFADDR/IPV4_ROUTE/IPV6_IFADDR/IPV6_ROUTE and their union (linux/rtnetlink.h) |
@@ -215,15 +215,8 @@ tunables. `module::*` covers every constant in that module and its submodules th
 | `proxy::snell::v6_profile::*` | Snell v6 PSK-derived profile constants, BLAKE2b seed, PRF, padding generators, salt shuffle and record sizing; mihomo Alpha `d46a8e8b` `transport/snell/v6_profile.go:20-108`, `:128-650`. These wire values determine ciphertext layout and authenticated padding. |
 | `proxy::snell::v6_profile::label::*` | Snell v6 profile PRF labels 0–39, including aliases for salt and first chunk cap; mihomo Alpha `d46a8e8b` `transport/snell/v6_profile.go:22-62`. |
 | `mesh::remembered::NAME_LIMIT` | The longest DNS name as text, 253 characters: 255 octets on the wire less the first length octet and the root label (RFC 1035 §2.3.4) |
-| `tsnet::ABI_VERSION` | Concord's own wire format with its Go library: CTS_ABI_VERSION 13 (`crates/tsnet/go/cts.h:8`), compared when the library loads |
-| `tsnet::EVENT_STATE`, `tsnet::EVENT_LOGIN`, `tsnet::EVENT_ADDRS`, `tsnet::EVENT_LOG`, `tsnet::EVENT_ERROR`, `tsnet::EVENT_DEBUG`, `tsnet::EVENT_FAILED`, `tsnet::EVENT_NETMAP` | Event kinds the Go library reports, CTS_EVENT_* 1–8 (`crates/tsnet/go/cts.h:127-139`) |
-| `tsnet::IO_AGAIN`, `tsnet::IO_FAILED`, `tsnet::IO_CLOSED`, `tsnet::IO_READ`, `tsnet::IO_WRITE` | Results of the library's connection calls and the directions `cts_conn_ready` wakes, CTS_IO_* (`crates/tsnet/go/cts.h:142-153`) |
-| `tsnet::CONN_DATAGRAM`, `tsnet::CONN_TAILNET` | Flags of the library's `conn_open`, CTS_CONN_* (`crates/tsnet/go/cts.h:146-147`) |
-| `common::mesh::PEERAPI_PORT` | `tsnet::PEERAPI_PORT`, which `crates/mesh` asserts it equals, for the layers that do not depend on `tsnet` |
+| `common::mesh::PEERAPI_PORT` | The PeerAPI port a node with its own stack advertises, 1, which upstream Tailscale's fake PeerAPI listener takes (`tailscale v1.106.3-sing-box-1.15-mod.1` `ipn/ipnlocal/peerapi.go` `newFakePeerAPIListener`) |
 | `proxy::stack::inbound::TAG` | The top bit of a netstack accept tag, marking a connection admitted by a port table; an identifier, not a tunable |
-| `tsnet::PEERAPI_PORT` | The port `tsnet`'s fake PeerAPI listener advertises, CTS_PEERAPI_PORT (`crates/tsnet/go/cts.h:150`; `tailscale v1.106.3-sing-box-1.15-mod.1` `ipn/ipnlocal/peerapi.go` `newFakePeerAPIListener`) |
-| `tsnet::CONTROL_OK`, `tsnet::CONTROL_TIMEOUT` | Outcomes of a control request from the library, CTS_CONTROL_* (`crates/tsnet/go/cts.h`) |
-| `tsnet::build_plan::dlopen_tls::SHT_RELA`, `tsnet::build_plan::dlopen_tls::R_AARCH64_TLSDESC` | Section type of relocations with addends (System V gABI, Sections, `sh_type`) and the dynamic TLS descriptor relocation (ELF for the Arm 64-bit Architecture, Dynamic relocations) |
 | `proxy::server::shadowquic::crypto::*` | RFC 8446 §6 alerts decrypt_error = 51 and internal_error = 80; RFC 9001 §5.3 QUIC AEAD 12-byte IV and 16-byte tag; RFC 9000 §15 QUIC v1 = 0x00000001; RFC 9000 §18.2 transport parameter IDs (`0x00`, `0x0f`) |
 | `proxy::server::shadowquic::forwarder::MAX_DCID_LEN`, `proxy::server::shadowquic::forwarder::MIN_DCID_LEN`, `proxy::server::shadowquic::forwarder::MIN_QUIC_INITIAL_LEN`, `proxy::server::shadowquic::forwarder::QUIC_V1_BYTES` | RFC 9000 §7.2 / §17.2 Initial DCID 8..=20 bytes; RFC 9000 §14.1 minimum 1200-byte Initial datagram; RFC 9000 §15 QUIC v1 version bytes `[0, 0, 0, 1]` |
 | `platform::mem::task_memory::REV1_COUNT`, `platform::mem::task_memory::TASK_VM_INFO` | Apple `<mach/task_info.h>` `TASK_VM_INFO = 22` and `TASK_VM_INFO_REV1_COUNT` (`size_of::<TaskVmInfoRev1>() / size_of::<u32>()`, `sing` `v0.9.7` `common/memory/memory_darwin.go:40-46`) |

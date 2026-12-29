@@ -33,9 +33,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: ./.github/actions/go
-
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -113,9 +110,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Go
-        uses: ./.github/actions/go
-
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -129,12 +123,6 @@ jobs:
           for crate in concord-common concord-engine concord-mitm; do
             cargo test -p "$crate" --no-default-features --locked
           done
-
-      # check-go skips without go, so a job without it fails here instead.
-      - name: Check the Go half of concord-tsnet
-        run: |
-          go version
-          cargo run --locked -p xtask -- check-go
 
       # They create TUN interfaces, which takes root and a network namespace of their own; one at a time, since the
       # tests of a binary share that namespace's routes and rules.
@@ -194,9 +182,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Go
-        uses: ./.github/actions/go
-
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -205,10 +190,8 @@ jobs:
       - name: Install CA certificates
         uses: ./.github/actions/ca-bundle
 
-      # Elsewhere a Tailscale library that does not build is only a warning; the two release builds fail on it.
       - name: Build release core
         env:
-          CONCORD_TSNET_REQUIRED: 1
           CFLAGS: -DNDEBUG
           CXXFLAGS: -DNDEBUG
         run: cargo build --release --locked -p concord-desktop
@@ -227,9 +210,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: ./.github/actions/go
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -282,9 +262,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Go
-        uses: ./.github/actions/go
-
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -321,9 +298,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Go
-        uses: ./.github/actions/go
-
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -351,7 +325,6 @@ jobs:
       - name: Build release libconcord.so
         if: matrix.budget
         env:
-          CONCORD_TSNET_REQUIRED: 1
           CFLAGS: -DNDEBUG
           CXXFLAGS: -DNDEBUG
         run: cargo build --release --locked --target ${{ matrix.target }} -p concord-android
@@ -370,9 +343,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: ./.github/actions/go
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

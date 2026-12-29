@@ -7,8 +7,8 @@ use gotatun::tun::IpSend;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 /// Receives the exclusive `DirectRx` back once `Stack`'s driver exits and closes it.
-pub type RxReturn = oneshot::Receiver<Option<Box<dyn DirectRx>>>;
-pub(super) type RxReturnTx = oneshot::Sender<Option<Box<dyn DirectRx>>>;
+pub type RxReturn = oneshot::Receiver<Box<dyn DirectRx>>;
+pub(super) type RxReturnTx = oneshot::Sender<Box<dyn DirectRx>>;
 
 /// Exclusive pull-based batch packet source owned by one `Stack` driver (`Send + !Sync`),
 /// avoiding an intermediate relay task and enforcing single-consumer ownership across stack swaps.
@@ -20,9 +20,6 @@ pub trait DirectRx: Send + 'static {
     /// Drains ready batches. Each `visit` slice stays valid until `visit` returns so `Gather` can
     /// coalesce writes across the whole batch before buffers are recycled.
     fn drain_batches(&mut self, visit: &mut dyn FnMut(&[&[u8]]));
-    /// Offers the sole queued packet when exactly one packet is waiting, advancing the source only
-    /// if `visit` consumes it.
-    fn try_drain_single(&mut self, visit: &mut dyn FnMut(&[u8]) -> bool) -> bool;
     /// Returns the wakeup handle signaled when the producer wakes a parked driver.
     fn wake(&self) -> Arc<Notify>;
     /// Called before `drive_loop` parks; returns `true` if packets arrived concurrently so the
@@ -30,8 +27,6 @@ pub trait DirectRx: Send + 'static {
     fn prepare_park(&mut self) -> bool {
         false
     }
-    /// Called after `drive_loop` wakes from parking.
-    fn unpark(&mut self) {}
 }
 
 /// The `DirectRx` a driver holds, with the sender that hands it back. A panic mid-drain drops
@@ -44,7 +39,7 @@ pub(super) struct Direct {
 impl Direct {
     pub(super) fn close_and_return(mut self) {
         self.source.close();
-        let _ = self.return_tx.send(Some(self.source));
+        let _ = self.return_tx.send(self.source);
     }
 }
 

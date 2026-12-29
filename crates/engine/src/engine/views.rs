@@ -53,7 +53,6 @@ impl Engine {
             rss,
             shared_idle_bytes,
             program_estimated_bytes: runtime.as_ref().map(|r| r.program.memory_estimate()),
-            tailscale_bytes: concord_mesh::tailscale_runtime_bytes(),
             main_table_bytes: runtime.as_ref().and_then(|r| r.program.main_table_bytes()),
             mitm: self.mitm.memory_usage(detail),
             detail: detail.then(|| {

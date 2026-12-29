@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::net::IpAddr;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytes::Bytes;
@@ -15,8 +16,11 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use super::super::direct::Direct;
+use super::super::direct::tests::checked;
 use super::*;
 use crate::testing::TestEnv;
+use crate::types::{EndpointKind, LocalEndpoint};
 
 const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const PORT: u16 = 41641;
@@ -374,6 +378,73 @@ async fn a_mapping_of_another_port_or_network_is_withdrawn() {
 }
 
 #[tokio::test]
+async fn a_mapping_that_is_over_is_not_told_while_its_withdrawal_waits() {
+    let pages = with_service(V1, |asked| {
+        if asked.action.contains("DeletePortMapping") {
+            return (0, String::new());
+        }
+        online(asked)
+    });
+    let router = Router::start(|_| None, pages).await;
+    let mut client = router.client();
+    let mut told = client.told.subscribe();
+    check(&mut client, WANTED).await;
+    assert!(told.borrow_and_update().mapped.is_some());
+    let other = Wanted {
+        port: Some(PORT + 1),
+        ..WANTED
+    };
+    let mut moving = pin!(client.settle(other));
+    tokio::select! {
+        _ = &mut moving => panic!("the withdrawal is over"),
+        shown = told.changed() => shown.unwrap(),
+    }
+    assert_eq!(*told.borrow(), State::default());
+}
+
+#[tokio::test]
+async fn the_routers_mapping_is_the_first_endpoint_while_it_lasts() {
+    let pages = with_service(V1, online);
+    let router = Router::start(|packet| pmp(packet, 10, LIFETIME), pages).await;
+    let tasks = Tasks::current(TaskTracker::new(), CancellationToken::new());
+    let mut direct = Direct::new(router.env.clone(), tasks);
+    let expected = LocalEndpoint {
+        addr: "203.0.113.9:5000".parse().unwrap(),
+        kind: EndpointKind::PortMapped,
+    };
+    let map = Arc::default();
+    direct.install(Some(&map), Transport::WithoutUpnp, Instant::now());
+    let mut told = checked(&mut direct).await;
+    while told.endpoints.first() != Some(&expected) {
+        told = checked(&mut direct).await;
+    }
+    let only_pmp = Mappers {
+        pmp: true,
+        ..Mappers::default()
+    };
+    assert_eq!(told.mappers, only_pmp);
+    let mut own = told.endpoints.iter().map(|endpoint| endpoint.addr).skip(1);
+    let port = own.find(SocketAddr::is_ipv4).unwrap().port();
+    router.hears(&pxp::pmp_map(port, 0, LIFETIME), 1).await;
+
+    // A new address is told at once, and so is the loss of one.
+    router.env.set_router(None);
+    direct.check(Instant::now());
+    while told.endpoints.contains(&expected) {
+        told = checked(&mut direct).await;
+    }
+    router.env.set_router(Some((HERE, HERE)));
+    direct.check(Instant::now());
+    while told.endpoints.first() != Some(&expected) {
+        told = checked(&mut direct).await;
+    }
+
+    direct.check(Instant::now() + Duration::from_secs(LIFETIME.into()));
+    let told = checked(&mut direct).await;
+    assert!(!told.endpoints.contains(&expected));
+}
+
+#[tokio::test]
 async fn a_node_kept_to_the_relays_holds_its_mapping_until_it_stops() {
     let router = Router::start(|packet| pmp(packet, 10, 0), None).await;
     let mut client = router.client();
@@ -413,7 +484,7 @@ async fn a_control_url_is_resolved_and_a_redirect_followed_as_by_go() {
         let offer = Offer::parse(text.as_bytes()).unwrap();
         let services = gateway.services(&offer).await.unwrap();
         let own = SocketAddr::from((HERE, PORT));
-        let mapped = gateway.map(&services, own, 5000, LIFETIME).await;
+        let mapped = gateway.map(&services, own, 5000).await;
         assert_eq!(mapped.is_ok(), expected.is_some(), "{control} {status}");
         let last = router.asked.borrow().last().unwrap().path.clone();
         assert_eq!(last, expected.unwrap_or("/moved"));
@@ -474,7 +545,7 @@ async fn upnp_requests_are_gos() {
         let router = Router::start(|_| None, with_service(kind, online)).await;
         let gateway = router.gateway();
         let services = gateway.services(&router.offer()).await.unwrap();
-        let mapped = gateway.map(&services, own, wanted, LIFETIME).await;
+        let mapped = gateway.map(&services, own, wanted).await;
         let (external, used) = mapped.unwrap();
         gateway.withdraw(&used, external.port()).await.unwrap();
         let asked = router.asked.borrow();
@@ -501,10 +572,47 @@ async fn a_router_that_only_maps_for_ever_is_asked_to() {
         let gateway = router.gateway();
         let services = gateway.services(&router.offer()).await.unwrap();
         let own = SocketAddr::from((HERE, PORT));
-        let mapped = gateway.map(&services, own, 80, LIFETIME).await;
+        let mapped = gateway.map(&services, own, 80).await;
         assert_eq!(mapped.is_ok(), code != 718, "{code}");
         // Ports below 1024 are not asked for.
         assert!(mapped.is_err() || mapped.unwrap().0.port() >= 1024);
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_is_not_whole_soap_is_a_failure() {
+    let (_, whole) = soap("");
+    let cut = whole.strip_suffix("</s:Envelope>").unwrap().to_owned();
+    let crossed = whole.replace("</s:Body>", "</s:Other>");
+    let page = "<html><body>Sign in</body></html>".to_owned();
+    let trailing = format!("{whole}\n<");
+    let fault = whole.replace(
+        "</s:Body>",
+        "<s:Fault><faultstring>UPnPError</faultstring></s:Fault></s:Body>",
+    );
+    let answers = [
+        (whole, true),
+        (trailing, true),
+        (String::new(), false),
+        (cut, false),
+        (crossed, false),
+        (page, false),
+        (fault, false),
+    ];
+    for (answer, good) in answers {
+        let said = answer.clone();
+        let pages = with_service(V1, move |asked| match asked.action.as_str() {
+            action if action.contains("PortMapping") => (200, said.clone()),
+            _ => online(asked),
+        });
+        let router = Router::start(|_| None, pages).await;
+        let gateway = router.gateway();
+        let services = gateway.services(&router.offer()).await.unwrap();
+        let own = SocketAddr::from((HERE, PORT));
+        let mapped = gateway.map(&services, own, 5000).await;
+        assert_eq!(mapped.is_ok(), good, "{answer}");
+        let withdrawn = gateway.withdraw(&services[0], 5000).await;
+        assert_eq!(withdrawn.is_ok(), good, "{answer}");
     }
 }
 
@@ -542,7 +650,7 @@ async fn the_service_that_is_online_with_a_public_address_is_used() {
         let services = gateway.services(&router.offer()).await.unwrap();
         assert_eq!(services.len(), 2);
         let own = SocketAddr::from((HERE, PORT));
-        gateway.map(&services, own, 0, LIFETIME).await.unwrap();
+        gateway.map(&services, own, 0).await.unwrap();
         let asked = router.asked.borrow();
         let last = asked.last().unwrap();
         assert!(last.action.contains("AddPortMapping"));

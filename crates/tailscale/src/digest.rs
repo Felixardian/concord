@@ -8,7 +8,6 @@ use crate::types::BackendState;
 pub struct Digest {
     pub state: BackendState,
     pub tailnet: String,
-    pub magic_dns_suffix: String,
     pub own: Option<DigestPeer>,
     pub peers: Vec<DigestPeer>,
     pub exit_node: String,

@@ -58,7 +58,6 @@ pub use cpus::{assignable_cpus, available_cpus};
 pub use exhaustion::is_local_exhaustion;
 pub use home::{
     CallerScope, HomeDir, HomeEntry, HomeReadDir, ReplaceError, StringMapFile, is_setuid_elevated,
-    is_setuid_elevated_for,
 };
 pub use hostname::hostname;
 pub use icmp::{IcmpSocket, icmp_echo_socket};
@@ -88,7 +87,7 @@ pub use sockopt::{
     BATCH_TCP_COPY, KEEP_ALIVE, KEEP_ALIVE_IDLE, KEEP_ALIVE_INTERVAL, SEND_TCP_VECTORED,
     TRY_SEND_VECTORED, bind_to_interface, enable_tfo, is_global_unicast, mptcp_protocol,
     preconnect, prepare_udp_socket, raw_socket_of, send_space, send_tcp_vectored, set_brutal,
-    set_routing_mark, try_send_vectored, with_foreign_socket,
+    set_routing_mark, try_send_vectored,
 };
 pub use sparse::SparseBuf;
 #[cfg(any(target_os = "linux", target_os = "android"))]

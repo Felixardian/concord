@@ -223,7 +223,7 @@ async fn reach(
         let dialed = timeout(DIAL_TIMEOUT, dial(env, node, port, prefer_v6)).await;
         match dialed.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {
             Ok((stream, v6)) => {
-                return Ok((secure(env.tls(), stream, node).await?, index, port, v6));
+                return Ok((secure(env.trust(), stream, node).await?, index, port, v6));
             }
             Err(err) => {
                 failed.get_or_insert(err);
@@ -337,7 +337,12 @@ async fn dial(
 }
 
 /// TLS that sends the node's host name and checks what its `cert_name` says.
-async fn secure(tls: &TlsConnector, stream: BoxStream, node: &RelayNode) -> io::Result<BoxStream> {
+async fn secure(
+    trust: &Arc<TrustStore>,
+    stream: BoxStream,
+    node: &RelayNode,
+) -> io::Result<BoxStream> {
+    let mut options = TlsOptions::default();
     if let Some(pin) = node.cert_name.strip_prefix("sha256-raw:") {
         // An empty pin would leave the connector nothing to compare.
         if pin.is_empty() {
@@ -346,23 +351,12 @@ async fn secure(tls: &TlsConnector, stream: BoxStream, node: &RelayNode) -> io::
                 "the relay's certificate pin is empty",
             ));
         }
-        let options = TlsOptions {
-            server_name: Some(node.host.clone()),
-            fingerprint: Some(pin.to_owned()),
-            ..TlsOptions::default()
-        };
-        let pinned = TlsConnector::new(options, TrustStore::new(&[], Vec::new()))?;
-        return Ok(Box::new(
-            pinned.connect_unaligned(stream, &node.host).await?,
-        ));
+        options.fingerprint = Some(pin.to_owned());
+    } else if node.cert_name != node.host {
+        options.name_cert_verify = Some(node.cert_name.clone());
     }
-    // The host's connector checks the name it sends, so another `cert_name` is sent too.
-    let name = if node.cert_name.is_empty() {
-        &node.host
-    } else {
-        &node.cert_name
-    };
-    Ok(Box::new(tls.connect_unaligned(stream, name).await?))
+    let tls = TlsConnector::new(options, trust.clone())?;
+    Ok(Box::new(tls.connect_unaligned(stream, &node.host).await?))
 }
 
 fn authority(host: &str, port: u16) -> String {
@@ -582,6 +576,7 @@ async fn write_frames(
 mod tests {
     use std::net::Ipv4Addr;
 
+    use concord_tls::server::{Certs, ClientAuth, ServerOptions, TlsServer};
     use serde_json::json;
     use tokio::io::{AsyncReadExt as _, DuplexStream};
     use tokio::task::JoinHandle;
@@ -685,6 +680,41 @@ mod tests {
         fake.until(|| fake.pongs().contains(b"12345678")).await;
         client.home.send(false).unwrap();
         fake.until(|| !fake.is_preferred(&client.key)).await;
+    }
+
+    #[tokio::test]
+    async fn a_relay_is_sent_its_host_name_and_checked_by_its_certificate_name() {
+        let made = rcgen::generate_simple_self_signed(["cert.test".to_owned()]).unwrap();
+        let (pem, key) = (made.cert.pem(), made.signing_key.serialize_pem());
+        let server = TlsServer::new(&ServerOptions {
+            certs: Arc::new(Certs::new(pem.as_bytes(), key.as_bytes()).unwrap()),
+            client_auth: ClientAuth::None,
+            client_ca_pem: None,
+            alpn: Vec::new(),
+        })
+        .unwrap();
+        let env = TestEnv::trusting(&pem);
+        for (cert_name, good) in [
+            ("cert.test", true),
+            ("other.test", false),
+            ("localhost", false),
+        ] {
+            let (near, mut far) = tokio::io::duplex(1 << 16);
+            let node = node(0, cert_name.into());
+            let served = async {
+                let mut hello = vec![0; 5];
+                far.read_exact(&mut hello).await.unwrap();
+                let len = u16::from_be_bytes([hello[3], hello[4]]);
+                hello.resize(5 + usize::from(len), 0);
+                far.read_exact(&mut hello[5..]).await.unwrap();
+                let far = PeekedStream::new(hello.clone(), far);
+                (hello, server.accept(far).await.is_ok())
+            };
+            let (secured, (hello, _)) =
+                tokio::join!(secure(env.trust(), Box::new(near), &node), served);
+            assert_eq!(secured.is_ok(), good, "{cert_name}");
+            assert!(hello.windows(9).any(|part| part == b"localhost"));
+        }
     }
 
     #[tokio::test]

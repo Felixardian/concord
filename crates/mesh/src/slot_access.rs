@@ -388,13 +388,7 @@ impl TailnetSlot {
                 && let Ok((cur, launch)) = slot.controllable()
                 && cur == generation
             {
-                let req = crate::control::traffic(concord_common::mesh::CONTROL_TIMEOUT);
-                let counts = launch
-                    .control(&slot.0.tasks, req)
-                    .await
-                    .ok()
-                    .and_then(|reply| crate::control::parse_traffic(&reply).ok())
-                    .unwrap_or_default();
+                let counts = launch.traffic().await.unwrap_or_default();
                 if slot.is_live_gen(generation) {
                     slot.0.traffic.store(Arc::new((generation, counts)));
                 }

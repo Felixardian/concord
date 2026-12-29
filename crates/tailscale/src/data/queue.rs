@@ -194,33 +194,6 @@ impl Inbound {
         self.lent.clear();
     }
 
-    pub fn drain_single(&mut self, visit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-        let packet = {
-            let mut rx = lock(&self.shared.rx);
-            if rx.waiting.len() != 1 {
-                return false;
-            }
-            rx.places = 0;
-            rx.waiting.pop()
-        };
-        let Some(packet) = packet else {
-            return false;
-        };
-        if visit(packet.as_ref()) {
-            return true;
-        }
-        {
-            let mut rx = lock(&self.shared.rx);
-            if !rx.open {
-                return false;
-            }
-            rx.places += places(packet.len());
-            rx.waiting.insert(0, packet);
-        }
-        self.shared.arrived.notify_one();
-        false
-    }
-
     pub fn prepare_park(&mut self) -> bool {
         !lock(&self.shared.rx).waiting.is_empty()
     }
@@ -423,25 +396,6 @@ mod tests {
         assert_eq!(one(&outbound, epoch), Some(1));
         assert!(poll(pin!(queues.recv(&mut sent))).is_ready());
         assert_eq!(sent.len(), 1);
-    }
-
-    #[test]
-    fn a_refused_packet_is_kept_unless_the_identity_changed() {
-        let (_outbound, mut inbound, queues) = queues();
-        let epoch = IdentityEpoch::default();
-        assert!(inbound.open(epoch));
-        arrive(&queues, 1);
-        assert!(!inbound.drain_single(&mut |_| false));
-        arrive(&queues, 2);
-        assert!(!inbound.drain_single(&mut |_| true));
-        assert_eq!(drained(&mut inbound), [[1], [2]]);
-
-        arrive(&queues, 3);
-        assert!(!inbound.drain_single(&mut |_| {
-            queues.seal(epoch.next());
-            false
-        }));
-        assert!(!inbound.prepare_park());
     }
 
     #[test]

@@ -8,7 +8,6 @@ mod dist;
 mod doc_paths;
 #[cfg(test)]
 mod fuzz_lock;
-mod go;
 mod h2_tests;
 mod internal_marks;
 mod interop_peers;
@@ -56,7 +55,6 @@ fn main() -> ExitCode {
         Some("check-comments") => comments::check(&args.collect::<Vec<_>>()),
         Some("mihomo-keys") => mihomo_keys::run(args.next().as_deref()),
         Some("check-interop-peers") => interop_peers::check(),
-        Some("check-go") => go::check(),
         Some("dist") => dist::run(args.collect()),
         Some("test-h2") => h2_tests::run(),
         Some("test-vendor") => test_vendor::run(&args.collect::<Vec<_>>()),
@@ -65,7 +63,7 @@ fn main() -> ExitCode {
         Some("module-corpus") => module_corpus::run(),
         _ => Err(
             "usage: xtask check-layers | schema [--check] | check-size <file> <max-bytes> \
-             | check-commits <git log revisions> | check-comments [git diff revisions] | mihomo-keys <mihomo checkout> | check-interop-peers | check-go \
+             | check-commits <git log revisions> | check-comments [git diff revisions] | mihomo-keys <mihomo checkout> | check-interop-peers \
              | test-h2 | test-vendor [crate...] | check-vendor-advisories | public-suffix | module-corpus | dist --target <triple> --out <dir> | bench [--quick|--full] [--base <rev>|--no-baseline] [--mihomo <path>] [concord-bench run options]"
                 .to_string(),
         ),

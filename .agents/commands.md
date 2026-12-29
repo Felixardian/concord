@@ -12,81 +12,23 @@ Release uses fat LTO over BoringSSL and aws-lc and takes minutes; build it only 
 need (size, speed, a bench). A host takes a release build, Android's `libconcord.so` included, from
 `cargo xtask dist` (below); the variables it sets are in `embedding.md`.
 
-### The Tailscale Library
-
-`crates/tsnet/build.rs` builds `crates/tsnet/go` into its `OUT_DIR` whenever cargo runs it, for `check` and `clippy`
-too. It takes the Go release go.mod's `toolchain` line names (`GO`, else `go` on PATH) and a C compiler for cgo:
-clang on macOS, MinGW on Windows (`gcc`, or `aarch64-w64-mingw32-clang` on Arm), `CC_<target>` (one program, by path
-or on PATH, with no arguments) or the host's `cc` elsewhere. On macOS the compiler is always `clang`, whatever
-`CC_<target>` says. A `CC_<target>` whose path is not UTF-8 is refused, since cgo's `CC` cannot carry it. Without them it warns and Concord builds without the
-library; after installing one, `touch crates/tsnet/build.rs`, as cargo does not see an outside change.
-`CONCORD_TSNET_REQUIRED=1` makes that a failure.
-Cargo reruns it when `crates/tsnet/go` or a directory go.mod replaces a module with changes; go's cache does the
-rest. A changed `PATH` alone does not rerun a successful build: name another compiler with `CC_<target>` (not on
-Windows, where cgo's MinGW compiler is fixed: after changing it, `touch crates/tsnet/build.rs`).
-
-For iOS and the simulator (arm64), Go links no shared library, so its c-archive is linked by `clang` with the SDK
-`xcrun` names, for `IPHONEOS_DEPLOYMENT_TARGET`, into what a framework named `ConcordTSNet` holds. HarmonyOS (arm64,
-`CC_aarch64_unknown_linux_ohos` the SDK's clang) takes Go's Linux port with the files of `crates/tsnet/ohos` laid over
-Go's `src` by `-overlay` (`OHOS_OVERLAY` in `build_plan.rs`), and the `ohos` build tag, since `GOOS` is `linux` there.
-The same overlay gives it two files of the vendored Tailscale with one expression changed in each (`OHOS_TAILSCALE`):
-the build script checks the file's SHA-256 and writes the edited copy under `OUT_DIR`, so the vendored tree and every
-other platform's library stay as they are. A Tailscale upgrade rechecks both and their digests.
-
-Go has no HarmonyOS port, and a c-shared library of its Linux one needs glibc (golang/go#13492): HarmonyOS's musl
-refuses to `dlopen` initial-exec TLS and gives a library's constructors no arguments. golang/go#75048 or an equivalent
-ends the overlay:
-
-- `tls_arm64.s` and `cgo/`: Go's `g` lives in a thread-local variable that C assembly defines and reaches through
-  TLSDESC. No word near the thread pointer is free for it: on a phone 36 of 37 threads held another value at thread
-  pointer + 8, which musl's source leaves unused.
-- `rt0_linux_arm64.s`: the library's entry gives its own `argv`, with no environment, so `os.Getenv` finds nothing in
-  the Go runtime.
-
-The build refuses a Go release whose own two files differ from the ones checked, by their SHA-256, and a library that
-holds any TLS relocation but `R_AARCH64_TLSDESC`. A new Go release rechecks:
-
-- that `load_g` and `save_g` are still the only code that reaches `runtime·tls_g`, and that their callers still expect
-  R0 and R27 alone to change;
-- that the deepest nosplit chain down to either (`-ldflags=-debugnosplit`) and the helpers' 48 bytes, which it does not
-  count, stay within 792: 560 and 48 in Go 1.27.5;
-- in the disassembly, that both helpers move the stack pointer before they store.
-
-Cargo asks a build script to write only under `OUT_DIR`. This one also lets go use the user's own caches and
-telemetry files: `GOCACHE` and `GOMODCACHE`, which are content addressed (go.sum verifies modules), safe to share
-and costly to repeat (each build unit with its own caches compiles for about 20 s more and writes about 0.8 GB), and
-the local counter files of `go telemetry`, in the mode the user chose. Everything temporary stays in `OUT_DIR`.
-
-A development build leaves the library in `OUT_DIR`. To run with it, take the path from cargo and restart the core
-after replacing it, since it is loaded once per process:
-
-```sh
-lib=$(cargo build -p concord-desktop --message-format=json | jq -r 'select(.reason == "build-script-executed"
-  and (.package_id | contains("#concord-tsnet@")))
-  | .out_dir + "/" + (.env[] | select(.[0] == "CONCORD_TSNET_LIBRARY") | .[1])')
-CONCORD_TSNET_LIB="$lib" target/debug/concord <arguments>
-```
-
 ### Release Builds For A Host
 
 ```sh
 cargo run --locked --target <host triple> -p xtask -- dist --target <triple> --out <dir>
 ```
 
-builds the core for `<triple>` in the release profile with the library required, and puts both in `<dir>` with
-`dist.json`: the target, the core's version, each file's name and SHA-256, whether the core pins the library
-(everywhere but Android, whose package nothing can be swapped into), and the files and directories to watch: what
+builds the core for `<triple>` in the release profile and puts it in `<dir>` with
+`dist.json`: the target, the core's version, its file's name and SHA-256, and the files and directories to watch: what
 the build read, plus the cargo configuration from the workspace up and in `$CARGO_HOME` and the manifest of every local
-package, with a file outside the workspace (`go`, `clang`, a path dependency kept elsewhere)
-listed by its absolute name; a directory outside it, such
-as a Go `replace` pointing elsewhere, fails the run, since its listing is not dist's to walk. `<dir>`
+package, with a file outside the workspace (a path dependency kept elsewhere) listed by its absolute name; a directory
+outside it fails the run, since its listing is not dist's to walk. `<dir>`
 belongs to one run at a time, and a run whose old manifest was removed leaves no `dist.json` unless it completes (the manifest is renamed into
 place last). A file already in `<dir>` is kept, with its modification time, only if it is a regular file with the staged file's bytes and, on Unix, its permissions; otherwise it is replaced. It remaps the home, workspace, cargo, target
 (`cargo metadata`'s target and build directories, as `/target`) and toolchain paths out of the binaries (`--remap <dir>=<name>` adds the host's own), defines `NDEBUG` for the C
-dependencies, and links the file `--macos-info-plist` names into the macOS executable. It tells the two build
-scripts what it asks for through one variable, `CONCORD_DIST_RELEASE`: set (to the plist's absolute path, or empty for
-none), the build is a release one that requires the library, and the host's own `CONCORD_TSNET_REQUIRED` and
-`CONCORD_MACOS_INFO_PLIST` are not read, in whatever form a cargo config gives them. Hosts do not set it themselves. The host passes what is its
+dependencies, and links the file `--macos-info-plist` names into the macOS executable. It tells the desktop build script
+the plist through `CONCORD_DIST_RELEASE` (its absolute path, or empty for none), and the host's own
+`CONCORD_MACOS_INFO_PLIST` is then not read, in whatever form a cargo config gives it. Hosts do not set it themselves. The host passes what is its
 own: `CONCORD_PRODUCT_NAME`, `MACOSX_DEPLOYMENT_TARGET`, and for Android the NDK compiler variables. Two runs that
 share a cargo target directory and a triple, with different product names or plists, must not overlap: one could
 take the other's executable. `boring-sys` does not rebuild when `MACOSX_DEPLOYMENT_TARGET` changes, so before switching

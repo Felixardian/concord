@@ -7,9 +7,11 @@ use std::pin::pin;
 use std::time::Duration;
 
 use bytes::Bytes;
+use concord_common::redirect::{MAX_REDIRECTS, is_redirect_status};
 use concord_common::{BoxStream, IpVersion, PeekedStream, Tasks};
-use http::header::{CONNECTION, CONTENT_TYPE, HOST, RETRY_AFTER, UPGRADE};
-use http::{Method, Request, Response, StatusCode, Uri};
+use concord_tls::{TlsConnector, TlsOptions};
+use http::header::{CONNECTION, CONTENT_TYPE, HOST, LOCATION, RETRY_AFTER, UPGRADE};
+use http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt as _, Empty, Full, Limited};
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
@@ -23,6 +25,7 @@ use tokio_util::task::AbortOnDropHandle;
 use ts_capabilityversion::CapabilityVersion;
 use ts_control_noise::Handshake;
 use ts_keys::{MachineKeyPair, MachinePublicKey};
+use url::{Position, Url};
 
 use super::REQUEST_TIMEOUT;
 use super::records::Records;
@@ -364,7 +367,8 @@ async fn connect(env: &dyn Env, host: &str, port: u16, tls: bool) -> io::Result<
     if !tls {
         return Ok(stream);
     }
-    Ok(Box::new(env.tls().connect_unaligned(stream, host).await?))
+    let tls = TlsConnector::new(TlsOptions::default(), env.trust().clone())?;
+    Ok(Box::new(tls.connect_unaligned(stream, host).await?))
 }
 
 /// An HTTP/1.1 connection for one request, whose driver ends with the handle.
@@ -386,24 +390,65 @@ async fn fetch_key(
     server: &ControlUrl,
     tasks: &Tasks,
 ) -> io::Result<MachinePublicKey> {
-    let stream = connect(env, &server.host, server.port, server.https).await?;
-    let (mut sender, _driver) = single_request(stream, tasks).await?;
-    let request = Request::get(format!("{}/key?v={CAPABILITY_VERSION}", server.prefix))
-        .header(HOST, server.authority())
-        .header(CONNECTION, "close")
-        .body(Empty::new())
-        .map_err(io::Error::other)?;
-    let response = sender.send_request(request).await;
-    let response = response.map_err(io::Error::other)?;
-    if response.status() != StatusCode::OK {
-        return Err(refused("/key", response).await);
+    let mut at = ControlUrl {
+        prefix: String::new(),
+        ..server.clone()
+    };
+    let mut path = format!("{}/key?v={CAPABILITY_VERSION}", server.prefix);
+    for _ in 0..MAX_REDIRECTS {
+        let stream = connect(env, &at.host, at.port, at.https).await?;
+        let (mut sender, _driver) = single_request(stream, tasks).await?;
+        let request = Request::get(&path)
+            .header(HOST, at.authority())
+            .header(CONNECTION, "close")
+            .body(Empty::new())
+            .map_err(io::Error::other)?;
+        let response = sender.send_request(request).await;
+        let response = response.map_err(io::Error::other)?;
+        if is_redirect_status(response.status().as_u16())
+            && let Some(to) = response.headers().get(LOCATION)
+        {
+            (at, path) = redirected(&at, &path, to)
+                .ok_or_else(|| io::Error::other("control server redirects /key to no web page"))?;
+            continue;
+        }
+        if response.status() != StatusCode::OK {
+            return Err(refused("/key", response).await);
+        }
+        let body = Limited::new(response.into_body(), MAX_KEY_BYTES);
+        let body = body.collect().await.map_err(io::Error::other)?.to_bytes();
+        let keys: OverTlsPublicKeyResponse =
+            serde_json::from_slice(&body).map_err(|err| unreadable(&err))?;
+        return keys
+            .public_key
+            .ok_or_else(|| io::Error::other("control server is too old: it has no Noise key"));
     }
-    let body = Limited::new(response.into_body(), MAX_KEY_BYTES);
-    let body = body.collect().await.map_err(io::Error::other)?.to_bytes();
-    let keys: OverTlsPublicKeyResponse =
-        serde_json::from_slice(&body).map_err(|err| unreadable(&err))?;
-    keys.public_key
-        .ok_or_else(|| io::Error::other("control server is too old: it has no Noise key"))
+    Err(io::Error::other(
+        "control server redirects /key without end",
+    ))
+}
+
+/// The server and the path that `to` names, seen from `path` on `at`.
+fn redirected(at: &ControlUrl, path: &str, to: &HeaderValue) -> Option<(ControlUrl, String)> {
+    let base = Url::parse(&format!("{at}{path}")).ok()?;
+    let to = base.join(to.to_str().ok()?).ok()?;
+    let https = match to.scheme() {
+        "https" => true,
+        "http" => false,
+        _ => return None,
+    };
+    let host = to.host_str()?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let at = ControlUrl {
+        https,
+        host: host.to_owned(),
+        port: to.port_or_known_default()?,
+        prefix: String::new(),
+    };
+    Some((
+        at,
+        to[Position::BeforePath..Position::AfterQuery].to_owned(),
+    ))
 }
 
 async fn upgrade(
@@ -570,7 +615,11 @@ fn rate_limit_wait(
 
 #[cfg(test)]
 mod tests {
+    use tokio_util::sync::CancellationToken;
+    use tokio_util::task::TaskTracker;
+
     use super::*;
+    use crate::testing::{FakeControl, TestEnv};
 
     fn url(text: &str) -> ControlUrl {
         ControlUrl::parse(text).unwrap()
@@ -696,6 +745,46 @@ mod tests {
         }
         let err = after_early_data(b"\xff\xff\xffTS\x00\xa0\x00\x01").await;
         assert_eq!(err.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_redirect_of_the_key_may_change_path_host_port_and_scheme() {
+        let from = ControlUrl {
+            prefix: String::new(),
+            ..url("http://hs.example:8080/a")
+        };
+        let to = |location: &'static str| {
+            let location = HeaderValue::from_static(location);
+            redirected(&from, "/a/key?v=1", &location).map(|(at, path)| format!("{at}{path}"))
+        };
+        for (location, there) in [
+            ("/b?v=2", "http://hs.example:8080/b?v=2"),
+            ("other", "http://hs.example:8080/a/other"),
+            ("//hs2.example/key", "http://hs2.example/key"),
+            (
+                "https://hs.example/a/key?v=1",
+                "https://hs.example/a/key?v=1",
+            ),
+            ("https://[::1]:8443/key#top", "https://[::1]:8443/key"),
+        ] {
+            assert_eq!(to(location).as_deref(), Some(there), "{location}");
+        }
+        assert_eq!(to("ftp://hs.example/key"), None);
+        assert_eq!(to("http://"), None);
+    }
+
+    #[tokio::test]
+    async fn a_key_redirected_without_end_is_an_error() {
+        let control = FakeControl::start(&[]).await;
+        control.redirect_key("/key");
+        let env = TestEnv::new();
+        let tasks = Tasks::current(TaskTracker::new(), CancellationToken::new());
+
+        let got = fetch_key(&env, &url(control.url()), &tasks).await;
+
+        let why = got.unwrap_err().to_string();
+        assert!(why.contains("without end"), "{why}");
+        assert_eq!(env.dialed().len(), MAX_REDIRECTS);
     }
 
     #[test]

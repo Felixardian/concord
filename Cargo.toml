@@ -7,7 +7,6 @@ members = [
     "crates/rules",
     "crates/platform",
     "crates/tailscale",
-    "crates/tsnet",
     "crates/net",
     "crates/tls",
     "crates/transport",
@@ -55,7 +54,6 @@ concord-common = { path = "crates/common", default-features = false }
 concord-config = { path = "crates/config" }
 concord-rules = { path = "crates/rules" }
 concord-tailscale = { path = "crates/tailscale" }
-concord-tsnet = { path = "crates/tsnet" }
 concord-platform = { path = "crates/platform" }
 concord-net = { path = "crates/net" }
 concord-tls = { path = "crates/tls" }
@@ -97,7 +95,6 @@ dashmap = "6"
 socket2 = { version = "0.6.5", features = ["all"] }
 libc = "0.2"
 rustix = "1"
-libloading = "0.9"
 tikv-jemallocator = { version = "0.7.0", default-features = false }
 tikv-jemalloc-sys = { version = "0.7.1", default-features = false }
 windows-sys = "0.61"

@@ -7,7 +7,7 @@ use concord_config::mesh::TailscaleMesh;
 use concord_config::{ConfigError, Profile};
 use concord_dns::Resolver;
 use concord_group::EnvFactory;
-use concord_mesh::{SUFFIXES_FILE, StagedToken, TailscaleSpec};
+use concord_mesh::{NodeHost, SUFFIXES_FILE, StagedToken, TailscaleSpec};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 
@@ -84,6 +84,7 @@ pub(super) fn tailscale_spec(
     staged: Option<StagedMesh>,
     dns: &Arc<Resolver>,
     nodes: Arc<dyn NodeDialer>,
+    trust: &Arc<TrustStore>,
 ) -> Result<Option<TailscaleSpec>, ApplyError> {
     let (Some(ts), Some(staged)) = (profile.mesh.tailscale.as_ref(), staged) else {
         return Ok(None);
@@ -103,7 +104,12 @@ pub(super) fn tailscale_spec(
         ipv6: profile.general.ipv6,
         mesh: None,
     };
-    Ok(Some(staged.token.into_spec(dial, opts)))
+    let host = NodeHost {
+        home: home.clone(),
+        trust: trust.clone(),
+        sockets: env.sockets.clone(),
+    };
+    Ok(Some(staged.token.into_spec(dial, opts, host)))
 }
 
 pub(super) fn dial_env(

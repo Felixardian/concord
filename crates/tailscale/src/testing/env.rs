@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::{BoxStream, CoreError, IpVersion, PacketSession};
-use concord_tls::{TlsConnector, TlsOptions, TrustStore};
+use concord_tls::TrustStore;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::watch;
 
@@ -31,7 +31,7 @@ struct Inner {
     blocked: BTreeMap<String, Block>,
     dialed: Vec<(String, u16)>,
     dial_tailnet: Option<Hook<SocketAddr, BoxStream>>,
-    udp_tailnet: Option<Hook<SocketAddr, Arc<dyn PacketSession>>>,
+    udp_tailnet: Option<Hook<(), Arc<dyn PacketSession>>>,
     ping: Option<Hook<IpAddr, Duration>>,
     device_dns: Option<DeviceDns>,
     router: Option<(Ipv4Addr, Ipv4Addr)>,
@@ -39,7 +39,7 @@ struct Inner {
 }
 
 pub struct TestEnv {
-    tls: TlsConnector,
+    trust: Arc<TrustStore>,
     inner: watch::Sender<Inner>,
 }
 
@@ -57,12 +57,6 @@ impl TestEnv {
 
     /// Trusts the certificates in `pem` and no others.
     pub fn trusting(pem: &str) -> Self {
-        let trust = TrustStore::from_parts(Vec::new(), pem.as_bytes(), Vec::new());
-        let tls = TlsConnector::new(TlsOptions::default(), trust).expect("default TLS options");
-        Self::with_tls(tls)
-    }
-
-    pub fn with_tls(tls: TlsConnector) -> Self {
         let loopback = vec![IpAddr::from(Ipv4Addr::LOCALHOST)];
         let hosts = ["localhost", relay::HOST]
             .map(|name| (name.to_owned(), loopback.clone()))
@@ -72,7 +66,7 @@ impl TestEnv {
             ..Inner::default()
         };
         Self {
-            tls,
+            trust: TrustStore::from_parts(Vec::new(), pem.as_bytes(), Vec::new()),
             inner: watch::Sender::new(inner),
         }
     }
@@ -127,11 +121,11 @@ impl TestEnv {
             .send_modify(|inner| inner.dial_tailnet = Some(answer));
     }
 
-    pub fn on_udp_tailnet<F>(&self, answer: impl Fn(SocketAddr) -> F + Send + Sync + 'static)
+    pub fn on_udp_tailnet<F>(&self, answer: impl Fn() -> F + Send + Sync + 'static)
     where
         F: Future<Output = io::Result<Arc<dyn PacketSession>>> + Send + 'static,
     {
-        let answer = hook(answer);
+        let answer = hook(move |()| answer());
         self.inner
             .send_modify(|inner| inner.udp_tailnet = Some(answer));
     }
@@ -267,10 +261,10 @@ impl Env for TestEnv {
         }
     }
 
-    async fn udp_tailnet(&self, to: SocketAddr) -> io::Result<Arc<dyn PacketSession>> {
+    async fn udp_tailnet(&self) -> io::Result<Arc<dyn PacketSession>> {
         let answer = self.inner.borrow().udp_tailnet.clone();
         match answer {
-            Some(answer) => answer(to).await,
+            Some(answer) => answer(()).await,
             None => Err(unset("udp_tailnet")),
         }
     }
@@ -283,8 +277,8 @@ impl Env for TestEnv {
         }
     }
 
-    fn tls(&self) -> &TlsConnector {
-        &self.tls
+    fn trust(&self) -> &Arc<TrustStore> {
+        &self.trust
     }
 
     fn device_dns(&self) -> DeviceDns {

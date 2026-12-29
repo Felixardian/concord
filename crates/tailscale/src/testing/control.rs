@@ -112,6 +112,9 @@ impl MapStream {
 struct Inner {
     auth_keys: Vec<String>,
     refusal: Option<String>,
+    key_moved: Option<String>,
+    /// The key told at `/key`, when it is another server's.
+    key_told: Option<String>,
     early_payload: bool,
     authorized: bool,
     user: (i64, String),
@@ -140,6 +143,8 @@ impl Inner {
         Self {
             auth_keys: auth_keys.iter().map(|key| (*key).to_owned()).collect(),
             refusal: None,
+            key_moved: None,
+            key_told: None,
             early_payload: false,
             authorized: true,
             user: (1, format!("test@{DOMAIN}")),
@@ -573,6 +578,14 @@ impl FakeControl {
     /// Whether HTTP/2 is preceded by an early payload on connections made from now on.
     pub fn set_early_payload(&self, early: bool) {
         self.modify(|inner| inner.early_payload = early);
+    }
+
+    pub fn redirect_key(&self, location: &str) {
+        self.modify(|inner| inner.key_moved = Some(location.to_owned()));
+    }
+
+    pub fn tell_key_of(&self, other: &Self) {
+        self.modify(|inner| inner.key_told = Some(other.state.key.public.to_string()));
     }
 
     pub fn refuse_registration(&self, why: Option<&str>) {

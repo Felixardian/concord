@@ -14,7 +14,6 @@ use crate::event::{EventSink, Initiator};
 use crate::outbound_kind::OutboundKind;
 use crate::packet::{PacketSession, UdpIp, UdpTarget};
 use crate::stream::BoxStream;
-use crate::stream::RawSocket;
 use crate::timing::{ConnStep, ConnTiming};
 
 #[derive(Clone, Debug)]
@@ -174,20 +173,6 @@ pub trait SocketFactory: Send + Sync {
         opts: &SockOpts,
     ) -> io::Result<TcpListener> {
         let _ = (local, shared, opts);
-        Err(io::Error::from(io::ErrorKind::Unsupported))
-    }
-
-    /// Routes a socket another library opened the way this factory routes its own: `protect`, the
-    /// interface binding and the routing mark. `dest` is where it connects; a socket bound for
-    /// many peers passes `None` and is routed as for a global address of its family.
-    fn prepare_foreign(
-        &self,
-        socket: RawSocket,
-        ipv6: bool,
-        dest: Option<IpAddr>,
-        opts: &SockOpts,
-    ) -> io::Result<()> {
-        let _ = (socket, ipv6, dest, opts);
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 

@@ -49,9 +49,6 @@ impl Memory {
             tunnel,
             pressure: Arc::new(PressureArbiter::new(mitm, tasks.clone(), life)),
             tasks,
-            release_tailscale: resources
-                .tailscale
-                .map(|_| concord_mesh::release_tailscale_memory as fn()),
         };
         let memory = Self::new(host, Arc::new(PlatformMemory));
         memory.startup.store(Arc::new(resources.startup_options()));
@@ -161,13 +158,8 @@ impl Memory {
             self.host
                 .tasks
                 .spawn_blocking(concord_platform::release_free_memory);
-            self.host.collect_tailscale();
             self.notify_external_pressure();
         });
-    }
-
-    pub(super) fn collect_tailscale(&self) {
-        self.host.collect_tailscale();
     }
 
     pub(super) fn notify_external_pressure(&self) {

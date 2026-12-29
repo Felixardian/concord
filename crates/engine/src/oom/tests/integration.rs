@@ -161,44 +161,6 @@ async fn manual_release_drains_pools_without_resetting_outbounds() {
 }
 
 #[tokio::test]
-async fn arming_the_trigger_and_the_hosts_warning_each_collect_the_tailscale_library() {
-    static COLLECTED: AtomicUsize = AtomicUsize::new(0);
-    fn collect() {
-        COLLECTED.fetch_add(1, Ordering::SeqCst);
-    }
-    async fn reached(count: usize) {
-        tokio::time::timeout(PATIENCE, async {
-            while COLLECTED.load(Ordering::SeqCst) < count {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("collected {COLLECTED:?} times, want {count}"));
-    }
-
-    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
-    let fx = EngineFixture::new_async().await;
-    fx.setup_yaml("mixed-port: 0\n", CoreOptions::default())
-        .await;
-    let source = ControllableSource::new(false, sample(10 * MIB, None));
-    let (watchdog, tracker) = fx.watchdog_releasing(source.clone(), Some(collect));
-    watchdog.apply(Some(limit(100 * MIB)));
-
-    for (usage, count) in [(92, 1), (96, 2)] {
-        *lock(&source.current) = sample(usage * MIB, None);
-        watchdog.notify_external_pressure();
-        reached(count).await;
-    }
-    watchdog.stop();
-    watchdog.set_host_level(concord_mitm::PRESSURE_NO_BODIES.into());
-    reached(3).await;
-
-    watchdog.set_host_level(0);
-    finish_tasks(tracker).await;
-    fx.engine.shutdown().await;
-}
-
-#[tokio::test]
 async fn a_decrypted_connection_past_the_line_has_an_unarmed_watchdog_sample_at_once() {
     use concord_common::intercept::{InterceptFlow, Offer};
 

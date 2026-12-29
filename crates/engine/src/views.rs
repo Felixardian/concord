@@ -14,7 +14,6 @@ use concord_tun::{Congestion, TunDevice};
 pub struct MemoryStats {
     pub rss: u64,
     pub shared_idle_bytes: Option<u64>,
-    pub tailscale_bytes: Option<u64>,
     pub main_table_bytes: Option<usize>,
     pub program_estimated_bytes: Option<usize>,
     pub mitm: Option<concord_mitm::MemoryUsage>,

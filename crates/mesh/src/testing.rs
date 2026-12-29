@@ -7,39 +7,90 @@ use concord_common::{
     Address, BoxStream, DialCx, DialEnv, EventSink, HostResolver, IpVersion, LookupIps, NodeDialer,
     PacketSession, SockOpts, SocketFactory,
 };
-#[cfg(test)]
-use concord_common::{FlowKey, ProcessInfo, RawSocket, Tasks};
-#[cfg(test)]
-use concord_platform::{InterfaceInfo, Platform};
+use concord_tailscale::{BackendState, Digest, DigestDns, DigestPeer, DigestRecord, IdentityEpoch};
+use serde_json::Value;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::net::{TcpStream, UdpSocket};
-#[cfg(test)]
-use tokio_util::sync::CancellationToken;
-#[cfg(test)]
-use tokio_util::task::TaskTracker;
+
+use crate::tailnet::{Sink, Wanted};
+use crate::tunnel::Bridge;
 
 #[cfg(test)]
-pub(crate) fn login_ready(url: &str) -> String {
-    serde_json::json!({"state": "ready", "url": url}).to_string()
+mod unit;
+#[cfg(test)]
+pub(crate) use unit::*;
+
+/// What a node reports, in the notation of the tests: the fields of [`Digest`], with `self` for
+/// the device's own, and only those that matter.
+pub(crate) fn digest(json: &str) -> Arc<Digest> {
+    let value: Value = serde_json::from_str(json).unwrap();
+    let dns = &value["dns"];
+    let state = match value["state"].as_str() {
+        Some("Running") => BackendState::Running,
+        Some("NeedsLogin") => BackendState::NeedsLogin,
+        Some("NeedsApproval") => BackendState::NeedsApproval,
+        Some("Starting") | None => BackendState::Starting,
+        Some(other) => panic!("no such state: {other}"),
+    };
+    Arc::new(Digest {
+        state,
+        tailnet: text(&value["tailnet"]),
+        own: value.get("self").map(peer),
+        peers: list(&value["peers"], peer),
+        exit_node: text(&value["exit_node"]),
+        exit_wanted: value["exit_wanted"] == true,
+        dns: DigestDns {
+            search: list(&dns["search"], text),
+            local: list(&dns["local"], text),
+            forward: list(&dns["forward"], text),
+            extra: list(&dns["extra"], |record| DigestRecord {
+                name: text(&record["name"]),
+                kind: text(&record["type"]),
+                value: text(&record["value"]),
+            }),
+        },
+    })
 }
 
-#[cfg(test)]
-pub(crate) struct Tracked {
-    pub(crate) tasks: Tasks,
-    pub(crate) token: CancellationToken,
-    pub(crate) tracker: TaskTracker,
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().into()
 }
 
-#[cfg(test)]
-impl Tracked {
-    pub(crate) fn new() -> Self {
-        let token = CancellationToken::new();
-        let tracker = TaskTracker::new();
-        let tasks = Tasks::current(tracker.clone(), token.clone());
-        Self {
-            tasks,
-            token,
-            tracker,
-        }
+fn list<T>(value: &Value, item: impl Fn(&Value) -> T) -> Vec<T> {
+    value.as_array().into_iter().flatten().map(item).collect()
+}
+
+fn peer(value: &Value) -> DigestPeer {
+    let addrs = |value: &Value| list(value, |addr| text(addr).parse().unwrap());
+    let time = |value: &Value| OffsetDateTime::parse(value.as_str()?, &Rfc3339).ok();
+    DigestPeer {
+        id: text(&value["id"]),
+        name: text(&value["name"]),
+        dns_name: text(&value["dns_name"]),
+        addrs: addrs(&value["addrs"]),
+        os: text(&value["os"]),
+        online: value["online"] == true,
+        exit_option: value["exit_option"] == true,
+        last_seen: time(&value["last_seen"]),
+        key_expiry: time(&value["key_expiry"]),
+        hosted_addrs: addrs(&value["hosted_addrs"]),
+        routes: list(&value["routes"], text),
+    }
+}
+
+impl Bridge {
+    pub(crate) fn runs_on(&self, addrs: &[&str]) {
+        self.complaint(None);
+        self.wanted(Wanted::Run {
+            addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
+            epoch: IdentityEpoch::default(),
+        });
+    }
+
+    /// The node reports the [`digest`] `json` stands for.
+    pub(crate) fn shows(&self, json: &str) {
+        self.digest(digest(json));
     }
 }
 
@@ -103,29 +154,6 @@ impl EventSink for QuietEvents {
     fn publish(&self, _event: concord_common::CoreEvent) {}
 }
 
-#[cfg(test)]
-struct TestPlatform;
-
-#[cfg(test)]
-#[async_trait]
-impl Platform for TestPlatform {
-    fn protect(&self, _socket: RawSocket) -> concord_platform::Protection {
-        concord_platform::Protection::Protected
-    }
-
-    async fn find_owner(&self, _flow: &FlowKey) -> Option<ProcessInfo> {
-        None
-    }
-
-    fn default_interface(&self) -> Option<InterfaceInfo> {
-        None
-    }
-
-    fn system_dns(&self) -> Option<Vec<SocketAddr>> {
-        Some(Vec::new())
-    }
-}
-
 pub(crate) fn test_env() -> DialEnv {
     DialEnv {
         sockets: Arc::new(NoSockets),
@@ -136,78 +164,5 @@ pub(crate) fn test_env() -> DialEnv {
         tcp_concurrent: false,
         ipv6: true,
         mesh: None,
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn test_platform() -> Arc<dyn Platform> {
-    Arc::new(TestPlatform)
-}
-
-/// Records which UDP associations a port table has open, the observable half of admission.
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct AdmissionProbe {
-    opened: std::sync::Mutex<Vec<Arc<ProbeAssoc>>>,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct ProbeAssoc(std::sync::atomic::AtomicBool);
-
-#[cfg(test)]
-impl concord_common::UdpAssoc for ProbeAssoc {
-    fn handle(
-        &self,
-        _flow: concord_common::UdpFlow<'_>,
-        _payload: concord_common::UdpPayload<'_>,
-        _reply: &Arc<dyn concord_common::UdpReply>,
-    ) {
-    }
-
-    fn close(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-#[cfg(test)]
-impl concord_common::FlowHandler for AdmissionProbe {
-    fn handle_tcp(&self, _meta: concord_common::FlowMeta, _stream: BoxStream) {}
-
-    fn handle_udp(
-        &self,
-        _flow: concord_common::UdpFlow<'_>,
-        _payload: concord_common::UdpPayload<'_>,
-        _reply: &Arc<dyn concord_common::UdpReply>,
-    ) {
-    }
-
-    fn open_udp_assoc_fixed(&self) -> Option<Arc<dyn concord_common::UdpAssoc>> {
-        let assoc = Arc::new(ProbeAssoc::default());
-        concord_common::sync::lock(&self.opened).push(assoc.clone());
-        Some(assoc)
-    }
-}
-
-#[cfg(test)]
-impl AdmissionProbe {
-    pub(crate) fn inbound(self: &Arc<Self>, udp: &[u16]) -> crate::slot::Inbound {
-        crate::slot::Inbound {
-            ports: concord_common::mesh::InboundPorts {
-                udp: udp.iter().copied().collect(),
-                ..Default::default()
-            },
-            handler: self.clone(),
-        }
-    }
-
-    pub(crate) fn opened(&self) -> usize {
-        concord_common::sync::lock(&self.opened).len()
-    }
-
-    pub(crate) fn open(&self) -> usize {
-        let opened = concord_common::sync::lock(&self.opened);
-        let closed = |assoc: &&Arc<ProbeAssoc>| assoc.0.load(std::sync::atomic::Ordering::SeqCst);
-        opened.len() - opened.iter().filter(closed).count()
     }
 }

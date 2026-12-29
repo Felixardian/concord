@@ -44,7 +44,6 @@ pub enum MeshLogin {
 pub enum MeshPath {
     Direct,
     Relay,
-    Peer,
 }
 
 dto! {
@@ -108,8 +107,7 @@ dto! {
     pub struct MeshPingResult {
         pub latency_us: u64,
         pub path: MeshPath,
-        /// The peer's endpoint for `direct`, the relay's region for `relay`, the peer relay's
-        /// endpoint (`ip:port:vni:<id>`) for `peer`.
+        /// The peer's endpoint for `direct`, the relay's region for `relay`.
         pub via: String,
     }
 }

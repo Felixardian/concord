@@ -24,6 +24,8 @@ use crate::wire::node::Node;
 const EXPIRY_EPOCH: i64 = 1_673_373_066;
 const SERVICE_HOST: &str = "service-host";
 const SUGGEST_EXIT: &str = "suggest-exit-node";
+const OWN_REACHABILITY: &str = "client-side-reachability";
+const ROUTE_CHECK: &str = "client-side-reachability-routecheck";
 const SILENT_DISCO: &str = "silent-disco";
 const ONLY_TCP_443: &str = "only-tcp-443";
 const TAILNET_NAME: &str = "tailnet-display-name";
@@ -299,7 +301,7 @@ fn choose_exit<'a>(
         .and_then(|NodeId(id)| live.iter().copied().find(|node| node.id == id));
     if is_auto(text) {
         let kept = kept.filter(|node| offers_exit(node));
-        return suggest(live, kept, last.report).map(Some);
+        return suggest(own, live, kept, last.report).map(Some);
     }
     let node = match kept {
         Some(node) => node,
@@ -317,15 +319,21 @@ fn is_auto(text: &str) -> bool {
     expression.is_some_and(|expression| !expression.is_empty())
 }
 
-/// `kept` while it is online and suggested, or the nearest relay is not known. Else of the online
-/// suggested nodes the one whose home relay is nearest, one without a home relay last, or `kept`.
+/// `kept` while it is good, or the nearest relay is not known. Else of the good nodes the one whose
+/// home relay is nearest, one without a home relay last, or `kept`. Good is a node that is suggested
+/// and online, whose word for that is the server's unless it told this node not to go by it.
 fn suggest<'a>(
+    own: &Node,
     live: &[&'a Node],
     kept: Option<&'a Node>,
     report: &LocalReport,
 ) -> Result<&'a Node, ExitProblem> {
+    let any_state =
+        own.cap_map.contains_key(OWN_REACHABILITY) && !own.cap_map.contains_key(ROUTE_CHECK);
     let good = |node: &Node| {
-        node.online == Some(true) && node.cap_map.contains_key(SUGGEST_EXIT) && offers_exit(node)
+        (any_state || node.online == Some(true))
+            && node.cap_map.contains_key(SUGGEST_EXIT)
+            && offers_exit(node)
     };
     if let Some(kept) = kept.filter(|node| good(node)) {
         return Ok(kept);
@@ -404,7 +412,6 @@ pub(crate) fn digest(tailnet: &Tailnet, built: Option<&Built>, state: BackendSta
     Digest {
         state,
         tailnet: tailnet.domain.clone(),
-        magic_dns_suffix: magic_suffix(&tailnet.own.name).to_owned(),
         exit_node: exit.map_or_else(String::new, |peer| peer.stable_id.to_string()),
         exit_wanted: built.exit_wanted,
         own,
@@ -716,6 +723,34 @@ mod tests {
     }
 
     #[test]
+    fn auto_goes_by_the_servers_word_unless_told_not_to() {
+        let at = |home: u16| json!({"HomeDERP": home, "CapMap": {"suggest-exit-node": null}});
+        let mut tailnet = tailnet(vec![exit(1, at(1)), exit(2, at(2))]);
+        tailnet.peers.get_mut(&1).unwrap().online = Some(false);
+        let took = [(1, 20), (2, 90)].map(|(region, ms)| (region, Duration::from_millis(ms)));
+        let report = LocalReport {
+            nearest_relay: Some(1),
+            recent_latency: took.into(),
+            ..LocalReport::default()
+        };
+        let auto = config(false, "auto:any");
+        for (told, exit) in [
+            (&[][..], 2),
+            (&[OWN_REACHABILITY], 1),
+            (&[OWN_REACHABILITY, ROUTE_CHECK], 2),
+            (&[ROUTE_CHECK], 2),
+        ] {
+            let mut tailnet = tailnet.clone();
+            let granted = told.iter().map(|&name| (name.into(), Vec::new()));
+            tailnet.own.cap_map.extend(granted);
+            for last in [None, Some(1)] {
+                let built = built_with(&tailnet, &auto, last, &report);
+                assert_eq!(built.map.exit, Some(NodeId(exit)), "{told:?} {last:?}");
+            }
+        }
+    }
+
+    #[test]
     fn capability_sources_become_addresses_and_unsigned_access_voids_all() {
         let mut tailnet = tailnet(vec![
             node(1, json!({"CapMap": {"cap/x": []}})),
@@ -780,7 +815,6 @@ mod tests {
         assert_eq!(built.map.own.addrs.len(), 1);
         let shown = digest(&tailnet, Some(&built), BackendState::Running);
         assert_eq!(shown.peers.len(), 1);
-        assert_eq!(shown.magic_dns_suffix, "t.ts.net");
     }
 
     fn dns(config: Value) -> DnsConfig {
@@ -848,7 +882,6 @@ mod tests {
 
         assert_eq!(shown.state, BackendState::Running);
         assert_eq!(shown.tailnet, "example.com");
-        assert_eq!(shown.magic_dns_suffix, "t.ts.net");
         let own = shown.own.unwrap();
         assert_eq!(own.dns_name, "laptop.t.ts.net");
         assert_eq!(own.name, "laptop");
@@ -905,7 +938,6 @@ mod tests {
         let off = shown(&tailnet, &config);
         assert!(off.dns.local.is_empty(), "{:?}", off.dns.local);
         assert_eq!(off.dns.forward, ["corp.example"]);
-        assert_eq!(off.magic_dns_suffix, "t.ts.net");
 
         tailnet.dns = with(true);
         let on = shown(&tailnet, &config);

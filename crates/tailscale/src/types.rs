@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_common::{BoxStream, IpVersion, PacketSession};
 use concord_platform::HomeDir;
-use concord_tls::TlsConnector;
+use concord_tls::TrustStore;
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use ts_keys::{DiscoPublicKey, NodeKeyPair, NodePublicKey};
@@ -67,7 +67,6 @@ pub trait Env: Send + Sync + 'static {
 
     async fn bind_udp(&self, v6: bool, port: u16) -> io::Result<UdpSocket>;
 
-    /// The home router, and the device's own address on its network.
     fn gateway(&self) -> Option<(Ipv4Addr, Ipv4Addr)>;
 
     /// From the device itself, whatever the node's dialer-proxy.
@@ -77,11 +76,12 @@ pub trait Env: Send + Sync + 'static {
 
     async fn dial_tailnet(&self, to: SocketAddr) -> io::Result<BoxStream>;
 
-    async fn udp_tailnet(&self, to: SocketAddr) -> io::Result<Arc<dyn PacketSession>>;
+    async fn udp_tailnet(&self) -> io::Result<Arc<dyn PacketSession>>;
 
     async fn ping(&self, to: IpAddr) -> io::Result<Duration>;
 
-    fn tls(&self) -> &TlsConnector;
+    /// What the certificates of control, relay and DNS servers are checked against.
+    fn trust(&self) -> &Arc<TrustStore>;
 
     fn device_dns(&self) -> DeviceDns;
 }
