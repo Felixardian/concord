@@ -559,7 +559,7 @@ async fn udp_server_serves_tcp_udp_low_entropy_and_hot_reloads_users() {
         handler: handler.clone(),
         tasks: tasks.clone(),
     });
-    let (running, serve) = endpoint.start(std_sock, cx.clone()).unwrap();
+    let (running, serve) = endpoint.start(std_sock, cx.clone(), cx.clone()).unwrap();
     let stopped = crate::server::spawn_udp(serve, &tasks);
 
     let env = test_env();
@@ -828,7 +828,7 @@ async fn udp_cross_peer_replay_rejected_even_with_active_session() {
         handler: handler.clone(),
         tasks: tasks.clone(),
     });
-    let (running, serve) = endpoint.start(std_sock, cx).unwrap();
+    let (running, serve) = endpoint.start(std_sock, cx.clone(), cx).unwrap();
     let stopped = crate::server::spawn_udp(serve, &tasks);
 
     let now = std::time::SystemTime::now()
@@ -1007,7 +1007,7 @@ async fn udp_garbage_flood_does_not_evict_replay_nonce() {
         handler: handler.clone(),
         tasks: tasks.clone(),
     });
-    let (running, serve) = endpoint.start(std_sock, cx).unwrap();
+    let (running, serve) = endpoint.start(std_sock, cx.clone(), cx).unwrap();
     let stopped = crate::server::spawn_udp(serve, &tasks);
 
     let now = std::time::SystemTime::now()
@@ -1260,7 +1260,7 @@ async fn udp_reload_dispatches_ready_packet_to_updated_handler() {
             tasks: tasks.clone(),
         });
 
-        let (running, serve) = ep1.start(std_sock, cx1).unwrap();
+        let (running, serve) = ep1.start(std_sock, cx1.clone(), cx1).unwrap();
         let stopped = crate::server::spawn_udp(serve, &tasks);
         tokio::task::yield_now().await;
 
@@ -1449,7 +1449,7 @@ async fn a_new_udp_session_is_admitted_by_the_current_configuration() {
     });
     let alice = [("alice", "pw-alice")];
     let (running, serve) = udp_endpoint(&alice, "", &kept)
-        .start(std_sock, cx.clone())
+        .start(std_sock, cx.clone(), cx.clone())
         .unwrap();
     let stopped = crate::server::spawn_udp(serve, &tasks);
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1498,7 +1498,7 @@ async fn a_udp_session_takes_only_what_its_own_key_opens() {
     });
     let users = [("alice", "pw-alice"), ("bob", "pw-bob")];
     let (running, serve) = udp_endpoint(&users, "", &kept)
-        .start(std_sock, cx.clone())
+        .start(std_sock, cx.clone(), cx.clone())
         .unwrap();
     let stopped = crate::server::spawn_udp(serve, &tasks);
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1576,7 +1576,9 @@ async fn a_udp_session_is_answered_as_the_user_that_opened_it() {
     });
     // The key hashes password, NUL, name, so these two users share one.
     let users = [("b\0c", "a"), ("c", "a\0b")];
-    let (running, serve) = udp_endpoint(&users, "", &kept).start(std_sock, cx).unwrap();
+    let (running, serve) = udp_endpoint(&users, "", &kept)
+        .start(std_sock, cx.clone(), cx)
+        .unwrap();
     let stopped = crate::server::spawn_udp(serve, &tasks);
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let first = user_cipher("b\0c", "a");
@@ -1610,7 +1612,7 @@ async fn a_client_close_waits_for_the_data_it_overtook() {
         tasks: tasks.clone(),
     });
     let (running, serve) = udp_endpoint(&[("alice", "pw-alice")], "", &kept)
-        .start(std_sock, cx)
+        .start(std_sock, cx.clone(), cx)
         .unwrap();
     let stopped = crate::server::spawn_udp(serve, &tasks);
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1660,7 +1662,7 @@ async fn a_dropped_udp_stream_closes_its_session() {
         tasks: tasks.clone(),
     });
     let (running, serve) = udp_endpoint(&[("alice", "pw-alice")], "", &kept)
-        .start(std_sock, cx)
+        .start(std_sock, cx.clone(), cx)
         .unwrap();
     let stopped = crate::server::spawn_udp(serve, &tasks);
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1703,7 +1705,7 @@ async fn sessions_sharing_a_udp_key_share_its_first_packet_nonce_pattern() {
     // seed = 1; nonce = { type: fixed, first udp packet only, custom "aabbccdd" }.
     let pattern = STANDARD.encode(b"\x08\x01\x22\x0e\x08\x03\x10\x00\x2a\x08aabbccdd");
     let (running, serve) = udp_endpoint(&[("alice", "pw-alice")], &pattern, &kept)
-        .start(std_sock, cx)
+        .start(std_sock, cx.clone(), cx)
         .unwrap();
     let stopped = crate::server::spawn_udp(serve, &tasks);
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1742,7 +1744,7 @@ async fn a_queued_udp_segment_keeps_its_encoding_when_the_peer_turns_to_low_entr
     });
     let pattern = low_entropy_pattern_b64();
     let (running, serve) = udp_endpoint(&[("alice", "pw-alice")], &pattern, &kept)
-        .start(std_sock, cx)
+        .start(std_sock, cx.clone(), cx)
         .unwrap();
     let stopped = crate::server::spawn_udp(serve, &tasks);
     let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();

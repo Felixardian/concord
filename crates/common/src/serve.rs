@@ -55,7 +55,8 @@ pub struct InboundCx {
     pub name: Arc<str>,
     pub special: Option<Arc<Special>>,
     pub handler: Arc<dyn FlowHandler>,
-    /// Work that outlives the handshake, such as a stream that carries UDP, runs here.
+    /// Work that outlives the handshake, such as a stream that carries UDP, runs here, and ends
+    /// with the clients the listener let in.
     pub tasks: Tasks,
 }
 
@@ -151,9 +152,12 @@ impl UdpServe {
 /// A protocol that takes the listener's UDP socket whole (QUIC servers, Mieru UDP): it reads
 /// and writes the socket itself and owns in-place reloads through the [`UdpReload`] handle.
 pub trait UdpEndpoint: Send + Sync + Sized + 'static {
+    /// `cx` serves clients until a reload hands over the next one, and may end before the
+    /// socket does. What the endpoint runs for the socket itself belongs on `port`.
     fn start(
         self: Arc<Self>,
         socket: std::net::UdpSocket,
+        port: Arc<InboundCx>,
         cx: Arc<InboundCx>,
     ) -> io::Result<StartedUdp<UdpReload<Self>>>;
 }
@@ -170,9 +174,10 @@ impl UdpEndpointService {
     pub fn start(
         &self,
         socket: std::net::UdpSocket,
+        port: Arc<InboundCx>,
         cx: Arc<InboundCx>,
     ) -> io::Result<StartedUdp<RunningUdpEndpoint>> {
-        self.0.start(socket, cx)
+        self.0.start(socket, port, cx)
     }
 }
 
@@ -193,6 +198,7 @@ trait ErasedEndpoint: Send + Sync {
     fn start(
         &self,
         socket: std::net::UdpSocket,
+        port: Arc<InboundCx>,
         cx: Arc<InboundCx>,
     ) -> io::Result<StartedUdp<RunningUdpEndpoint>>;
 }
@@ -205,9 +211,10 @@ impl<S: UdpEndpoint> ErasedEndpoint for Arc<S> {
     fn start(
         &self,
         socket: std::net::UdpSocket,
+        port: Arc<InboundCx>,
         cx: Arc<InboundCx>,
     ) -> io::Result<StartedUdp<RunningUdpEndpoint>> {
-        let (reload, serve) = self.clone().start(socket, cx)?;
+        let (reload, serve) = self.clone().start(socket, port, cx)?;
         let handle = RunningUdpEndpoint(Box::new(move |next, cx| {
             match next.downcast_ref::<Arc<S>>() {
                 Some(next) => reload(next.clone(), cx),
@@ -273,6 +280,7 @@ mod tests {
         fn start(
             self: Arc<Self>,
             _socket: std::net::UdpSocket,
+            _port: Arc<InboundCx>,
             _cx: Arc<InboundCx>,
         ) -> io::Result<StartedUdp<UdpReload<Self>>> {
             let key = self.key;
@@ -295,6 +303,7 @@ mod tests {
         fn start(
             self: Arc<Self>,
             _socket: std::net::UdpSocket,
+            _port: Arc<InboundCx>,
             _cx: Arc<InboundCx>,
         ) -> io::Result<StartedUdp<UdpReload<Self>>> {
             Ok((
@@ -323,7 +332,9 @@ mod tests {
 
         #[allow(clippy::disallowed_methods, reason = "loopback test socket")]
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
-        let (running, _serve) = first.start(socket, test_cx("a")).expect("start endpoint");
+        let (running, _serve) = first
+            .start(socket, test_cx("a"), test_cx("a"))
+            .expect("start endpoint");
 
         assert_eq!(
             running.reload(&same_key, test_cx("a")),

@@ -416,6 +416,7 @@ mod tests {
         });
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
+            admission: Arc::default(),
             name: Arc::from("tproxy"),
             special: None,
             shown: None,

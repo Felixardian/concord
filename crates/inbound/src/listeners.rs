@@ -6,6 +6,7 @@ use std::sync::Arc;
 use concord_common::addr::unmap_socket;
 use concord_common::quota::{OwnedQuotaGuard, Quota};
 use concord_common::serve::{HeldUdp, InboundCx, ReloadOutcome, RunningUdpEndpoint, UdpServe};
+use concord_common::task::until_cancelled;
 use concord_common::{Address, FlowHandler, InboundKind, Special, Tasks};
 use concord_platform::{FdPressure, Platform, accept_loop};
 use socket2::{SockRef, TcpKeepalive};
@@ -17,13 +18,15 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::bind::{BindHost, BindKey, bind_tcp, bind_udp, bind_udp_alone, resolve_host};
 use crate::ctx::{
-    Auth, Client, Credentials, HANDSHAKE_TIMEOUT, ListenCtx, Live, Peer, Slot, Snapshot, TlsDialer,
+    Admission, Admitted, Auth, Client, Credentials, HANDSHAKE_TIMEOUT, ListenCtx, Live, Peer, Slot,
+    Snapshot, Terms, TlsDialer,
 };
-use crate::listener::{ListenerId, NamedListener, ProxyAuth, Service, Sockets, Speaks, Tcp, Udp};
+use crate::listener::{
+    ListenerId, NamedListener, ProxyAuth, Service, Settings, Sockets, Speaks, Tcp, Udp,
+};
 use crate::socks_udp::AssocGate;
 use crate::spec::{Asks, Authenticator, Keepalive, ListenSpec, Policy};
 use crate::transparent::{Transparent, handle_redir, handle_tproxy};
-use crate::udp::UdpOut;
 use crate::{ListenError, ListenerKind};
 use crate::{http, socks};
 
@@ -139,6 +142,7 @@ struct Want {
     udp_name: Arc<str>,
     special: Option<Arc<Special>>,
     shown: Option<SocketAddr>,
+    terms: Terms,
     service: Arc<Service>,
     binds: Vec<BindKey>,
 }
@@ -151,9 +155,8 @@ struct ListenerRuntime {
     handshake_quota: Arc<Quota>,
 }
 
-/// Owns the accept tasks. Connections already accepted outlive their listener,
-/// as they do when the Go core closes one, and end when the `Tasks` of the reconcile that
-/// started the listener stop.
+/// Owns the accept tasks and the connections they took. Those end when their port closes or a
+/// reload changes its [`Terms`], and otherwise run on under the policy they came in with.
 pub struct Listeners {
     runtime: Arc<ListenerRuntime>,
     running: Arc<Mutex<HashMap<ListenerId, Vec<Port>>>>,
@@ -323,7 +326,9 @@ impl ListenerRuntime {
                 }) {
                     Some(at) => {
                         let port = previous.swap_remove(at);
-                        let live = self.live(&want, key.bind.mark, &port.tasks, &snapshot);
+                        let admission = port.slot.admission(&want.terms);
+                        let live =
+                            self.live(&want, key.bind.mark, &port.tasks, &snapshot, admission);
                         kept.push((want.clone(), port, live));
                     }
                     None => pending.push((want.clone(), key)),
@@ -376,10 +381,26 @@ impl ListenerRuntime {
         errors
     }
 
-    fn live(&self, want: &Want, mark: u32, tasks: &Tasks, snapshot: &Arc<Snapshot>) -> Arc<Live> {
+    fn live(
+        &self,
+        want: &Want,
+        mark: u32,
+        tasks: &Tasks,
+        snapshot: &Arc<Snapshot>,
+        admission: Arc<Admission>,
+    ) -> Arc<Live> {
+        let until = &admission.until;
+        let cx = InboundCx {
+            handler: Arc::new(Admitted {
+                handler: snapshot.handler.clone(),
+                until: until.clone(),
+            }),
+            ..port_cx(want, tasks.with_stop(until.clone()), snapshot)
+        };
         let ctx = |name: &Arc<str>| {
             Arc::new(ListenCtx {
                 snapshot: snapshot.clone(),
+                admission: admission.clone(),
                 name: name.clone(),
                 special: want.special.clone(),
                 shown: want.shown,
@@ -398,12 +419,7 @@ impl ListenerRuntime {
             service: want.service.clone(),
             mark,
             assoc_gate: self.assoc_gate.clone(),
-            cx: Arc::new(InboundCx {
-                name: want.name.clone(),
-                special: want.special.clone(),
-                handler: snapshot.handler.clone(),
-                tasks: tasks.clone(),
-            }),
+            cx: Arc::new(cx),
         })
     }
 
@@ -437,19 +453,20 @@ impl ListenerRuntime {
                     .ok()
             });
 
-        let live = self.live(want, bind.mark, tasks, snapshot);
         let cancel = tasks.child_token();
+        let admission = Admission::new(&want.terms, &cancel);
+        let live = self.live(want, bind.mark, tasks, snapshot, admission);
         let slot = Arc::new(Slot::new(live.clone(), cancel.clone()));
         let mut handles = Vec::new();
         let (endpoint, udp) = match (udp, want.service.endpoint()) {
             (Some(socket), Some(service)) => {
-                let (running, serve) = service.start(socket.into_std()?, live.cx.clone())?;
+                let port = Arc::new(port_cx(want, tasks.clone(), snapshot));
+                let (running, serve) = service.start(socket.into_std()?, port, live.cx.clone())?;
                 (Some(running), Some(serve))
             }
             (Some(socket), None) => {
                 let (socket, released) = HeldUdp::new(socket);
-                let out = UdpOut::new(socket, tasks.with_stop(cancel.clone()));
-                let run = crate::udp::run(slot.clone(), out, cancel.clone());
+                let run = crate::udp::run(slot.clone(), Arc::new(socket), tasks.clone());
                 (None, Some(UdpServe::with_release(Box::pin(run), released)))
             }
             (None, _) => (None, None),
@@ -520,6 +537,16 @@ impl ListenerRuntime {
     }
 }
 
+/// What a listener runs for its socket, whoever its clients are.
+fn port_cx(want: &Want, tasks: Tasks, snapshot: &Snapshot) -> InboundCx {
+    InboundCx {
+        name: want.name.clone(),
+        special: want.special.clone(),
+        handler: snapshot.handler.clone(),
+        tasks,
+    }
+}
+
 fn global_wants(spec: &ListenSpec, errors: &mut Vec<ListenError>) -> Vec<Want> {
     let host = resolve_host(spec.allow_lan, &spec.bind_address);
     let mut wants = Vec::new();
@@ -545,6 +572,7 @@ fn global_wants(spec: &ListenSpec, errors: &mut Vec<ListenError>) -> Vec<Want> {
             ListenerKind::Redir => ListenerKind::TProxy.inbound_name(),
             _ => kind.inbound_name(),
         };
+        let service = Service::global(kind);
         wants.push(Want {
             id,
             label: kind.label().to_owned(),
@@ -552,7 +580,8 @@ fn global_wants(spec: &ListenSpec, errors: &mut Vec<ListenError>) -> Vec<Want> {
             udp_name: Arc::from(udp_name),
             special: None,
             shown: None,
-            service: Arc::new(Service::global(kind)),
+            terms: terms(spec, service.auth(), Settings::default()),
+            service: Arc::new(service),
             binds: vec![BindKey {
                 host,
                 port,
@@ -562,6 +591,18 @@ fn global_wants(spec: &ListenSpec, errors: &mut Vec<ListenError>) -> Vec<Want> {
         });
     }
     wants
+}
+
+/// The host's own credential is no user of the profile's and is left out.
+fn terms(spec: &ListenSpec, auth: Option<&ProxyAuth>, settings: Settings) -> Terms {
+    let authentication = match auth {
+        Some(ProxyAuth::Global) => spec.authentication.iter().cloned().collect(),
+        _ => HashMap::new(),
+    };
+    Terms {
+        settings,
+        authentication,
+    }
 }
 
 /// Go's `net.Listen` on an unspecified address takes both families, as the wildcard does.
@@ -589,6 +630,7 @@ fn named_want(spec: &ListenSpec, listener: NamedListener) -> Want {
         name: listener.name,
         special: listener.special,
         shown: listener.shown,
+        terms: terms(spec, service.auth(), listener.settings),
         service,
         binds,
     }
@@ -665,50 +707,53 @@ async fn serve_conn(
     let Some(live) = port.admitting() else {
         return;
     };
-    let ctx = &live.tcp;
-    let policy = &ctx.snapshot.policy;
-    let ip = peer.src.ip();
-    let proxy = live.service.auth().is_some();
-    if proxy && !live.auth.lan_check().allows(policy, ip) {
-        return;
-    }
-    if !live.auth.serves(&peer).await {
-        return;
-    }
-    configure(&stream, policy.keepalive);
-    let creds = Credentials { port: &port, ip };
+    let served = async {
+        let ctx = &live.tcp;
+        let policy = &ctx.snapshot.policy;
+        let ip = peer.src.ip();
+        let proxy = live.service.auth().is_some();
+        if proxy && !live.auth.lan_check().allows(policy, ip) {
+            return;
+        }
+        if !live.auth.serves(&peer).await {
+            return;
+        }
+        configure(&stream, policy.keepalive);
+        let creds = Credentials { port: &port, ip };
 
-    match &*live.service {
-        Service::Mixed { .. } | Service::Socks { .. } => {
-            serve_socks(
-                (&port, &live),
-                stream,
-                peer,
-                local,
-                creds,
-                permit,
-                handshake_quota,
-            )
-            .await
-        }
-        Service::Http(_) => {
-            http::serve(ctx.clone(), stream, peer, creds, permit, handshake_quota).await
-        }
-        Service::Redir { .. } => {
-            handle_redir(ctx, stream, peer, transparent.as_ref()).await;
-        }
-        Service::TProxy { .. } => handle_tproxy(ctx, stream, peer, listener),
-        Service::Tunnel { target, .. } => tunnel(ctx, stream, peer, target.clone()),
-        Service::Protocol(protocol) => {
-            if let Some(service) = protocol.stream.clone() {
-                let _ = timeout(
-                    HANDSHAKE_TIMEOUT,
-                    service.serve(stream, peer, live.cx.clone()),
+        match &*live.service {
+            Service::Mixed { .. } | Service::Socks { .. } => {
+                serve_socks(
+                    (&port, &live),
+                    stream,
+                    peer,
+                    local,
+                    creds,
+                    permit,
+                    handshake_quota,
                 )
-                .await;
+                .await
+            }
+            Service::Http(_) => {
+                http::serve(ctx.clone(), stream, peer, creds, permit, handshake_quota).await
+            }
+            Service::Redir { .. } => {
+                handle_redir(ctx, stream, peer, transparent.as_ref()).await;
+            }
+            Service::TProxy { .. } => handle_tproxy(ctx, stream, peer, listener),
+            Service::Tunnel { target, .. } => tunnel(ctx, stream, peer, target.clone()),
+            Service::Protocol(protocol) => {
+                if let Some(service) = protocol.stream.clone() {
+                    let _ = timeout(
+                        HANDSHAKE_TIMEOUT,
+                        service.serve(stream, peer, live.cx.clone()),
+                    )
+                    .await;
+                }
             }
         }
-    }
+    };
+    until_cancelled(&live.tcp.admission.until, served).await;
 }
 
 fn tunnel(ctx: &ListenCtx, stream: TcpStream, peer: Peer, target: Address) {
@@ -782,6 +827,7 @@ mod tests {
         fn start(
             self: Arc<Self>,
             socket: StdUdpSocket,
+            _port: Arc<InboundCx>,
             cx: Arc<InboundCx>,
         ) -> io::Result<StartedUdp<UdpReload<Self>>> {
             socket.set_nonblocking(true)?;
@@ -851,6 +897,7 @@ mod tests {
             routing_mark: 0,
             special: None,
             shown: None,
+            settings: Settings::default(),
             service: Service::Protocol(Protocol {
                 kind: InboundKind::Hysteria2,
                 stream: None,
@@ -965,7 +1012,9 @@ mod tests {
             },
             local: addr,
             slot: Arc::new(Slot::new(
-                listeners.runtime.live(&want, 0, &tasks, &snapshot),
+                listeners
+                    .runtime
+                    .live(&want, 0, &tasks, &snapshot, Arc::default()),
                 CancellationToken::new(),
             )),
             tasks: tasks.clone(),
@@ -1791,6 +1840,7 @@ mod tests {
                         let _ = listeners.reconcile(&spec1, h1.clone(), tasks.clone()).await;
                     }
                     turn += 1;
+                    tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             }
         });
@@ -1868,13 +1918,13 @@ mod tests {
         login.extend_from_slice(user.as_bytes());
         login.push(pass.len() as u8);
         login.extend_from_slice(pass.as_bytes());
-        stream.write_all(&login).await.unwrap();
+        let _ = stream.write_all(&login).await;
         let mut answer = [0u8; 2];
         stream.read_exact(&mut answer).await.is_ok() && answer == [1, 0]
     }
 
     #[tokio::test]
-    async fn a_login_is_checked_against_the_policy_in_force_when_it_is_presented() {
+    async fn a_login_begun_before_the_users_change_is_cut_off() {
         let listeners = listeners();
         let tasks = Tasks::current(Default::default(), Default::default());
         let handler = Arc::new(TaggedHandler {
@@ -1911,7 +1961,8 @@ mod tests {
         );
         assert_eq!(listeners.bound().await[0].addr, addr);
         assert!(!logs_in(first, "old", "pass").await);
-        assert!(logs_in(second, "new", "pass").await);
+        assert!(!logs_in(second, "new", "pass").await);
+        assert!(logs_in(greeted(addr).await, "new", "pass").await);
         listeners.stop_all(&tasks).await;
     }
 
@@ -1927,6 +1978,7 @@ mod tests {
                 rules: None,
             })),
             shown: None,
+            settings: Settings::default(),
             service,
         }
     }

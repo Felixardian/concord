@@ -542,8 +542,14 @@ impl FlowHandler for Tunnel {
         self.inner.tasks.spawn_to_end(task);
     }
 
-    fn handle_tcp_answering(&self, meta: FlowMeta, stream: BoxStream, answer: Box<dyn Answer>) {
-        let task = tcp::handle(self.inner.clone(), meta, stream, None, Some(answer));
+    fn handle_tcp_answering(
+        &self,
+        meta: FlowMeta,
+        stream: BoxStream,
+        answer: Box<dyn Answer>,
+        scope: CancellationToken,
+    ) {
+        let task = tcp::handle(self.inner.clone(), meta, stream, Some(scope), Some(answer));
         self.inner.tasks.spawn_to_end(task);
     }
 

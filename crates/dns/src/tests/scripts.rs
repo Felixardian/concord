@@ -229,6 +229,52 @@ async fn addresses_kept_from_a_script_go_when_the_scripts_change() {
 }
 
 #[tokio::test]
+async fn what_a_script_gave_goes_with_the_dns_cache() {
+    let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+    let named = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 2)), Duration::ZERO).await;
+    let addresses = DnsScriptAnswer::Addresses {
+        ips: vec![ip("192.0.2.9")],
+        ttl: Some(Duration::from_secs(60)),
+    };
+    for answer in [addresses, DnsScriptAnswer::Servers(vec![named.addr])] {
+        let (resolver, hooks) = scripted(&upstream.udp_url(), answer);
+        ask_a(&resolver, "picked.test").await;
+        ask_a(&resolver, "picked.test").await;
+        assert_eq!(hooks.runs.load(Ordering::SeqCst), 1);
+        resolver.clear_cache();
+        ask_a(&resolver, "picked.test").await;
+        assert_eq!(hooks.runs.load(Ordering::SeqCst), 2);
+        resolver.reset_connections_and_clear_cache();
+        ask_a(&resolver, "picked.test").await;
+        assert_eq!(hooks.runs.load(Ordering::SeqCst), 3);
+    }
+    assert_eq!(named.hits(), 3);
+}
+
+#[tokio::test]
+async fn a_reply_a_script_s_servers_gave_across_a_reset_is_not_kept() {
+    let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+    let named = serve_udp(
+        answer_with(Ipv4Addr::new(10, 0, 0, 2)),
+        Duration::from_millis(300),
+    )
+    .await;
+    let (resolver, hooks) = scripted(
+        &upstream.udp_url(),
+        DnsScriptAnswer::Servers(vec![named.addr]),
+    );
+    let before = async {
+        while named.hits() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        resolver.reset_connections();
+    };
+    tokio::join!(ask_a(&resolver, "picked.test"), before);
+    ask_a(&resolver, "picked.test").await;
+    assert_eq!(hooks.runs.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn a_kept_answer_past_its_ttl_is_asked_again() {
     let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
     let answer = DnsScriptAnswer::Addresses {
@@ -307,9 +353,7 @@ impl ScriptHooks for GatedScript {
     }
 }
 
-#[tokio::test]
-async fn cancelling_a_running_script_releases_its_slot_and_allows_retry() {
-    let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+fn gated(upstream: &str) -> (Arc<Resolver>, Arc<GatedScript>) {
     let hooks = Arc::new(GatedScript {
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
@@ -328,9 +372,32 @@ async fn cancelling_a_running_script_releases_its_slot_and_allows_retry() {
     };
     let mut deps = deps(&Arc::new(Sink::default()));
     deps.scripts = hooks.clone();
-    let mut config = config(&[upstream.udp_url()]);
+    let mut config = config(&[upstream.to_owned()]);
     config.use_hosts = true;
-    let resolver = Resolver::new(&config, &hosts, deps).unwrap();
+    (Resolver::new(&config, &hosts, deps).unwrap(), hooks)
+}
+
+#[tokio::test]
+async fn a_lookup_after_a_reset_does_not_wait_on_a_run_from_before() {
+    let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+    let (resolver, hooks) = gated(&upstream.udp_url());
+    let entered = hooks.entered.notified();
+    let stalled = tokio::spawn({
+        let resolver = resolver.clone();
+        async move { v4(&resolver, "run.picked.test").await }
+    });
+    entered.await;
+    resolver.reset_connections();
+    let after = tokio::time::timeout(Duration::from_secs(5), v4(&resolver, "run.picked.test"));
+    let after = after.await.expect("joined the run from before the reset");
+    assert_eq!(after, [ip("192.0.2.42")]);
+    stalled.abort();
+}
+
+#[tokio::test]
+async fn cancelling_a_running_script_releases_its_slot_and_allows_retry() {
+    let upstream = serve_udp(answer_with(Ipv4Addr::new(10, 0, 0, 1)), Duration::ZERO).await;
+    let (resolver, hooks) = gated(&upstream.udp_url());
 
     let entered = hooks.entered.notified();
     let cancelled = tokio::spawn({

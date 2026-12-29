@@ -9,7 +9,7 @@ use concord_config::listener::{
     InboundDefs, ListenerDef, ListenerKind as Def, ProxyServer, ProxyUsers, SkippedListener,
     TunnelDef,
 };
-use concord_inbound::{ListenerId, NamedListener, ProxyAuth, Service};
+use concord_inbound::{ListenerId, NamedListener, ProxyAuth, Service, Settings};
 
 use crate::faults::ServiceFault;
 
@@ -55,6 +55,7 @@ pub(crate) fn build(defs: &InboundDefs, env: &mut InboundEnv<'_>) -> Inbounds {
                 routing_mark: def.routing_mark,
                 special: special(def.proxy.as_deref(), def.rule.as_deref()),
                 shown: None,
+                settings: Settings::new(def.clone()),
                 service,
             }),
             Err(reason) => {
@@ -80,6 +81,7 @@ pub(crate) fn build(defs: &InboundDefs, env: &mut InboundEnv<'_>) -> Inbounds {
             routing_mark: 0,
             special: special(tunnel.proxy.as_deref(), None),
             shown: None,
+            settings: Settings::default(),
             service: Service::Tunnel {
                 tcp: tunnel.networks.tcp,
                 udp: tunnel.networks.udp,

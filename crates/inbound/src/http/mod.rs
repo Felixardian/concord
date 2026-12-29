@@ -652,6 +652,7 @@ mod tests {
         });
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
+            admission: Arc::default(),
             name: Arc::from("http"),
             special: None,
             shown: None,
@@ -712,6 +713,7 @@ mod tests {
         });
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
+            admission: Arc::default(),
             name: Arc::from("http"),
             special: None,
             shown: None,
@@ -878,6 +880,7 @@ mod tests {
         });
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
+            admission: Arc::default(),
             name: Arc::from("http"),
             special: None,
             shown: None,
@@ -998,6 +1001,7 @@ mod tests {
         });
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
+            admission: Arc::default(),
             name: Arc::from("http"),
             special: None,
             shown: None,
@@ -1100,6 +1104,7 @@ mod tests {
         tokio::time::pause();
         let ctx = Arc::new(ListenCtx {
             snapshot: crate::ctx::Snapshot::unset(),
+            admission: Arc::default(),
             name: Arc::from("http"),
             special: None,
             shown: None,

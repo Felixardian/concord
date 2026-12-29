@@ -221,7 +221,7 @@ impl Running {
         let tracker = tokio_util::task::TaskTracker::new();
         let stop = tokio_util::sync::CancellationToken::new();
         let cx = inbound_cx_on(flows.clone(), Tasks::current(tracker.clone(), stop));
-        let (endpoint, serve) = service.start(socket, cx.clone()).unwrap();
+        let (endpoint, serve) = service.start(socket, cx.clone(), cx.clone()).unwrap();
         let serving = crate::server::spawn_udp(serve, &cx.tasks);
         (
             Running {

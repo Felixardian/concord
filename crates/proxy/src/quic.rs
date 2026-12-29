@@ -34,8 +34,6 @@ use concord_net::dial_each;
 use crate::node::{Egress, resolve_server};
 use crate::util::lock;
 
-/// Puts what `job` makes into `queue` once it has a place there, which `ticket` keeps in line
-/// for one. `job` runs only with the place in hand.
 pub(crate) fn poll_enqueue<T: Send + 'static>(
     queue: &mpsc::Sender<T>,
     cx: &mut Context<'_>,

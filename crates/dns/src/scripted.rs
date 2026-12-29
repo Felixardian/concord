@@ -25,7 +25,7 @@ const SCRIPT_CACHE_SIZE: usize = 4096;
 /// with a `ttl` is kept that long, as Surge adds it to its cache; any other is not kept.
 /// The reply of the servers a script names is kept for the shortest TTL among its records,
 /// so the script is not run again for that domain until then. Everything kept goes when the
-/// scripts in force change or the resolver's cache is cleared.
+/// scripts in force change.
 pub(crate) struct ScriptAnswers {
     hooks: Arc<dyn ScriptHooks>,
     kept: Mutex<Kept>,
@@ -36,8 +36,6 @@ struct RunningSlot {
     waiters: usize,
 }
 
-/// What an answer was asked under: the scripts in force, and how often what was asked before
-/// had been given up.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Era {
     generation: u64,
@@ -71,7 +69,6 @@ impl Kept {
         }
     }
 
-    /// Lets no later query join a run already under way, nor what was asked before be kept.
     fn forget_running(&mut self) {
         self.era.resets += 1;
         self.running.clear();
@@ -308,8 +305,6 @@ impl Resolver {
         })
     }
 
-    /// As [Resolver::ask_servers] for the servers `script` named for `host` in `era`, keeping
-    /// the reply for [ScriptAnswers::kept_reply].
     pub(crate) async fn ask_script_servers(
         &self,
         script: &Arc<str>,

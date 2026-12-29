@@ -22,13 +22,20 @@ pub trait FlowHandler: Send + Sync + 'static {
     }
 
     /// [`handle_tcp`](Self::handle_tcp) for a flow whose client waits to hear whether it
-    /// connects; the default only hands the flow to `handle_tcp`. `stream` answers success on
+    /// connects; the default only hands the flow on without it. `stream` answers success on
     /// its first read, write or flush, so a handler that dials first does none of these until
     /// the dial is done. For a stream it could not connect, it refuses `answer` with the dial's
     /// error and then shuts `stream` down, which sends the refusal while no reply has begun; a
-    /// stream dropped instead only closes.
-    fn handle_tcp_answering(&self, meta: FlowMeta, stream: BoxStream, _answer: Box<dyn Answer>) {
-        self.handle_tcp(meta, stream);
+    /// stream dropped instead only closes. `scope` ends it as in
+    /// [`handle_tcp_scoped`](Self::handle_tcp_scoped).
+    fn handle_tcp_answering(
+        &self,
+        meta: FlowMeta,
+        stream: BoxStream,
+        _answer: Box<dyn Answer>,
+        scope: CancellationToken,
+    ) {
+        self.handle_tcp_scoped(meta, stream, scope);
     }
 
     /// `reply` is borrowed: a handler clones it only when it keeps a different one.

@@ -49,12 +49,13 @@ impl UdpEndpoint for MieruUdp {
     fn start(
         self: Arc<Self>,
         socket: std::net::UdpSocket,
+        port: Arc<InboundCx>,
         cx: Arc<InboundCx>,
     ) -> io::Result<StartedUdp<UdpReload<Self>>> {
         socket.set_nonblocking(true)?;
         let (udp, released) = HeldUdp::new(UdpSocket::from_std(socket)?);
         let bound = udp.socket().local_addr()?;
-        let stop = cx.tasks.child_token();
+        let stop = port.tasks.child_token();
         let stop_guard = stop.clone().drop_guard();
         let socket = Arc::new(PortSocket { udp, stop });
         let (tx, current) = watch::channel((self.shared.clone(), cx));

@@ -161,16 +161,14 @@ impl DatagramHub for Shared {
     }
 }
 
-/// What one send leaves to the writer: the entry that introduces a new `id`, and the packet
-/// itself when packets go over streams.
+/// What one send leaves to the writer; `entry` introduces a new `id`.
 struct Job {
     id: u16,
     entry: Option<Vec<u8>>,
     packet: Option<Vec<u8>>,
 }
 
-/// One UDP association. Control entries and stream packets go through a writer task, and a
-/// send waits for a place in its queue.
+/// One UDP association, whose control entries and stream packets a writer task sends.
 pub(crate) struct ShadowPackets {
     conn: quinn::Connection,
     shared: Arc<Shared>,
@@ -257,8 +255,7 @@ impl ShadowPackets {
         }
     }
 
-    /// The id `dst` is sent under. Whatever the writer has to put on the wire for this packet
-    /// is in its queue once this is `Ready`; until then no id is taken.
+    /// `Ready` once the writer's queue holds what this packet needs; no id is taken before.
     fn poll_id(
         &self,
         cx: &mut Context<'_>,

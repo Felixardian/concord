@@ -600,13 +600,18 @@ async fn trusted_keep_alive_preserves_client_and_pool_when_auth_omitted() {
         assert!(run.fake.flow(2).inbound.host);
         assert_eq!(run.fake.flow(2).inbound.user, None);
     }
+}
 
-    // 3. Reloading listener credentials applies to new connections without dropping an already
-    //    established keep-alive HTTP session (accept-time credential snapshot matching mihomo).
+#[tokio::test]
+async fn a_client_of_the_old_password_is_cut_off_once_the_users_change() {
     let (fake, _) = origin(|_, _| ok("ok"));
-    let initial = with_auth(http_only());
-    let run = start(initial.clone(), fake).await;
+    let run = start(with_auth(http_only()), fake).await;
     let addr = run.addr(ListenerKind::Http).await;
+    let initial = ListenSpec {
+        http_port: Some(addr.port()),
+        ..with_auth(http_only())
+    };
+    assert!(reconcile(&run, &initial).await.is_empty());
     let mut existing = connect(addr).await;
     let good = format!("{KEEP}Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n");
     existing
@@ -614,40 +619,70 @@ async fn trusted_keep_alive_preserves_client_and_pool_when_auth_omitted() {
         .await
         .unwrap();
     assert_eq!(read_response(&mut existing).await.1, b"ok");
-    assert_eq!(run.fake.flow_count(), 1);
 
-    let reloaded = ListenSpec {
-        authentication: vec![("bob".into(), "bobpw".into())],
-        ..initial
+    let same_users = ListenSpec {
+        keepalive_idle_secs: 120,
+        ..initial.clone()
     };
-    assert!(reconcile(&run, &reloaded).await.is_empty());
-
-    // Existing open session keeps its accept-time identity and idle pool without disconnecting.
+    assert!(reconcile(&run, &same_users).await.is_empty());
     existing
-        .write_all(request("http://a.test/post", "a.test", KEEP).as_bytes())
+        .write_all(request("http://b.test/kept", "b.test", KEEP).as_bytes())
         .await
         .unwrap();
     assert_eq!(read_response(&mut existing).await.1, b"ok");
-    assert_eq!(run.fake.flow_count(), 1);
+    assert_eq!(run.fake.flow_count(), 2);
 
-    // New connection sees the reloaded policy immediately: old alice -> 403, new bob -> 200.
+    let changed = ListenSpec {
+        authentication: vec![("bob".into(), "bobpw".into())],
+        ..initial
+    };
+    assert!(reconcile(&run, &changed).await.is_empty());
+    let _ = existing
+        .write_all(request("http://c.test/old", "c.test", KEEP).as_bytes())
+        .await;
+    assert!(read_to_close(&mut existing).await.is_empty());
+    assert_eq!(run.fake.flow_count(), 2, "the old login opened a flow");
+
     let mut fresh = connect(addr).await;
+    let bob = format!("{KEEP}{BOB_AUTH}");
     fresh
-        .write_all(request("http://a.test/old", "a.test", &good).as_bytes())
-        .await
-        .unwrap();
-    let (head, _) = read_response(&mut fresh).await;
-    assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
-    assert_eq!(run.fake.flow_count(), 1);
-
-    let bob_good = format!("{KEEP}{BOB_AUTH}");
-    fresh
-        .write_all(request("http://b.test/new", "b.test", &bob_good).as_bytes())
+        .write_all(request("http://d.test/new", "d.test", &bob).as_bytes())
         .await
         .unwrap();
     assert_eq!(read_response(&mut fresh).await.1, b"ok");
-    assert_eq!(run.fake.flow_count(), 2);
-    assert_eq!(run.fake.flow(1).inbound.user.as_deref(), Some("bob"));
+    assert_eq!(run.fake.flow(2).inbound.user.as_deref(), Some("bob"));
+}
+
+#[tokio::test]
+async fn a_client_is_cut_off_when_the_order_of_a_repeated_user_changes_its_password() {
+    let (fake, _) = origin(|_, _| ok("ok"));
+    let run = start(with_auth(http_only()), fake).await;
+    let addr = run.addr(ListenerKind::Http).await;
+    let users = |list: &[(&str, &str)]| ListenSpec {
+        http_port: Some(addr.port()),
+        authentication: list
+            .iter()
+            .map(|(name, pass)| (name.to_string(), pass.to_string()))
+            .collect(),
+        ..http_only()
+    };
+    let (old, new, bob) = (("alice", "old"), ("alice", "secret"), ("bob", "bobpw"));
+    assert!(reconcile(&run, &users(&[old, new, bob])).await.is_empty());
+    let mut client = connect(addr).await;
+    let login = format!("{KEEP}Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n");
+    let first = request("http://a.test/", "a.test", &login);
+    client.write_all(first.as_bytes()).await.unwrap();
+    assert_eq!(read_response(&mut client).await.1, b"ok");
+
+    assert!(reconcile(&run, &users(&[bob, old, new])).await.is_empty());
+    let second = request("http://b.test/", "b.test", KEEP);
+    client.write_all(second.as_bytes()).await.unwrap();
+    assert_eq!(read_response(&mut client).await.1, b"ok");
+
+    assert!(reconcile(&run, &users(&[bob, new, old])).await.is_empty());
+    let third = request("http://c.test/", "c.test", KEEP);
+    let _ = client.write_all(third.as_bytes()).await;
+    assert!(read_to_close(&mut client).await.is_empty());
 }
 
 fn with_host(spec: ListenSpec) -> ListenSpec {

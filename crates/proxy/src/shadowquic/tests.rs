@@ -644,6 +644,34 @@ async fn a_dropped_association_that_cannot_write_ends_with_the_connection() {
 }
 
 #[tokio::test]
+async fn a_send_that_finds_the_writer_s_queue_full_waits_and_loses_nothing() {
+    let (client, server, _client_ep, _server_ep) = crate::tuic::udp::test_quic_pair(|t| {
+        t.max_concurrent_uni_streams(0u32.into());
+    })
+    .await;
+    let (session, _) = bare_association(&client, true).await;
+    let targets: Vec<Address> = (1..=100).map(|p| Address::new("127.0.0.1", p)).collect();
+    let mut sending = std::pin::pin!(queue_one_each(session, &targets));
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut sending).await;
+    assert!(early.is_err(), "the queue was to fill");
+
+    server.set_max_concurrent_uni_streams(100u32.into());
+    let received = async {
+        let mut ids = std::collections::HashSet::new();
+        for _ in &targets {
+            let mut stream = server.accept_uni().await.unwrap();
+            ids.insert(stream.read_u16().await.unwrap());
+        }
+        ids
+    };
+    let limit = Duration::from_secs(5);
+    let ((), ids) = tokio::time::timeout(limit, async { tokio::join!(sending, received) })
+        .await
+        .expect("a packet that waited never left");
+    assert_eq!(ids.len(), targets.len());
+}
+
+#[tokio::test]
 async fn connection_close_wakes_a_stream_waiting_for_its_udp_id() {
     let hub = Shared::default();
     let waiting = tokio::time::timeout(Duration::from_secs(2), hub.target(42));

@@ -1,5 +1,5 @@
 //! What the QUIC servers share: an endpoint on the listener's socket, to which a reload
-//! hands the settings of new connections without closing the open ones.
+//! hands the settings of new connections. The open ones end with the context they came in under.
 
 use std::io;
 use std::net::SocketAddr;
@@ -37,11 +37,12 @@ pub(super) trait QuicServer: Send + Sync + Sized + 'static {
     }
 
     /// Per-socket setup: wraps `raw`, builds the endpoint config, and returns the typed
-    /// per-socket state passed to [`Self::server_config`] and accepted connections.
+    /// per-socket state passed to [`Self::server_config`] and accepted connections. `port` lasts
+    /// as long as the socket.
     fn bind_socket(
         &self,
         raw: Arc<dyn AsyncUdpSocket>,
-        cx: &Arc<InboundCx>,
+        port: &Arc<InboundCx>,
         stop: CancellationToken,
     ) -> BoundSocket<Self::SocketState>;
 
@@ -107,15 +108,15 @@ impl<S: QuicServer> UdpEndpoint for QuicEndpoint<S> {
     fn start(
         self: Arc<Self>,
         socket: std::net::UdpSocket,
+        port: Arc<InboundCx>,
         cx: Arc<InboundCx>,
     ) -> io::Result<StartedUdp<UdpReload<Self>>> {
         let first = self.0.clone();
-        let tasks = cx.tasks.clone();
         let stop = CancellationToken::new();
         let stop_guard = stop.clone().drop_guard();
         let (endpoint, released, socket_state) =
-            concord_quic::server_endpoint_custom(socket, first.obfs(), &tasks, |raw| {
-                let setup = first.bind_socket(raw, &cx, stop.clone());
+            concord_quic::server_endpoint_custom(socket, first.obfs(), &port.tasks, |raw| {
+                let setup = first.bind_socket(raw, &port, stop.clone());
                 let config = first.server_config(&setup.state);
                 (setup.socket, setup.endpoint_config, config, setup.state)
             })?;
@@ -308,7 +309,7 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
         let cx = test_cx();
-        let (running, serve) = v1_svc.start(socket, cx.clone()).unwrap();
+        let (running, serve) = v1_svc.start(socket, cx.clone(), cx.clone()).unwrap();
 
         // Reload before the serving task polls `changed`: the reload callback must not
         // install v2's ServerConfig into Quinn ahead of `serve` switching `serving`.
@@ -401,7 +402,7 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
         let cx = test_cx();
-        let (running, serve) = v1_svc.start(socket, cx.clone()).unwrap();
+        let (running, serve) = v1_svc.start(socket, cx.clone(), cx.clone()).unwrap();
         let stop_serving = CancellationToken::new();
         let stopped = crate::server::spawn_udp(serve, &cx.tasks.with_stop(stop_serving.clone()));
         tokio::task::yield_now().await;

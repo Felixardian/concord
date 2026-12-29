@@ -127,7 +127,7 @@ impl Server {
         let cx = inbound_cx_on(handed.clone(), tasks);
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let quic = socket.local_addr().unwrap();
-        let (endpoint, serving) = service.start(socket, cx.clone()).unwrap();
+        let (endpoint, serving) = service.start(socket, cx.clone(), cx.clone()).unwrap();
         cx.tasks.spawn(serving.into_parts().0);
         Server {
             stream: protocol.stream.unwrap(),

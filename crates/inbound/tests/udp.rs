@@ -244,6 +244,7 @@ async fn a_session_that_outlives_its_listener_does_not_hold_the_udp_port() {
         routing_mark: 0,
         special: None,
         shown: None,
+        settings: Default::default(),
         service: concord_inbound::Service::Tunnel {
             tcp: false,
             udp: true,
@@ -552,6 +553,7 @@ async fn named_socks_listener_with_udp_disabled_rejects_udp_associate() {
         routing_mark: 0,
         special: None,
         shown: None,
+        settings: Default::default(),
         service: concord_inbound::Service::Socks {
             auth: concord_inbound::ProxyAuth::Open,
             udp: false,

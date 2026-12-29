@@ -732,9 +732,9 @@ Concord already takes these from the references; keep them unless the reference 
   loopback `Host` authentication, the TCP connection enters `ConnAuth::Trusted` so subsequent keep-alive
   requests omitting `Proxy-Authorization` (including `Upgrade` and `CONNECT`) proceed without re-triggering
   `407`, and switching to another valid credential clears the session's idle upstream pool. Credential
-  comparisons match raw wire bytes rather than lossy UTF-8, and each accepted TCP connection snapshots its
-  listener credentials at accept time without revoking existing sessions on reload (matching mihomo
-  `listener/http/server.go:137-147` and `listener/listener.go:118-132`). Three scoped security/correctness
+  comparisons match raw wire bytes rather than lossy UTF-8. A reload that changes the users ends the
+  listener's connections, where mihomo keeps those of the general section's ports (`listener/listener.go:118-132`;
+  Profile listener reloads in `deliberate/inbound.md`). Three scoped security/correctness
   refinements over mihomo (`ConnAuth::Trusted` preserving the authenticated `Client` and idle upstreams when
   `Proxy-Authorization` is omitted, `ConnAuth::Trusted` still returning `403` on explicit wrong/malformed or
   non-`Basic` credentials, and closing `407`/`403` on bodies, HTTP/1.0, framing errors, or close headers) are
