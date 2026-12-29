@@ -16,6 +16,23 @@ Concord already takes these from the references; keep them unless the reference 
   `singmux::pool::tests::a_session_that_answers_neither_an_open_nor_a_ping_is_not_picked_again` and
   `singmux::pool::tests::a_session_that_answers_the_ping_after_an_unanswered_open_is_reused` hold it.
 
+- [language-neutral] **macOS process lookups** share one snapshot of the socket list, as sing-box `v1.15.0-alpha.13`
+  does (`common/process/searcher_darwin_shared.go:21`, `:136-155`). A kept one answers only for a socket connected from
+  the flow's source to its destination and whose process still has a path (`:93-119`); otherwise the list is read again.
+  A fresh list prefers that socket too, then one without a peer on the source, then a UDP one on every address
+  (`:220-255`). sing-box takes a TCP socket by both ends alone when the flow has a destination, and any UDP socket on
+  the source before the wildcard. Concord also takes a TCP one without a peer, and for either network, last of all, one
+  from the source to another peer. Any lookup may end there. The plain UDP listeners (`crates/inbound/src/udp.rs`) and
+  Mieru's over UDP need it: one on every address does not learn which a datagram was sent to, so its flows carry the
+  proxied destination. sing-box stops at the list. Concord then walks the descriptors of the user's processes, since
+  macOS 27 lists only the caller's own sockets when an app started it, and keeps what the walk read under the same rule.
+  mihomo `v1.19.33` reads the list for every lookup and takes the first socket on the source address
+  (`component/process/process_darwin.go:49`, `:92`).
+  `owner::darwin::snapshot::tests::lookups_at_once_read_the_table_once`,
+  `a_connection_newer_than_the_snapshot_is_found`,
+  `of_two_processes_on_one_source_the_one_connected_to_the_destination_owns_the_flow` and
+  `a_port_another_process_took_is_not_answered_from_the_snapshot` hold it.
+
 - [language-neutral] **sing-mux session dials** follow SagerNet/sing-mux's main branch (`9cdc0254e52b`), ahead of the
   versions sing-box (`caf09fe32475`) and mihomo (`v0.3.12`) pin: those hold the client's lock across a dial
   (`caf09fe32475` `client.go:165-192`), so a burst dials one session at a time and its last callers miss their dial
@@ -462,6 +479,18 @@ Concord already takes these from the references; keep them unless the reference 
   writing its Close frame (`transport/v2raywebsocket/conn.go:62-63`). Frame unmasking tracks the mod-4 mask phase in a
   `u8` (`mask_phase`), matching gobwas/ws's 64-bit frame length and mod-4 mask indexing without offset overflow.
 
+- [language-neutral] **Linux process lookups** ask `sock_diag` for the socket between the flow's two ends on a netlink
+  socket kept open and dump the port only when there is none, and keep a user's sockets by inode for a second, reading
+  them again on a miss, as sing-box `v1.15.0-alpha.13` does (`common/process/searcher_linux.go:109-160`,
+  `common/process/socket_diag_linux.go:77-94`, `:163-165`). Where sing-box keeps the paths and reads every process,
+  Concord keeps the pid, so a process that replaced its executable gives the new path, and stops once the sockets asked
+  for are found. The dump goes over the kept socket and a failed exact query is not repeated, where sing-box dials for
+  each dump and asks a second time when a query it sent fails, other than by finding nothing
+  (`socket_diag_linux.go:77-94`, `:233-238`): the socket stays once the kernel's last
+  message was read, an error included, and is dropped when a read or write fails. mihomo `v1.19.33` opens a netlink
+  socket, dumps and reads `/proc` for every lookup (`component/process/process_linux.go:117-131`, `:177-231`).
+  `owner::linux::tests::kept_tables_answer_known_connections_and_are_read_again_for_new_ones` holds it.
+
 - [language-neutral] **Canceled HTTP/2 requests** follow the Go client mihomo pins, `processHeaders` and `processData`
   (`metacubex/http` 0.1.8 `h2_bundle.go:9637`, `:9965`): response HEADERS and DATA for forgotten local streams are
   ignored, with connection flow control refunded for DATA. The codec still updates HPACK state. Bounded reset history
@@ -806,6 +835,12 @@ Concord already takes these from the references; keep them unless the reference 
   `commit_point_expiry_drops_already_read_datagram_without_binding_or_renewing`,
   `wake_all_releases_waiters_lock_before_invoking_wakers`, and
   `ordinary_udp_future_drop_does_not_cancel_shared_tcp_accept_token` hold it.
+
+- [language-neutral] **Which flows have their process looked up**: only those whose source is a loopback address or one
+  of this machine's, as sing-box `v1.15.0-alpha.13` does (`route/process_cache.go:38-41`, `:78-99`). Android asks
+  its host, or `/proc` on an old SDK, and iOS and OpenHarmony answer nothing, so none takes this path. mihomo `v1.19.33`
+  does not look at the source once a rule or `find-process-mode` asks for the process (`tunnel/tunnel.go:356`).
+  `native::tests::only_a_source_on_this_machine_is_looked_up` holds it.
 
 - [language-neutral] **Character classes in rules and filters** follow regexp2 v1.12.0 where Rust's compilers
   refuse them. mihomo at `d46a8e8b` compiles `DOMAIN-REGEX` with regexp2 (`rules/common/domain_regex.go:35`), where

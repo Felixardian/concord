@@ -58,7 +58,7 @@ fn rows(text: &str, ipv6: bool, wanted: Option<u16>) -> impl Iterator<Item = Pro
     })
 }
 
-fn mapped_or_equal(found: IpAddr, wanted: IpAddr) -> bool {
+pub(super) fn mapped_or_equal(found: IpAddr, wanted: IpAddr) -> bool {
     match (found, wanted) {
         (IpAddr::V6(v6), IpAddr::V4(v4)) => v6.to_ipv4_mapped() == Some(v4),
         _ => found == wanted,

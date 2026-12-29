@@ -130,7 +130,7 @@ pub struct InboundInfo {
     pub kind: InboundKind,
     pub name: Arc<str>,
     pub addr: Option<SocketAddr>,
-    /// Where the client connected, when `addr` shows another listener's address.
+    /// Where the client sent this flow, when `addr` shows another address.
     pub arrived: Option<SocketAddr>,
     pub user: Option<Arc<str>>,
     /// The host's own request, as its credential on a proxy listener proved.

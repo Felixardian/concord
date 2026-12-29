@@ -417,16 +417,16 @@ impl DedicatedRelay {
             .ok_or(OpenAssocError::CapacityReached)?;
         let (socket, relay_local) =
             bind_udp_ephemeral(relay_target, live.mark).map_err(OpenAssocError::Bind)?;
+        let mut inbound =
+            live.udp
+                .inbound_for(InboundKind::Socks5, Some(peer.local), &auth.into_client());
+        inbound.arrived = Some(SocketAddr::new(peer.local.ip(), relay_local.port()));
         Ok(DedicatedRelay {
             assoc: SocksAssoc {
                 port: port.clone(),
                 conn: next_conn(),
                 ctx: live.udp.clone(),
-                inbound: live.udp.inbound_for(
-                    InboundKind::Socks5,
-                    Some(peer.local),
-                    &auth.into_client(),
-                ),
+                inbound,
                 lan,
                 expected,
                 reply: None,
@@ -555,6 +555,13 @@ mod tests {
     }
 
     fn relay(handler: &Arc<impl FlowHandler + 'static>) -> (DedicatedRelay, AssocGate) {
+        relay_of("127.0.0.1:7890", handler)
+    }
+
+    fn relay_of(
+        listener: &str,
+        handler: &Arc<impl FlowHandler + 'static>,
+    ) -> (DedicatedRelay, AssocGate) {
         let gate = AssocGate::new(1);
         let live = live_with_gate(&ListenSpec::default(), handler.clone(), gate.clone());
         let peer = Peer {
@@ -564,7 +571,7 @@ mod tests {
         let relay = DedicatedRelay::open(
             &live,
             &peer,
-            peer.local,
+            listener.parse().unwrap(),
             &UdpBindTarget::Socket("0.0.0.0:0".parse().unwrap()),
             Authenticated::Unverified(None),
         )
@@ -593,6 +600,19 @@ mod tests {
         let (len, from) = socket.recv_from(packet.spare_mut()).await.unwrap();
         packet.advance(len);
         (packet, from)
+    }
+
+    #[tokio::test]
+    async fn a_datagram_arrives_where_the_socket_of_the_client_is_connected() {
+        for listener in ["127.0.0.1:7890", "0.0.0.0:7890"] {
+            let (relay, _) = relay_of(listener, &Arc::new(Capture::default()));
+            let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = relay.relay_local.port();
+            client.connect(("127.0.0.1", port)).unwrap();
+            let inbound = &relay.assoc.inbound;
+            assert_eq!(inbound.arrived, Some(client.peer_addr().unwrap()));
+            assert_eq!(inbound.addr, Some("127.0.0.1:7890".parse().unwrap()));
+        }
     }
 
     #[tokio::test]

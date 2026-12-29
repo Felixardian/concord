@@ -2,6 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use concord_common::addr::unmap_socket;
 use concord_common::sync;
 use concord_common::{FlowKey, ProcessInfo, RawSocket};
 
@@ -43,7 +44,16 @@ impl Platform for NativePlatform {
     }
 
     async fn find_owner(&self, flow: &FlowKey) -> Option<ProcessInfo> {
-        self.owners.find(flow).await
+        let flow = FlowKey {
+            network: flow.network,
+            src: unmap_socket(flow.src),
+            dst: unmap_socket(flow.dst),
+        };
+        let from = flow.src.ip();
+        if !from.is_loopback() && !self.is_local_ip(from) {
+            return None;
+        }
+        self.owners.find(&flow).await
     }
 
     fn default_interface(&self) -> Option<InterfaceInfo> {
@@ -158,6 +168,34 @@ mod tests {
             assert!(!info.path.is_empty());
         }
         assert!(!platform.fd_pressure());
+    }
+
+    #[cfg(any(target_os = "macos", linux_host, windows))]
+    #[tokio::test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test binds a local socket directly"
+    )]
+    async fn only_a_source_on_this_machine_is_looked_up() {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let platform = NativePlatform::new();
+        let owned = async |ip: IpAddr| {
+            let flow = FlowKey {
+                network: Network::Udp,
+                src: SocketAddr::new(ip, port),
+                dst: "198.51.100.1:443".parse().unwrap(),
+            };
+            platform.find_owner(&flow).await.is_some()
+        };
+        let own = crate::interface_addrs().into_iter().filter(IpAddr::is_ipv4);
+        for ip in own.chain(["::ffff:127.0.0.1".parse().unwrap()]) {
+            assert!(owned(ip).await, "{ip}");
+        }
+        // The wildcard socket holds the port, so a lookup would name this process.
+        for ip in ["192.0.2.1", "::ffff:192.0.2.1"] {
+            assert!(!owned(ip.parse().unwrap()).await, "{ip}");
+        }
     }
 
     #[test]
