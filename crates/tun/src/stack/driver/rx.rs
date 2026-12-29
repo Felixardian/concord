@@ -3,12 +3,12 @@ use std::io;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 
-use concord_common::UdpRound;
+use concord_common::{UdpRound, under_memory_pressure};
 use concord_netstack::Gather;
 use concord_netstack::wire::DropReason;
 use concord_platform::SparseBuf;
 
-use super::{Driver, READ_RETRY_INITIAL, ROUND_READ_BYTES, RX_BATCH};
+use super::{Driver, READ_RETRY_INITIAL, ROUND_READ_BYTES, RX_BATCH, RX_IDLE};
 use crate::device::{Device, MAX_BATCH};
 
 #[derive(Default)]
@@ -58,17 +58,20 @@ impl<D: Device> UdpRound for RxRound<'_, '_, D> {
 }
 
 impl<D: Device> Driver<D> {
-    pub(super) fn retire_rx(&mut self) {
-        let epoch = self.tcp.receive_epoch();
-        if epoch != self.rx_receive_epoch {
-            self.rx_receive_epoch = epoch;
-            if self.rx_extended {
-                // Every gather has been flushed; closed receive owners no longer need this
-                // working set. Keep single-frame traffic from rebuilding it on each close.
-                self.rx_buf = SparseBuf::zeroed(self.rx_stride * RX_BATCH);
-                self.rx_extended = false;
-            }
+    /// Gives a grown read buffer back once nothing has been read for `RX_IDLE`, or at once
+    /// under memory pressure; until then, returns when that is due.
+    pub(super) fn retire_rx(&mut self, now: u64) -> Option<u64> {
+        if !self.rx_extended {
+            return None;
         }
+        let since = *self.rx_idle_since.get_or_insert(now);
+        let due = since + RX_IDLE;
+        if now < due && !under_memory_pressure() {
+            return Some(due);
+        }
+        self.rx_buf = SparseBuf::zeroed(self.rx_stride * RX_BATCH);
+        self.rx_extended = false;
+        None
     }
 
     pub(super) fn drain_rx(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
@@ -85,6 +88,9 @@ impl<D: Device> Driver<D> {
             }
         }
         self.rx_buf = buf;
+        if round.packets != 0 {
+            self.rx_idle_since = None;
+        }
         // A later read in this same round can fail after the device delivered data.
         if round.bytes != 0 {
             self.read_retry = READ_RETRY_INITIAL;

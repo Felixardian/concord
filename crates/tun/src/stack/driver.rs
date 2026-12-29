@@ -9,7 +9,7 @@ mod shutdown_tests;
 mod tx;
 
 use std::collections::VecDeque;
-use std::future::poll_fn;
+use std::future::{pending, poll_fn};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -44,6 +44,12 @@ const RX_BATCH_START: usize = 8;
 const ROUND_READ_BYTES: usize = 1 << 20;
 const SWEEP_INTERVAL: u64 = 30_000_000;
 const RX_BUFFER: usize = 65_536 + 10;
+/// How long the device stays quiet before a grown read buffer goes back.
+const RX_IDLE: u64 = if cfg!(target_os = "ios") {
+    250_000
+} else {
+    1_000_000
+};
 const MAX_FRAME: usize = 65_535;
 
 fn tx_pool_slots(mtu: usize) -> usize {
@@ -207,10 +213,17 @@ async fn drive<D: Device>(
         }
         let delay = driver.read_retry;
         tracing::debug!(%error, ?delay, "retrying tun read");
+        let give_back = async {
+            while let Some(due) = driver.retire_rx(driver.tcp.now()) {
+                tokio::time::sleep_until(driver.tcp.instant_at(due)).await;
+            }
+            pending::<()>().await;
+        };
         tokio::select! {
             biased;
             _ = &mut cancelled => return Ok(()),
             _ = tokio::time::sleep(delay) => {}
+            () = give_back => {}
         }
         driver.read_retry = (delay * 2).min(READ_RETRY_MAX);
     }
@@ -254,7 +267,7 @@ struct Driver<D: Device> {
     rx_buf: SparseBuf,
     rx_stride: usize,
     rx_extended: bool,
-    rx_receive_epoch: u64,
+    rx_idle_since: Option<u64>,
     read_retry: Duration,
     /// `recvmsg_x` walks every slot it is handed, so the batch follows what the device delivers.
     rx_batch: usize,
@@ -323,7 +336,7 @@ impl<D: Device> Driver<D> {
             rx_buf: SparseBuf::zeroed(rx_stride * RX_BATCH),
             rx_stride,
             rx_extended: false,
-            rx_receive_epoch: 0,
+            rx_idle_since: None,
             read_retry: READ_RETRY_INITIAL,
             rx_batch: device_batch.min(RX_BATCH_START),
             options: StackOptions { mtu, ..options },
@@ -395,7 +408,6 @@ impl<D: Device> Driver<D> {
             &mut self.tcp_reported,
             self.tcp.len(),
         );
-        self.retire_rx();
         if let Some(error) = read_error {
             return Poll::Ready(error);
         }
@@ -405,14 +417,16 @@ impl<D: Device> Driver<D> {
         if busy {
             cx.waker().wake_by_ref();
         } else {
-            self.arm_timer(cx, deadline);
+            let rx_due = self.retire_rx(now);
+            self.arm_timer(cx, [deadline, rx_due]);
         }
         Poll::Pending
     }
 
-    fn arm_timer(&mut self, cx: &mut Context<'_>, deadline: Option<u64>) {
+    fn arm_timer(&mut self, cx: &mut Context<'_>, [tcp, rx]: [Option<u64>; 2]) {
         let next = [
-            deadline,
+            tcp,
+            rx,
             self.fragments.next_deadline(),
             self.blocked_frame.as_ref().map(|frame| frame.deadline),
         ]
@@ -1169,61 +1183,6 @@ mod owner_tests {
                     }
                 }) => {}
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn unused_receive_lifetimes_release_extended_rx_but_keep_single_frame_storage() {
-        let mut driver = Driver::new(
-            StackOptions::new(concord_common::Tasks::current(
-                Default::default(),
-                Default::default(),
-            )),
-            whole(),
-            Starved::default(),
-            Arc::new(Idle),
-            QueueRole::Single,
-        );
-        let mut previous = driver.rx_buf.as_ptr();
-        for extended in [false, true, false, true] {
-            let stream = driver
-                .tcp
-                .connect(
-                    "10.0.0.1:1234".parse().unwrap(),
-                    "10.0.0.2:80".parse().unwrap(),
-                    concord_netstack::Congestion::Cubic,
-                )
-                .unwrap();
-            let written = if extended { driver.rx_stride * 2 } else { 64 };
-            driver.rx_buf[..written].fill(0x7b);
-            driver.rx_extended = extended;
-            driver.retire_rx();
-            assert_eq!(
-                driver.rx_buf.as_ptr(),
-                previous,
-                "an active receiver keeps storage"
-            );
-            assert_eq!(driver.rx_buf[0], 0x7b);
-            driver
-                .tcp
-                .shutdown(&mut DeviceEgress::new(&driver.dev, L4Checksum::Full, 1500));
-            assert!(
-                driver
-                    .poll_run(&mut Context::from_waker(Waker::noop()))
-                    .is_ready()
-            );
-            if extended {
-                assert_ne!(driver.rx_buf.as_ptr(), previous);
-                assert!(driver.rx_buf[..written].iter().all(|byte| *byte == 0));
-            } else {
-                assert_eq!(
-                    driver.rx_buf.as_ptr(),
-                    previous,
-                    "small traffic does not remap on close"
-                );
-            }
-            previous = driver.rx_buf.as_ptr();
-            drop(stream);
         }
     }
 

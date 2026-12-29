@@ -163,7 +163,9 @@ fallback. Vision's explicit record-boundary connection and REALITY already own t
 
 `concord-tun` opens the device (Linux with offload and one queue per worker, utun, wintun), installs routes and runs
 the stack driver over `concord-netstack`, Concord's own TCP stack. Flows go to the tunnel through `FlowHandler`
-like any inbound. Receive rings are owned mmaps that opt out of transparent huge pages.
+like any inbound. The read buffer is an owned mmap that opts out of transparent huge pages; once a round has read more
+than one slot into it, it is replaced after the device has been quiet for `RX_IDLE`, or as soon as the driver has
+nothing to do under memory pressure.
 
 The driver is one Tokio task per queue (`tun/src/stack/driver.rs`). Each poll runs rounds of device reads, stack
 input, timers and transmit until nothing is left or Tokio's cooperative budget, which every device read and write

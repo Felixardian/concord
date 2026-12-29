@@ -97,7 +97,6 @@ struct Conn {
     shared: Arc<Shared>,
     tag: u32,
     passive: bool,
-    receiving: bool,
     touched: bool,
     sched_at: Option<u64>,
     socket: Option<Box<Attachment>>,
@@ -141,8 +140,6 @@ pub struct TcpStack {
     secret: RandomState,
     live: usize,
     evict_cursor: usize,
-    receiving: usize,
-    receive_epoch: u64,
     batch_now: Option<u64>,
     resets_left: u32,
     flow_owner: Option<Arc<dyn FlowOwner>>,
@@ -169,8 +166,6 @@ impl TcpStack {
             secret: RandomState::new(),
             live: 0,
             evict_cursor: 0,
-            receiving: 0,
-            receive_epoch: 0,
             batch_now: None,
             resets_left: RESET_BURST,
             flow_owner: None,
@@ -207,11 +202,6 @@ impl TcpStack {
 
     pub fn len(&self) -> usize {
         self.live
-    }
-
-    /// Changes when the last connection stops receiving payload, before TIME_WAIT expires.
-    pub fn receive_epoch(&self) -> u64 {
-        self.receive_epoch
     }
 
     pub fn owns(&self, local: SocketAddr, remote: SocketAddr) -> bool {
@@ -255,14 +245,12 @@ impl TcpStack {
         ));
         self.by_addr.insert((tcb.local, tcb.remote), index);
         self.live += 1;
-        self.receiving += 1;
         if let Some(slot) = self.slots.get_mut(index as usize) {
             slot.conn = Some(Box::new(Conn {
                 tcb,
                 shared: Arc::clone(&shared),
                 tag,
                 passive,
-                receiving: true,
                 touched: false,
                 sched_at: None,
                 socket: None,
@@ -338,17 +326,7 @@ impl TcpStack {
         }
     }
 
-    fn stop_receiving(&mut self, receiving: &mut bool) {
-        if std::mem::take(receiving) {
-            self.receiving -= 1;
-            if self.receiving == 0 {
-                self.receive_epoch = self.receive_epoch.wrapping_add(1);
-            }
-        }
-    }
-
-    fn remove(&mut self, id: ConnId, mut conn: Box<Conn>) {
-        self.stop_receiving(&mut conn.receiving);
+    fn remove(&mut self, id: ConnId, conn: Box<Conn>) {
         if self.by_addr.get(&(conn.tcb.local, conn.tcb.remote)) == Some(&id.index) {
             self.by_addr.remove(&(conn.tcb.local, conn.tcb.remote));
         }
@@ -501,7 +479,6 @@ impl TcpStack {
                 gather,
             );
             if state.recv_eof || state.error.is_some() || conn.tcb.is_closed() {
-                self.stop_receiving(&mut conn.receiving);
                 gather.write(&mut state, &self.pool);
             }
             established
@@ -766,10 +743,6 @@ impl TcpStack {
         self.accepted.clear();
         self.live = 0;
         self.evict_cursor = 0;
-        if self.receiving != 0 {
-            self.receiving = 0;
-            self.receive_epoch = self.receive_epoch.wrapping_add(1);
-        }
         self.wakes.wake();
         self.pool.trim();
     }
