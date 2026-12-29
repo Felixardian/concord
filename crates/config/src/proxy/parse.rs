@@ -173,6 +173,7 @@ pub fn parse_proxy(map: &Map, caps: &Capabilities) -> Result<ProxyParse> {
                         | "up"
                         | "down"
                         | "name-cert-verify"
+                        | "standalone"
                 )
             });
             let mut ignored = f.take_ignored();

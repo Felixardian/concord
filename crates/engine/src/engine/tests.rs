@@ -2710,8 +2710,7 @@ async fn inspecting_a_rule_set_names_its_type_and_compiles_nothing() {
 async fn provider_definition_follows_the_live_winner_and_its_published_content() {
     let home = tempfile::tempdir().unwrap();
     let engine = bare_engine();
-    let config = "proxies: [{name: same, type: direct}]
-proxy-providers:
+    let config = "proxy-providers:
   p:
     type: file
     path: p.yaml

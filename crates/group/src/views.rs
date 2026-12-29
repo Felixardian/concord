@@ -8,7 +8,7 @@ use crate::health::HealthSnapshot;
 use crate::node::{Item, Leaf, Node};
 use crate::outbounds::{Entry, Outbounds, dummy_flow};
 
-pub use concord_config::listing::{GroupView, NodeView, Provided, ProxyView, ProxyViews};
+pub use concord_config::listing::{GroupView, NodeView, ProxyView, ProxyViews};
 
 fn node_view(leaf: &Leaf) -> NodeView {
     NodeView {
@@ -51,8 +51,7 @@ impl Outbounds {
         })
     }
 
-    /// The profile's own nodes and groups, including those whose name a provider's node
-    /// takes in `views`.
+    /// The profile's own nodes and groups.
     pub fn profile_members(&self) -> Vec<(ProxyView, NodeStateView)> {
         let leaves = self.own_leaves().map(|leaf| {
             let state = self.state_of(&Node::Leaf(leaf.clone()));
@@ -80,41 +79,32 @@ impl Outbounds {
     }
 
     fn visit_routable(&self, mut visit: impl FnMut(Node)) {
-        let mut provided = Provided::default();
-        let mut from_providers = Vec::new();
-        for provider in self.providers() {
-            for item in provider.nodes().winners() {
-                let dropped = matches!(item, Item::Ghost(_));
-                if provided.takes(item.name(), dropped)
-                    && let Item::Live(node) = item
-                {
-                    from_providers.push(node.clone());
-                }
-            }
-        }
         for name in self.node_order() {
-            if !provided.has(name)
-                && let Some(Entry::Leaf(leaf)) = self.table().get(name)
-            {
+            if let Some(Entry::Leaf(leaf)) = self.table().get(name) {
                 visit(Node::Leaf(leaf.clone()));
             }
         }
-        for node in from_providers {
-            visit(node);
+        // One the core does not run is not listed, so it hides no provider's node either.
+        let own = self.table().iter();
+        let own = own.filter(|(_, entry)| !matches!(entry, Entry::Ghost(_)));
+        let mut taken: HashSet<_> = own.map(|(name, _)| name.clone()).collect();
+        for provider in self.providers() {
+            for item in provider.nodes().winners() {
+                if taken.insert(item.name().clone())
+                    && let Item::Live(node) = item
+                {
+                    visit(node.clone());
+                }
+            }
         }
         for group in self.groups() {
-            if !provided.has(group.name()) {
-                visit(Node::Group(group.clone()));
-            } else if provided.has_dropped(group.name()) {
-                // A quarantined name hides the row but still settles the group's stale pick.
-                group.now(&dummy_flow(Address::new("", 0), Network::Tcp));
-            }
+            visit(Node::Group(group.clone()));
         }
     }
 
     /// What `proxy.list` shows: group names in config order with the built-in
-    /// `GLOBAL` first, and every routable name, where a provider's node wins a
-    /// name it shares with a node of the profile.
+    /// `GLOBAL` first, and every routable name, where a node or a group of
+    /// the profile wins a name it shares with a provider's node.
     /// `of` picks from each group's members, `only` leaves out every other group, and a node
     /// in none of what is left is left out.
     pub fn views(&self, of: &Excerpt, only: Option<&str>) -> ProxyViews {

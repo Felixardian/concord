@@ -25,8 +25,9 @@ const NOT_SHOWN: &str = "restls-opts tlsmirror-opts mekya-opts mkcp-opts ws-path
     proxies.socks5.sni proxies.wireguard.allowed-ips proxies.snell.obfs-opts proxies.vless.xhttp-opts.download-settings
     listeners.hysteria2-realm.alpn listeners.shadowsocks.users.name listeners.vless.xhttp-config.uplink-chunk-size
     listeners.vless.xhttp-config.uplink-http-method";
-/// Keys read only without a certificate, and a user's name where another list of users is read by the same path.
-const NOT_READ: [&str; 3] = ["type", "allow-insecure", "users.alice"];
+/// Keys read only without a certificate or only with the whole profile, and a user's name where another list of users
+/// is read by the same path.
+const NOT_READ: [&str; 4] = ["type", "allow-insecure", "standalone", "users.alice"];
 
 thread_local! {
     static READ: RefCell<BTreeSet<String>> = RefCell::default();

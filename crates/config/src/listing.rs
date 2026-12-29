@@ -1,6 +1,5 @@
 //! The groups and nodes a profile has, as the core shows them and as an app can while no core runs it.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -87,30 +86,6 @@ impl ProxyViews {
     }
 }
 
-/// The names that lead to a provider's node, which wins a name it shares with a node or a
-/// group of the profile.
-#[derive(Default)]
-pub struct Provided(HashMap<Arc<str>, bool>);
-
-impl Provided {
-    /// Whether the name leads to this node. The first provider that has the name takes it, even
-    /// if the core dropped its node.
-    pub fn takes(&mut self, name: &Arc<str>, dropped: bool) -> bool {
-        match self.0.entry(name.clone()) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(slot) => !*slot.insert(dropped),
-        }
-    }
-
-    pub fn has(&self, name: &str) -> bool {
-        self.0.contains_key(name)
-    }
-
-    pub fn has_dropped(&self, name: &str) -> bool {
-        self.0.get(name) == Some(&true)
-    }
-}
-
 #[derive(Clone)]
 struct Listed {
     name: Arc<str>,
@@ -152,38 +127,11 @@ impl Listed {
     }
 
     fn node(def: &ProxyDef) -> Listed {
-        // As the `underlay` of the node the core builds from it answers.
-        let names_dialer = match &def.kind {
-            ProxyKind::Direct(_)
-            | ProxyKind::Reject(_)
-            | ProxyKind::Dns(_)
-            | ProxyKind::Rematch(_)
-            | ProxyKind::EasyTier(_) => false,
-            ProxyKind::Ss(_)
-            | ProxyKind::Vmess(_)
-            | ProxyKind::Vless(_)
-            | ProxyKind::Trojan(_)
-            | ProxyKind::Hysteria2(_)
-            | ProxyKind::Tuic(_)
-            | ProxyKind::AnyTls(_)
-            | ProxyKind::Socks5(_)
-            | ProxyKind::GostRelay(_)
-            | ProxyKind::Http(_)
-            | ProxyKind::WireGuard(_)
-            | ProxyKind::Masque(_)
-            | ProxyKind::OpenVpn(_)
-            | ProxyKind::Hysteria(_)
-            | ProxyKind::Ssr(_)
-            | ProxyKind::Snell(_)
-            | ProxyKind::Mieru(_)
-            | ProxyKind::Ssh(_)
-            | ProxyKind::ShadowQuic(_)
-            | ProxyKind::Naive(_)
-            | ProxyKind::TrustTunnel(_) => true,
-        };
         let dialer = def.common.dialer_proxy.as_str();
+        // The running node has no `underlay` to report, though it dials through the proxy.
+        let is_reported = def.uses_dialer() && !matches!(def.kind, ProxyKind::EasyTier(_));
         Listed {
-            dialer_proxy: (names_dialer && !dialer.is_empty()).then(|| dialer.into()),
+            dialer_proxy: (is_reported && !dialer.is_empty()).then(|| dialer.into()),
             ..Listed::live(&def.name, def.kind.outbound_kind().wire_name())
         }
     }
@@ -248,24 +196,24 @@ impl Listing {
             .map(|def| table.group(profile, def, options));
         let groups = groups.collect::<Result<Vec<_>>>()?;
 
-        let mut provided = Provided::default();
+        let mut taken: HashSet<_> = table.nodes.keys().copied().collect();
         let mut from_providers = Vec::new();
         for Provider { name, items } in &providers {
             let (live, dropped): (Vec<_>, Vec<_>) = items.iter().partition(|item| item.is_live());
             for item in live.into_iter().chain(dropped) {
-                if provided.takes(&item.name, !item.is_live()) {
+                if taken.insert(&item.name) {
                     from_providers.extend(node_view(item, Some(name)));
                 }
             }
         }
         let all = ProxyViews::order(groups.iter().map(|group| &group.name), builtin_global);
-        let own = own.iter().filter(|item| !provided.has(&item.name));
-        let own = own.filter_map(|item| node_view(item, None));
+        let own = own.iter().filter_map(|item| node_view(item, None));
         let mut proxies: Vec<_> = own.chain(from_providers).collect();
-        let groups = groups
-            .into_iter()
-            .filter(|group| !provided.has(&group.name));
-        proxies.extend(groups.map(|group| (group.name.clone(), ProxyView::Group(group))));
+        proxies.extend(
+            groups
+                .into_iter()
+                .map(|group| (group.name.clone(), ProxyView::Group(group))),
+        );
         Ok(Listing {
             views: ProxyViews { all, proxies },
             providers: contents,

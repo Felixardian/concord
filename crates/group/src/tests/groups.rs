@@ -630,7 +630,7 @@ async fn udp_state_and_smart_retry_follow_the_outermost_udp_decision() {
 }
 
 #[tokio::test]
-async fn smart_retry_keeps_the_outer_group_when_a_provider_shadows_it() {
+async fn smart_retry_keeps_the_outer_group_when_a_provider_has_its_name() {
     let rig = Rig::new(&format!(
         "{NODES}proxy-providers:
   p: {{type: file, path: p.yaml}}
@@ -652,7 +652,7 @@ proxy-groups:
     for kind in ["direct", "zerotier"] {
         let body = format!("proxies: [{{name: lb, type: {kind}}}]");
         provider.side_load(body.into_bytes()).await.unwrap();
-        assert!(rig.out.group("lb").is_none());
+        assert!(rig.out.group("lb").is_some());
         let (retry, _) = rig
             .out
             .smart_retry(

@@ -638,3 +638,36 @@ fn program_memory_counts_main_table_once_and_includes_sub_rules() {
         main.heap_bytes() + sub.heap_bytes() + names
     );
 }
+
+#[test]
+fn program_memory_counts_keywords_wildcards_and_regexes() {
+    let kit = crate::testkit::Kit::new();
+    let estimate = |kind: &str, payloads: &[String]| {
+        let lines: Vec<String> = payloads
+            .iter()
+            .map(|payload| format!("{kind},{payload},DIRECT"))
+            .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        kit.compile(&lines, 8).memory_estimate()
+    };
+    let slot = size_of::<(u32, Box<str>)>();
+    for (kind, count, tail, per_rule) in [
+        ("DOMAIN-KEYWORD", 15, "-keyword", slot),
+        ("DOMAIN-KEYWORD", 16, "-keyword", size_of::<u32>()),
+        ("DOMAIN-WILDCARD", 8, "-*.a.test", slot),
+        ("DOMAIN-REGEX", 8, "-ad[.]a[.]test$", slot),
+    ] {
+        let payloads: Vec<String> = (10..10 + count).map(|i| format!("{i}{tail}")).collect();
+        let text: usize = payloads.iter().map(String::len).sum();
+        // The same table with only a hash index beside it.
+        let plain: Vec<String> = payloads
+            .iter()
+            .map(|p| format!("{:a<1$}", &p[..2], p.len()))
+            .collect();
+        let hashes = crate::index::HashIdx::build((0..count).map(|i| (u64::from(i), i)).collect());
+        let table = estimate("DOMAIN", &plain) - hashes.heap_bytes();
+        let held = estimate(kind, &payloads) - table;
+        let least = count as usize * per_rule + text;
+        assert!(held >= least, "{kind} x{count}: {held} < {least}");
+    }
+}

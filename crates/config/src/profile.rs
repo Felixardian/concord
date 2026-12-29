@@ -110,6 +110,8 @@ struct Names {
     known: HashSet<String>,
     groups: HashSet<String>,
     quarantined: HashSet<String>,
+    /// Those of `proxies` that only what names them reaches.
+    standalone: HashSet<String>,
     reserved: HashSet<String>,
 }
 
@@ -134,6 +136,7 @@ impl Names {
             known,
             groups: HashSet::new(),
             quarantined: HashSet::new(),
+            standalone: HashSet::new(),
             reserved,
         }
     }
@@ -370,6 +373,9 @@ fn resolve_groups(
     let mut sorted_providers: Vec<&str> = provider_defs.iter().map(|p| p.name.as_str()).collect();
     sorted_providers.sort_unstable();
 
+    let set_aside = names.quarantined.difference(&names.standalone);
+    let set_aside: HashSet<String> = set_aside.cloned().collect();
+
     let mut refused = Vec::new();
     for (index, (group, filter)) in groups.iter_mut().zip(filters).enumerate() {
         let line = raw.lines.proxy_groups.get(index).copied();
@@ -393,7 +399,7 @@ fn resolve_groups(
         }
         let mut dropped = Vec::new();
         if group.include_all_proxies {
-            dropped = group.expand_proxies(&sorted_proxies, &names.quarantined, filter);
+            dropped = group.expand_proxies(&sorted_proxies, &set_aside, filter);
             if group.proxies.is_empty() && group.use_providers.is_empty() {
                 group.proxies = vec![fallback.clone()];
             }
@@ -517,8 +523,8 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     let mut quarantined: Vec<Quarantined> = Vec::new();
     for (index, map) in std::mem::take(&mut raw.proxies).into_iter().enumerate() {
         let line = raw.lines.proxies.get(index).copied();
-        let parsed = parse_proxy(&map, &options.capabilities)
-            .map_err(|err| err.prefixed(&format!("proxy {index}: ")).with_line(line))?;
+        let fail = |err: ConfigError| err.prefixed(&format!("proxy {index}: ")).with_line(line);
+        let parsed = parse_proxy(&map, &options.capabilities).map_err(fail)?;
         let name = match &parsed {
             ProxyParse::Ok(def) => def.name.clone(),
             ProxyParse::Quarantined { name, .. } => name.clone(),
@@ -527,6 +533,10 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
             return Err(
                 ConfigError::new(format!("proxy {name} is the duplicate name")).with_line(line),
             );
+        }
+        let mut fields = Fields::new(&map, "", false);
+        if fields.boolean("standalone").map_err(fail)? {
+            names.standalone.insert(name.clone());
         }
         match parsed {
             ProxyParse::Ok(def) => {
@@ -578,7 +588,9 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         provider.from_module = modules.rule_sets.contains(&provider.name);
     }
 
-    let proxy_names: Vec<String> = proxies.iter().map(|p| p.name.clone()).collect();
+    let proxy_names = proxies.iter().map(|proxy| &proxy.name);
+    let proxy_names = proxy_names.filter(|name| !names.standalone.contains(*name));
+    let proxy_names: Vec<String> = proxy_names.cloned().collect();
     let mut referenced_quarantined = HashSet::new();
     let (mut groups, refused_groups) = resolve_groups(
         &raw,
@@ -596,7 +608,7 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         } else {
             &[]
         };
-        groups.push(GroupDef::global(&proxies, &groups, extra));
+        groups.push(GroupDef::global(&proxy_names, &groups, extra));
     }
 
     let provider_names: HashSet<&str> = rule_providers.iter().map(|p| p.name.as_str()).collect();
@@ -974,6 +986,42 @@ proxy-groups:
         assert_eq!(profile.groups[0].interval, 300);
         assert_eq!(profile.groups[1].proxies, ["hk-1", "hk-2"]);
         assert_eq!(profile.groups[1].exclude_filter, "hk-1");
+    }
+
+    #[test]
+    fn a_standalone_proxy_joins_only_what_names_it() {
+        let of = |standalone: &str| {
+            let text = format!(
+                "\
+proxies:
+  - {{name: a, type: direct}}
+  - {{name: b, type: direct{standalone}}}
+  - {{name: gone, type: zerotier{standalone}}}
+proxy-groups:
+  - {{name: every, type: select, include-all: true}}
+  - {{name: proxies, type: url-test, include-all-proxies: true}}
+  - {{name: named, type: select, proxies: [b, gone]}}
+"
+            );
+            let profile = load_text(&text).unwrap();
+            let groups = profile.groups.iter().map(|group| group.proxies.join(" "));
+            let dropped = profile
+                .warnings()
+                .into_iter()
+                .filter(|warning| warning.path().starts_with("proxy-groups."))
+                .count();
+            (groups.collect::<Vec<_>>(), dropped)
+        };
+        let named = "DIRECT REJECT a every proxies named";
+        assert_eq!(
+            of(", standalone: true"),
+            (["a", "a", "b", named].map(String::from).to_vec(), 1)
+        );
+        let every = "DIRECT REJECT a b every proxies named";
+        assert_eq!(
+            of(""),
+            (["a b", "a b", "b", every].map(String::from).to_vec(), 3)
+        );
     }
 
     #[test]

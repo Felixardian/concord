@@ -258,19 +258,20 @@ impl Outbounds {
         })
     }
 
-    /// Provider nodes shadow the profile's own on a name clash.
+    /// No provider's node takes a name the profile has, not even that of one it dropped.
     pub(crate) fn lookup(&self, name: &str) -> Option<Found> {
-        if let Some((_, snapshot, index)) = self.provider_node(name) {
-            return Some(match snapshot.items().get(index)? {
-                Item::Live(node) => Found::Node(node.clone()),
-                Item::Ghost(ghost) => Found::Ghost(ghost.clone()),
+        if let Some(entry) = self.table.get(name) {
+            return Some(match entry {
+                Entry::Leaf(leaf) => Found::Node(Node::Leaf(leaf.clone())),
+                Entry::Group(group) => Found::Node(Node::Group(group.clone())),
+                Entry::Ghost(ghost) => Found::Ghost(ghost.clone()),
             });
         }
-        match self.table.get(name)? {
-            Entry::Leaf(leaf) => Some(Found::Node(Node::Leaf(leaf.clone()))),
-            Entry::Group(group) => Some(Found::Node(Node::Group(group.clone()))),
-            Entry::Ghost(ghost) => Some(Found::Ghost(ghost.clone())),
-        }
+        let (_, snapshot, index) = self.provider_node(name)?;
+        Some(match snapshot.items().get(index)? {
+            Item::Live(node) => Found::Node(node.clone()),
+            Item::Ghost(ghost) => Found::Ghost(ghost.clone()),
+        })
     }
 
     pub fn node(&self, name: &str) -> Option<Node> {
@@ -428,7 +429,6 @@ impl Outbounds {
         })
     }
 
-    /// After the leaf, each hop already denotes a configured group, even if a provider now shadows it.
     fn chain_group(&self, name: &str) -> Option<&Arc<Group>> {
         match self.table.get(name)? {
             Entry::Group(group) => Some(group),
@@ -529,11 +529,14 @@ impl Outbounds {
         }
     }
 
-    /// Only an unclaimed name may fall back to the profile, even if the provider is unreadable.
+    /// None for a name the profile has, which the caller reads there, and for one nothing has.
     pub async fn definition(
         &self,
         name: &str,
     ) -> Option<Result<Map<String, Value>, ProviderError>> {
+        if self.table.contains_key(name) {
+            return None;
+        }
         let (provider, snapshot, index) = self.provider_node(name)?;
         Some(
             provider

@@ -10,7 +10,6 @@ use crate::error::{ConfigError, Result};
 use crate::filter::{self, CompiledFilter};
 use crate::lenient::{Fields, Ignored};
 use crate::net::parse_unsigned_ranges;
-use crate::proxy::ProxyDef;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GroupKind {
@@ -335,14 +334,10 @@ impl GroupDef {
             .transpose()
     }
 
-    pub(crate) fn global(
-        proxies: &[ProxyDef],
-        groups: &[GroupDef],
-        extra_builtins: &[&str],
-    ) -> Self {
+    pub(crate) fn global(proxies: &[String], groups: &[GroupDef], extra_builtins: &[&str]) -> Self {
         let mut members = vec!["DIRECT".to_string(), "REJECT".to_string()];
         members.extend(extra_builtins.iter().map(|name| (*name).to_string()));
-        members.extend(proxies.iter().map(|p| p.name.clone()));
+        members.extend(proxies.iter().cloned());
         members.extend(groups.iter().map(|g| g.name.clone()));
         GroupDef {
             name: GLOBAL.to_string(),

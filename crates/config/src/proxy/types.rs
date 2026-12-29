@@ -701,6 +701,41 @@ pub struct ProxyDef {
     pub ignored: Vec<crate::lenient::Ignored>,
 }
 
+impl ProxyDef {
+    /// Whether what it sends goes through its `dialer-proxy`.
+    pub fn uses_dialer(&self) -> bool {
+        use super::ProxyKind;
+        match &self.kind {
+            ProxyKind::Direct(_)
+            | ProxyKind::Reject(_)
+            | ProxyKind::Dns(_)
+            | ProxyKind::Rematch(_) => false,
+            ProxyKind::Ss(_)
+            | ProxyKind::Vmess(_)
+            | ProxyKind::Vless(_)
+            | ProxyKind::Trojan(_)
+            | ProxyKind::Hysteria2(_)
+            | ProxyKind::Tuic(_)
+            | ProxyKind::AnyTls(_)
+            | ProxyKind::Socks5(_)
+            | ProxyKind::GostRelay(_)
+            | ProxyKind::Http(_)
+            | ProxyKind::WireGuard(_)
+            | ProxyKind::Masque(_)
+            | ProxyKind::OpenVpn(_)
+            | ProxyKind::Hysteria(_)
+            | ProxyKind::Ssr(_)
+            | ProxyKind::Snell(_)
+            | ProxyKind::Mieru(_)
+            | ProxyKind::Ssh(_)
+            | ProxyKind::ShadowQuic(_)
+            | ProxyKind::Naive(_)
+            | ProxyKind::TrustTunnel(_)
+            | ProxyKind::EasyTier(_) => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProxyParse {
     Ok(Box<ProxyDef>),

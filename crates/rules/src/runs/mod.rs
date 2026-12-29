@@ -48,6 +48,31 @@ pub(crate) struct DomainRun {
     regexes: Vec<(u32, Matcher)>,
 }
 
+impl Keywords {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Keywords::None => 0,
+            Keywords::Few(list) => list_bytes(list, |keyword| keyword.len()),
+            Keywords::Many { automaton, rules } => {
+                automaton.memory_usage() + size_of_val::<[u32]>(rules)
+            }
+        }
+    }
+}
+
+fn list_bytes<T>(list: &Vec<(u32, T)>, owned: impl Fn(&T) -> usize) -> usize {
+    list.capacity() * size_of::<(u32, T)>()
+        + list.iter().map(|(_, item)| owned(item)).sum::<usize>()
+}
+
+/// The pattern text alone: neither regex crate reports the size of what it compiled.
+fn pattern_bytes(matcher: &Matcher) -> usize {
+    match matcher {
+        Matcher::Plain(regex) => regex.as_str().len(),
+        Matcher::Fancy(regex) => regex.as_str().len(),
+    }
+}
+
 const KEYWORD_AUTOMATON_FROM: usize = 16;
 
 fn subdomain_literal(pattern: &str) -> Option<&str> {
@@ -113,7 +138,12 @@ impl DomainRun {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.exact.heap_bytes() + self.suffix.heap_bytes() + self.subdomain.heap_bytes()
+        self.exact.heap_bytes()
+            + self.suffix.heap_bytes()
+            + self.subdomain.heap_bytes()
+            + self.keywords.heap_bytes()
+            + list_bytes(&self.wildcards, |pattern| pattern.len())
+            + list_bytes(&self.regexes, pattern_bytes)
     }
 
     /// As [DomainRun::next_from] for the flow's name, and for its other names when the run's

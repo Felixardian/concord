@@ -2234,7 +2234,7 @@ rules:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_default_provider_keeps_a_profile_node_that_a_provider_node_hides() {
+async fn the_default_provider_keeps_a_profile_node_that_shares_a_provider_nodes_name() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let node = listener.local_addr().unwrap().port();
     tokio::spawn(async move {

@@ -65,18 +65,15 @@ async fn proxies_list_builtins_nodes_provider_nodes_and_groups_without_ghosts() 
 }
 
 #[tokio::test]
-async fn a_provider_node_wins_a_name_it_shares_with_a_config_node() {
+async fn the_profiles_own_wins_a_name_it_shares_with_a_provider_node() {
     let rig = Rig::new(CONFIG);
     let views = rig.out.views(&Excerpt::default(), None);
-    let (_, view) = views
-        .proxies
-        .iter()
-        .find(|(name, _)| name.as_ref() == "a")
-        .unwrap();
-    let ProxyView::Node(node) = view else {
-        panic!("a node");
-    };
-    assert_eq!(node.provider.as_deref(), Some("p"));
+    let named = views.proxies.iter().filter(|(name, _)| &**name == "a");
+    let providers = named.map(|(_, view)| match view {
+        ProxyView::Node(node) => node.provider.as_deref(),
+        ProxyView::Group(_) => panic!("a node"),
+    });
+    assert_eq!(providers.collect::<Vec<_>>(), [None]);
 }
 
 #[tokio::test]
@@ -193,8 +190,9 @@ proxy-groups:
         "PASS-RULE",
         "a",
         "b",
-        "p_clash",
         "second_only",
+        "p_clash",
+        "shadow_group",
         "inner",
         "nested",
         "gone",
@@ -280,7 +278,7 @@ proxy-groups:
     assert_eq!(crate::group::take_listing_calls(), 0);
     assert_eq!(crate::group::take_url_test_scans(), 1);
     assert!(
-        !states
+        states
             .iter()
             .any(|state| state.name.as_ref() == "shadow_fb")
     );
@@ -318,6 +316,29 @@ proxy-groups: [{name: g, type: select, use: [p]}]",
     assert!(matches!(rig.resolve("same"), Resolved::Route(_)));
 }
 
+#[tokio::test]
+async fn a_node_the_core_does_not_run_hides_no_provider_node_of_its_name() {
+    let rig = Rig::new(
+        "proxies:
+  - {name: E, type: zerotier}
+proxy-providers:
+  p:
+    type: inline
+    payload:
+      - {name: first, type: direct}
+      - {name: E, type: direct}
+proxy-groups: [{name: g, type: select, use: [p]}]",
+    );
+    let views = rig.out.views(&Excerpt::default(), None);
+    let named = views.proxies.iter().find(|(name, _)| &**name == "E");
+    let Some((_, ProxyView::Node(node))) = named else {
+        panic!("E is not listed");
+    };
+    assert_eq!(node.provider.as_deref(), Some("p"));
+    rig.out.select("g", "E").await.unwrap();
+    assert_eq!(group(&rig, "g").now.as_deref(), Some("E"));
+}
+
 const LISTED: &str = "mesh:
   tailscale: {enable: true}
 proxies:
@@ -351,6 +372,7 @@ proxy-providers:
       - {name: i1, type: trojan, server: example.com, port: 443, password: p}
       - {name: ut, type: direct}
       - {name: fb, type: zerotier}
+      - {name: gone, type: direct}
   emptied: {type: file, path: p.yaml, override: {override-expr: ['.udp = true']}}
 proxy-groups:
   - {name: sel, type: select, proxies: [a, REJECT-IMG, b, ut], use: [p, q]}
@@ -459,6 +481,8 @@ async fn a_profile_lists_the_same_without_a_core() {
         assert_eq!(listed, shown);
     }
     assert_eq!(listing.views.proxies.len(), views.proxies.len());
+    let mut names = listing.views.proxies.iter().map(|(name, _)| &**name);
+    assert!(names.any(|name| name == "gone"));
 }
 
 /// One of every kind a `proxies` entry can be.
@@ -545,7 +569,13 @@ proxies:
     assert_eq!(listed["via"], None);
     assert_eq!(listed["overridden"].as_deref(), Some("over"));
     for (index, kind) in KINDS.iter().enumerate() {
-        let dialer = listed[&format!("k{index}")].as_deref();
-        assert_eq!(dialer, (index >= 5).then_some("via"), "{kind}");
+        let name = format!("k{index}");
+        assert_eq!(
+            listed[&name].as_deref(),
+            (index >= 5).then_some("via"),
+            "{kind}"
+        );
+        let def = profile.proxies.iter().find(|def| def.name == name).unwrap();
+        assert_eq!(def.uses_dialer(), index >= 4, "{kind}");
     }
 }

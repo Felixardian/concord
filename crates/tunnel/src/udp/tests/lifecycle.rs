@@ -733,7 +733,7 @@ async fn publish(runtime: &Runtime, name: &str) {
 }
 
 #[tokio::test]
-async fn tcp_counts_as_the_node_dialed_when_a_refresh_takes_its_name_meanwhile() {
+async fn tcp_counts_as_the_node_dialed_when_a_provider_publishes_its_name_meanwhile() {
     let file = format!("tsflow-refresh-tcp-{}.yaml", std::process::id());
     let (tunnel, inner) = inner();
     let (runtime, node) = refreshed_runtime(&tunnel, &inner, product_direct(), &file);
@@ -747,13 +747,13 @@ async fn tcp_counts_as_the_node_dialed_when_a_refresh_takes_its_name_meanwhile()
     });
     let _ = std::fs::remove_file(std::env::temp_dir().join(&file));
     let (remote, decision, _) = dialed.map_err(|failed| failed.error).unwrap();
-    let shadow = runtime.outbounds.node(TAILSCALE).unwrap();
-    assert!(matches!(&shadow, concord_group::Node::Leaf(leaf) if leaf.provider().is_some()));
+    let named = runtime.outbounds.node(TAILSCALE).unwrap();
+    assert!(matches!(&named, concord_group::Node::Leaf(leaf) if leaf.provider().is_none()));
     assert!(crate::tcp::record_of(&state, &decision, &remote).direct);
 }
 
 #[tokio::test]
-async fn udp_counts_as_the_node_dialed_when_a_refresh_frees_its_name_first() {
+async fn udp_counts_as_the_node_dialed_when_a_provider_drops_its_name_first() {
     let file = format!("tsflow-refresh-udp-{}.yaml", std::process::id());
     let (tunnel, inner) = inner();
     let (runtime, _node) = refreshed_runtime(&tunnel, &inner, GateOutbound::direct(true), &file);

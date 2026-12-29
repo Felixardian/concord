@@ -562,6 +562,8 @@ proxy-providers:
     type: inline
     payload:
       - {name: n1, type: direct}
+      - {name: own, type: direct}
+      - {name: g, type: direct}
 proxy-groups:
   - {name: g, type: select, use: [p]}
 ",

@@ -71,6 +71,9 @@ mod dns_upstream;
 #[path = "e2e/refuse_all.rs"]
 mod refuse_all;
 
+#[path = "e2e/own_names.rs"]
+mod own_names;
+
 const PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Default)]

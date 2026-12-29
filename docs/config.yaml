@@ -650,6 +650,9 @@ proxies:
     ip-version: dual
     # Node or group to reach the server through.
     dialer-proxy: ""
+    # Keep it out of `include-all`, `include-all-proxies` and the GLOBAL added where you define
+    # none. What names it still reaches it.
+    standalone: false
     # Network interface and firewall mark of its connections, instead of the top-level ones.
     interface-name: ""
     routing-mark: 0
