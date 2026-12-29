@@ -1322,12 +1322,19 @@ mod tests {
 
         let _manual = fixture.providers.claim(provider).unwrap();
         std::fs::write(&fixture.target, b"DOMAIN,changed.example\n").unwrap();
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        assert!(
-            provider
+        // The system reports the write in real time.
+        tokio::time::resume();
+        let changed = async {
+            while !provider
                 .handle
                 .match_domain("changed.example", &fixture.geo)
-        );
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(TEST_WAIT, changed)
+            .await
+            .expect("the changed rule file was not loaded");
         stop.cancel();
         tasks.close();
         tasks.wait().await;

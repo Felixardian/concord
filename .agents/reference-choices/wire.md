@@ -58,6 +58,9 @@ tunables. `module::*` covers every constant in that module and its submodules th
 | `platform::owner::nsi::*` | Undocumented Windows NSI: active store 1, dynamic and static parameter kinds 1 and 2, NPI module id type GUID 1, and TCP connection table 4 (`NSI_TCP_ESTAB_TABLE`), from Wine 10.0 `include/wine/nsi.h:299`, `:328-346` and `:449-451` and sing-box `v1.15.0-alpha.13` (sing `common/winiphlpapi/nsi.go:21-27`). |
 | `platform::owner::windows::*` | Windows fixed PIDs System Idle 0 and System 4, and the extended-length path limit 32768 UTF-16 units (Windows file naming API). |
 | `platform::transparent::*` | macOS pf direction PF_OUT = 2 for DIOCNATLOOK (net/pfvar.h) |
+| `platform::watch::apple::*` | kqueue `EVFILT_VNODE` note bits (macOS SDK `sys/event.h`, kqueue(2)) |
+| `platform::watch::linux::*` | inotify event bits (linux/inotify.h, inotify(7)) |
+| `platform::watch::windows::*` | `FILE_NOTIFY_CHANGE_*` filter bits (Windows `winnt.h`, `FindFirstChangeNotificationW`) |
 | `proto::error::*` | JSON-RPC 2.0 error code -32603 Internal error (JSON-RPC 2.0 Specification §5.1); JSON-RPC 2.0 error code -32602 Invalid params (JSON-RPC 2.0 Specification §5.1); JSON-RPC 2.0 error code -32600 Invalid Request (JSON-RPC 2.0 Specification §5.1); JSON-RPC 2.0 error code -32601 Method not found (JSON-RPC 2.0 Specification §5.1); JSON-RPC 2.0 error code -32700 Parse error (JSON-RPC 2.0 Specification §5.1) |
 | `common::addr_codec::*` | SOCKS5 address encoding max length (atyp 1 + len 1 + 255-byte domain + port 2), RFC 1928 §5 |
 | `proxy::anytls::frame::*` | AnyTLS frame command codes 0-10, 7-byte header (cmd 1 + sid 4 + len 2) and u16 length cap: mihomo `transport/anytls/session/frame.go:8-23` |
