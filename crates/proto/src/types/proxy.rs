@@ -10,6 +10,8 @@ dto! {
         pub kind: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dialer_proxy: Option<String>,
     }
 
     pub struct GroupInfo {

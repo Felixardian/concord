@@ -3072,6 +3072,12 @@
             "string",
             "null"
           ]
+        },
+        "dialerProxy": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

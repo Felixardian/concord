@@ -296,6 +296,7 @@ mod tests {
                 name,
                 kind,
                 provider: provider.map(Arc::from),
+                dialer_proxy: None,
             }),
         )
     }

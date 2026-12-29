@@ -35,6 +35,7 @@ fn base(
     name: &str,
     kind: &str,
     provider: Option<&str>,
+    dialer_proxy: Option<&str>,
     state: Option<&ProxyState>,
 ) -> Map<String, Value> {
     let mut map = Map::new();
@@ -49,7 +50,10 @@ fn base(
     map.insert("interface".into(), json!(""));
     map.insert("routing-mark".into(), json!(0));
     map.insert("provider-name".into(), json!(provider.unwrap_or_default()));
-    map.insert("dialer-proxy".into(), json!(""));
+    map.insert(
+        "dialer-proxy".into(),
+        json!(dialer_proxy.unwrap_or_default()),
+    );
     map.insert("alive".into(), json!(state.is_none_or(|state| state.alive)));
     map.insert(
         "history".into(),
@@ -75,7 +79,9 @@ fn base(
 
 /// `outbound/base.go:131` adds `id` for a node; groups write none.
 pub fn node(info: &NodeInfo, state: Option<&ProxyState>) -> Value {
-    let mut map = base(&info.name, &info.kind, info.provider.as_deref(), state);
+    let provider = info.provider.as_deref();
+    let dialer_proxy = info.dialer_proxy.as_deref();
+    let mut map = base(&info.name, &info.kind, provider, dialer_proxy, state);
     map.insert("id".into(), json!(""));
     Value::Object(map)
 }
@@ -83,7 +89,7 @@ pub fn node(info: &NodeInfo, state: Option<&ProxyState>) -> Value {
 /// `selector.go` and `urltest.go` `MarshalJSON`: `fixed` and `expectedStatus`
 /// only on the kinds that have them.
 pub fn group(info: &GroupInfo, state: Option<&ProxyState>) -> Value {
-    let mut map = base(&info.name, &info.kind, None, state);
+    let mut map = base(&info.name, &info.kind, None, None, state);
     map.insert("now".into(), json!(info.now.as_deref().unwrap_or_default()));
     map.insert("all".into(), json!(info.all.as_deref().unwrap_or_default()));
     map.insert("testUrl".into(), json!(info.test_url));

@@ -12,7 +12,7 @@ use crate::error::Result;
 use crate::group::{GroupDef, GroupKind};
 use crate::members::{Candidate, Emptiness, Selection, selected};
 use crate::provider::{ProxyProviderDef, ProxySource, parse_provider_content_bounded};
-use crate::proxy::{Capabilities, ProxyDef, ProxyParse, parse_proxy};
+use crate::proxy::{Capabilities, ProxyDef, ProxyKind, ProxyParse, parse_proxy};
 use crate::{Map, Profile};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +20,7 @@ pub struct NodeView {
     pub name: Arc<str>,
     pub kind: &'static str,
     pub provider: Option<Arc<str>>,
+    pub dialer_proxy: Option<Arc<str>>,
 }
 
 /// `now` is `None` where no single member is known to be used, and `all` where a load balancer
@@ -114,6 +115,7 @@ impl Provided {
 struct Listed {
     name: Arc<str>,
     kind: Kind,
+    dialer_proxy: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -141,6 +143,7 @@ impl Listed {
         Listed {
             name: name.into(),
             kind: Kind::Live(kind),
+            dialer_proxy: None,
         }
     }
 
@@ -149,7 +152,40 @@ impl Listed {
     }
 
     fn node(def: &ProxyDef) -> Listed {
-        Listed::live(&def.name, def.kind.outbound_kind().wire_name())
+        // As the `underlay` of the node the core builds from it answers.
+        let names_dialer = match &def.kind {
+            ProxyKind::Direct(_)
+            | ProxyKind::Reject(_)
+            | ProxyKind::Dns(_)
+            | ProxyKind::Rematch(_)
+            | ProxyKind::EasyTier(_) => false,
+            ProxyKind::Ss(_)
+            | ProxyKind::Vmess(_)
+            | ProxyKind::Vless(_)
+            | ProxyKind::Trojan(_)
+            | ProxyKind::Hysteria2(_)
+            | ProxyKind::Tuic(_)
+            | ProxyKind::AnyTls(_)
+            | ProxyKind::Socks5(_)
+            | ProxyKind::GostRelay(_)
+            | ProxyKind::Http(_)
+            | ProxyKind::WireGuard(_)
+            | ProxyKind::Masque(_)
+            | ProxyKind::OpenVpn(_)
+            | ProxyKind::Hysteria(_)
+            | ProxyKind::Ssr(_)
+            | ProxyKind::Snell(_)
+            | ProxyKind::Mieru(_)
+            | ProxyKind::Ssh(_)
+            | ProxyKind::ShadowQuic(_)
+            | ProxyKind::Naive(_)
+            | ProxyKind::TrustTunnel(_) => true,
+        };
+        let dialer = def.common.dialer_proxy.as_str();
+        Listed {
+            dialer_proxy: (names_dialer && !dialer.is_empty()).then(|| dialer.into()),
+            ..Listed::live(&def.name, def.kind.outbound_kind().wire_name())
+        }
     }
 
     fn is_live(&self) -> bool {
@@ -245,6 +281,7 @@ fn node_view(item: &Listed, provider: Option<&Arc<str>>) -> Option<(Arc<str>, Pr
         name: item.name.clone(),
         kind,
         provider: provider.cloned(),
+        dialer_proxy: item.dialer_proxy.clone(),
     };
     Some((item.name.clone(), ProxyView::Node(view)))
 }
@@ -272,6 +309,7 @@ fn nodes_of(
                 ProxyParse::Quarantined { name, kind, .. } => Listed {
                     name: name.into(),
                     kind: Kind::Dropped(kind.into()),
+                    dialer_proxy: None,
                 },
             })
         });

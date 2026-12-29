@@ -38,11 +38,15 @@ func interfaces() ([]netmon.Interface, error) {
 		if !seen {
 			at = len(out)
 			byName[name] = at
-			out = append(out, netmon.Interface{Interface: &net.Interface{
-				Index: int(C.if_nametoindex(ifa.ifa_name)),
-				Name:  name,
-				Flags: linkFlags(uint32(ifa.ifa_flags)),
-			}})
+			out = append(out, netmon.Interface{
+				Interface: &net.Interface{
+					Index: int(C.if_nametoindex(ifa.ifa_name)),
+					Name:  name,
+					Flags: linkFlags(uint32(ifa.ifa_flags)),
+				},
+				// For nil, Addrs asks net.Interface.Addrs, which opens the netlink socket.
+				AltAddrs: []net.Addr{},
+			})
 		}
 		if ip := sockaddrIP(ifa.ifa_addr); ip != nil {
 			mask := net.IPMask(sockaddrIP(ifa.ifa_netmask))

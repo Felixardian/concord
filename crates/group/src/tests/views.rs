@@ -460,3 +460,92 @@ async fn a_profile_lists_the_same_without_a_core() {
     }
     assert_eq!(listing.views.proxies.len(), views.proxies.len());
 }
+
+/// One of every kind a `proxies` entry can be.
+const KINDS: [&str; 26] = [
+    "direct",
+    "reject",
+    "dns",
+    "rematch, target-rematch-name: next",
+    "easytier, network-name: n, peers: ['tcp://192.0.2.1:11010']",
+    "ss, cipher: aes-128-gcm, password: p",
+    "vmess, uuid: 6d2b0c0e-0000-4000-8000-000000000000, alterId: 0, cipher: auto",
+    "vless, uuid: 6d2b0c0e-0000-4000-8000-000000000000",
+    "trojan, password: p",
+    "hysteria2, password: p",
+    "tuic, uuid: 6d2b0c0e-0000-4000-8000-000000000000, password: p",
+    "anytls, password: p",
+    "socks5",
+    "gost-relay",
+    "http",
+    "wireguard, ip: 192.0.2.2, private-key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=, \
+     public-key: AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+    "masque, ip: 192.0.2.2, private-key: MHcCAQEEIJvmSoIhlrpkMecfzJjNhndlGOby9WBa2s4c\
+     ecKmKmQsoAoGCCqGSM49AwEHoUQDQgAE9cwRjWpdJrR7Yt54W562b0Xf6WChF+2ZzEMPWpw95IfTftqP\
+     Mtxeu1KhbxEZjfOAQ86vYcZlG5WqgbsKHUYSTA==, \
+     public-key: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9cwRjWpdJrR7Yt54W562b0Xf6WCh\
+     F+2ZzEMPWpw95IfTftqPMtxeu1KhbxEZjfOAQ86vYcZlG5WqgbsKHUYSTA==",
+    "openvpn, username: u, password: p, ca: \"-----BEGIN CERTIFICATE-----\\nMIIBTTCB9KADAgECAhQSlddpZU0dwRUfgaDkHxDG5Z9f3zAKBggqhkjOPQQDAjAM\\nMQowCAYDVQQDDAF0MCAXDTI2MTIyNzAwMzExOFoYDzIxMjYxMjAzMDAzMTE4WjAM\\nMQowCAYDVQQDDAF0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXbVaL42QEYlk\\nyIpHxpra7xO3dbaRaX3TiARuwKQtlhEPqZSbXHC6r7MXQn12xRkArl8Ck3e51/d7\\npiSHM3/cjKMyMDAwHQYDVR0OBBYEFO6JVMyj1eCuB39FZekl5LeGpgcBMA8GA1Ud\\nEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgYjl5xQ930XL9MqXCBLfbrr2L\\nig8MgkSQ7bm4dSBTELQCIQCJkfIddqgMj/6yQCyUeR8x/+r7l6c0eb90uX2be9jp\\nlg==\\n-----END CERTIFICATE-----\"",
+    "hysteria, auth-str: p, up: 10, down: 10",
+    "ssr, cipher: aes-128-ctr, password: p, obfs: plain, protocol: origin",
+    "snell, psk: secret, version: 4",
+    "mieru, transport: TCP, username: u, password: p",
+    "ssh, username: u, password: p",
+    "shadowquic, username: u, password: p",
+    "naive, username: u, password: p",
+    "trusttunnel, username: u, password: p",
+];
+
+#[tokio::test]
+async fn every_kind_lists_its_dialer_the_same_without_a_core() {
+    use concord_config::listing::{Listing, ListingOptions};
+
+    let mut yaml = "proxy-providers:
+  p:
+    type: inline
+    override: {dialer-proxy: over}
+    payload:
+      - {name: overridden, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: via}
+proxies:
+  - {name: via, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: over, type: socks5, server: 127.0.0.1, port: 1}
+"
+    .to_owned();
+    for (index, kind) in KINDS.iter().enumerate() {
+        yaml += &format!(
+            "  - {{name: k{index}, type: {kind}, server: 127.0.0.1, port: 1, dialer-proxy: via}}\n"
+        );
+    }
+    let profile = profile(&yaml);
+    let options = ListingOptions {
+        capabilities: &Capabilities::full(),
+        default_url: &Default::default(),
+        picks: &Default::default(),
+    };
+    let listing = Listing::of(&profile, &options, |_| None).unwrap();
+    let rig = Rig::real(&profile, &[]);
+    let _ = rig.out.provider("p").unwrap().initial().await;
+    let running = rig.out.views(&Excerpt::default(), None);
+    let dialers = |views: &concord_config::listing::ProxyViews| -> std::collections::BTreeMap<String, Option<String>> {
+        let nodes = views.proxies.iter().filter_map(|(name, view)| match view {
+            ProxyView::Node(node) => Some((name, node)),
+            ProxyView::Group(_) => None,
+        });
+        nodes
+            .map(|(name, node)| {
+                (
+                    name.to_string(),
+                    node.dialer_proxy.as_deref().map(str::to_owned),
+                )
+            })
+            .collect()
+    };
+    let listed = dialers(&listing.views);
+    assert_eq!(listed, dialers(&running));
+    assert_eq!(listed["via"], None);
+    assert_eq!(listed["overridden"].as_deref(), Some("over"));
+    for (index, kind) in KINDS.iter().enumerate() {
+        let dialer = listed[&format!("k{index}")].as_deref();
+        assert_eq!(dialer, (index >= 5).then_some("via"), "{kind}");
+    }
+}

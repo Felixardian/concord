@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use concord_common::{Address, Excerpt, Network};
+use concord_common::{Address, Excerpt, Network, Underlay};
 
 use crate::group::Group;
 use crate::health::HealthSnapshot;
@@ -15,6 +15,10 @@ fn node_view(leaf: &Leaf) -> NodeView {
         name: leaf.name().clone(),
         kind: leaf.info().kind.wire_name(),
         provider: leaf.provider().cloned(),
+        dialer_proxy: match leaf.outbound().underlay() {
+            Underlay::Dialer(via) => Some(via.into()),
+            Underlay::Own | Underlay::Device | Underlay::Policy(_) => None,
+        },
     }
 }
 

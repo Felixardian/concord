@@ -29,6 +29,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const PROFILE: &str = "mixed-port: 0
 proxies:
   - {name: local, type: socks5, server: 127.0.0.1, port: 1}
+  - {name: behind, type: socks5, server: 127.0.0.1, port: 1, dialer-proxy: local}
 proxy-groups:
   - {name: G, type: select, proxies: [DIRECT, local, REJECT]}
   - {name: auto, type: url-test, proxies: [DIRECT, local], url: 'http://127.0.0.1:1/', lazy: true}
@@ -399,6 +400,9 @@ async fn proxies_list_groups_and_nodes_and_a_pick_reaches_the_host_as_a_change()
     assert_eq!(group["all"], json!(["DIRECT", "local", "REJECT"]));
     assert_eq!(proxies["proxies"]["local"]["type"], "Socks5");
     assert!(proxies["proxies"]["local"]["history"].is_array());
+    for (name, dialer) in [("local", ""), ("behind", "local"), ("G", "")] {
+        assert_eq!(proxies["proxies"][name]["dialer-proxy"], dialer, "{name}");
+    }
     assert!(proxies["proxies"]["GLOBAL"].is_object());
     assert_eq!(rig.call("GET", "/proxies/nope", None).await.status, 404);
 

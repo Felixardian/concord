@@ -11,6 +11,7 @@ impl From<&NodeView> for NodeInfo {
             name: view.name.to_string(),
             kind: view.kind.to_string(),
             provider: view.provider.as_ref().map(ToString::to_string),
+            dialer_proxy: view.dialer_proxy.as_ref().map(ToString::to_string),
         }
     }
 }

@@ -1,7 +1,8 @@
 //! `xtask check-go`: the checks of the Go half of `concord-tsnet` (`crates/tsnet/go`) that
 //! building it does not run: `gofmt`, `go vet` with and without the `ctstest` tag, and its tests,
-//! which drive the library through cgo, with those of the vendored port mapper, all under the `omit-tags.txt` the shipped library is built
-//! with. A machine without `go` skips them and says so.
+//! which drive the library through cgo, with those of the vendored port mapper and of HarmonyOS's
+//! list of links, all under the `omit-tags.txt` the shipped library is built with. A machine
+//! without `go` skips them and says so.
 
 use std::io;
 use std::path::Path;
@@ -37,9 +38,15 @@ pub fn check() -> Result<(), String> {
         .map_err(|err| format!("{DIR}/omit-tags.txt: {err}"))?;
     let shipped = omit.split_whitespace().collect::<Vec<_>>().join(" ");
     let tested = format!("ctstest {shipped}");
+    let ohos = format!("{tested} ohos");
     run(&dir, &["vet", "-tags", &shipped, "."])?;
     run(&dir, &["vet", "-tags", &tested, "."])?;
     run(&dir, &["test", "-count=1", "-tags", &tested, "."])?;
+    let links = "^TestAddresslessLink";
+    run(
+        &dir,
+        &["test", "-count=1", "-tags", &ohos, "-run", links, "."],
+    )?;
     run(&dir, &["test", "-count=1", "-tags", &shipped, PORT_MAPPER])?;
     run_ffi_test(&root, FFI_EXIT_NODE_TEST)?;
     run_ffi_test(
