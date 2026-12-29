@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::{error, one, skipped};
+use crate::congestion::{BbrProfile, Congestion};
 use crate::listener::{JlsUser, ListenerKind, MuxServer, ShadowQuicJlsUpstream, ShadowQuicServer};
 
 fn sq(extra: serde_json::Value) -> serde_json::Value {
@@ -39,7 +40,7 @@ fn shadowquic_reads_mihomo_defaults_and_explicit_options() {
             },
             alpn: vec!["h3".into()],
             zero_rtt: false,
-            congestion: String::new(),
+            congestion: Congestion::default(),
             up: String::new(),
             down: String::new(),
             ignore_client_bandwidth: false,
@@ -49,7 +50,7 @@ fn shadowquic_reads_mihomo_defaults_and_explicit_options() {
             recv_window: 0,
             disable_mtu_discovery: false,
             cwnd: 0,
-            bbr_profile: String::new(),
+            bbr_profile: BbrProfile::default(),
             mux: MuxServer::default(),
         }
     );
@@ -81,7 +82,10 @@ fn shadowquic_reads_mihomo_defaults_and_explicit_options() {
     assert_eq!(ip_def.alpn, vec!["h3", "sq"]);
     assert!(ip_def.zero_rtt);
     assert_eq!(ip_def.cwnd, 64);
-    assert_eq!(ip_def.bbr_profile, "aggressive");
+    assert_eq!(
+        (ip_def.congestion, ip_def.bbr_profile),
+        (Congestion::Bbr, BbrProfile::Aggressive)
+    );
 }
 
 #[test]

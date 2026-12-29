@@ -105,7 +105,7 @@ impl Control {
         self.require_configured()?;
         let target = match Address::new(&params.host, params.port.unwrap_or(443)) {
             Address::Domain(host, port) => ops::ascii_host(&host)
-                .map(|host| Address::new(&host, port))
+                .map(|host| Address::requested(&host, port))
                 .ok_or_else(|| ApiError::invalid_field("host", "invalid host"))?,
             literal => literal,
         };

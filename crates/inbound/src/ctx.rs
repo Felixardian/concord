@@ -267,11 +267,6 @@ impl ListenCtx {
     }
 }
 
-/// A trailing dot is trimmed from a name as the Go inbound does (`#737`).
-pub(crate) fn dst_address(host: &str, port: u16) -> Address {
-    Address::new(host.trim_end_matches('.'), port)
-}
-
 pub(crate) fn user_of(user: &str) -> Option<Arc<str>> {
     (!user.is_empty()).then(|| Arc::from(user))
 }

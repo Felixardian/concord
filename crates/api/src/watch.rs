@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,21 +81,10 @@ pub fn connections(
     let live: ConnStream = bus.watch_connections(counters);
     let due = live.due();
     let records = engine.connections();
-    let mut known: Option<HashSet<u64>> = Some(records.iter().map(|record| record.seq).collect());
-    let snapshot = snapshot_of(&records);
-    let events = live.filter_map(move |mut delivery| {
-        let keep = match (&mut delivery, known.take()) {
-            (Delivery::Event { data, .. }, Some(seen)) => {
-                data.opened.retain(|opened| !seen.contains(&opened.id));
-                !(data.opened.is_empty() && data.closed.is_empty() && data.counters.is_empty())
-            }
-            _ => true,
-        };
-        std::future::ready(keep.then_some(delivery))
-    });
+    live.list(&records);
     Subscription {
         due,
-        ..Subscription::new(Some(snapshot), events.boxed())
+        ..Subscription::new(Some(snapshot_of(&records)), live.boxed())
     }
 }
 

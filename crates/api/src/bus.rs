@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -145,45 +145,73 @@ struct Closed {
 
 #[derive(Default)]
 struct ConnPending {
-    opened: Vec<Arc<ConnRecord>>,
-    opened_ids: HashSet<u64>,
+    opened: HashMap<u64, Arc<ConnRecord>>,
     closed: HashMap<u64, Closed>,
+    /// No more than there are open connections, so they take none of the capacity.
     counters: HashMap<u64, (u64, u64)>,
+    /// The connections both opened and closed in here, the first to end first.
+    unseen: VecDeque<u64>,
+    /// The connections in the subscriber's snapshot that are still open. Until it is read any
+    /// may be in it, so none is dropped.
+    listed: Option<HashSet<u64>>,
+    dropped: u64,
     overflowed: bool,
     resync_sent: bool,
     waker: Option<Waker>,
 }
 
 impl ConnPending {
-    fn len(&self) -> usize {
-        self.opened.len() + self.closed.len() + self.counters.len()
+    fn changes(&self) -> usize {
+        self.opened.len() + self.closed.len()
     }
 
-    fn record_opened(&mut self, record: Arc<ConnRecord>, counters: bool) {
-        if counters {
-            let seq = record.seq;
-            self.opened_ids.insert(seq);
-            self.counters.remove(&seq);
+    fn make_room(&mut self, capacity: usize) -> bool {
+        while self.changes() > capacity {
+            let droppable = self.listed.as_ref().and_then(|_| self.unseen.pop_front());
+            let Some(seq) = droppable else {
+                return false;
+            };
+            self.opened.remove(&seq);
+            self.closed.remove(&seq);
+            self.dropped += 1;
         }
-        self.opened.push(record);
+        true
+    }
+
+    fn list(&mut self, records: &[Arc<ConnRecord>]) {
+        let listed: HashSet<_> = records.iter().map(|record| record.seq).collect();
+        self.opened.retain(|seq, _| !listed.contains(seq));
+        self.unseen.retain(|seq| !listed.contains(seq));
+        self.listed = Some(listed);
+    }
+
+    fn record_opened(&mut self, record: Arc<ConnRecord>) {
+        let listed = self.listed.as_ref();
+        if listed.is_some_and(|listed| listed.contains(&record.seq)) {
+            return;
+        }
+        self.counters.remove(&record.seq);
+        self.opened.insert(record.seq, record);
     }
 
     fn record_closed(&mut self, seq: u64, totals: (u64, u64), end: &ConnEnd) {
         self.counters.remove(&seq);
-        self.closed.insert(
-            seq,
-            Closed {
-                totals,
-                end: end.clone(),
-            },
-        );
+        let end = end.clone();
+        let is_first = self.closed.insert(seq, Closed { totals, end }).is_none();
+        if is_first && self.opened.contains_key(&seq) {
+            self.unseen.push_back(seq);
+        }
+        if let Some(listed) = &mut self.listed {
+            listed.remove(&seq);
+        }
     }
 }
 
 /// The changes to the connection table since a `connection.watch` last looked.
 /// Counters coalesce by id; opens and closes are queued up to a bound, past
-/// which the subscriber is told to resync rather than lose one silently. A
-/// close keeps the connection's final totals, which every subscriber gets.
+/// which the connections the subscriber never heard of go first, open and close
+/// together, and it is told to resync when there are none. A close keeps the
+/// connection's final totals, which every subscriber gets.
 pub struct ConnSub {
     pending: Mutex<ConnPending>,
     counters: bool,
@@ -210,17 +238,17 @@ impl ConnSub {
             if pending.overflowed {
                 return;
             }
-            let before = pending.len();
+            let before = pending.changes();
             apply(&mut pending);
-            let is_due = before < half && pending.len() >= half;
-            if pending.len() > self.capacity {
-                pending.overflowed = true;
-                let _ = std::mem::take(&mut pending.opened);
-                let _ = std::mem::take(&mut pending.opened_ids);
-                let _ = std::mem::take(&mut pending.closed);
-                let _ = std::mem::take(&mut pending.counters);
+            let is_due = before < half && pending.changes() >= half;
+            let waker = pending.waker.take();
+            if !pending.make_room(self.capacity) {
+                *pending = ConnPending {
+                    overflowed: true,
+                    ..ConnPending::default()
+                };
             }
-            (pending.waker.take(), is_due)
+            (waker, is_due)
         };
         if is_due {
             self.due.notify_one();
@@ -231,7 +259,7 @@ impl ConnSub {
     }
 
     fn opened(&self, record: Arc<ConnRecord>) {
-        self.change(|pending| pending.record_opened(record, self.counters));
+        self.change(|pending| pending.record_opened(record));
     }
 
     fn closed(&self, seq: u64, totals: (u64, u64), end: &ConnEnd) {
@@ -241,7 +269,7 @@ impl ConnSub {
     fn failed(&self, record: Arc<ConnRecord>, totals: (u64, u64), end: &ConnEnd) {
         self.change(|pending| {
             let seq = record.seq;
-            pending.record_opened(record, self.counters);
+            pending.record_opened(record);
             pending.record_closed(seq, totals, end);
         });
     }
@@ -252,7 +280,7 @@ impl ConnSub {
         }
         self.change(|pending| {
             for delta in deltas {
-                if pending.opened_ids.contains(&delta.seq)
+                if pending.opened.contains_key(&delta.seq)
                     || pending.closed.contains_key(&delta.seq)
                 {
                     continue;
@@ -260,9 +288,6 @@ impl ConnSub {
                 pending
                     .counters
                     .insert(delta.seq, (delta.upload, delta.download));
-                if pending.len() > self.capacity {
-                    break;
-                }
             }
         });
     }
@@ -282,14 +307,22 @@ impl ConnSub {
                 pending.waker = Some(cx.waker().clone());
                 return Poll::Pending;
             }
-            let _ = std::mem::take(&mut pending.opened_ids);
-            (
-                std::mem::take(&mut pending.opened),
-                std::mem::take(&mut pending.closed),
-                std::mem::take(&mut pending.counters),
+            let listed = pending.listed.take();
+            std::mem::replace(
+                &mut *pending,
+                ConnPending {
+                    listed,
+                    ..ConnPending::default()
+                },
             )
         };
-        let (opened, closed, mut counters) = taken;
+        let ConnPending {
+            opened,
+            closed,
+            mut counters,
+            dropped,
+            ..
+        } = taken;
         counters.extend(closed.iter().map(|(id, closed)| (*id, closed.totals)));
         let mut ended: Vec<_> = closed
             .iter()
@@ -298,6 +331,8 @@ impl ConnSub {
         ended.sort_unstable_by_key(|end| end.id);
         let mut closed: Vec<u64> = closed.into_keys().collect();
         closed.sort_unstable();
+        let mut opened: Vec<_> = opened.into_values().collect();
+        opened.sort_unstable_by_key(|record| record.seq);
         let opened = opened
             .iter()
             .map(|record| convert::connection_info(record))
@@ -320,7 +355,7 @@ impl ConnSub {
                 counters,
                 ended,
             },
-            dropped: 0,
+            dropped,
         }))
     }
 }
@@ -342,6 +377,10 @@ pub struct ConnStream {
 impl ConnStream {
     pub fn due(&self) -> Arc<Notify> {
         self.sub.due.clone()
+    }
+
+    pub(crate) fn list(&self, records: &[Arc<ConnRecord>]) {
+        lock(&self.sub.pending).list(records);
     }
 }
 
@@ -1056,6 +1095,106 @@ mod tests {
         assert!(matches!(pull(&mut stream), Some(Delivery::Resync)));
     }
 
+    fn small_connection_queue() -> Arc<EventBus> {
+        EventBus::with_capacities(EventCapacities {
+            connections: std::num::NonZeroUsize::new(8).unwrap(),
+            ..EventCapacities::default()
+        })
+    }
+
+    fn come_and_go(bus: &EventBus, count: usize) -> Vec<u64> {
+        let short = |_| {
+            let record = record();
+            bus.publish(EngineEvent::Request(record.clone()));
+            bus.closed(&record);
+            record.seq
+        };
+        (0..count).map(short).collect()
+    }
+
+    fn opened_ids(data: &ConnectionDelta) -> Vec<u64> {
+        data.opened.iter().map(|info| info.id).collect()
+    }
+
+    #[test]
+    fn a_full_queue_drops_whole_short_connections_the_oldest_first() {
+        for counters in [true, false] {
+            let bus = small_connection_queue();
+            let mut stream = bus.watch_connections(counters);
+            stream.list(&[]);
+            let told = record();
+            bus.publish(EngineEvent::Request(told.clone()));
+            pull_event(&mut stream);
+
+            bus.closed(&told);
+            let open = record();
+            bus.publish(EngineEvent::Request(open.clone()));
+            let short = come_and_go(&bus, 100);
+            let latest = &short[97..];
+            let Some(Delivery::Event { data, dropped }) = pull(&mut stream) else {
+                panic!("the queue was given up");
+            };
+            assert_eq!(dropped, 97);
+            assert_eq!(opened_ids(&data), [&[open.seq], latest].concat());
+            assert_eq!(data.closed, [&[told.seq], latest].concat());
+            assert_eq!(data.ended.len(), 4);
+        }
+    }
+
+    #[test]
+    fn a_queue_full_of_open_connections_ends_in_a_resync() {
+        for counters in [true, false] {
+            let bus = small_connection_queue();
+            let mut stream = bus.watch_connections(counters);
+            stream.list(&[]);
+            come_and_go(&bus, 2);
+            for _ in 0..9 {
+                bus.publish(EngineEvent::Request(record()));
+            }
+            assert!(matches!(pull(&mut stream), Some(Delivery::Resync)));
+        }
+    }
+
+    #[test]
+    fn only_a_listed_connection_keeps_its_close_in_a_full_queue() {
+        let bus = small_connection_queue();
+        let mut stream = bus.watch_connections(false);
+        come_and_go(&bus, 1);
+        let [ended, opened, late] = [record(), record(), record()];
+        bus.publish(EngineEvent::Request(ended.clone()));
+        bus.publish(EngineEvent::Request(opened.clone()));
+        bus.closed(&ended);
+        stream.list(&[ended.clone(), opened.clone(), late.clone()]);
+        bus.publish(EngineEvent::Request(late.clone()));
+        bus.closed(&opened);
+        bus.closed(&late);
+        let short = come_and_go(&bus, 100);
+        let Some(Delivery::Event { data, dropped }) = pull(&mut stream) else {
+            panic!("the queue was given up");
+        };
+        assert_eq!(dropped, 99);
+        assert_eq!(opened_ids(&data), short[98..]);
+        let listed = [ended.seq, opened.seq, late.seq];
+        assert_eq!(data.closed, [&listed, &short[98..]].concat());
+    }
+
+    #[tokio::test]
+    async fn a_watch_not_read_for_long_goes_on_with_the_latest_connections() {
+        let bus = small_connection_queue();
+        let engine = EngineCore::new(concord_engine::EngineConfig {
+            sink: bus.clone(),
+            host: concord_engine::HostProfile::native(),
+            platform: Arc::new(concord_platform::NativePlatform::new()),
+        });
+        let mut watch = crate::watch::connections(&engine, &bus, false);
+        let short = come_and_go(&bus, 100);
+        let Some(Delivery::Event { data, dropped }) = watch.events.next().await else {
+            panic!("the queue was given up");
+        };
+        assert_eq!((opened_ids(&data), dropped), (short[96..].to_vec(), 96));
+        engine.shutdown().await;
+    }
+
     #[test]
     fn events_nobody_subscribed_to_are_dropped_before_they_cost_anything() {
         let bus = EventBus::new();
@@ -1232,7 +1371,6 @@ mod tests {
         }
 
         let data = pull_event(&mut stream);
-        assert_eq!(lock(&stream.sub.pending).opened_ids.capacity(), 0);
         let opened_ids: Vec<u64> = data.opened.iter().map(|info| info.id).collect();
         assert_eq!(opened_ids, [opened_only.seq, short_lived.seq]);
         let mut expected_closed = vec![short_lived.seq, existing.seq];
@@ -1245,13 +1383,11 @@ mod tests {
 
         let mut no_counters = bus.watch_connections(false);
         bus.publish(EngineEvent::Request(record()));
-        assert_eq!(lock(&no_counters.sub.pending).opened_ids.capacity(), 0);
         assert_eq!(pull_event(&mut no_counters).opened.len(), 1);
     }
 
     #[test]
     fn pending_capacity_boundaries_hold_across_pure_short_and_counted_bursts() {
-        // Pure opens: 8,192 fits, 8,193 resyncs.
         {
             let bus = EventBus::new();
             let mut stream = bus.watch_connections(true);
@@ -1269,7 +1405,6 @@ mod tests {
             assert!(pull(&mut stream).is_none());
         }
 
-        // Pure closes: 8,192 fits, 8,193 resyncs.
         {
             let bus = EventBus::new();
             let mut stream = bus.watch_connections(true);
@@ -1287,7 +1422,7 @@ mod tests {
             assert!(pull(&mut stream).is_none());
         }
 
-        // Pure counters: 8,192 fits (and closing one of them replaces its slot instead of overflowing), 8,193 resyncs.
+        // Pure counters take no capacity, and closing one of them replaces its counter.
         {
             let bus = EventBus::new();
             let mut stream = bus.watch_connections(true);
@@ -1313,21 +1448,19 @@ mod tests {
                 Some(9)
             );
 
-            let overflow: Vec<_> = (0..=EventCapacities::default().connections.get())
-                .map(|i| delta(i as u64 + 1, 1))
-                .collect();
-            bus.publish(EngineEvent::RequestTraffic(overflow));
-            assert!(matches!(pull(&mut stream), Some(Delivery::Resync)));
-            assert!(pull(&mut stream).is_none());
+            let count = EventCapacities::default().connections.get() + 1;
+            for upload in [1, 2] {
+                let report = (1..=count as u64).map(|seq| delta(seq, upload)).collect();
+                bus.publish(EngineEvent::RequestTraffic(report));
+            }
+            let data = pull_event(&mut stream);
+            assert_eq!(data.counters.len(), count);
+            assert!(data.counters.iter().all(|counter| counter.upload == 2));
         }
 
-        // Short-lived connections with open + counter + close take 2 slots each:
-        // 2,730, 2,731, and 4,096 all fit without Resync; 4,097 overflows.
-        for count in [
-            2_730usize,
-            2_731,
-            EventCapacities::default().connections.get() / 2,
-        ] {
+        // Short-lived connections with open + counter + close take 2 slots each.
+        let capacity = EventCapacities::default().connections.get();
+        for count in [capacity / 3, capacity / 3 + 1, capacity / 2] {
             let bus = EventBus::new();
             let mut stream = bus.watch_connections(true);
             let mut seqs = Vec::with_capacity(count);
@@ -1340,7 +1473,7 @@ mod tests {
                 rec.upload.store(idx as u64 + 1, Ordering::Relaxed);
                 bus.closed(&rec);
             }
-            assert_eq!(lock(&stream.sub.pending).len(), count * 2);
+            assert_eq!(lock(&stream.sub.pending).changes(), count * 2);
             assert!(lock(&stream.sub.pending).counters.is_empty());
             let data = pull_event(&mut stream);
             assert_eq!(data.opened.len(), count);
@@ -1355,56 +1488,30 @@ mod tests {
             assert!(data.ended.windows(2).all(|pair| pair[0].id < pair[1].id));
             assert!(data.counters.windows(2).all(|pair| pair[0].id < pair[1].id));
         }
-
-        {
-            let bus = EventBus::new();
-            let mut stream = bus.watch_connections(true);
-            for _ in 0..=(EventCapacities::default().connections.get() / 2) {
-                let rec = record();
-                bus.publish(EngineEvent::Request(rec.clone()));
-                bus.publish(EngineEvent::RequestTraffic(vec![delta(rec.seq, 1)]));
-                bus.closed(&rec);
-            }
-            assert!(matches!(pull(&mut stream), Some(Delivery::Resync)));
-            assert!(pull(&mut stream).is_none());
-        }
     }
 
     #[test]
-    fn huge_counter_batch_and_slow_subscriber_overflow_boundedly_without_affecting_fast_one() {
-        let bus = EventBus::new();
+    fn a_slow_subscriber_holds_one_counter_for_each_open_connection() {
+        let bus = small_connection_queue();
         let mut fast = bus.watch_connections(true);
         let mut slow = bus.watch_connections(true);
         let mut no_counters = bus.watch_connections(false);
-
-        for round in 0..3 {
-            let batch: Vec<_> = (0..3_000u64)
-                .map(|idx| delta(round * 3_000 + idx + 1, 5))
-                .collect();
-            bus.publish(EngineEvent::RequestTraffic(batch));
-            assert_eq!(pull_event(&mut fast).counters.len(), 3_000);
+        let records: Vec<_> = (0..20).map(|_| record()).collect();
+        for upload in 1..=3 {
+            let report = records.iter().map(|record| delta(record.seq, upload));
+            bus.publish(EngineEvent::RequestTraffic(report.collect()));
+            assert_eq!(pull_event(&mut fast).counters.len(), 20);
         }
-        assert!(matches!(pull(&mut slow), Some(Delivery::Resync)));
-        assert!(pull(&mut slow).is_none());
         assert!(pull(&mut no_counters).is_none());
 
-        let rec = record();
-        rec.upload.store(42, Ordering::Relaxed);
-        bus.publish(EngineEvent::Request(rec.clone()));
-        bus.closed(&rec);
-        assert_eq!(totals(&pull_event(&mut fast)), [(rec.seq, 42, 0)]);
-        assert_eq!(totals(&pull_event(&mut no_counters)), [(rec.seq, 42, 0)]);
-
-        let mut single_burst = bus.watch_connections(true);
-        let huge: Vec<_> = (0..20_000u64).map(|idx| delta(idx + 1, 1)).collect();
-        bus.publish(EngineEvent::RequestTraffic(huge));
-        {
-            let pending = lock(&single_burst.sub.pending);
-            assert!(pending.overflowed);
-            assert!(pending.counters.is_empty());
+        for record in &records[..8] {
+            bus.closed(record);
         }
-        assert!(matches!(pull(&mut single_burst), Some(Delivery::Resync)));
-        assert!(pull(&mut single_burst).is_none());
+        assert_eq!(lock(&slow.sub.pending).counters.len(), 12);
+        let data = pull_event(&mut slow);
+        assert_eq!(data.closed.len(), 8);
+        let still_open = &totals(&data)[8..];
+        assert!(still_open.iter().all(|(_, upload, _)| *upload == 3));
     }
 
     #[test]

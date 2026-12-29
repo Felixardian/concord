@@ -525,7 +525,7 @@ async fn a_request_script_sees_the_request_and_rewrites_its_url_and_body() {
             let request = invocation.request.as_ref().unwrap();
             *lock(&seen) = format!(
                 "{} {} {} {} {} {}",
-                invocation.kind,
+                invocation.kind.name(),
                 request.method,
                 request.url,
                 header_value(&request.header, "host"),
@@ -1707,7 +1707,7 @@ fn recording(runs: Arc<std::sync::Mutex<Vec<Run>>>) -> Arc<dyn ScriptProgram> {
     sync_program(move |invocation| {
         lock(&runs).push(Run {
             name: invocation.name.clone(),
-            kind: invocation.kind.clone(),
+            kind: invocation.kind.name().into(),
             cronexp: invocation.cronexp.clone(),
             event: invocation
                 .event

@@ -6,6 +6,7 @@ pub(crate) mod iptables;
 use std::net::{IpAddr, SocketAddr};
 
 use concord_common::cidr::IpCidrSet;
+use concord_platform::is_global_unicast;
 
 use super::{AddressSets, Marks};
 use crate::options::{IdRange, TunOptions};
@@ -157,14 +158,6 @@ pub(crate) fn ranges_of(set: &IpCidrSet, family: Family) -> Vec<(u128, u128)> {
 }
 
 const FAMILIES: [Family; 2] = [Family::V4, Family::V6];
-
-fn is_global_unicast(address: IpAddr) -> bool {
-    let link_local = match address {
-        IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
-        IpAddr::V6(v6) => v6.is_unicast_link_local(),
-    };
-    !(address.is_unspecified() || address.is_loopback() || address.is_multicast() || link_local)
-}
 
 /// The destinations that stay with the kernel's own routes: the networks of the host's
 /// interfaces, and what never leaves a link. The TUN's own networks are the TUN's traffic.

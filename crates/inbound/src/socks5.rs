@@ -5,7 +5,6 @@ use concord_common::Address;
 use concord_common::addr::unmap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::ctx::dst_address;
 use crate::spec::{Asks, Authenticated};
 
 mod answer;
@@ -226,7 +225,9 @@ where
         (CMD_CONNECT, WireAddr::Domain(name, _)) if name.is_empty() => {
             return Err(refused("empty domain name"));
         }
-        (CMD_CONNECT, WireAddr::Domain(name, port)) => Command::Connect(dst_address(&name, port)),
+        (CMD_CONNECT, WireAddr::Domain(name, port)) => {
+            Command::Connect(Address::requested(&name, port))
+        }
         (CMD_CONNECT, WireAddr::UnsupportedAtyp) => {
             return reject_request(
                 io,
@@ -307,7 +308,10 @@ pub(crate) fn decode_udp(packet: &[u8]) -> Option<(Address, usize)> {
             if host.trim_end_matches('.').is_empty() {
                 return None;
             }
-            (dst_address(&host, u16::from_be_bytes(*port)), 1 + len + 2)
+            (
+                Address::requested(&host, u16::from_be_bytes(*port)),
+                1 + len + 2,
+            )
         }
         _ => return None,
     };

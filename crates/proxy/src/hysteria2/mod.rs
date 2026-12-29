@@ -301,7 +301,7 @@ pub(crate) fn transport(
 }
 
 fn initial_controller(opts: &Hysteria2Opts) -> Arc<dyn ControllerFactory + Send + Sync> {
-    bbr_profile(&opts.bbr_profile).hysteria2_factory(bbr_window(opts.cwnd))
+    bbr_profile(opts.bbr_profile).hysteria2_factory(bbr_window(opts.cwnd))
 }
 
 fn obfs_spec(opts: &Hysteria2Opts) -> Result<ObfsSpec, BuildError> {

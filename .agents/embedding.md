@@ -132,7 +132,8 @@ applies a profile with `config.apply`, and opens listeners and TUN with `engine.
 each declares one policy (`latest`, `drop_oldest`, `resync`) and never blocks core work. A host that wants few wake-ups
 opens a stream with a long `maxBatchMs`. While the stream has credit, a `$/credit` with `n` 0 then has the core send at
 once what it holds, or the next event if it holds none, and a `connection.watch` sends by itself once its queue is half
-full. The `log` stream's lowest level is `debug`: release builds of `concord`, `libconcord.so` and `libconcord_ios.a` compile out `trace` records, Concord's and its dependencies'
+full. A full one first drops the connections that opened and closed unsent, whole and the first to end first, and counts
+them in `dropped`; it resyncs when there are none. The `log` stream's lowest level is `debug`: release builds of `concord`, `libconcord.so` and `libconcord_ios.a` compile out `trace` records, Concord's and its dependencies'
 (`tracing` and `log` with `release_max_level_debug`), and other builds send them as `debug`. A `log.watch` stops at
 the higher of its `level` and the profile's `log-level`, unless it sets `ignoreLogLevel`, as the controller's
 `/logs` does to match mihomo, whose subscribers get every entry. Engine state and the route

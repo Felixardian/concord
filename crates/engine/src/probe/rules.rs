@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use concord_common::escape::query_escape;
 use http::Method;
 use regex::Regex;
 use serde::Deserialize;
@@ -509,7 +510,7 @@ pub async fn disney_plus(env: &ServiceEnv<'_>) -> ServiceItem {
 
     let form = format!(
         "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&latitude=0&longitude=0&platform=browser&subject_token={}&subject_token_type=urn:bamtech:params:oauth:token-type:device",
-        query_escape(&assertion),
+        query_escape(assertion.as_bytes()),
     );
     let token = env
         .send(disney_request(
@@ -561,19 +562,4 @@ pub async fn disney_plus(env: &ServiceEnv<'_>) -> ServiceItem {
         _ => FAILED,
     };
     item
-}
-
-/// Go's `url.QueryEscape`: everything but the unreserved set, a space as `+`.
-fn query_escape(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                escaped.push(char::from(byte));
-            }
-            b' ' => escaped.push('+'),
-            _ => escaped.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    escaped
 }

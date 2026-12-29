@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use concord_common::InboundKind;
 use concord_common::serve::{InboundCx, Peer, ServeFuture};
+use concord_config::congestion::{BbrProfile, Congestion};
 use concord_config::listener::ShadowQuicServer;
 use concord_quic::{
     Brutal, CONN_WINDOW, DatagramHub, ObfsSpec, QuicStream, SERVER_STREAMS, STREAM_WINDOW,
@@ -54,7 +55,7 @@ const BRUTAL_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) struct ShadowQuic {
     shared_crypto: Arc<JlsQuicShared>,
     upstream: UpstreamTarget,
-    congestion: String,
+    congestion: Congestion,
     send_bps: u64,
     receive_bps: u64,
     ignore_client_bandwidth: bool,
@@ -64,7 +65,7 @@ pub(super) struct ShadowQuic {
     conn_window: u64,
     mtu_discovery: bool,
     cwnd: u32,
-    bbr_profile: String,
+    bbr_profile: BbrProfile,
 }
 
 impl ShadowQuic {
@@ -105,7 +106,7 @@ impl ShadowQuic {
         Ok(Self {
             shared_crypto,
             upstream,
-            congestion: server.congestion.clone(),
+            congestion: server.congestion,
             send_bps: parse_bps(&server.up),
             receive_bps: parse_bps(&server.down),
             ignore_client_bandwidth: server.ignore_client_bandwidth,
@@ -122,12 +123,12 @@ impl ShadowQuic {
             } else {
                 server.cwnd
             },
-            bbr_profile: server.bbr_profile.clone(),
+            bbr_profile: server.bbr_profile,
         })
     }
 
     fn initial_controller(&self) -> Arc<dyn ControllerFactory + Send + Sync> {
-        controller(&self.congestion, &self.bbr_profile, self.cwnd)
+        controller(self.congestion, self.bbr_profile, self.cwnd)
     }
 
     fn build_server_config(
@@ -169,7 +170,7 @@ impl ShadowQuic {
             (true, true, 0) => BrutalNegotiation::Skipped,
             (false, true, _) | (_, _, 0) => {
                 controllers.rebuild(bbr_factory(
-                    bbr_profile(&self.bbr_profile),
+                    bbr_profile(self.bbr_profile),
                     bbr_window(self.cwnd),
                 ));
                 BrutalNegotiation::Bbr

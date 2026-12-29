@@ -11,7 +11,8 @@ use tokio::sync::Notify;
 /// One step of a subscription as the RPC layer consumes it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Delivery<E> {
-    /// `dropped` counts the events a `drop_oldest` queue evicted since the last one.
+    /// `dropped` counts the events a `drop_oldest` queue evicted since the last one, or the
+    /// connections a `connection.watch` never told of.
     Event { data: E, dropped: u64 },
     /// The queue overflowed. This is the last delivery: the client subscribes
     /// again to get a fresh snapshot.

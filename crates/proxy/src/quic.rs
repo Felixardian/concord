@@ -163,36 +163,34 @@ pub(crate) fn quic_crypto(
     )?))
 }
 
-/// mihomo's `common.SetCongestionController`: any other name keeps quic-go's Cubic.
 pub(crate) fn controller(
-    name: &str,
-    bbr_profile: &str,
+    congestion: Congestion,
+    profile: congestion::BbrProfile,
     cwnd: u32,
 ) -> Arc<dyn ControllerFactory + Send + Sync> {
-    controller_of(name, bbr_profile, cwnd, INITIAL_PACKET_SIZE)
+    controller_of(congestion, profile, cwnd, INITIAL_PACKET_SIZE)
 }
 
 pub(crate) fn controller_of(
-    name: &str,
-    bbr_profile: &str,
+    congestion: Congestion,
+    profile: congestion::BbrProfile,
     cwnd: u32,
     packet: u64,
 ) -> Arc<dyn ControllerFactory + Send + Sync> {
-    match Congestion::parse(name) {
-        Some(Congestion::Cubic) | None => Arc::new(concord_quic::cubic(packet)),
-        Some(Congestion::NewReno) => Arc::new(concord_quic::new_reno(packet)),
-        Some(Congestion::Bbr) => {
-            bbr_factory(self::bbr_profile(bbr_profile), bbr_window_of(cwnd, packet))
+    match congestion {
+        Congestion::Cubic => Arc::new(concord_quic::cubic(packet)),
+        Congestion::NewReno => Arc::new(concord_quic::new_reno(packet)),
+        Congestion::Bbr | Congestion::BbrMetaV1 => {
+            bbr_factory(bbr_profile(profile), bbr_window_of(cwnd, packet))
         }
     }
 }
 
-/// Any name mihomo does not know is `standard`.
-pub(crate) fn bbr_profile(name: &str) -> BbrProfile {
-    match congestion::BbrProfile::parse(name) {
-        Some(congestion::BbrProfile::Conservative) => BbrProfile::Conservative,
-        Some(congestion::BbrProfile::Aggressive) => BbrProfile::Aggressive,
-        Some(congestion::BbrProfile::Standard) | None => BbrProfile::Standard,
+pub(crate) fn bbr_profile(profile: congestion::BbrProfile) -> BbrProfile {
+    match profile {
+        congestion::BbrProfile::Standard => BbrProfile::Standard,
+        congestion::BbrProfile::Conservative => BbrProfile::Conservative,
+        congestion::BbrProfile::Aggressive => BbrProfile::Aggressive,
     }
 }
 

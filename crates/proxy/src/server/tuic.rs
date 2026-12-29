@@ -94,8 +94,8 @@ impl Tuic {
                 streams: Some(SERVER_STREAMS),
                 mtu_discovery: true,
                 congestion: Some(controller(
-                    &server.congestion,
-                    &server.bbr_profile,
+                    server.congestion,
+                    server.bbr_profile,
                     server.cwnd,
                 )),
                 limit: None,
@@ -495,6 +495,7 @@ mod tests {
 
     use bytes::Bytes;
     use concord_common::{PacketSession, PacketSessionExt, Tasks};
+    use concord_config::congestion::{BbrProfile, Congestion};
     use concord_config::listener::TuicServer;
     use indexmap::IndexMap;
     use tokio_util::sync::CancellationToken;
@@ -516,9 +517,9 @@ mod tests {
             users: IndexMap::from([(UUID.to_owned(), "pw".to_owned())]),
             tls: unnamed_tls(),
             alpn: Vec::new(),
-            congestion: String::new(),
+            congestion: Congestion::default(),
             cwnd: 0,
-            bbr_profile: String::new(),
+            bbr_profile: BbrProfile::default(),
             max_idle_ms: 0,
             auth_timeout_ms: 300,
             max_udp_relay_packet: 0,

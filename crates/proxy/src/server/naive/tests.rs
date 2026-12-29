@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
+use concord_config::congestion::{BbrProfile, Congestion};
 use concord_config::listener::{Networks, TcpTls};
 use http::Response;
 use rustls::client::{
@@ -37,9 +38,9 @@ fn server() -> NaiveServer {
             tcp: false,
             udp: true,
         },
-        congestion: String::new(),
+        congestion: Congestion::default(),
         cwnd: 0,
-        bbr_profile: String::new(),
+        bbr_profile: BbrProfile::default(),
     }
 }
 

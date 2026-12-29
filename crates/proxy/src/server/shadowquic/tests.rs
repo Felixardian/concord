@@ -1552,7 +1552,7 @@ fn sq_cfg(user: &str, upstream_addr: &str) -> concord_config::listener::ShadowQu
         },
         alpn: vec!["h3".into()],
         zero_rtt: false,
-        congestion: String::new(),
+        congestion: Default::default(),
         up: String::new(),
         down: String::new(),
         ignore_client_bandwidth: false,
@@ -1562,7 +1562,7 @@ fn sq_cfg(user: &str, upstream_addr: &str) -> concord_config::listener::ShadowQu
         recv_window: 0,
         disable_mtu_discovery: false,
         cwnd: 0,
-        bbr_profile: String::new(),
+        bbr_profile: Default::default(),
         mux: Default::default(),
     }
 }

@@ -33,7 +33,7 @@ use self::trusttunnel::trusttunnel_server;
 use super::tunnel::{bind_addr, parse_networks, parse_tunnel};
 use super::*;
 use crate::Map;
-use crate::congestion::bbr_profile;
+use crate::congestion::{BbrProfile, bbr_profile};
 use crate::error::{ConfigError, Result};
 use crate::host_settings::HostSettings;
 use crate::lenient::{Fields, Ignored};
@@ -179,7 +179,7 @@ fn default_tuic(f: &mut Fields<'_>) -> Result<Option<ListenerDef>> {
         client_auth: ClientAuth::None,
         client_auth_cert: String::new(),
     };
-    let server = tuic_server(f, tls, String::new(), MuxServer::default())?;
+    let server = tuic_server(f, tls, BbrProfile::default(), MuxServer::default())?;
     Ok(Some(ListenerDef {
         name: DEFAULT_TUIC.to_owned(),
         binds: Binds::Addrs(addrs),

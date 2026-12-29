@@ -2,6 +2,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+use concord_common::escape::push_escaped;
 use tokio::io::{AsyncRead, ReadBuf};
 
 const MAX_HEAD: usize = 10 << 20;
@@ -354,17 +355,6 @@ pub(crate) fn percent_decode(input: &(impl AsRef<[u8]> + ?Sized)) -> io::Result<
     Ok(out)
 }
 
-fn push_escaped(out: &mut String, byte: u8) {
-    let digit = |n: u8| {
-        char::from_digit(u32::from(n), 16)
-            .unwrap_or('0')
-            .to_ascii_uppercase()
-    };
-    out.push('%');
-    out.push(digit(byte >> 4));
-    out.push(digit(byte & 15));
-}
-
 /// Go's `url.URL.EscapedPath` for a path that carries no `RawPath`.
 pub(crate) fn escape_path(path: &[u8]) -> String {
     let mut out = String::with_capacity(path.len());
@@ -386,20 +376,6 @@ pub(crate) fn escape_path(path: &[u8]) -> String {
             | b';'
             | b'='
             | b'@' => out.push(char::from(byte)),
-            _ => push_escaped(&mut out, byte),
-        }
-    }
-    out
-}
-
-pub(crate) fn query_escape(value: &[u8]) -> String {
-    let mut out = String::with_capacity(value.len());
-    for &byte in value {
-        match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(char::from(byte));
-            }
-            b' ' => out.push('+'),
             _ => push_escaped(&mut out, byte),
         }
     }
@@ -483,6 +459,5 @@ mod tests {
         let decoded = percent_decode("/a%20b/%E4%B8%AD").unwrap();
         assert_eq!(escape_path(&decoded), "/a%20b/%E4%B8%AD");
         assert!(percent_decode("/bad%zz").is_err());
-        assert_eq!(query_escape(b"a b&c"), "a+b%26c");
     }
 }

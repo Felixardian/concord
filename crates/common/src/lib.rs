@@ -10,6 +10,7 @@ pub mod cidr;
 pub mod clock;
 pub mod console;
 pub mod domain;
+pub mod escape;
 pub mod meta;
 pub mod options;
 pub mod pressure;

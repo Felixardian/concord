@@ -166,8 +166,8 @@ fn quic_link(
         streams: None,
         mtu_discovery: true,
         congestion: Some(controller(
-            &opts.congestion_controller,
-            &opts.bbr_profile,
+            opts.congestion_controller,
+            opts.bbr_profile,
             opts.cwnd,
         )),
         limit: ctx.quic_windows,

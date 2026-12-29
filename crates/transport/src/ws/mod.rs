@@ -8,12 +8,13 @@ use std::task::{Context, Poll};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use concord_common::escape::query_escape;
 use concord_common::layered::{HeadRead, ReadLayer};
 use concord_common::{BoxStream, Tasks};
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
 use crate::http1::{
-    HeadReader, HeaderMap, ResponseHead, escape_path, percent_decode, query_escape, query_unescape,
+    HeadReader, HeaderMap, ResponseHead, escape_path, percent_decode, query_unescape,
 };
 pub(crate) use frame::WsStream;
 pub(crate) use lazy::LazyWs;

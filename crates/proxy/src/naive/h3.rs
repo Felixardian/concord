@@ -4,19 +4,19 @@ use std::time::Duration;
 
 use ::h3::error::{Code, StreamError};
 use concord_common::{BoxStream, DialCx};
+use concord_config::congestion::{BbrProfile, Congestion};
 use concord_config::proxy::NaiveOpts;
-use concord_quic::{BbrProfile, ObfsSpec, Transport, bbr_factory, bbr_window};
+use concord_quic::{ObfsSpec, Transport};
 use concord_transport::h2io::ResponseCheck;
 use concord_transport::h3io::{
     H3Body, H3Conn, H3Response, H3Writer, RecvStream, SendStream, h3_io_error,
 };
 use http::Request;
-use quinn::congestion::ControllerFactory;
 
 use super::conn;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
-use crate::quic::{LinkTransport, QuicLink, node_crypto};
+use crate::quic::{LinkTransport, QuicLink, controller, node_crypto};
 
 const STREAM_WINDOW: u64 = 6 * 1024 * 1024;
 const SESSION_WINDOW: u64 = 15 * 1024 * 1024;
@@ -38,7 +38,7 @@ pub(super) fn link(
         server: concord_common::Address::new(&opts.server, opts.port),
         server_name: Some(server_name),
         crypto,
-        transport: LinkTransport::Fixed(transport(opts, ctx.quic_windows)?),
+        transport: LinkTransport::Fixed(transport(opts, ctx.quic_windows)),
         obfs: ObfsSpec::None,
         hop: None,
         tasks: ctx.tasks.clone(),
@@ -50,21 +50,10 @@ pub(super) fn link(
 fn transport(
     opts: &NaiveOpts,
     limit: Option<concord_common::QuicWindowLimit>,
-) -> Result<Arc<quinn::TransportConfig>, BuildError> {
-    let congestion: Option<Arc<dyn ControllerFactory + Send + Sync>> =
-        match opts.quic_congestion_control.as_str() {
-            "" | "cubic" => None,
-            "reno" => Some(Arc::new(concord_quic::new_reno(
-                concord_quic::INITIAL_PACKET_SIZE,
-            ))),
-            "bbr" => Some(bbr_factory(BbrProfile::Standard, bbr_window(0))),
-            other => {
-                return Err(BuildError::invalid(format!(
-                    "unknown quic congestion control: {other}"
-                )));
-            }
-        };
-    Ok(Transport {
+) -> Arc<quinn::TransportConfig> {
+    let congestion = (opts.quic_congestion_control != Congestion::Cubic)
+        .then(|| controller(opts.quic_congestion_control, BbrProfile::Standard, 0));
+    Transport {
         stream_window: concord_quic::or_default(opts.stream_receive_window, STREAM_WINDOW),
         conn_window: concord_quic::or_default(opts.quic_session_receive_window, SESSION_WINDOW),
         peer_bounded_send: false,
@@ -76,7 +65,7 @@ fn transport(
         congestion,
         limit,
     }
-    .build())
+    .build()
 }
 
 pub(super) struct Session {

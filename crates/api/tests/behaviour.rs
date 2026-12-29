@@ -2604,6 +2604,7 @@ async fn a_rule_match_answers_for_a_connection_nobody_made() {
     };
     for (host, answer) in [
         ("name.test", r#""Domain" Some(0) DIRECT<inner<outer  []"#),
+        ("name.test.", r#""Domain" Some(0) DIRECT<inner<outer  []"#),
         ("192.0.2.1", r#""IPCIDR" Some(1) REJECT 192.0.2.1 []"#),
         ("a.set.test", r#""RuleSet" Some(2) DIRECT<inner  []"#),
         (

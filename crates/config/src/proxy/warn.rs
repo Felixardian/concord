@@ -4,14 +4,19 @@ use std::str::FromStr;
 use super::ProxyKind;
 use super::types::*;
 
-/// A WireGuard `dns` entry the core can use, and whether it is TCP: plain UDP, or `udp://` or `tcp://` with an
-/// address.
-pub fn wireguard_dns(text: &str) -> Option<(SocketAddr, bool)> {
-    let (tcp, rest) = match text.split_once("://") {
-        Some(("udp", rest)) => (false, rest),
-        Some(("tcp", rest)) => (true, rest),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsTransport {
+    Udp,
+    Tcp,
+}
+
+/// A WireGuard `dns` entry the core can use: plain UDP, or `udp://` or `tcp://` with an address.
+pub fn wireguard_dns(text: &str) -> Option<(SocketAddr, DnsTransport)> {
+    let (transport, rest) = match text.split_once("://") {
+        Some(("udp", rest)) => (DnsTransport::Udp, rest),
+        Some(("tcp", rest)) => (DnsTransport::Tcp, rest),
         Some(_) => return None,
-        None => (false, text),
+        None => (DnsTransport::Udp, text),
     };
     let rest = rest.split(['#', '?', '/']).next().unwrap_or(rest);
     let addr = SocketAddr::from_str(rest).ok().or_else(|| {
@@ -19,7 +24,7 @@ pub fn wireguard_dns(text: &str) -> Option<(SocketAddr, bool)> {
             .ok()
             .map(|ip| SocketAddr::new(ip, 53))
     })?;
-    Some((addr, tcp))
+    Some((addr, transport))
 }
 
 /// The modern fingerprint that stands in for a name mihomo still accepts but marks deprecated.

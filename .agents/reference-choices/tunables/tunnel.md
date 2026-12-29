@@ -2,7 +2,6 @@
 
 | Item | Value | Basis | Citation or derivation |
 |---|---|---|---|
-| `tunnel::route::DNS_TIMEOUT` | 5 s | B | mihomo DefaultDNSTimeout = time.Second * 5 (`component/resolver/resolver.go:38`), the default DNS request timeout; same value. |
 | `tunnel::runtime::OWNER_CACHE_CAPACITY` | 256 | B | sing-box caches process lookups in a 256-entry LRU keyed by network, source and destination, misses included (`route/router.go:203`, `route/process_cache.go:13-36`); same size, same key. |
 | `tunnel::runtime::OWNER_LIFETIME` | 200 ms | B | sing-box gives a process-cache entry a 200 ms lifetime (`route/router.go:204`); same value. |
 | `tunnel::smart::MAX_ATTEMPTS` | 5 | B | Analogue: vernesong/mihomo Alpha `6a80483` bounds smart-group dial rounds at `maxRetries = 5` (`adapter/outboundgroup/smart.go:56`, loop at `:259`, running three single-node attempts then two parallel batches); Concord tries members sequentially up to 5 attempts within `DIAL_TIMEOUT` (5 s), which also matches the most `RTO_FLOOR` (1 s) attempts that fit in one dial. |

@@ -136,7 +136,7 @@ pub(super) fn build(
         };
         let kept = env.kept();
         let tls = TlsSetup::new(tls, &kept.self_signed, env)?;
-        let controller = controller(&server.congestion, &server.bbr_profile, server.cwnd);
+        let controller = controller(server.congestion, server.bbr_profile, server.cwnd);
         let service = Quic::new(users, tls, controller)?;
         Some(OnUdp::Endpoint(quic::endpoint(service)))
     } else {

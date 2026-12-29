@@ -8,6 +8,7 @@ use std::time::Duration;
 use concord_common::Tasks;
 use concord_common::pressure::{MemoryPressure, PressurePublisher};
 use concord_common::sync::lock;
+use concord_mitm::{PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -17,17 +18,17 @@ const PRESSURE_HOLD: Duration = Duration::from_secs(60);
 
 fn host_to_pool_pressure(level: u8) -> MemoryPressure {
     match level {
-        0 | 1 => MemoryPressure::None,
-        2 => MemoryPressure::Warning,
-        3..=u8::MAX => MemoryPressure::Critical,
+        PRESSURE_NONE | PRESSURE_NO_SCRIPTS => MemoryPressure::None,
+        PRESSURE_NO_BODIES => MemoryPressure::Warning,
+        PRESSURE_RELAY..=u8::MAX => MemoryPressure::Critical,
     }
 }
 
 fn watchdog_to_mitm_level(level: MemoryPressure) -> u8 {
     match level {
-        MemoryPressure::None => 0,
-        MemoryPressure::Warning => 2,
-        MemoryPressure::Critical => 3,
+        MemoryPressure::None => PRESSURE_NONE,
+        MemoryPressure::Warning => PRESSURE_NO_BODIES,
+        MemoryPressure::Critical => PRESSURE_RELAY,
     }
 }
 
@@ -150,7 +151,7 @@ impl PressureArbiter {
         level: i32,
         on_high_pressure: impl FnOnce(),
     ) {
-        let level = u8::try_from(level.clamp(0, 3)).unwrap_or(0);
+        let level = u8::try_from(level.clamp(0, PRESSURE_RELAY.into())).unwrap_or(0);
         let held = {
             let mut levels = lock(&self.levels);
             if !self.life.is_open() {
@@ -166,7 +167,7 @@ impl PressureArbiter {
             self.tasks
                 .spawn_to_end(run_host_hold_timer(Arc::downgrade(self), deadline, stop));
         }
-        if level >= 2 {
+        if level >= PRESSURE_NO_BODIES {
             on_high_pressure();
         }
     }

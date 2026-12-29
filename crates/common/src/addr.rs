@@ -26,6 +26,11 @@ impl Address {
         }
     }
 
+    /// The destination a client names, without the trailing dot, as the Go inbound does (`#737`).
+    pub fn requested(host: &str, port: u16) -> Self {
+        Address::new(host.trim_end_matches('.'), port)
+    }
+
     /// Reads `host:port` and `[v6]:port`.
     pub fn parse(text: &str) -> Option<Self> {
         let (host, port) = split_host_port(text)?;

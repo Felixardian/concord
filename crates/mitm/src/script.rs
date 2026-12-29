@@ -84,7 +84,7 @@ pub type NotifySink = Arc<dyn Fn(ScriptNotification) + Send + Sync>;
 pub struct ScriptInvocation {
     pub name: String,
     pub path: String,
-    pub kind: String,
+    pub kind: ScriptKind,
     pub argument: Option<serde_json::Value>,
     pub body_mode: ScriptBodyMode,
     pub full_header: bool,
@@ -120,7 +120,7 @@ pub(crate) struct Grant {
 impl ScriptInvocation {
     /// The one body the prelude shows: the response's to a response script, else the request's.
     pub(crate) fn body(&self) -> Option<&Bytes> {
-        if self.kind == ScriptKind::HttpResponse.name() {
+        if self.kind == ScriptKind::HttpResponse {
             self.response.as_ref()?.body.as_ref()
         } else {
             self.request.as_ref()?.body.as_ref()
@@ -131,7 +131,7 @@ impl ScriptInvocation {
         ScriptInvocation {
             name: String::new(),
             path: String::new(),
-            kind: String::new(),
+            kind: ScriptKind::Generic,
             argument: None,
             body_mode: ScriptBodyMode::Text,
             full_header: false,

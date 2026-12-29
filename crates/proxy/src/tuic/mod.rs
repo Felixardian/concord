@@ -143,8 +143,8 @@ fn transport(
         streams: Some(u64::from(max_open + max_open.div_ceil(10))),
         mtu_discovery: !opts.disable_mtu_discovery,
         congestion: Some(controller(
-            &opts.congestion_controller,
-            &opts.bbr_profile,
+            opts.congestion_controller,
+            opts.bbr_profile,
             opts.cwnd,
         )),
         limit,

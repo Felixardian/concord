@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use concord_common::sync::lock;
 use concord_common::{CoreError, LookupIps};
-use concord_config::proxy::wireguard_dns;
+use concord_config::proxy::{DnsTransport, wireguard_dns};
 use futures_util::StreamExt;
 use futures_util::future::maybe_done;
 use futures_util::stream::FuturesUnordered;
@@ -25,24 +25,13 @@ const SECOND_ANSWER_GRACE: Duration = Duration::from_millis(100);
 const MAX_CACHE: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DnsTransport {
-    Udp,
-    Tcp,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DnsServer {
     pub(crate) addr: SocketAddr,
     pub(crate) transport: DnsTransport,
 }
 
 pub(crate) fn dns_server(text: &str) -> Option<DnsServer> {
-    let (addr, tcp) = wireguard_dns(text)?;
-    let transport = if tcp {
-        DnsTransport::Tcp
-    } else {
-        DnsTransport::Udp
-    };
+    let (addr, transport) = wireguard_dns(text)?;
     Some(DnsServer { addr, transport })
 }
 

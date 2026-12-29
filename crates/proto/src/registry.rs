@@ -25,7 +25,8 @@ pub enum StreamPolicy {
     Latest,
     /// A bounded queue evicts the oldest; the next event says how many went.
     DropOldest,
-    /// A bounded queue that never drops silently: on overflow the stream sends
+    /// A bounded queue that never drops silently: on overflow `connection.watch` first drops and
+    /// counts the connections that opened and closed in it, and else the stream sends
     /// `resync` and ends, and the client subscribes again for a fresh snapshot.
     Resync,
 }

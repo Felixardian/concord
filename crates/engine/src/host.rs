@@ -59,6 +59,9 @@ const IOS_TCP_RECEIVE_BUFFER: NonZeroU32 = NonZeroU32::new(256 << 10).unwrap();
 const IOS_TCP_SEND_BUFFER: NonZeroU32 = NonZeroU32::new(512 << 10).unwrap();
 const IOS_POOL_CHUNKS: usize = 8;
 const IOS_DNS_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+const IOS_LOG_CAPACITY: NonZeroUsize = NonZeroUsize::new(512).unwrap();
+const IOS_DNS_CAPACITY: NonZeroUsize = NonZeroUsize::new(512).unwrap();
+const IOS_CONN_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 const IOS_STREAM_WINDOW: NonZeroU32 = NonZeroU32::new(1 << 20).unwrap();
 const IOS_CONNECTION_WINDOW: NonZeroU32 = NonZeroU32::new(4 << 20).unwrap();
 const IOS_MITM_BODY: i64 = 1 << 20;
@@ -76,7 +79,7 @@ const IOS_MITM_CONNECTION_WINDOW: u32 = 1 << 20;
 const LOG_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 const DNS_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 const EVENT_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
-const CONN_CAPACITY: NonZeroUsize = NonZeroUsize::new(8192).unwrap();
+const CONN_CAPACITY: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 /// How many undelivered items one subscription holds before its stream's policy applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +87,7 @@ pub struct EventCapacities {
     pub log: NonZeroUsize,
     pub dns: NonZeroUsize,
     pub events: NonZeroUsize,
-    /// Opens, closes and counter changes of `connection.watch`, together.
+    /// Opens and closes of `connection.watch`, together.
     pub connections: NonZeroUsize,
 }
 
@@ -171,6 +174,12 @@ impl HostProfile {
                 }),
                 pool_chunks: Some(IOS_POOL_CHUNKS),
                 dns_cache_entries: Some(IOS_DNS_CACHE_ENTRIES),
+                events: Some(EventCapacities {
+                    log: IOS_LOG_CAPACITY,
+                    dns: IOS_DNS_CAPACITY,
+                    connections: IOS_CONN_CAPACITY,
+                    ..EventCapacities::default()
+                }),
                 quic_windows: Some(QuicWindowLimit { stream, connection }),
                 h2_windows: H2WindowLimit::new(stream.get(), connection.get()),
                 mitm: ios_mitm(),
@@ -245,6 +254,15 @@ mod tests {
                 send: IOS_TCP_SEND_BUFFER,
             })
         );
+        assert_eq!(
+            resources.events,
+            Some(EventCapacities {
+                log: IOS_LOG_CAPACITY,
+                dns: IOS_DNS_CAPACITY,
+                events: EVENT_CAPACITY,
+                connections: IOS_CONN_CAPACITY,
+            })
+        );
         assert!(resources.memory.is_some());
         assert_eq!(resources.mitm, ios_mitm());
         assert!(resources.mitm.is_some());
@@ -258,6 +276,7 @@ mod tests {
             tcp_buffers: None,
             pool_chunks: None,
             dns_cache_entries: None,
+            events: None,
             quic_windows: None,
             h2_windows: None,
             mitm: None,

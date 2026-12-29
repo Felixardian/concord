@@ -5,7 +5,6 @@ use std::sync::Arc;
 use concord_common::Address;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::ctx::dst_address;
 use crate::spec::Asks;
 
 const CMD_CONNECT: u8 = 1;
@@ -67,7 +66,7 @@ where
     let target = if host.is_empty() {
         Address::from(SocketAddr::new(ip.into(), port))
     } else {
-        dst_address(&host, port)
+        Address::requested(&host, port)
     };
 
     let (code, outcome) = match mode.authenticate(Some((&user_bytes, b""))) {

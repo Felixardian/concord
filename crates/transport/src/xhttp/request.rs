@@ -3,12 +3,13 @@ use std::io;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use concord_common::escape::query_escape;
 use concord_common::xhttp::{DataPlacement, IdPlacement, PaddingPlacement};
 
 use super::browser::Browser;
 use super::config::{Draw, Settings, XhttpOptions, normalized_path};
 use super::padding;
-use crate::http1::{HeaderMap, escape_path, query_escape};
+use crate::http1::{HeaderMap, escape_path};
 
 /// A request before it meets a transport. The path is the decoded one, as in
 /// Go's `url.URL`, and is escaped when written.

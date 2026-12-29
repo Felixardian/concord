@@ -678,8 +678,8 @@ fn a_tuic_listener_reads_tokens_users_and_its_own_certificate() {
     assert_eq!(server.users["b831381d-6324-4d53-ad4f-8cda48b30811"], "pw");
     assert!(server.tls.certificate.is_empty() && server.tls.private_key.is_empty());
     assert_eq!(
-        (server.congestion.as_str(), server.bbr_profile.as_str()),
-        ("bbr", "aggressive")
+        (server.congestion, server.bbr_profile),
+        (Congestion::Bbr, BbrProfile::Aggressive)
     );
     assert_eq!((server.max_idle_ms, server.auth_timeout_ms), (20000, 0));
     assert!(
@@ -833,7 +833,7 @@ fn tuic_server_becomes_a_default_listener_on_each_address() {
         panic!("tuic")
     };
     assert_eq!(server.tls.client_auth, ClientAuth::None);
-    assert!(server.bbr_profile.is_empty());
+    assert_eq!(server.bbr_profile, BbrProfile::Standard);
 
     let (defs, _) = general(json!({"enable": false, "listen": ":10443"}));
     assert!(defs.listeners.is_empty());

@@ -23,7 +23,7 @@ use super::head::{
 };
 use super::target::{Authority, Target, parse_absolute, parse_authority};
 use super::{ConnHeader, Next, Request, Reuse, Session, status_text, write_bounded_until};
-use crate::ctx::{Client, HANDSHAKE_TIMEOUT, ListenCtx, Peer, dst_address};
+use crate::ctx::{Client, HANDSHAKE_TIMEOUT, ListenCtx, Peer};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_IDLE: usize = 100;
@@ -39,7 +39,7 @@ struct DialTarget {
 impl DialTarget {
     fn from_authority(authority: &Authority, tls: bool) -> Self {
         Self {
-            dst: dst_address(&authority.host, authority.dial_port(tls)),
+            dst: Address::requested(&authority.host, authority.dial_port(tls)),
             tls_name: tls.then(|| authority.host.clone()),
         }
     }

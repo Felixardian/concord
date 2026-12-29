@@ -10,6 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use concord_common::Address;
 use indexmap::IndexMap;
 
+use crate::congestion::{BbrProfile, Congestion};
 use crate::error::{ConfigError, Result};
 
 use crate::net::PortRange;
@@ -379,9 +380,9 @@ pub struct NaiveServer {
     /// Always there with `networks.udp`.
     pub tls: Option<TcpTls>,
     pub networks: Networks,
-    pub congestion: String,
+    pub congestion: Congestion,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
 }
 
 /// mihomo's `listener/config/tuic.go`. The numbers are as written, 0 where absent: the
@@ -395,9 +396,9 @@ pub struct TuicServer {
     /// Empty certificate and key make the server sign its own.
     pub tls: ServerTls,
     pub alpn: Vec<String>,
-    pub congestion: String,
+    pub congestion: Congestion,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub max_idle_ms: u64,
     pub auth_timeout_ms: u64,
     pub max_udp_relay_packet: u64,
@@ -440,7 +441,7 @@ pub struct Hysteria2Server {
     pub alpn: Vec<String>,
     pub udp_mtu: u32,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub initial_stream_window: u64,
     pub max_stream_window: u64,
     pub initial_conn_window: u64,
@@ -509,7 +510,7 @@ pub struct ShadowQuicServer {
     pub jls_upstream: ShadowQuicJlsUpstream,
     pub alpn: Vec<String>,
     pub zero_rtt: bool,
-    pub congestion: String,
+    pub congestion: Congestion,
     pub up: String,
     pub down: String,
     pub ignore_client_bandwidth: bool,
@@ -519,7 +520,7 @@ pub struct ShadowQuicServer {
     pub recv_window: u64,
     pub disable_mtu_discovery: bool,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub mux: MuxServer,
 }
 
@@ -530,9 +531,9 @@ pub struct TrustTunnelServer {
     pub users: IndexMap<String, String>,
     pub tls: TcpTls,
     pub networks: Networks,
-    pub congestion: String,
+    pub congestion: Congestion,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
 }
 
 /// Everything a profile opens besides the fixed ports of the general section.

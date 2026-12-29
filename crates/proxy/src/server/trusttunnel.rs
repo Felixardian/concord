@@ -133,7 +133,7 @@ pub(super) fn build(
     if server.networks.udp {
         let kept = env.kept();
         let tls = TlsSetup::new(&server.tls.tls, &kept.self_signed, env)?;
-        let controller = controller(&server.congestion, &server.bbr_profile, server.cwnd);
+        let controller = controller(server.congestion, server.bbr_profile, server.cwnd);
         let service = Quic::new(users, tls, controller)?;
         protocol.udp = Some(OnUdp::Endpoint(quic::endpoint(service)));
     }

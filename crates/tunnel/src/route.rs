@@ -1,8 +1,9 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use concord_common::dns_relay::DNS_TIMEOUT;
 #[cfg(test)]
 use concord_common::mesh::NameClaim;
 use concord_common::mesh::{
@@ -21,8 +22,6 @@ use tokio::time::timeout;
 
 use crate::flow::FlowState;
 use crate::runtime::{LiveOptions, Runtime};
-
-const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A script's own requests go out as the core's, which are not asked, so no rule script
 /// waits on a run of itself.

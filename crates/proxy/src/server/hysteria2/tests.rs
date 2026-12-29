@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use concord_common::serve::{ReloadOutcome, UdpEndpointService};
 use concord_common::{ClockOffset, PacketSession, Tasks};
+use concord_config::congestion::BbrProfile;
 use concord_platform::HomeDir;
 use indexmap::IndexMap;
 use quinn::Runtime;
@@ -62,7 +63,7 @@ fn config(users: &[(&str, &str)]) -> Hysteria2Server {
         alpn: Vec::new(),
         udp_mtu: 0,
         cwnd: 0,
-        bbr_profile: String::new(),
+        bbr_profile: BbrProfile::default(),
         initial_stream_window: 0,
         max_stream_window: 0,
         initial_conn_window: 0,

@@ -303,7 +303,11 @@ fn outbound_with_controller(
 }
 
 fn outbound(port: u16, settings: Settings) -> ShadowQuic {
-    outbound_with_controller(port, settings, controller("", "", 0))
+    outbound_with_controller(
+        port,
+        settings,
+        controller(Default::default(), Default::default(), 0),
+    )
 }
 
 fn plain() -> Settings {

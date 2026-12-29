@@ -342,7 +342,7 @@ impl Core {
         };
         self.check_script_pressure(script.kind)
             .map_err(Unrun::Short)?;
-        invocation.kind = script.kind.name().to_string();
+        invocation.kind = script.kind;
         let body = invocation.body().map_or(0, Bytes::len);
         let left = self.shared.room.left();
         let Some(heap) = shortage::script_heap(left, body, slot.memory_limit()) else {

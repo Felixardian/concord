@@ -113,7 +113,7 @@ impl Hysteria2 {
                 0 => DEFAULT_UDP_MTU,
                 mtu => usize::try_from(mtu).unwrap_or(usize::MAX),
             },
-            bbr: bbr_profile(&server.bbr_profile).hysteria2_factory(bbr_window(server.cwnd)),
+            bbr: bbr_profile(server.bbr_profile).hysteria2_factory(bbr_window(server.cwnd)),
             crypto: Arc::new(crypto),
             stream_window: window(
                 server.initial_stream_window,

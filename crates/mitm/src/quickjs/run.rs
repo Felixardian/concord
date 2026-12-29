@@ -282,7 +282,7 @@ pub(super) fn build_input(invocation: &ScriptInvocation) -> Result<String, Scrip
         });
     let payload = InputPayload {
         name: &invocation.name,
-        kind: &invocation.kind,
+        kind: invocation.kind.name(),
         binary: invocation.body_mode == ScriptBodyMode::Binary,
         body_bytes: invocation.body_mode == ScriptBodyMode::Quantumult,
         full: invocation.full_header,

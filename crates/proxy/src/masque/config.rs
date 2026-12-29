@@ -2,7 +2,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_config::proxy::MasqueOpts;
+use concord_config::congestion;
+use concord_config::proxy::{DnsTransport, MasqueOpts};
 use concord_netstack::Congestion;
 use concord_quic::ObfsSpec;
 use ipnetwork::IpNetwork;
@@ -11,7 +12,7 @@ use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
 use crate::quic::{Crypto, LinkTransport, QuicLink, controller_of};
 use crate::stack::options;
-use crate::stack::remote_dns::{DnsServer, DnsTransport, dns_server};
+use crate::stack::remote_dns::{DnsServer, dns_server};
 
 const INITIAL_PACKET_SIZE: u16 = 1242;
 const KEEP_ALIVE: Duration = Duration::from_secs(30);
@@ -158,11 +159,11 @@ fn transport(opts: &MasqueOpts) -> quinn::TransportConfig {
         .initial_mtu(INITIAL_PACKET_SIZE)
         .keep_alive_interval(Some(KEEP_ALIVE));
     concord_quic::configure_datagrams(&mut transport, DATAGRAM_FRAME);
-    let packet = match opts.congestion_controller.as_str() {
-        "bbr_meta_v1" => concord_quic::INITIAL_PACKET_SIZE,
+    let packet = match opts.congestion_controller {
+        congestion::Congestion::BbrMetaV1 => concord_quic::INITIAL_PACKET_SIZE,
         _ => u64::from(INITIAL_PACKET_SIZE),
     };
-    let (name, profile) = (&opts.congestion_controller, &opts.bbr_profile);
+    let (name, profile) = (opts.congestion_controller, opts.bbr_profile);
     transport.congestion_controller_factory(controller_of(name, profile, opts.cwnd, packet));
     transport
 }

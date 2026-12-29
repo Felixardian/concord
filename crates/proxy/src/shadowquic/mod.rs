@@ -293,7 +293,7 @@ pub(crate) fn build(
     let jls = JlsClient::new(user, &alpn)
         .map_err(|err| BuildError::invalid(format!("shadowquic tls: {err}")))?;
     let window = bbr_window(opts.cwnd);
-    let initial = controller(&opts.congestion_controller, &opts.bbr_profile, opts.cwnd);
+    let initial = controller(opts.congestion_controller, opts.bbr_profile, opts.cwnd);
     let link = QuicLink {
         egress: Egress::new(&def.name, &def.common),
         server: Address::new(&opts.server, opts.port),
@@ -321,7 +321,7 @@ pub(crate) fn build(
             up: parse_bps(&opts.up),
             down: parse_bps(&opts.down),
             bbr_window: window,
-            profile: bbr_profile(&opts.bbr_profile),
+            profile: bbr_profile(opts.bbr_profile),
         },
         current: SessionSlot::default(),
     }))

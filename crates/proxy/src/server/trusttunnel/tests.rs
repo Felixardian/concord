@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use bytes::{Buf, Bytes};
 use concord_common::serve::RunningUdpEndpoint;
 use concord_common::{BoxStream, FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply};
+use concord_config::congestion::{BbrProfile, Congestion};
 use concord_config::listener::{ClientAuth, Networks, ServerTls, TcpTls};
 use concord_platform::HomeDir;
 use concord_transport::h3io::H3_NO_ERROR;
@@ -101,9 +102,9 @@ impl Server {
                 tcp: true,
                 udp: true,
             },
-            congestion: String::new(),
+            congestion: Congestion::default(),
             cwnd: 0,
-            bbr_profile: String::new(),
+            bbr_profile: BbrProfile::default(),
         };
         let dir = tempfile::tempdir().unwrap();
         let tracker = TaskTracker::new();

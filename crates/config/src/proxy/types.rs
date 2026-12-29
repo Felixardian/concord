@@ -1,6 +1,8 @@
 use concord_common::xhttp::{DataPlacement, IdPlacement, PaddingPlacement};
 use indexmap::IndexMap;
 
+use crate::congestion::{BbrProfile, Congestion};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IpVersionPref {
     #[default]
@@ -407,7 +409,7 @@ pub struct Hysteria2Opts {
     pub obfs_max_packet_size: u32,
     pub tls: TlsOpts,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub udp_mtu: u32,
     pub handshake_timeout: u32,
     pub realm: Option<Hysteria2Realm>,
@@ -429,13 +431,13 @@ pub struct TuicOpts {
     pub tls: TlsOpts,
     pub request_timeout: u32,
     pub udp_relay_mode: String,
-    pub congestion_controller: String,
+    pub congestion_controller: Congestion,
     pub disable_sni: bool,
     pub max_udp_relay_packet_size: u32,
     pub fast_open: bool,
     pub max_open_streams: u32,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub recv_window_conn: u32,
     pub recv_window: u32,
     pub disable_mtu_discovery: bool,
@@ -486,9 +488,9 @@ pub struct TrustTunnelOpts {
     pub tls: TlsOpts,
     pub health_check: bool,
     pub quic: bool,
-    pub congestion_controller: String,
+    pub congestion_controller: Congestion,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub max_connections: u32,
     pub min_streams: u32,
     pub max_streams: u32,
@@ -510,7 +512,7 @@ pub struct NaiveOpts {
     /// Bytes; zero keeps the default.
     pub stream_receive_window: u64,
     pub quic_session_receive_window: u64,
-    pub quic_congestion_control: String,
+    pub quic_congestion_control: Congestion,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -562,9 +564,9 @@ pub struct MasqueOpts {
     pub handshake_timeout: u64,
     pub skip_cert_verify: bool,
     pub network: String,
-    pub congestion_controller: String,
+    pub congestion_controller: Congestion,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub ip_stack_congestion_controller: String,
     pub remote_dns_resolve: bool,
     pub dns: Vec<String>,
@@ -671,11 +673,11 @@ pub struct ShadowQuicOpts {
     pub quic_versions: Vec<String>,
     pub udp_over_stream: bool,
     pub keep_alive_interval: u32,
-    pub congestion_controller: String,
+    pub congestion_controller: Congestion,
     pub up: String,
     pub down: String,
     pub cwnd: u32,
-    pub bbr_profile: String,
+    pub bbr_profile: BbrProfile,
     pub recv_window_conn: u32,
     pub recv_window: u32,
     pub disable_mtu_discovery: bool,
