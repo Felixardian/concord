@@ -1,10 +1,9 @@
 mod body;
-mod capsule;
 mod config;
-mod datagram;
 mod h2;
 mod h3;
 mod l4;
+mod standard;
 mod tls;
 mod tunnel;
 
@@ -19,11 +18,14 @@ use concord_config::proxy::{MasqueNetwork, MasqueOpts, ProxyDef};
 
 use self::config::Config;
 use self::tunnel::Tunnel;
+use crate::connect_ip::{capsule, datagram};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::{Egress, info};
 use crate::stack::net::{self, StackTunnel as _};
 use crate::stack::remote_dns::RemoteDns;
 use crate::util::bounded;
+
+pub(crate) use self::standard::build as build_connect_ip;
 
 struct Masque {
     info: OutboundInfo,

@@ -23,6 +23,7 @@ pub(crate) struct InboundEnv<'a> {
     pub tasks: &'a concord_common::Tasks,
     pub resolver: &'a Arc<dyn concord_common::HostResolver>,
     pub trust: &'a Arc<concord_tls::TrustStore>,
+    pub tunnels: &'a Arc<dyn concord_proxy::server::TunnelStacks>,
 }
 
 #[derive(Default)]
@@ -190,6 +191,7 @@ fn protocol(
         clock: env.clock,
         resolver: Some(env.resolver),
         trust: Some(env.trust),
+        tunnels: Some(env.tunnels),
     };
     Ok(concord_proxy::server::build(def, &mut server_env)?)
 }

@@ -27,12 +27,13 @@ pub enum InboundKind {
     ShadowQuic,
     Naive,
     TrustTunnel,
+    Masque,
     Tunnel,
     Tailscale,
 }
 
 impl InboundKind {
-    pub const ALL: [InboundKind; 23] = [
+    pub const ALL: [InboundKind; 24] = [
         InboundKind::Http,
         InboundKind::Https,
         InboundKind::Socks4,
@@ -54,6 +55,7 @@ impl InboundKind {
         InboundKind::ShadowQuic,
         InboundKind::Naive,
         InboundKind::TrustTunnel,
+        InboundKind::Masque,
         InboundKind::Tunnel,
         InboundKind::Tailscale,
     ];
@@ -82,6 +84,7 @@ impl InboundKind {
             InboundKind::ShadowQuic => "ShadowQuic",
             InboundKind::Naive => "Naive",
             InboundKind::TrustTunnel => "TrustTunnel",
+            InboundKind::Masque => "Masque",
             InboundKind::Tunnel => "Tunnel",
             InboundKind::Tailscale => "Tailscale",
         }
@@ -111,6 +114,7 @@ impl InboundKind {
             InboundKind::ShadowQuic => "SHADOWQUIC",
             InboundKind::Naive => "NAIVE",
             InboundKind::TrustTunnel => "TRUSTTUNNEL",
+            InboundKind::Masque => "MASQUE",
             InboundKind::Tunnel => "TUNNEL",
             InboundKind::Tailscale => "TAILSCALE",
         }
@@ -231,6 +235,7 @@ impl FlowMeta {
             | InboundKind::ShadowQuic
             | InboundKind::Naive
             | InboundKind::TrustTunnel
+            | InboundKind::Masque
             | InboundKind::Tunnel => self.inbound.arrived.or(self.inbound.addr),
             InboundKind::Tun | InboundKind::Redir | InboundKind::TProxy => match &self.dst {
                 Address::Socket(addr) => Some(*addr),

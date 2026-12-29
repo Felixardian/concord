@@ -8,7 +8,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::datagram::HEADER_MAX;
 
-pub(super) async fn varint(read: &mut (impl AsyncRead + Unpin)) -> io::Result<u64> {
+pub(crate) const DATAGRAM: u32 = 0;
+pub(crate) const ADDRESS_ASSIGN: u32 = 1;
+pub(crate) const ADDRESS_REQUEST: u32 = 2;
+pub(crate) const ROUTE_ADVERTISEMENT: u32 = 3;
+
+pub(crate) async fn varint(read: &mut (impl AsyncRead + Unpin)) -> io::Result<u64> {
     let first = read.read_u8().await?;
     let size = 1usize << (first >> 6);
     let mut raw = [first, 0, 0, 0, 0, 0, 0, 0];
@@ -21,7 +26,7 @@ pub(super) async fn varint(read: &mut (impl AsyncRead + Unpin)) -> io::Result<u6
         .map_err(io::Error::other)
 }
 
-pub(super) async fn skip(read: &mut (impl AsyncRead + Unpin), length: u64) -> io::Result<()> {
+pub(crate) async fn skip(read: &mut (impl AsyncRead + Unpin), length: u64) -> io::Result<()> {
     let copied = tokio::io::copy(&mut read.take(length), &mut tokio::io::sink()).await?;
     if copied != length {
         return Err(io::ErrorKind::UnexpectedEof.into());
@@ -30,7 +35,7 @@ pub(super) async fn skip(read: &mut (impl AsyncRead + Unpin), length: u64) -> io
 }
 
 /// Frames the packet that starts at `HEADER_MAX` in `packet`.
-pub(super) fn encode(kind: u32, packet: &mut BytesMut) -> io::Result<()> {
+pub(crate) fn encode(kind: u32, packet: &mut BytesMut) -> io::Result<()> {
     let mut raw = [0; 16];
     let mut room = raw.as_mut_slice();
     VarInt::from_u32(kind).encode(&mut room);
@@ -41,7 +46,20 @@ pub(super) fn encode(kind: u32, packet: &mut BytesMut) -> io::Result<()> {
     prepend(packet, raw.get(..used).unwrap_or_default())
 }
 
-pub(super) async fn send(
+/// As [`encode`] for a DATAGRAM capsule, whose payload opens with the context ID 0.
+pub(crate) fn encode_datagram(packet: &mut BytesMut) -> io::Result<()> {
+    let mut raw = [0; 16];
+    let mut room = raw.as_mut_slice();
+    VarInt::from_u32(DATAGRAM).encode(&mut room);
+    VarInt::from_u64(packet.len().saturating_sub(HEADER_MAX) as u64 + 1)
+        .map_err(io::Error::other)?
+        .encode(&mut room);
+    VarInt::from_u32(0).encode(&mut room);
+    let used = 16 - room.len();
+    prepend(packet, raw.get(..used).unwrap_or_default())
+}
+
+pub(crate) async fn send(
     write: &mut (impl AsyncWrite + Unpin),
     kind: u32,
     payload: &[u8],
@@ -58,7 +76,7 @@ pub(super) async fn send(
     write.flush().await
 }
 
-pub(super) fn routes() -> Bytes {
+pub(crate) fn routes() -> Bytes {
     let mut body = Vec::new();
     body.push(4);
     body.extend_from_slice(&[0; 4]);
@@ -82,7 +100,7 @@ pub(super) fn prepend(packet: &mut BytesMut, head: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn decrement_hop(packet: &mut [u8]) -> bool {
+pub(crate) fn decrement_hop(packet: &mut [u8]) -> bool {
     match packet.first().map(|b| b >> 4) {
         Some(4) => {
             let Some(header) = packet.first_chunk_mut::<20>() else {

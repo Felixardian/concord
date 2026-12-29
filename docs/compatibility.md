@@ -413,7 +413,7 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
 
 - **Inbound servers** (`listeners`, `tunnels`, `ss-config`, `vmess-config`, `tuic-server`): the `http`, `socks`,
   `mixed`, `redir`, `tproxy`, `tunnel`, `shadowsocks`, `snell`, `vmess`, `vless`, `trojan`, `tuic`, `hysteria2`,
-  `hysteria2-realm`, `anytls`, `mieru`, `shadowquic`, `naive` and `trusttunnel` types are served, with `users`, `rule`, `proxy`,
+  `hysteria2-realm`, `anytls`, `mieru`, `shadowquic`, `naive`, `trusttunnel` and `masque` types are served, with `users`, `rule`, `proxy`,
   `routing-mark` and, on the stream protocols, TLS with `client-auth-type`, `ech-key`, `ws-path`, `grpc-service-name` and
   (on `vless`) `xhttp-config` (`auto`, `stream-one`, `stream-up` and `packet-up` over HTTP/1.1 and HTTP/2 on TCP,
   including `x-padding-*`, `session-*`/`seq-*`/`uplink-data-*` placements, `no-sse-header`, `sc-stream-up-server-secs`,
@@ -510,7 +510,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   connections are; another scheme skips the listener. A certificate, key or client CA is the PEM text itself or a file
   inside the home directory. A listener that cannot bind is logged and retried on the next reload; unlike the ports,
   it is not reported to the host.
-- **MASQUE:** Cloudflare WARP CONNECT-IP over H3 and H2 capsules, and TCP-only `h3-l4proxy`, with
+- **MASQUE:** standard CONNECT-IP is [below](#standard-connect-ip-type-masque-with-protocol-connect-ip). Without
+  `protocol`: Cloudflare WARP CONNECT-IP over H3 and H2 capsules, and TCP-only `h3-l4proxy`, with
   ECDSA client authentication and endpoint SPKI pinning. H3 IP advertises the 10 MiB header limit and both
   standard and legacy datagram settings; L4 advertises only the header limit. Grease and disabled extension
   settings are omitted. IP requests wait for peer SETTINGS and require both HTTP and QUIC datagram support.
@@ -972,6 +973,38 @@ UDP needs `udp-over-tcp`, as in sing-box; without it the node does not offer UDP
 requests on a new connection before the tunnels) and its tunnel rotation are not done; cronet-go does neither. When
 the network changes, the node drops its HTTP/2 connections without a GOAWAY frame, where Chromium sends one first;
 HTTP/3 connections are closed with a CONNECTION_CLOSE.
+
+### Standard CONNECT-IP (`type: masque` with `protocol: connect-ip`)
+
+RFC 9484 as sing-box's `masque-client` and `masque-server` endpoints speak it, each interoperating with the other core's
+end. The node tunnels IP packets, so it carries TCP and UDP of both IP versions, as far as the server assigns an address
+of each.
+
+- **Node:** `server`, `port`, `username`, `password`, `path`, `headers`, `sni`, the certificate keys of other TLS nodes,
+  `network`, `mtu`, `ip-stack`, `remote-dns-resolve` and `dns`. `network` is `h3`, `h2` or `h1`; without it the node
+  tries HTTP/3 first and falls back when no HTTP/3 connection can be made or the server's HTTP/3 does not take extended
+  CONNECT, but not when the server refuses the request. The addresses and routes come from the server. The keys of the
+  Cloudflare mode (`public-key`, `ip`, `ipv6`, `uri` and the rest) are noted at `info` and have no effect here, and
+  those of this mode have none there; a `private-key` is the client certificate's and needs `certificate`. A node with
+  another `protocol` is set aside.
+- **Listener** (`type: masque`): `users`, `certificate`, `private-key`, `path`, `address`, `advertise-routes`, `mtu` and
+  `network`, a list of `h3`, `h2` and `h1`, by default all three. `address` holds at most one prefix of each IP version.
+  Without `users` anyone may connect, but a listener whose `users` are all unusable stays closed. Without a certificate
+  it serves `h2` and `h1` in plain text, for a reverse proxy that ends TLS, and stays closed if `network` names `h3` or
+  is empty.
+
+Compared with sing-box:
+
+| Area | sing-box | Concord |
+| --- | --- | --- |
+| System interface (`system`, `name`) | Optional | None: packets end in the built-in IP stack |
+| Routes a client advertises (`advertise_routes`) | Sent to the server, which forwards to the networks behind that client | The node sends none, and the listener does not use those it is sent |
+| A client's ping of an address outside the tunnel | Goes by the routing rules | Leaves directly from the host, as a ping through Concord's TUN does |
+| How long an HTTP/3 handshake may take | 15 s, as long as the whole attempt to connect | 5 s, which leaves the attempt time to fall back |
+| `on_demand` | Off by default: the client connects at start and stays connected | The node always connects on first use |
+| `udp_mapping`, `udp_filtering`, `udp_nat_max` | Options of the endpoint | None: UDP sessions are those of every other node and listener |
+
+CONNECT-UDP (RFC 9298) and a server for Cloudflare's clients are not supported.
 
 ## `linux-musl` Builds
 

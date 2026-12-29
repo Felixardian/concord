@@ -1392,7 +1392,9 @@ proxies:
         allowed-ips: [0.0.0.0/0]
         reserved: [0, 0, 0]
 
-  # --- MASQUE: Cloudflare WARP ---
+  # --- MASQUE ---
+
+  # Without `protocol`, Cloudflare WARP.
 
   - name: masque
     type: masque
@@ -1418,6 +1420,33 @@ proxies:
     congestion-controller: cubic
     bbr-profile: standard
     cwnd: 0
+    # As in wireguard.
+    remote-dns-resolve: false
+    #remote-dns-resolve: true
+    #dns: [192.0.2.53]
+    ip-stack:
+      congestion-controller: cubic
+
+  # A server of standard CONNECT-IP (RFC 9484), such as a `masque` listener. It assigns the addresses.
+  # Also the TLS keys, but not `alpn`.
+  - name: masque connect-ip
+    type: masque
+    protocol: connect-ip
+    server: server.example.com
+    port: 443
+    username: alice
+    password: password
+    sni: www.example.com
+    # As on the server. Empty means the one shown.
+    path: /.well-known/masque/ip/{target}/{ipproto}/
+    # Sent with the request.
+    headers:
+      X-Example: value
+    # h3, h2 or h1. Empty tries h3 first and falls back to the others.
+    network: ""
+    udp: true
+    # Largest packet, in bytes. 0 means 1280.
+    mtu: 0
     # As in wireguard.
     remote-dns-resolve: false
     #remote-dns-resolve: true
@@ -1874,8 +1903,8 @@ rules:
   - IN-PORT,7890,Proxy
   # The protocol the client spoke, not the `type` of the listener: HTTP, HTTPS (through an HTTP
   # port), SOCKS4, SOCKS5, SOCKS for both, REDIR, TPROXY, TUN, TUNNEL, INNER for Concord's own,
-  # SHADOWSOCKS, SNELL, VMESS, VLESS, TROJAN, TUIC, HYSTERIA2, ANYTLS, MIERU, SHADOWQUIC, NAIVE or
-  # TRUSTTUNNEL. For one listener, such as a `mixed` one, use IN-NAME.
+  # SHADOWSOCKS, SNELL, VMESS, VLESS, TROJAN, TUIC, HYSTERIA2, ANYTLS, MIERU, SHADOWQUIC, NAIVE,
+  # TRUSTTUNNEL or MASQUE. For one listener, such as a `mixed` one, use IN-NAME.
   - IN-TYPE,SOCKS/HTTP/HTTPS,Proxy
   - IN-USER,alice/bob,Proxy
   - IN-NAME,mixed,Proxy                         # the name of a listener
@@ -1967,7 +1996,7 @@ listeners:
     listen: 127.0.0.1
     udp: true
 
-  # --- TLS: vmess, vless, trojan, anytls, naive, trusttunnel, hysteria2, hysteria2-realm, tuic ---
+  # --- TLS: vmess, vless, trojan, anytls, naive, trusttunnel, masque, hysteria2, hysteria2-realm, tuic ---
 
   - name: TLS
     type: vmess
@@ -2365,6 +2394,30 @@ listeners:
     congestion-controller: cubic
     bbr-profile: standard
     cwnd: 0
+
+  # Standard CONNECT-IP (RFC 9484): whole IP packets, for a `masque` node with `protocol: connect-ip`.
+  - name: masque
+    type: masque
+    port: 10099
+    listen: 127.0.0.1
+    # Without `users`, anyone may connect.
+    users:
+      - {username: alice, password: password}
+    # Both empty: no TLS, for a reverse proxy on this host that ends TLS itself. `network` must then
+    # leave out h3. Passwords and traffic are readable on the way to the listener.
+    certificate: certs/server.crt
+    private-key: certs/server.key
+    # h3 is on the UDP port, h2 and h1 on the TCP port. Empty means all three.
+    network: [h3, h2, h1]
+    # Empty means the one shown.
+    path: /.well-known/masque/ip/{target}/{ipproto}/
+    # The server's own address and the network its clients get theirs from, at most one for IPv4 and
+    # one for IPv6.
+    address: [172.19.0.1/24, "fd19::1/112"]
+    # What clients are told to send here. Empty means everything.
+    advertise-routes: []
+    # Largest packet, in bytes. 0 means 1280.
+    mtu: 0
 
 # Ports that lead to one target, as `network,address,target[,node or group]` or as a map. Android
 # skips ports below 1024.

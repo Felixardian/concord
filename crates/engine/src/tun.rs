@@ -111,19 +111,31 @@ impl FlowHandler for TunFlows {
         if fake || self.device.contains(dst) {
             return false;
         }
-        let sockets = Arc::clone(&self.sockets);
-        let message = message.to_vec();
-        self.tasks.spawn(async move {
-            match sockets
-                .ping(dst, &message, &SockOpts::default(), PING_WAIT)
-                .await
-            {
-                Ok(()) => answer(),
-                Err(err) => tracing::debug!("[ICMP] {dst} did not answer: {err}"),
-            }
-        });
+        echo(&self.sockets, &self.tasks, dst, message, answer);
         true
     }
+}
+
+/// Sends an echo request on from this host, and calls `answer` once its reply is there.
+#[cfg(any(unix, windows))]
+pub(crate) fn echo(
+    sockets: &Arc<Sockets>,
+    tasks: &Tasks,
+    dst: IpAddr,
+    message: &[u8],
+    answer: IcmpAnswer,
+) {
+    let sockets = Arc::clone(sockets);
+    let message = message.to_vec();
+    tasks.spawn(async move {
+        match sockets
+            .ping(dst, &message, &SockOpts::default(), PING_WAIT)
+            .await
+        {
+            Ok(()) => answer(),
+            Err(err) => tracing::debug!("[ICMP] {dst} did not answer: {err}"),
+        }
+    });
 }
 
 fn ids<T: Copy + Into<u32>>(ids: &[T]) -> Vec<IdRange> {

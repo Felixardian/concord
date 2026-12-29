@@ -434,6 +434,7 @@ mod tests {
                 clock: &Arc::new(ClockOffset::default()),
                 resolver: None,
                 trust: None,
+                tunnels: None,
             };
             match made {
                 Some(self_signed) => load_quic(certificate, key, self_signed, &env),
@@ -594,6 +595,7 @@ mod tests {
             clock: &Arc::new(ClockOffset::default()),
             resolver: None,
             trust: None,
+            tunnels: None,
         };
 
         let loaded_inline = load_ech(pem1, &env).unwrap();

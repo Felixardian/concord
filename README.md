@@ -21,7 +21,7 @@ not ship, notably HTTPS interception (MITM) with Surge, Loon, Quantumult X and S
   OpenVPN, MASQUE, Tailscale, EasyTier, NaiveProxy *(not in mihomo)*, TrustTunnel, Gost relay, SSH, SOCKS5 and HTTP; over
   WebSocket, gRPC, HTTP/2, HTTPUpgrade, xhttp, ShadowTLS, JLS, gost-plugin and sing-mux; with ECH and browser TLS fingerprints. The same
   executable also runs protocol server inbounds (`listeners` for Shadowsocks, VMess, VLESS with Vision, Trojan, AnyTLS,
-  TUIC, Hysteria2 with masquerade, TrustTunnel, ShadowTLS v1–v3, sing-mux and Mux.Cool).
+  TUIC, Hysteria2 with masquerade, TrustTunnel, MASQUE CONNECT-IP, ShadowTLS v1–v3, sing-mux and Mux.Cool).
 - **Built-in TUN.** A single native Rust userspace TCP/IP stack (CUBIC, Reno and BBR) on macOS, Linux, Windows and
   Android, beside mixed, HTTP, SOCKS, redirect and TProxy listeners.
 - **Control and embedding API.** JSON-RPC 2.0 with live streams, described by [`schema/api.json`](schema/api.json), and

@@ -246,7 +246,7 @@ fn parse_typed(
         "gost-relay" => ProxyKind::GostRelay(Box::new(gost_relay_opts(f)?)),
         "http" => ProxyKind::Http(parse_http(f)?),
         "wireguard" => ProxyKind::WireGuard(Box::new(parse_wireguard(f)?)),
-        "masque" => ProxyKind::Masque(Box::new(masque::parse(f)?)),
+        "masque" => masque::kind(f)?,
         "openvpn" => ProxyKind::OpenVpn(Box::new(super::openvpn::parse(f)?)),
         "hysteria" => ProxyKind::Hysteria(Box::new(parse_hysteria(f)?)),
         "ssr" => ProxyKind::Ssr(parse_ssr(f)?),

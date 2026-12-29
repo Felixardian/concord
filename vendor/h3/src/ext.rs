@@ -14,6 +14,10 @@ impl Protocol {
     /// RFC 9298 protocol
     pub const CONNECT_UDP: Protocol = Protocol(ProtocolInner::ConnectUdp);
 
+    /// RFC 9484 protocol
+    // Concord: standard IP proxying, which 0.0.8 has no token for.
+    pub const CONNECT_IP: Protocol = Protocol(ProtocolInner::ConnectIp);
+
     /// Cloudflare WARP CONNECT-IP protocol.
     // Concord: fixed protocol token for MASQUE without a dynamic protocol API.
     pub const CF_CONNECT_IP: Protocol = Protocol(ProtocolInner::CfConnectIp);
@@ -24,6 +28,8 @@ impl Protocol {
         match self.0 {
             ProtocolInner::WebTransport => "webtransport",
             ProtocolInner::ConnectUdp => "connect-udp",
+            // Concord: RFC 9484 protocol token.
+            ProtocolInner::ConnectIp => "connect-ip",
             // Concord: Cloudflare WARP protocol token.
             ProtocolInner::CfConnectIp => "cf-connect-ip",
         }
@@ -34,6 +40,8 @@ impl Protocol {
 enum ProtocolInner {
     WebTransport,
     ConnectUdp,
+    // Concord: RFC 9484 protocol token.
+    ConnectIp,
     // Concord: Cloudflare WARP protocol token.
     CfConnectIp,
 }
@@ -48,6 +56,8 @@ impl FromStr for Protocol {
         match s {
             "webtransport" => Ok(Self(ProtocolInner::WebTransport)),
             "connect-udp" => Ok(Self(ProtocolInner::ConnectUdp)),
+            // Concord: RFC 9484 protocol token.
+            "connect-ip" => Ok(Self(ProtocolInner::ConnectIp)),
             // Concord: Cloudflare WARP protocol token.
             "cf-connect-ip" => Ok(Self(ProtocolInner::CfConnectIp)),
             _ => Err(InvalidProtocol),

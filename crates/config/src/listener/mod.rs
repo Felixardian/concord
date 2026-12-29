@@ -9,6 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use concord_common::Address;
 use indexmap::IndexMap;
+use ipnetwork::IpNetwork;
 
 use crate::congestion::{BbrProfile, Congestion};
 use crate::error::{ConfigError, Result};
@@ -83,6 +84,7 @@ pub enum ListenerKind {
     ShadowQuic(Box<ShadowQuicServer>),
     Naive(NaiveServer),
     TrustTunnel(TrustTunnelServer),
+    Masque(MasqueServer),
 }
 
 impl ListenerDef {
@@ -144,6 +146,7 @@ impl ListenerKind {
             ListenerKind::ShadowQuic(_) => "shadowquic",
             ListenerKind::Naive(_) => "naive",
             ListenerKind::TrustTunnel(_) => "trusttunnel",
+            ListenerKind::Masque(_) => "masque",
         }
     }
 }
@@ -570,6 +573,25 @@ pub struct TrustTunnelServer {
     pub congestion: Congestion,
     pub cwnd: u32,
     pub bbr_profile: BbrProfile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MasqueServer {
+    pub users: IndexMap<String, String>,
+    pub tls: Option<TcpTls>,
+    pub path: String,
+    /// The server's own addresses, each with the network its clients get theirs from.
+    pub address: Vec<IpNetwork>,
+    pub advertise_routes: Vec<IpNetwork>,
+    pub mtu: u32,
+    pub versions: HttpVersions,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpVersions {
+    pub h1: bool,
+    pub h2: bool,
+    pub h3: bool,
 }
 
 /// Everything a profile opens besides the fixed ports of the general section.

@@ -26,6 +26,7 @@ mod route;
 mod smart_store;
 mod trust;
 mod tun;
+mod tunnels;
 mod usage;
 mod views;
 

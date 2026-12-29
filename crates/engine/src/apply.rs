@@ -598,6 +598,11 @@ fn build_inbounds(
     Arc<crate::inbounds::Inbounds>,
     Arc<crate::inbounds::Carried>,
 ) {
+    let tunnels: Arc<dyn concord_proxy::server::TunnelStacks> = Arc::new(crate::tunnels::Stacks {
+        sockets: env.sockets.clone(),
+        dns: dns.clone(),
+        limits: env.host.resources.stack_limits(),
+    });
     let resolver: Arc<dyn concord_common::HostResolver> = dns;
     let proxy_tasks = env.proxy_tasks.tasks();
     let none = crate::inbounds::Carried::default();
@@ -612,6 +617,7 @@ fn build_inbounds(
             tasks: &proxy_tasks,
             resolver: &resolver,
             trust,
+            tunnels: &tunnels,
         },
     );
     (Arc::new(inbounds), Arc::new(carried))

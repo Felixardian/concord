@@ -70,14 +70,17 @@ impl StackSend {
     pub(crate) fn offer(&self, packet: Packet) {
         let _ = self.tx.try_send(packet);
     }
+
+    /// Queues `packet` for the stack, waiting for room.
+    pub(crate) async fn push(&self, packet: Packet) -> io::Result<()> {
+        let queued = self.tx.send(packet).await;
+        queued.map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
 }
 
 impl IpSend for StackSend {
     async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
-        self.tx
-            .send(packet.into_bytes())
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+        self.push(packet.into_bytes()).await
     }
 }
 

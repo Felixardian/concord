@@ -48,6 +48,7 @@ pub(super) fn tls_setup() -> TlsSetup {
         clock: &Arc::new(ClockOffset::default()),
         resolver: None,
         trust: None,
+        tunnels: None,
     };
     TlsSetup::new(&unnamed_tls(), &SelfSigned::default(), &env).unwrap()
 }

@@ -171,6 +171,16 @@ pub(crate) fn prepare<D: Device>(
     }))
 }
 
+/// Runs a stack over a device that is no interface of the system, until `stop` or its end.
+pub fn serve_device<D: Device>(
+    options: StackOptions,
+    dev: D,
+    sink: Arc<dyn FlowSink>,
+    stop: CancellationToken,
+) -> io::Result<impl Future<Output = io::Result<()>> + Send> {
+    prepare(options, dev, sink, stop).map(|(run, _ready)| run)
+}
+
 pub(crate) fn flow_key(
     network: Network,
     src: std::net::SocketAddr,

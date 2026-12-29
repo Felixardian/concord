@@ -378,6 +378,10 @@ Concord already takes these from the references; keep them unless the reference 
   Concord's own choices sit on top: ACKs ride on the next TLS message, as in OpenVPN 2.6, where mihomo sends a
   dedicated ACK first; the `ping` and `ping-restart` checks wake when one is due, not on a ticker
   (`adapter/outbound/openvpn.go:454-500`).
+- [language-neutral] **IP packets carried as capsules** are framed into one buffer and written once per batch
+  (`crates/proxy/src/connect_ip/link.rs::LinkSend`), as sing-box `v1.15.0-alpha.17` does (`transport/http/capsule.go:167-195`).
+  A batch is what the stack has queued, so a lone packet does not wait. The buffer is the pool's `COPY_BUFFER_SIZE`,
+  two full TLS records; sing-box's holds up to 73,728 B.
 - [language-neutral] **MASQUE transport and identity defaults** follow mihomo's MTU 1280, QUIC
   initial packet 1242, keepalive 30 s and 20-byte CID (`adapter/outbound/masque.go:208-219`, `:267-275`).
   The certificate lasts one day with serial zero (`transport/masque/masque.go:96-100`). BBR CWND defaults

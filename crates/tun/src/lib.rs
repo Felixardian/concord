@@ -31,6 +31,7 @@ pub use runner::{
 };
 pub use stack::{
     Congestion, DnsConfig, FlowSink, HandlerSink, StackOptions, StackStats, StatsSnapshot,
+    serve_device,
 };
 
 /// Releases cached TCP chunk buffers held by all live TUN stacks back to the allocator.

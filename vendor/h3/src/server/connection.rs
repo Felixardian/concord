@@ -160,6 +160,18 @@ where
         }
     }
 
+    /// Drive the control stream until peer SETTINGS arrive and report HTTP datagram support.
+    // Concord: a server may send HTTP datagrams only once the client's SETTINGS allow them.
+    pub fn poll_peer_datagrams(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, ConnectionError>> {
+        if let Poll::Ready(Err(error)) = self.poll_control(cx) {
+            return Poll::Ready(Err(error));
+        }
+        match self.inner.shared.received_settings() {
+            Some(settings) => Poll::Ready(Ok(settings.enable_datagram())),
+            None => Poll::Pending,
+        }
+    }
+
     /// Initiate a graceful shutdown, accepting `max_request` potentially still in-flight
     ///
     /// See [connection shutdown](https://www.rfc-editor.org/rfc/rfc9114.html#connection-shutdown) for more information.

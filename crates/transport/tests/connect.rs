@@ -24,6 +24,7 @@ mod quic;
 const LIMITS: ConnectLimits = ConnectLimits {
     idle: Duration::from_secs(180),
     max_head: 64 << 10,
+    protocol: None,
 };
 const SOON: Duration = Duration::from_secs(10);
 

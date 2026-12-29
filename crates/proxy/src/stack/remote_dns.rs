@@ -168,6 +168,7 @@ impl RemoteDns {
         if let Some(hit) = self.cached(&key) {
             return Ok(hit);
         }
+        let ipv6 = stack.map_or(self.ipv6, |stack| stack.has_ipv6());
         let connect = &connect;
         let exchange = async |server: &DnsServer, rtype| {
             let (id, wire) = query(host, rtype)?;
@@ -184,7 +185,7 @@ impl RemoteDns {
             timeout(QUERY_TIMEOUT, answered).await?
         };
         let ask = async |server: &DnsServer| {
-            if !self.ipv6 {
+            if !ipv6 {
                 let v4 = exchange(server, RecordType::A).await?;
                 return Ok((
                     LookupIps {

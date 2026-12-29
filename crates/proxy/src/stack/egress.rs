@@ -177,6 +177,10 @@ impl StackRecv {
         }
         Ok(())
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rx.is_empty()
+    }
 }
 
 impl IpRecv for StackRecv {

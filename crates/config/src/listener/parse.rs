@@ -7,6 +7,7 @@ use serde_json::Value;
 
 mod anytls;
 mod jls;
+mod masque;
 mod masquerade;
 mod mieru;
 mod naive;
@@ -21,6 +22,7 @@ mod xhttp;
 
 use self::anytls::anytls_server;
 use self::jls::jls;
+use self::masque::masque_server;
 use self::mieru::mieru_server;
 use self::naive::naive_server;
 use self::quic::{
@@ -42,8 +44,9 @@ use crate::net::parse_port_ranges;
 use crate::privileged_port;
 use crate::report::{Cause, Kind, LoadReport, Notice, Platform, SubjectKind};
 
-/// Every `type` mihomo's `listener/parse.go` knows. Those this core does not serve yet are
-/// skipped with a warning rather than refused, since a listener left closed changes no route.
+/// Every `type` mihomo's `listener/parse.go` knows, and `masque`, which it does not. Those
+/// this core does not serve yet are skipped with a warning rather than refused, since a listener
+/// left closed changes no route.
 pub const LISTENER_TYPES: &[&str] = &[
     "socks",
     "http",
@@ -66,6 +69,7 @@ pub const LISTENER_TYPES: &[&str] = &[
     "mieru",
     "sudoku",
     "trusttunnel",
+    "masque",
 ];
 
 const UNSUPPORTED_TYPES: &[&str] = &["tun", "sudoku"];
@@ -368,6 +372,7 @@ fn parse_listener(map: &Map, platform: Platform) -> R<(ListenerDef, Vec<Ignored>
         "shadowquic" => ListenerKind::ShadowQuic(Box::new(shadowquic_server(&mut f)?)),
         "naive" => ListenerKind::Naive(naive_server(&mut f, &binds)?),
         "trusttunnel" => ListenerKind::TrustTunnel(trusttunnel_server(&mut f)?),
+        "masque" => ListenerKind::Masque(masque_server(&mut f)?),
         "tuic" => {
             let tls = quic_tls(&mut f)?;
             let bbr_profile = bbr_profile(&mut f)?;

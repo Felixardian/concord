@@ -554,6 +554,7 @@ const IN_TYPES: &[&str] = &[
     "TRUSTTUNNEL",
     "SHADOWQUIC",
     "NAIVE",
+    "MASQUE",
     "INNER",
     "SOCKS",
 ];

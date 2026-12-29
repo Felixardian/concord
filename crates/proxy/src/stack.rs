@@ -424,6 +424,12 @@ impl Stack {
         lock(&self.inner).v4 = addr.map(IpAddr::V4);
     }
 
+    /// Moves both of the stack's addresses. A connection from an earlier one keeps it.
+    pub(crate) fn set_addrs(&self, v4: Option<IpAddr>, v6: Option<IpAddr>) {
+        let mut inner = lock(&self.inner);
+        (inner.v4, inner.v6) = (v4, v6);
+    }
+
     fn has_ipv6(&self) -> bool {
         lock(&self.inner).v6.is_some()
     }

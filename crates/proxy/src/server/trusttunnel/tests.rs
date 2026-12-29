@@ -9,6 +9,8 @@ use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use bytes::{Buf, Bytes};
 use concord_common::serve::RunningUdpEndpoint;
 use concord_common::{BoxStream, FlowHandler, FlowMeta, Tasks, UdpFlow, UdpPayload, UdpReply};
@@ -118,6 +120,7 @@ impl Server {
             clock: &Arc::new(concord_common::ClockOffset::default()),
             resolver: None,
             trust: None,
+            tunnels: None,
         };
         let protocol = build(&def, env).unwrap();
         let Some(OnUdp::Endpoint(service)) = protocol.udp else {

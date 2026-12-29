@@ -525,6 +525,30 @@ pub enum MasqueNetwork {
     H3L4Proxy,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectIpVersion {
+    H1,
+    H2,
+    H3,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectIpOpts {
+    pub server: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub path: String,
+    pub headers: IndexMap<String, String>,
+    pub tls: TlsOpts,
+    /// `None` tries HTTP/3 first and falls back.
+    pub network: Option<ConnectIpVersion>,
+    pub mtu: u32,
+    pub ip_stack_congestion_controller: String,
+    pub remote_dns_resolve: bool,
+    pub dns: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MasqueOpts {
     pub server: String,
@@ -697,6 +721,7 @@ impl ProxyDef {
             | ProxyKind::Http(_)
             | ProxyKind::WireGuard(_)
             | ProxyKind::Masque(_)
+            | ProxyKind::ConnectIp(_)
             | ProxyKind::OpenVpn(_)
             | ProxyKind::Hysteria(_)
             | ProxyKind::Ssr(_)

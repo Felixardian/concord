@@ -55,6 +55,7 @@ fn with_env<T>(then: impl FnOnce(&mut ServerEnv<'_>) -> T) -> T {
         clock: &Arc::new(concord_common::ClockOffset::default()),
         resolver: None,
         trust: None,
+        tunnels: None,
     })
 }
 

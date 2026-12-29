@@ -4,7 +4,7 @@ use bytes::BytesMut;
 use quinn_proto::VarInt;
 use quinn_proto::coding::Codec;
 
-pub(super) const HEADER_MAX: usize = 9;
+pub(crate) const HEADER_MAX: usize = 9;
 
 fn quarter_id(stream_id: u64) -> io::Result<VarInt> {
     if stream_id > VarInt::MAX.into_inner() || !stream_id.is_multiple_of(4) {
@@ -16,7 +16,7 @@ fn quarter_id(stream_id: u64) -> io::Result<VarInt> {
     VarInt::from_u64(stream_id / 4).map_err(io::Error::other)
 }
 
-pub(super) fn header_len(stream_id: u64) -> io::Result<usize> {
+pub(crate) fn header_len(stream_id: u64) -> io::Result<usize> {
     let mut raw = [0; HEADER_MAX];
     let mut room = raw.as_mut_slice();
     quarter_id(stream_id)?.encode(&mut room);
@@ -24,7 +24,7 @@ pub(super) fn header_len(stream_id: u64) -> io::Result<usize> {
 }
 
 /// Frames the packet that starts at `HEADER_MAX` in `packet`.
-pub(super) fn encode(stream_id: u64, packet: &mut BytesMut) -> io::Result<()> {
+pub(crate) fn encode(stream_id: u64, packet: &mut BytesMut) -> io::Result<()> {
     let quarter = quarter_id(stream_id)?;
     let mut header = [0; HEADER_MAX];
     let mut available = header.as_mut_slice();
@@ -34,8 +34,8 @@ pub(super) fn encode(stream_id: u64, packet: &mut BytesMut) -> io::Result<()> {
     super::capsule::prepend(packet, header.get(..used).unwrap_or_default())
 }
 
-pub(super) fn decode(stream_id: u64, mut packet: &[u8]) -> io::Result<Option<&[u8]>> {
-    let expected = quarter_id(stream_id)?;
+/// The stream ID `packet` belongs to, and what follows it.
+pub(crate) fn owner(mut packet: &[u8]) -> io::Result<(u64, &[u8])> {
     let quarter = VarInt::decode(&mut packet).map_err(|_| truncated())?;
     if quarter.into_inner() > VarInt::MAX.into_inner() / 4 {
         return Err(io::Error::new(
@@ -43,7 +43,13 @@ pub(super) fn decode(stream_id: u64, mut packet: &[u8]) -> io::Result<Option<&[u
             "HTTP datagram quarter stream ID exceeds the QUIC stream ID range",
         ));
     }
-    if quarter != expected {
+    Ok((quarter.into_inner() * 4, packet))
+}
+
+pub(crate) fn decode(stream_id: u64, packet: &[u8]) -> io::Result<Option<&[u8]>> {
+    quarter_id(stream_id)?;
+    let (stream, mut packet) = owner(packet)?;
+    if stream != stream_id {
         return Ok(None);
     }
     let context = VarInt::decode(&mut packet).map_err(|_| truncated())?;

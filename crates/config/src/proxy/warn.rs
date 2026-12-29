@@ -53,6 +53,7 @@ fn tls_of(kind: &ProxyKind) -> Option<&TlsOpts> {
         ProxyKind::Hysteria(o) => Some(&o.tls),
         ProxyKind::GostRelay(o) => Some(&o.tls),
         ProxyKind::TrustTunnel(o) => Some(&o.tls),
+        ProxyKind::ConnectIp(o) => Some(&o.tls),
         _ => None,
     }
 }
@@ -90,6 +91,7 @@ fn unavailable_congestion(kind: &ProxyKind) -> Option<&str> {
     let name = match kind {
         ProxyKind::WireGuard(o) => &o.ip_stack_congestion_controller,
         ProxyKind::Masque(o) => &o.ip_stack_congestion_controller,
+        ProxyKind::ConnectIp(o) => &o.ip_stack_congestion_controller,
         ProxyKind::OpenVpn(o) => &o.ip_stack_congestion_controller,
         _ => return None,
     };

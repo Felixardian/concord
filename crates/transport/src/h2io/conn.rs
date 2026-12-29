@@ -78,6 +78,17 @@ impl H2Conn {
             .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
     }
 
+    /// Whether the peer takes extended CONNECT (RFC 8441), which only its SETTINGS tell. Needs a
+    /// connection with a ping interval.
+    pub async fn extended_connect(&self) -> io::Result<bool> {
+        let requests = self.requests()?;
+        if requests.is_extended_connect_protocol_enabled() {
+            return Ok(true);
+        }
+        self.activity.settings().await?;
+        Ok(requests.is_extended_connect_protocol_enabled())
+    }
+
     /// A CONNECT left unanswered has the peer pinged.
     pub fn open(
         &self,

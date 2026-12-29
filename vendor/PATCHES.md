@@ -41,10 +41,14 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | h3 | `quic::SendStream::poll_acked` and `RequestStream::poll_acked` | None | Propose with the quinn change, as a way to reset a request without losing its last writes |
 | h3 | Ordinary CONNECT carries no `:scheme` or `:path` | None as of 0.0.8 | Bug-fix PR to hyperium/h3 citing RFC 9114 §4.4 |
 | h3 | `WriteBuf::copy_to_bytes` hands over a payload without copying it | None as of 0.0.8 | Propose to hyperium/h3 with the h3-quinn change |
+| h3 | More fields than a `HeaderMap` holds are an error | None as of 0.0.8 | Bug-fix PR to hyperium/h3; h2 takes the same care |
+| h3 | `ext::Protocol::CONNECT_IP` | None | Propose to hyperium/h3, beside its `CONNECT_UDP` |
 | h3 | `ext::Protocol::CF_CONNECT_IP` | None | None planned: only the WARP MASQUE client uses it |
 | h3 | Opt-in omission of disabled extension settings | None | None planned: only the MASQUE client's SETTINGS use it |
 | h3 | Read WARP's draft-00 datagram setting as the peer's datagram support | None | None planned: only WARP sends the draft-00 setting |
 | h3 | `client::Connection::poll_peer_datagrams` | None | Propose to hyperium/h3 with the MASQUE CONNECT-IP use |
+| h3 | `client::Connection::peer_extended_connect` | None | Propose to hyperium/h3 with `poll_peer_datagrams` |
+| h3 | `server::Connection::poll_peer_datagrams` | None | Propose to hyperium/h3 with the client's |
 | h3 | `client::SendRequest::peer_going_away` | None | Propose to hyperium/h3 with the connection holders' use |
 | h3-quinn | Public `SendStream::new` and `RecvStream::new` | None | Propose to hyperium/h3 |
 | h3-quinn | `SendStream` gives quinn owned chunks | None as of 0.0.10 | PR to hyperium/h3 |
@@ -166,10 +170,14 @@ and a row that holds several fixes says which fix each revert or mutation took a
 | h3 | `quic::SendStream::poll_acked` and `RequestStream::poll_acked` | A client could not reset a request after its last bytes were acknowledged; a reset abandoned bytes in flight | A NaiveProxy tunnel over HTTP/3 ends with RESET_STREAM as naiveproxy's does without losing its last upload | none | API: `crates/proxy/src/naive/h3_tests.rs::a_quic_tunnel_is_reset_only_once_its_writes_are_acknowledged`, `crates/proxy/src/naive/h3_tests.rs::a_closed_quic_tunnel_sends_its_writes_then_resets_the_stream` |
 | h3 | Ordinary CONNECT carries no `:scheme` or `:path` | h3 sends `:scheme` and `:path` on an ordinary CONNECT, which RFC 9114 §4.4 forbids | HTTP/3 CONNECT from the NaiveProxy outbound is accepted by servers that enforce §4.4; no rejecting server is recorded | none | Reverted: `crates/proxy/tests/h3_settings.rs::h3_connect_qpack_omits_scheme_and_path_while_other_requests_match_upstream` |
 | h3 | `WriteBuf::copy_to_bytes` hands over a payload without copying it | `Buf`'s default copies every byte into a new allocation, even from a `Bytes` payload | Uploads over HTTP/3 (xhttp, NaiveProxy, MASQUE) and the Hysteria 2 masquerade's bodies cost one copy less, with the h3-quinn change. No measurement | none | Reverted: `crates/transport/src/xhttp/h3/tests.rs::an_h3_body_is_sent_from_its_own_memory_and_let_go_afterwards` |
+| h3 | More fields than a `HeaderMap` holds are an error | `HeaderMap::with_capacity` and `append` panic past 24,576 fields, which fit in a field section of 1 MiB | A peer cannot end the task that reads its request or response, before it authenticates in the case of a listener (Hysteria 2, TrustTunnel, MASQUE, and every HTTP/3 client) | none | Reverted: `crates/proxy/tests/h3_settings.rs::a_message_with_more_fields_than_a_header_map_holds_is_refused` |
+| h3 | `ext::Protocol::CONNECT_IP` | RFC 9484's extended CONNECT names the `connect-ip` protocol, which h3's `Protocol` cannot carry | Standard CONNECT-IP over HTTP/3, by the client and the server | none: the token is RFC 9484's (A) | API: `crates/proxy/tests/h3_settings.rs::h3_connect_ip_is_decoded_from_a_real_request_stream` |
 | h3 | `ext::Protocol::CF_CONNECT_IP` | Cloudflare WARP's extended CONNECT names the `cf-connect-ip` protocol, which h3's `Protocol` cannot carry | MASQUE CONNECT-IP to WARP. Live WARP is not measured | none: the token is WARP's | API: `crates/proxy/tests/h3_settings.rs::h3_cf_connect_ip_is_decoded_from_a_real_request_stream` |
 | h3 | Opt-in omission of disabled extension settings | h3 sends disabled extension settings as zeros, where quic-go's MASQUE client leaves them out | MASQUE SETTINGS bytes match quic-go's. No observer that tells them apart is known | none | API: `crates/proxy/tests/h3_settings.rs::h3_settings_omit_disabled_extensions_only_when_opted_in` |
 | h3 | Read WARP's draft-00 datagram setting as the peer's datagram support | WARP advertises datagram support only with the draft-00 setting, which h3 does not read | MASQUE CONNECT-IP sees that WARP takes datagrams. Live WARP is not measured | Setting `0x276`: draft-ietf-masque-h3-datagram-00 (A) | Reverted: `crates/proxy/tests/h3_settings.rs::a_peer_with_only_warps_draft_00_datagram_setting_supports_datagrams` |
 | h3 | `client::Connection::poll_peer_datagrams` | CONNECT-IP must know the peer's datagram setting before it opens, and h3 exposes the peer's SETTINGS only behind its internal-API feature | MASQUE CONNECT-IP does not open before the peer's datagram support is known | none | API: `crates/proxy/tests/h3_settings.rs::peer_datagram_support_is_answered_from_the_peers_settings_once_they_arrive` |
+| h3 | `client::Connection::peer_extended_connect` | A client may send an extended CONNECT only once the server's SETTINGS allow one (RFC 9220 §3), and h3 exposes those only behind its internal-API feature | Standard CONNECT-IP goes over HTTP/2 to a server whose HTTP/3 does not take it, rather than failing | none | API: `crates/proxy/tests/h3_settings.rs::a_client_learns_whether_the_server_takes_extended_connect` |
+| h3 | `server::Connection::poll_peer_datagrams` | A server may send HTTP datagrams only once the client's SETTINGS allow them (RFC 9297 §2.1.1), and h3 exposes those only behind its internal-API feature | The CONNECT-IP server sends packets as datagrams to a client that takes them, and as capsules to one that does not | none | API: `crates/proxy/tests/h3_settings.rs::a_server_learns_datagram_support_from_the_clients_settings` |
 | h3 | `client::SendRequest::peer_going_away` | A client learns of a GOAWAY only from the request it refuses, and h3 exposes the state only behind its internal-API feature | A connection the server is leaving takes no new request (HTTP/3 of xhttp, TrustTunnel, MASQUE L4, the NaiveProxy outbound and DoH3), so none fails for it | none | API: `crates/proxy/tests/h3_settings.rs::a_goaway_shows_before_the_next_request_is_asked_for` |
 | h3-quinn | Public `SendStream::new` and `RecvStream::new` | The Hysteria 2 server reads the type a bidirectional stream opens with (`0x401` for TCP, sing-quic `hysteria2/service.go:337-355`) before h3 sees it, so it must build h3 streams itself | Hysteria 2 server serves TCP requests next to HTTP/3 authentication | Stream type `0x401`: sing-quic `hysteria2/service.go:337-355` (A, protocol constant) | API: `crates/proxy/src/server/hysteria2/tests.rs::a_wrong_password_gets_the_404_and_no_tcp_is_served_before_authentication` |
 | h3-quinn | `SendStream` gives quinn owned chunks | `poll_write` takes a slice, which quinn copies because it keeps written bytes until they are acknowledged | As the h3 `WriteBuf::copy_to_bytes` row | none | Reverted: `crates/transport/src/xhttp/h3/tests.rs::an_h3_body_is_sent_from_its_own_memory_and_let_go_afterwards` |
@@ -1205,10 +1213,13 @@ The package archive checksum is `10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662
 - `src/config.rs`, `src/client/builder.rs`: a default-off legacy HTTP datagram switch advertises `0x276: 1`
   for MASQUE peers, alongside the standard setting. The default encoding is unchanged. The byte-level QUIC
   contracts are in `crates/proxy/tests/h3_settings.rs`; the off-switch golden was captured from unpatched 0.0.8.
+- `src/ext.rs`: the `CONNECT_IP` protocol token of RFC 9484, beside upstream's `CONNECT_UDP`.
 - `src/ext.rs`: the fixed `CF_CONNECT_IP` protocol token sends and decodes Cloudflare WARP extended CONNECT
   requests. Existing protocol values and defaults are unchanged; there is no dynamic protocol API.
 - `src/proto/headers.rs`: ordinary CONNECT omits `:scheme`/`:path` as RFC 9114 section 4.4 requires;
   extended CONNECT and other methods keep their original bytes. Consider reporting this fix upstream.
+- `src/proto/headers.rs`: decoded fields go into the `HeaderMap` with its fallible calls, so a message with more of
+  them than it holds is malformed (`H3_MESSAGE_ERROR`) where upstream panics.
 - `src/config.rs`, `src/client/builder.rs`: default-off omission of disabled extension settings, used only by
   MASQUE to match quic-go's IP and L4 SETTINGS profiles. Other H3 clients retain their original bytes.
 - `src/config.rs`, `src/proto/frame.rs`: peer datagram support also recognizes and retains WARP's draft-00
@@ -1217,6 +1228,9 @@ The package archive checksum is `10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662
   `send_request` already checks. Withdraw by dropping the method.
 - `src/shared_state.rs`, `src/client/connection.rs`: a read-only poll for received peer datagram SETTINGS lets
   CONNECT-IP wait for and validate peer support without enabling h3's internal API feature.
+- `src/client/connection.rs`: `Connection::peer_extended_connect` reads the server's extended CONNECT setting from the
+  same SETTINGS. Withdraw by dropping the method.
+- `src/server/connection.rs`: the same poll for a server, over the client's SETTINGS.
 - `src/proto/frame.rs`, `src/frame.rs`, `src/error/internal_error.rs`: the frame decoder discards an unknown
   frame's payload as it arrives instead of waiting to buffer it whole, and decides on the others from the frame
   header: a SETTINGS frame over 8 KiB is `Settings(Exceeded)`, a CANCEL_PUSH, GOAWAY or MAX_PUSH_ID longer than one
