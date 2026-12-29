@@ -2590,7 +2590,7 @@ async fn a_selection_change_of_a_config_taken_over_is_not_reported_after_the_one
         let stop = CancellationToken::new();
         let task = tokio::spawn(super::proxies::report_selection_changes(
             store,
-            outbounds.clone(),
+            Arc::downgrade(outbounds),
             engine.env.tunnel.clone(),
             engine.config.changes.clone(),
             stop.clone(),

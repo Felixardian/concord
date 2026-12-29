@@ -148,7 +148,6 @@ impl Engine {
             selections: &selections,
             options: &plan.options,
             previous,
-            body_of: matches!(plan.accept, Accept::Fresh { .. }).then_some(&mitm_term),
         };
         crate::oom::release_shared_pools();
         let candidate::Candidate {
@@ -172,7 +171,16 @@ impl Engine {
         peer_ports::refuse_own_ports(applied, controller, state.listeners.system_proxy())?;
         #[cfg(any(test, feature = "test-support"))]
         self.pause_after_setup_read().await;
-        let Saving { save, target, pins } = saving(&home, save, fallback.as_ref(), plan.accept)?;
+        let Saving { save, target, pins } = self
+            .saving(
+                &home,
+                &mitm_term,
+                &built,
+                save,
+                fallback.as_ref(),
+                plan.accept,
+            )
+            .await?;
         let prepared_mitm = self
             .mitm
             .prepare_apply(
@@ -386,62 +394,73 @@ impl Engine {
             ),
         })
     }
-}
 
-/// What the commit saves. A host's own profile is saved with every file it read, in the body its
-/// candidate left; the header the commit writes names it. A replay and a legacy setup save nothing.
-fn saving(
-    home: &Arc<HomeDir>,
-    save: Option<candidate::ToSave>,
-    fallback: Option<&candidate::Fallback>,
-    accept: Accept,
-) -> Result<Saving, Failure> {
-    use crate::accepted::{Kept, Saved, Target};
-    use candidate::ToSave;
-    let mut header = match accept {
-        Accept::Own => {
-            let save = match save {
-                Some(ToSave::Text(text)) => Save::Working(text),
-                _ => Save::Nothing,
-            };
-            return Ok(Saving {
-                save,
-                target: None,
-                pins: Arc::default(),
-            });
-        }
-        Accept::Replay(target, pins) => {
-            return Ok(Saving {
-                save: Save::Nothing,
-                target: Some(target),
-                pins,
-            });
-        }
-        Accept::Fresh { header, .. } => header,
-    };
-    let pins = match (fallback, save) {
-        (Some(fallback), _) => {
-            header.outcome = Saved::Fallback {
-                reason: fallback.reason.clone(),
-            };
-            Arc::default()
-        }
-        (None, Some(ToSave::Body(body, pins))) => {
-            header.body = Some(body);
-            Arc::new(pins)
-        }
-        (None, _) => return Err(Failure::core("a host's profile left nothing to save")),
-    };
-    let save = Save::Header(Box::new(header.clone()));
-    let target = Target {
-        header,
-        kept: Kept::Saved(home.clone()),
-    };
-    Ok(Saving {
-        save,
-        target: Some(target),
-        pins,
-    })
+    /// What the commit saves. A host's own profile is saved with every file it read, in a
+    /// body made durable here; the header the commit writes names it. A replay and a legacy
+    /// setup save nothing.
+    async fn saving(
+        &self,
+        home: &Arc<HomeDir>,
+        mitm_term: &mitm::ActiveTerm,
+        built: &apply::Built,
+        save: Option<apply::ToSave>,
+        fallback: Option<&candidate::Fallback>,
+        accept: Accept,
+    ) -> Result<Saving, Failure> {
+        use crate::accepted::{Kept, Saved, Target};
+        let mut header = match accept {
+            Accept::Own => {
+                let save = save.map_or(Save::Nothing, |(text, _)| Save::Working(text));
+                return Ok(Saving {
+                    save,
+                    target: None,
+                    pins: Arc::default(),
+                });
+            }
+            Accept::Replay(target, pins) => {
+                return Ok(Saving {
+                    save: Save::Nothing,
+                    target: Some(target),
+                    pins,
+                });
+            }
+            Accept::Fresh { header, .. } => header,
+        };
+        let pins = match (fallback, save) {
+            (Some(fallback), _) => {
+                header.outcome = Saved::Fallback {
+                    reason: fallback.reason.clone(),
+                };
+                Arc::default()
+            }
+            (None, Some((profile, modules))) => {
+                let read = mitm_term.pin_reader(&built.mitm, &built.modules);
+                let home = home.clone();
+                let (body, pins) = ops::on_parse_stack(move || {
+                    let content = crate::accepted::Content {
+                        profile,
+                        modules,
+                        resources: read(),
+                    };
+                    crate::accepted::write_body(&home, content)
+                })
+                .await??;
+                header.body = Some(body);
+                Arc::new(pins)
+            }
+            (None, None) => return Err(Failure::core("a host's profile left nothing to save")),
+        };
+        let save = Save::Header(Box::new(header.clone()));
+        let target = Target {
+            header,
+            kept: Kept::Saved(home.clone()),
+        };
+        Ok(Saving {
+            save,
+            target: Some(target),
+            pins,
+        })
+    }
 }
 
 fn loads_its_profile(origin: Origin, source: &ProfileSource) -> bool {

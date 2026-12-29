@@ -221,7 +221,7 @@ impl Live {
             .own
             .spawn_to_end(super::proxies::report_selection_changes(
                 self.selections,
-                self.outbounds,
+                Arc::downgrade(&self.outbounds),
                 env.tunnel.clone(),
                 engine.config.changes.clone(),
                 applied.stop.clone(),

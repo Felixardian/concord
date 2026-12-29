@@ -352,6 +352,56 @@ mod tests {
         tasks.wait().await;
     }
 
+    async fn load_all(providers: &RuleProviders) {
+        for provider in &providers.list {
+            providers.initial(provider).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_apply_parses_a_rule_file_again_only_when_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join("p.list"), "a.test\n").unwrap();
+        let (first, _) = loaded(home).await;
+        let (second, geo) = providers(home);
+        second.carry_from(&first);
+        load_all(&second).await;
+        let set = |of: &RuleProviders| of.get("p").unwrap().handle.load();
+        assert!(Arc::ptr_eq(&set(&first), &set(&second)));
+        assert!(matches(&second, &geo, "a.test"));
+
+        std::fs::write(home.join("p.list"), "b.test\n").unwrap();
+        let (third, geo) = providers(home);
+        third.carry_from(&second);
+        load_all(&third).await;
+        assert!(matches(&third, &geo, "b.test") && !matches(&third, &geo, "a.test"));
+    }
+
+    #[tokio::test]
+    async fn a_rule_file_that_names_another_set_follows_the_one_of_the_config_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join("p.list"), "AND,((RULE-SET,q),(NETWORK,TCP))\n").unwrap();
+        std::fs::write(home.join("old.list"), "a.test\n").unwrap();
+        std::fs::write(home.join("new.list"), "b.test\n").unwrap();
+        let config = |path: &str| {
+            let mut named = def(Some(RuleBehavior::Domain), None);
+            named.name = "q".into();
+            named.source = RuleSource::File { path: path.into() };
+            let naming = def(Some(RuleBehavior::Classical), Some(RuleFormat::Text));
+            providers_of(home, vec![naming, named])
+        };
+        let (old, geo) = config("old.list");
+        load_all(&old).await;
+        assert!(matches(&old, &geo, "a.test"));
+
+        let (new, geo) = config("new.list");
+        new.carry_from(&old);
+        load_all(&new).await;
+        assert!(matches(&new, &geo, "b.test") && !matches(&new, &geo, "a.test"));
+    }
+
     #[tokio::test]
     async fn an_update_removes_the_compiled_file_it_replaces() {
         let dir = tempfile::tempdir().unwrap();

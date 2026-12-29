@@ -140,7 +140,6 @@ impl RuleProvider {
         }
     }
 
-    /// The contents in force are those of the source just read.
     fn set_unchanged(&self, compiled: Option<String>, at: Option<SystemTime>) {
         *lock(&self.compiled) = compiled;
         self.set_updated_at(at.unwrap_or_else(SystemTime::now));
@@ -253,8 +252,8 @@ impl RuleProviders {
         self.list.iter().find(|provider| provider.def.name == name)
     }
 
-    /// Keep matching until the first load, but only for the same source and interpretation. The
-    /// digest goes along when it alone tells whether the first load would make the same contents.
+    /// Keep matching until the first load, but only for the same source and interpretation.
+    /// The digest goes along when it alone tells whether that load would make the same contents.
     pub fn carry_from(&self, previous: &Self) {
         let mut by_name = HashMap::with_capacity(previous.list.len());
         for old in &previous.list {
@@ -452,8 +451,7 @@ impl RuleProviders {
         Ok((Payload::Read(bytes), modified))
     }
 
-    /// Keeps the contents carried from the last config while `path` holds the source they were
-    /// parsed from. True means it is due for an update; `None` leaves the load to be done.
+    /// `Some` when the carried contents stay, true if they are due for an update.
     async fn keep_carried(&self, provider: &RuleProvider, path: &Path) -> Option<bool> {
         let gate = provider.gate.clone().lock_owned().await;
         let carried = (*gate).filter(|_| provider.updated_at().is_none())?;

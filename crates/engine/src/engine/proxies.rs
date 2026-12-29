@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use concord_common::{Change, Excerpt, Origin};
@@ -161,7 +161,7 @@ impl Engine {
 /// only once the saver has been handed over, so it no longer says which config is in force.
 pub(super) async fn report_selection_changes(
     selections: Arc<SelectionStore>,
-    outbounds: Arc<concord_group::Outbounds>,
+    outbounds: Weak<concord_group::Outbounds>,
     tunnel: concord_tunnel::Tunnel,
     changes: Changes,
     stop: CancellationToken,
@@ -172,10 +172,9 @@ pub(super) async fn report_selection_changes(
             picks = selections.take_changes() => picks,
         };
         let mut numbering = changes.lock().await;
-        if !tunnel
-            .runtime()
-            .is_some_and(|installed| Arc::ptr_eq(&installed.outbounds, &outbounds))
-        {
+        if !tunnel.runtime().is_some_and(|installed| {
+            std::ptr::eq(Arc::as_ptr(&installed.outbounds), outbounds.as_ptr())
+        }) {
             return;
         }
         for (group, pick) in picks {
