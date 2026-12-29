@@ -58,6 +58,10 @@
   `x-padding-placement` to `queryInHeader`, `header`, `cookie` or `query`, or remove the key to use its default.
 - After a restart, a select group whose saved node Concord cannot run refuses connections until another node is picked.
   A standalone core sent them through another node before.
+- With no `exit-node` set under `mesh.tailscale`, the `GLOBAL` group that Concord adds no longer lists `TAILSCALE`,
+  which could not reach the Internet. In global mode with `TAILSCALE` selected, clearing the exit node now sends
+  traffic `DIRECT`, where connections outside the tailnet were refused before; setting one again brings the selection
+  back. Rules and groups that name `TAILSCALE` are not affected.
 
 ### Features
 

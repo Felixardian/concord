@@ -609,7 +609,8 @@ mesh:
     ephemeral: false
     # Reach the subnets other devices share.
     accept-routes: false
-    # Device whose Internet access to use: its name or address, or `auto:any`. Empty uses none.
+    # Device whose Internet access to use: its name or address, or `auto:any`. Empty uses none, and
+    # keeps `TAILSCALE` out of the GLOBAL added where you define none.
     exit-node: ""
     # Does not change where traffic goes. To reach your own LAN directly, send its addresses to DIRECT in the rules.
     exit-node-allow-lan-access: false

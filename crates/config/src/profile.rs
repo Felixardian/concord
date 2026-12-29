@@ -580,10 +580,9 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     validate_dialers(&proxies, &names)?;
     validate_mesh_dialer(&mesh, &names)?;
     if !names.groups.contains(GLOBAL) {
-        let extra: &[&str] = if mesh.tailscale.is_some() {
-            &[concord_common::mesh::TAILSCALE]
-        } else {
-            &[]
+        let extra: &[&str] = match &mesh.tailscale {
+            Some(tailnet) if !tailnet.exit_node.is_empty() => &[concord_common::mesh::TAILSCALE],
+            _ => &[],
         };
         groups.push(GroupDef::global(&proxy_names, &groups, extra));
     }
@@ -1541,8 +1540,7 @@ proxy-groups:
         assert_eq!(all.proxies, ["hop"]);
         let pick = profile.groups.iter().find(|g| g.name == "pick").unwrap();
         assert_eq!(pick.proxies, ["TAILSCALE", "DIRECT"]);
-        let global = profile.groups.iter().find(|g| g.name == "GLOBAL").unwrap();
-        assert!(global.proxies.iter().any(|p| p == "TAILSCALE"));
+        assert_eq!(profile.rules.get(0), Some("DOMAIN,exit.test,TAILSCALE"));
 
         assert!(
             error(
@@ -1569,6 +1567,27 @@ proxy-groups:
         )
         .unwrap();
         assert_eq!(without_mesh.proxies[0].name, "TAILSCALE");
+    }
+
+    #[test]
+    fn the_added_global_lists_the_tailnet_only_with_an_exit_node() {
+        let global = |exit: &str, groups: &str| {
+            let profile = load_text(&format!(
+                "mesh:\n  tailscale: {{enable: true, exit-node: '{exit}'}}\n\
+                 proxies:\n  - {{name: a, type: direct}}\n{groups}"
+            ))
+            .unwrap();
+            let global = profile.groups.into_iter().find(|g| g.name == "GLOBAL");
+            global.unwrap().proxies
+        };
+        for none in ["", " "] {
+            assert_eq!(global(none, ""), ["DIRECT", "REJECT", "a"]);
+        }
+        for exit in ["100.64.0.1", "auto:any"] {
+            assert_eq!(global(exit, ""), ["DIRECT", "REJECT", "TAILSCALE", "a"]);
+        }
+        let own = "proxy-groups:\n  - {name: GLOBAL, type: select, proxies: [a, TAILSCALE]}\n";
+        assert_eq!(global("", own), ["a", "TAILSCALE"]);
     }
 
     #[test]

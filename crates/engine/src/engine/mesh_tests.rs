@@ -405,6 +405,53 @@ async fn production_mesh_follows_engine_lifecycle_and_wires_tailscale_builtin() 
     engine.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn global_left_on_the_tailnet_goes_direct_while_no_exit_node_is_set() {
+    for owns_profile in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(quiet_config());
+        engine
+            .init_async(dir.path().to_str().unwrap(), 0)
+            .await
+            .unwrap();
+        engine.set_profile_controller(owns_profile);
+        let now_with = async |exit: &str, picked: &str| {
+            let config = format!(
+                "mode: global\nmesh:\n  tailscale: {{enable: true, control-url: 'http://127.0.0.1:9', \
+                 ephemeral: true, exit-node: '{exit}'}}\n"
+            );
+            std::fs::write(dir.path().join("config.yaml"), config).unwrap();
+            let mut request = setup_request();
+            // A core that owns its profile goes by the pick it saved itself.
+            if !owns_profile && !picked.is_empty() {
+                request.selected = [("GLOBAL".to_owned(), picked.to_owned())].into();
+            }
+            engine.host_setup(request).await.unwrap();
+            let mut listed = engine.proxy_views().proxies.into_iter();
+            listed.find_map(|(_, view)| match view {
+                concord_group::ProxyView::Group(group) if &*group.name == "GLOBAL" => group.now,
+                _ => None,
+            })
+        };
+
+        assert_eq!(now_with("auto:any", "").await.as_deref(), Some("DIRECT"));
+        engine.select("GLOBAL", "TAILSCALE").await.unwrap();
+        for (exit, now) in [
+            ("auto:any", "TAILSCALE"),
+            ("", "DIRECT"),
+            ("100.64.0.1", "TAILSCALE"),
+        ] {
+            let found = now_with(exit, "TAILSCALE").await;
+            assert_eq!(
+                found.as_deref(),
+                Some(now),
+                "{exit:?}, owns its profile: {owns_profile}"
+            );
+        }
+        engine.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn mesh_state_dir_enforces_protected_home_confinement() {
     let dir = tempfile::tempdir().unwrap();
