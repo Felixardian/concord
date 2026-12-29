@@ -1196,6 +1196,7 @@ fn test_runtime_built(
             ..Default::default()
         },
         refuse_all: profile.refuse_all,
+        pinned: Box::default(),
     });
     tunnel.install(runtime.clone());
     tunnel.set_status(TunnelStatus::Running);

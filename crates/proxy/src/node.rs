@@ -81,8 +81,8 @@ impl Egress {
     }
 
     pub(crate) fn underlay(&self) -> concord_common::Underlay<'_> {
-        match self.via {
-            Some(_) => concord_common::Underlay::Dialer,
+        match self.via() {
+            Some(via) => concord_common::Underlay::Dialer(via),
             None => concord_common::Underlay::Own,
         }
     }

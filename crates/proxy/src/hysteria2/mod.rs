@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use concord_common::session_slot::SessionSlot;
-use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession, Tasks};
+use concord_common::{
+    Address, BoxStream, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession, Tasks,
+};
 use concord_config::proxy::{Hysteria2Opts, ProxyDef};
 use concord_quic::{
     Brutal, Hop, MAX_IDLE, ObfsSpec, QuicStream, SharedConn, Transport, bbr_window, io_error,
@@ -231,6 +233,10 @@ impl Outbound for Hysteria2 {
         if let Some(conn) = self.current.reset() {
             conn.close();
         }
+    }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(&self.current)
     }
 }
 

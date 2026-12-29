@@ -420,6 +420,11 @@ impl RouteProgram {
         self.providers.upgrade()?.memory_usage()
     }
 
+    /// Every policy a rule of the main or a sub-rule list names, disabled rules included.
+    pub fn targets(&self) -> impl Iterator<Item = &str> {
+        self.targets.iter().map(|target| &**target)
+    }
+
     pub(crate) fn target_name(&self, id: u32) -> &str {
         self.targets.get(id as usize).map_or("", |t| &**t)
     }

@@ -12,7 +12,7 @@ fn-lines crates/rules/src/eval.rs::Ev::eval 129
 fn-lines tools/bench/src/cases.rs::build 273
 fn-lines tools/bench/src/main.rs::run 275
 string-errors bins/desktop 3
-string-errors crates/group 4
+string-errors crates/group 3
 string-errors crates/mitm 8
 string-errors crates/proxy 15
 string-errors crates/rules 3

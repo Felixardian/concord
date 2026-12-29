@@ -119,8 +119,8 @@ pub use flow::{
 };
 #[cfg(feature = "io")]
 pub use outbound::{
-    DialCx, DialEnv, Found, HostResolver, LookupIps, MeshName, NameAnswer, NodeDialer, Outbound,
-    OutboundInfo, SockOpts, SocketFactory, Underlay, arrange, candidates,
+    DialCx, DialEnv, Found, HostResolver, IdleConnections, LookupIps, MeshName, NameAnswer,
+    NodeDialer, Outbound, OutboundInfo, SockOpts, SocketFactory, Underlay, arrange, candidates,
 };
 pub use outbound_kind::OutboundKind;
 #[cfg(feature = "io")]

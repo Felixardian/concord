@@ -509,6 +509,28 @@ async fn a_session_a_reset_ends_closes_without_disconnect() {
     );
 }
 
+#[tokio::test]
+async fn a_node_not_kept_idle_closes_its_session_after_the_last_channel() {
+    let (port, ended) = serve_reporting().await;
+    let outbound = client(port, json!({"password": "hunter2"})).unwrap();
+    let (ended, closed) = (tokio::sync::Mutex::new(ended), AtomicUsize::new(0));
+    let dials = || {
+        let alive = usize::from(outbound.idle().unwrap().hold().is_some());
+        closed.load(Ordering::SeqCst) + alive
+    };
+    let next_end = async || {
+        let mut ended = ended.lock().await;
+        let end = tokio::time::timeout(Duration::from_secs(5), ended.recv()).await;
+        end.expect("the idle session stayed open").unwrap().ok();
+        closed.fetch_add(1, Ordering::SeqCst);
+    };
+    crate::testing::lets_go_when_idle(&*outbound, dials, next_end).await;
+    assert!(
+        ended.lock().await.try_recv().is_err(),
+        "a session was dialed over"
+    );
+}
+
 #[test]
 fn bad_key_material_is_reported_at_build_time() {
     assert!(client(1, json!({"private-key": "/no/such/key"})).is_err());

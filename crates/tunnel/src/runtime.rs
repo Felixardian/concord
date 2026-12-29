@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use concord_common::dns_relay::DnsHijack;
-use concord_common::mesh::MeshClaims;
+use concord_common::mesh::{MeshClaims, TAILSCALE};
 use concord_common::packet::PacketSession;
 use concord_common::scripts::ScriptHooks;
 use concord_common::{
@@ -58,6 +58,7 @@ pub struct Runtime {
     live: ArcSwap<LiveOptions>,
     pub(crate) owner_cache: OwnerCache,
     refuse_all: bool,
+    pinned: Box<[Box<str>]>,
 }
 
 pub struct Parts {
@@ -74,6 +75,8 @@ pub struct Parts {
     pub live: LiveOptions,
     /// Whether every flow but the core's own is refused.
     pub refuse_all: bool,
+    /// The policies the config sends something through whatever the mode.
+    pub pinned: Box<[Box<str>]>,
 }
 
 impl Runtime {
@@ -99,7 +102,21 @@ impl Runtime {
             live: ArcSwap::from_pointee(parts.live),
             owner_cache: OwnerCache::default(),
             refuse_all: parts.refuse_all,
+            pinned: parts.pinned,
         }
+    }
+
+    /// Has the nodes traffic can take now keep their idle connections, and no other node.
+    pub fn keep_referenced(&self) {
+        let (ruled, fixed) = match self.live().mode {
+            TunnelMode::Rule => (Some(self.program.targets()), None),
+            TunnelMode::Global => (None, Some("GLOBAL")),
+            TunnelMode::Direct => (None, Some("DIRECT")),
+        };
+        let pinned = self.pinned.iter().map(|name| &**name);
+        let mesh = self.mesh.as_ref().map(|_| TAILSCALE);
+        let names = pinned.chain(ruled.into_iter().flatten());
+        self.outbounds.refer_to(names.chain(fixed).chain(mesh));
     }
 
     /// The core's own flows stay open: what the next config downloads goes through this one.

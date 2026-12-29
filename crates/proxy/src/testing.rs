@@ -21,9 +21,11 @@ use concord_net::Sockets;
 use concord_platform::NativePlatform;
 use futures_util::task::AtomicWaker;
 
+mod idle;
 mod link;
 mod relay;
 
+pub(crate) use idle::{echo_once, lets_go_when_idle};
 pub(crate) use link::link;
 pub(crate) use relay::{outbound, send_round};
 

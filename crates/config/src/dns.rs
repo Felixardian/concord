@@ -649,6 +649,23 @@ impl DnsConfig {
             .collect()
     }
 
+    pub fn upstream_proxy_names(&self) -> impl Iterator<Item = &str> {
+        let direct = [
+            &self.nameserver,
+            &self.fallback,
+            &self.default_nameserver,
+            &self.proxy_server_nameserver,
+            &self.direct_nameserver,
+        ];
+        let lists = direct.into_iter().flatten();
+        let policies = self
+            .nameserver_policy
+            .iter()
+            .chain(&self.proxy_server_nameserver_policy)
+            .flat_map(|entry| entry.servers.iter());
+        lists.chain(policies).filter_map(|up| up.proxy.as_deref())
+    }
+
     /// With `ipv6` off mihomo drops `fake-ip-range6` before reading it (`parseIPV6`). A number
     /// out of range takes its default, returned as a note.
     pub fn read(map: &Map, ipv6: bool) -> Result<(DnsConfig, Vec<Ignored>)> {
@@ -663,25 +680,6 @@ mod tests {
     use super::*;
     use crate::keys::dns_defaults;
     use serde_json::json;
-
-    impl DnsConfig {
-        pub(crate) fn upstream_proxy_names(&self) -> impl Iterator<Item = &str> {
-            let direct = [
-                &self.nameserver,
-                &self.fallback,
-                &self.default_nameserver,
-                &self.proxy_server_nameserver,
-                &self.direct_nameserver,
-            ];
-            let lists = direct.into_iter().flatten();
-            let policies = self
-                .nameserver_policy
-                .iter()
-                .chain(&self.proxy_server_nameserver_policy)
-                .flat_map(|entry| entry.servers.iter());
-            lists.chain(policies).filter_map(|up| up.proxy.as_deref())
-        }
-    }
 
     fn dns_with(patch: serde_json::Value) -> Result<DnsConfig> {
         let mut map = dns_defaults();

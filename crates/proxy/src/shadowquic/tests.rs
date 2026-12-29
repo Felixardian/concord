@@ -370,6 +370,19 @@ async fn a_connect_stream_carries_bytes_to_the_target() {
 }
 
 #[tokio::test]
+async fn a_node_not_kept_idle_closes_its_connection_after_the_last_stream() {
+    let (port, seen, server) = running(Quirks::default()).await;
+    let node = outbound(port, plain());
+    let dials = || seen.accepted.load(Ordering::SeqCst);
+    let closed = async || {
+        tokio::time::timeout(Duration::from_secs(5), server.wait_idle())
+            .await
+            .expect("the idle connection stayed open");
+    };
+    crate::testing::lets_go_when_idle(&node, dials, closed).await;
+}
+
+#[tokio::test]
 async fn a_connection_made_across_a_reset_is_not_kept() {
     let (port, seen, _server) = running(Quirks::default()).await;
     let target = concord_test_support::tcp_echo().await;

@@ -1,3 +1,4 @@
+use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -5,7 +6,7 @@ use std::time::Duration;
 use ::http::Method;
 use bytes::Bytes;
 use concord_common::sync::lock;
-use concord_common::{CoreEvent, DelayResult, DialCx, Initiator, Network};
+use concord_common::{CoreEvent, DelayResult, DialCx, Initiator, Network, Outbound};
 use concord_download::http::{self, Target, TlsSettings};
 use futures_util::stream::{self, StreamExt};
 use tokio::time::Instant;
@@ -24,6 +25,13 @@ const HEAD_LIMIT: usize = 10 << 20;
 /// What Go's http.Client adds to a HEAD request on its own.
 fn head_headers() -> [(String, String); 1] {
     [("user-agent".into(), "Go-http-client/1.1".into())]
+}
+
+async fn head(connection: &mut http::Connection) -> io::Result<u16> {
+    let headers = head_headers();
+    let sent = connection.send(Method::HEAD, &headers, Bytes::new(), HEAD_LIMIT as u64);
+    let response = sent.await.map_err(io::Error::other)?;
+    Ok(response.status)
 }
 
 /// Which node a delay test is of, and whose deadline it runs under.
@@ -163,59 +171,37 @@ impl Outbounds {
         url: &str,
         expected: &StatusRanges,
         deadline: Instant,
-    ) -> Result<(u16, bool), String> {
-        let target = Target::parse(url).map_err(|err| err.to_string())?;
+    ) -> io::Result<(u16, bool)> {
+        let target = Target::parse(url).map_err(io::Error::other)?;
         let unified = self.shared.defaults.unified_delay();
         let mut started = Instant::now();
         let dst = target.address();
         let flow = dummy_flow(dst.clone(), Network::Tcp);
         let (leaf, chain) = match self.walk(node.clone(), &flow, dst.domain(), Touch::Yes) {
             Resolved::Route(route) | Resolved::Rematch(route) => (route.leaf, route.chain),
-            Resolved::Pass | Resolved::PassRule => return Err("PASS cannot be tested".into()),
-            Resolved::Rejected(reason) => return Err(reason.to_string()),
-            Resolved::Unknown => return Err("proxy not found".into()),
+            Resolved::Pass | Resolved::PassRule => return Err(io::ErrorKind::Unsupported.into()),
+            Resolved::Rejected(reason) => return Err(io::Error::other(reason.to_string())),
+            Resolved::Unknown => return Err(io::ErrorKind::NotFound.into()),
         };
-        let env = self.env();
-        let cx = DialCx::new(&env, Initiator::Other, Some(deadline));
-        let kind = leaf.info().kind;
-        let io = match leaf.connect(&cx, &dst).await {
-            Ok(io) => self.watch_first_write(&chain, kind, io),
-            Err(err) => {
-                self.note_dial_failed(&chain, kind, Network::Tcp, &err);
-                return Err(err.to_string());
-            }
+        // A node that lets go of its connection between tests would be measured with a handshake
+        // each time, and the one in use without.
+        let _held = if let (false, Some(idle)) = (unified, leaf.idle()) {
+            let mut warm = self.open(&leaf, &chain, &target, deadline).await?;
+            let held = idle.hold();
+            head(&mut warm).await?;
+            warm.close().await;
+            started = Instant::now();
+            held
+        } else {
+            None
         };
-        let settings = TlsSettings {
-            trust: self.shared.trust.clone(),
-            skip_cert_verify: false,
-            alpn: Vec::new(),
-        };
-        let mut connection = http::connect(io, &target, &settings, &self.shared.tasks)
-            .await
-            .map_err(|err| err.to_string())?;
-        let first = connection
-            .send(
-                Method::HEAD,
-                &head_headers(),
-                Bytes::new(),
-                HEAD_LIMIT as u64,
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-        let mut status = first.status;
+        let mut connection = self.open(&leaf, &chain, &target, deadline).await?;
+        let mut status = head(&mut connection).await?;
         if unified {
             let second = Instant::now();
-            match connection
-                .send(
-                    Method::HEAD,
-                    &head_headers(),
-                    Bytes::new(),
-                    HEAD_LIMIT as u64,
-                )
-                .await
-            {
-                Ok(response) => {
-                    status = response.status;
+            match head(&mut connection).await {
+                Ok(answered) => {
+                    status = answered;
                     started = second;
                 }
                 Err(err) if url.starts_with("http://") => {
@@ -230,6 +216,32 @@ impl Outbounds {
         let millis = started.elapsed().as_millis().min(u128::from(u16::MAX));
         let delay = u16::try_from(millis).unwrap_or(u16::MAX).max(1);
         Ok((delay, expected.accepts(status)))
+    }
+
+    async fn open(
+        &self,
+        leaf: &Arc<dyn Outbound>,
+        chain: &[Arc<str>],
+        target: &Target,
+        deadline: Instant,
+    ) -> io::Result<http::Connection> {
+        let env = self.env();
+        let cx = DialCx::new(&env, Initiator::Other, Some(deadline));
+        let kind = leaf.info().kind;
+        let io = match leaf.connect(&cx, &target.address()).await {
+            Ok(io) => self.watch_first_write(chain, kind, io),
+            Err(err) => {
+                self.note_dial_failed(chain, kind, Network::Tcp, &err);
+                return Err(err);
+            }
+        };
+        let settings = TlsSettings {
+            trust: self.shared.trust.clone(),
+            skip_cert_verify: false,
+            alpn: Vec::new(),
+        };
+        let opened = http::connect(io, target, &settings, &self.shared.tasks).await;
+        opened.map_err(io::Error::other)
     }
 
     pub fn provider_target(&self, provider: &str, name: &str) -> Option<DelayTarget> {

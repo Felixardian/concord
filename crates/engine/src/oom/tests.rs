@@ -315,6 +315,7 @@ impl EngineFixture {
             upstreams: self.engine.env.tunnel.dns_upstreams(),
             live: concord_tunnel::LiveOptions::default(),
             refuse_all: false,
+            pinned: Box::default(),
         });
         self.engine.env.tunnel.install(spy_runtime);
         resets

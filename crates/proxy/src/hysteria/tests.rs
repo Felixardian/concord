@@ -21,10 +21,11 @@ use quinn::Endpoint;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
+use tokio::sync::Notify;
 
 use super::wire::{Defrag, UdpHeader, parse_udp, put_udp_header, udp_header_len};
 use crate::ctx::BuildCtx;
-use crate::testing::{HeldLookup, quic_server, test_env};
+use crate::testing::{HeldLookup, echo_once, lets_go_when_idle, quic_server, test_env};
 
 #[derive(Clone)]
 struct Behavior {
@@ -424,6 +425,89 @@ async fn a_connection_made_across_a_reset_is_not_kept() {
         "the dial the reset ended still reached the server"
     );
     assert!(outcome.is_err());
+}
+
+async fn drained(server: &Endpoint) {
+    tokio::time::timeout(Duration::from_secs(5), server.wait_idle())
+        .await
+        .expect("the idle connection stayed open");
+}
+
+#[tokio::test]
+async fn a_node_not_kept_idle_closes_its_connection_after_the_last_stream() {
+    let behavior = Behavior::default();
+    let accepted = behavior.accepted.clone();
+    let (port, server) = running(behavior).await;
+    let outbound = client(port, json!({})).unwrap();
+    let dials = || accepted.load(Ordering::SeqCst);
+    lets_go_when_idle(&*outbound, dials, async || drained(&server).await).await;
+}
+
+/// Passes datagrams on to `server` and back, and counts those from the client. One reading
+/// `mark` is not passed on: it says that all sent before it are counted.
+async fn counting(server: u16) -> (u16, Arc<AtomicUsize>, Arc<Notify>) {
+    let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    back.connect(("127.0.0.1", server)).await.unwrap();
+    let port = front.local_addr().unwrap().port();
+    let (heard, marked) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+    let (count, mark) = (heard.clone(), marked.clone());
+    tokio::spawn(async move {
+        let (mut up, mut down) = ([0u8; 2048], [0u8; 2048]);
+        let mut client = None;
+        loop {
+            tokio::select! {
+                Ok((len, from)) = front.recv_from(&mut up) => {
+                    if &up[..len] == b"mark" {
+                        mark.notify_one();
+                        continue;
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
+                    client = Some(from);
+                    let _ = back.send(&up[..len]).await;
+                }
+                Ok(len) = back.recv(&mut down) => {
+                    if let Some(client) = client {
+                        let _ = front.send_to(&down[..len], client).await;
+                    }
+                }
+            }
+        }
+    });
+    (port, heard, marked)
+}
+
+async fn past_a_keepalive() {
+    tokio::time::pause();
+    tokio::time::advance(super::KEEP_ALIVE + Duration::from_secs(1)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn keepalives_stop_with_the_connection_of_a_node_not_kept_idle() {
+    let (server_port, server) = running(Behavior::default()).await;
+    let (port, heard, marked) = counting(server_port).await;
+    let target = tcp_echo().await;
+    let outbound = client(port, json!({})).unwrap();
+    echo_once(&*outbound, target).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let settled = heard.load(Ordering::SeqCst);
+    past_a_keepalive().await;
+    let kept = tokio::time::timeout(Duration::from_secs(5), async {
+        while heard.load(Ordering::SeqCst) == settled {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    kept.await.expect("a kept node sends keepalives");
+
+    outbound.idle().unwrap().keep(false);
+    drained(&server).await;
+    let closed = heard.load(Ordering::SeqCst);
+    past_a_keepalive().await;
+    let marker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    marker.send_to(b"mark", ("127.0.0.1", port)).await.unwrap();
+    marked.notified().await;
+    assert_eq!(heard.load(Ordering::SeqCst), closed);
 }
 
 #[test]

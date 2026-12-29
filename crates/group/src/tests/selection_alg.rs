@@ -779,17 +779,17 @@ proxy-groups:
     let _ = take_refresh_visits();
     rig.out.refresh_dirty_picks();
     assert_eq!(take_refresh_visits(), 2);
-    assert_eq!(rig.moved.count(), moved_before + 1);
+    assert_eq!(rig.moved.count(), moved_before + 2);
 
     prov.side_load(b"proxies:\n  - {name: y, type: direct}\n  - {name: x, type: direct}\n")
         .await
         .unwrap();
-    assert_eq!(rig.moved.count(), moved_before + 2);
+    assert_eq!(rig.moved.count(), moved_before + 3);
     let _ = rig.out.group("up").unwrap().members();
     let _ = take_refresh_visits();
     rig.out.refresh_dirty_picks();
     assert_eq!(take_refresh_visits(), 2);
-    assert_eq!(rig.moved.count(), moved_before + 3);
+    assert_eq!(rig.moved.count(), moved_before + 4);
 
     let moved_sel = rig.moved.count();
     assert!(rig.out.select("sel", "b").await.unwrap());

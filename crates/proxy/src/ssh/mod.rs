@@ -13,7 +13,8 @@ use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use concord_common::session_slot::SessionSlot;
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, PacketSession, Tasks,
+    Address, BoxStream, CoreError, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession,
+    Tasks,
 };
 use concord_config::proxy::{ProxyDef, SshOpts};
 use russh::client::{self, Handle, Handler};
@@ -266,6 +267,7 @@ impl Outbound for Ssh {
             })?;
         Ok(Box::new(Forwarded {
             stream: channel.into_stream(),
+            _session: handle,
         }))
     }
 
@@ -280,10 +282,15 @@ impl Outbound for Ssh {
     fn reset_sessions(&self) {
         self.session.reset();
     }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(&self.session)
+    }
 }
 
 struct Forwarded<S> {
     stream: S,
+    _session: Arc<Handle<HostKeys>>,
 }
 
 impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Forwarded<S> {

@@ -85,7 +85,44 @@ pub enum ListenerKind {
     TrustTunnel(TrustTunnelServer),
 }
 
+impl ListenerDef {
+    /// For its flows, and for reaching the servers it imitates or registers with.
+    pub fn policies(&self) -> impl Iterator<Item = &str> {
+        let flows = self.proxy.as_deref().into_iter();
+        flows.chain(self.kind.own_policies().into_iter().map(String::as_str))
+    }
+}
+
 impl ListenerKind {
+    fn own_policies(&self) -> Vec<&String> {
+        let security = match self {
+            ListenerKind::Vmess(VmessServer { security, .. })
+            | ListenerKind::Vless(VlessServer { security, .. })
+            | ListenerKind::Trojan(TrojanServer { security, .. })
+            | ListenerKind::AnyTls(AnyTlsServer { security, .. }) => match security {
+                TcpSecurity::Plain | TcpSecurity::Tls(_) => return Vec::new(),
+                TcpSecurity::Wrapped(Security::Reality(reality)) => return vec![&reality.proxy],
+                TcpSecurity::Wrapped(Security::WithUser(security)) => Some(security),
+            },
+            ListenerKind::Shadowsocks(SsServer { security, .. })
+            | ListenerKind::Snell(SnellServer { security, .. }) => security.as_ref(),
+            ListenerKind::Hysteria2(server) => {
+                return server.realm.iter().map(|realm| &realm.proxy).collect();
+            }
+            ListenerKind::ShadowQuic(server) => return vec![&server.jls_upstream.proxy],
+            _ => None,
+        };
+        match security {
+            Some(UserSecurity::Jls(jls)) => vec![&jls.proxy],
+            Some(UserSecurity::ShadowTls(server)) => {
+                let named = server.handshake_for_server_name.values();
+                let handshakes = named.chain([&server.handshake]);
+                handshakes.map(|handshake| &handshake.proxy).collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             ListenerKind::Http(_) => "http",

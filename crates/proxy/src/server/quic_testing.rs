@@ -19,6 +19,7 @@ use concord_platform::HomeDir;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
+use serde_json::Value;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -255,6 +256,32 @@ impl Running {
             .await
             .unwrap()
     }
+}
+
+/// Takes `node`, the `proxy` entry of a client of `service`, through not being kept idle.
+pub(super) async fn client_lets_go_when_idle(service: UdpEndpointService, mut node: Value) {
+    let (running, tracker) = Running::start_tracked(service);
+    running.flows.forward();
+    let serving = tracker.len();
+    node["port"] = running.addr.port().into();
+    let outbound = crate::testing::outbound(&node);
+    let dials = || {
+        let mut sources = running.flows.sources();
+        sources.sort_unstable();
+        sources.dedup();
+        sources.len()
+    };
+    let closed = async || {
+        let idle = async {
+            while tracker.len() > serving {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), idle)
+            .await
+            .expect("the idle connection stayed open");
+    };
+    crate::testing::lets_go_when_idle(&*outbound, dials, closed).await;
 }
 
 /// Takes any certificate.

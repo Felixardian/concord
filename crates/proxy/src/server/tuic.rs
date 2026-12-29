@@ -503,8 +503,8 @@ mod tests {
 
     use super::super::packets::UDP_IDLE;
     use super::super::quic_testing::{
-        Flows, Running, client_endpoint, close_and_drain, close_code, inbound_cx, tls_setup,
-        unnamed_tls,
+        Flows, Running, client_endpoint, client_lets_go_when_idle, close_and_drain, close_code,
+        inbound_cx, tls_setup, unnamed_tls,
     };
     use super::*;
     use crate::util::lock;
@@ -529,6 +529,16 @@ mod tests {
 
     fn running() -> Running {
         Running::start(quic::endpoint(Tuic::new(&config(), tls_setup()).unwrap()))
+    }
+
+    #[tokio::test]
+    async fn a_node_not_kept_idle_closes_its_connection_after_the_last_stream() {
+        let node = serde_json::json!({
+            "name": "tuic", "type": "tuic", "server": "127.0.0.1", "uuid": UUID,
+            "password": "pw", "sni": "localhost", "alpn": ["h3"], "skip-cert-verify": true,
+        });
+        let service = quic::endpoint(Tuic::new(&config(), tls_setup()).unwrap());
+        client_lets_go_when_idle(service, node).await;
     }
 
     async fn send_uni(conn: &quinn::Connection, command: &[u8]) {

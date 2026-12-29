@@ -489,6 +489,7 @@ pub(crate) async fn build(
         .for_custom(profile.tls.custom_certificates.clone());
     let (staged_mesh, mesh_claims) = stage_mesh(env, home, &profile, &trust).await?;
     let globals = Globals::of(&profile, home.clone(), options, &trust, mesh_claims);
+    let pinned = crate::references::pinned(&profile);
 
     let store = Arc::new(RuleSetStore::new());
     let rule_providers = rule_providers_of(env, resources, home, &mut profile, &store)?;
@@ -543,6 +544,7 @@ pub(crate) async fn build(
             find_process_mode: profile.general.find_process_mode,
         },
         refuse_all: profile.refuse_all,
+        pinned,
     });
     let (inbounds, carried) = build_inbounds(env, previous, home, &trust, dns, &profile.inbounds);
     let applied = Applied {

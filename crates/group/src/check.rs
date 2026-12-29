@@ -54,7 +54,7 @@ pub(crate) enum Source {
 }
 
 /// Distinct for every live node.
-fn identity(node: &Node) -> usize {
+pub(crate) fn identity(node: &Node) -> usize {
     match node {
         Node::Leaf(leaf) => Arc::as_ptr(leaf).addr(),
         Node::Group(group) => Arc::as_ptr(group).addr(),

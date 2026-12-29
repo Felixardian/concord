@@ -3,12 +3,15 @@ mod stream;
 pub(crate) mod udp;
 pub(crate) mod wire;
 
+use std::any::Any;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
+use concord_common::{
+    Address, BoxStream, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession,
+};
 use concord_config::proxy::{ProxyDef, TuicOpts};
 use concord_quic::{
     CONN_WINDOW, MAX_IDLE, ObfsSpec, QuicStream, STREAM_WINDOW, Transport, io_error, or_default,
@@ -123,6 +126,21 @@ impl Outbound for Tuic {
     fn reset_sessions(&self) {
         self.tcp.close();
         self.udp.close();
+    }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(self)
+    }
+}
+
+impl IdleConnections for Tuic {
+    fn keep(&self, keep: bool) {
+        self.tcp.keep(keep);
+        self.udp.keep(keep);
+    }
+
+    fn hold(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        Some(Arc::new([self.tcp.held(), self.udp.held()]))
     }
 }
 

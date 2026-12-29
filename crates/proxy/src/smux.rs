@@ -5,7 +5,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_common::dial::{MUX_DIALS, enter_dial};
 use concord_common::{
-    Address, BoxStream, DialCx, Network, Outbound, OutboundInfo, PacketSession, Tasks, UdpIp,
+    Address, BoxStream, DialCx, IdleConnections, Network, Outbound, OutboundInfo, PacketSession,
+    Tasks, UdpIp,
 };
 use concord_config::proxy::SmuxOpts;
 use concord_transport::{
@@ -83,6 +84,10 @@ impl Outbound for Muxed {
     fn reset_sessions(&self) {
         self.inner.reset_sessions();
         self.client.reset();
+    }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        self.inner.idle()
     }
 
     fn link_changed(&self) {

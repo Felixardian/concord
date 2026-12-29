@@ -136,7 +136,7 @@ impl Streaming {
 pub struct Connection {
     sender: http1::SendRequest<Full<Bytes>>,
     target: Target,
-    _driver: Arc<AbortOnDropHandle<()>>,
+    driver: Arc<AbortOnDropHandle<()>>,
 }
 
 #[derive(Clone)]
@@ -185,11 +185,19 @@ async fn handshake(io: BoxStream, target: &Target, tasks: &Tasks) -> Result<Conn
     Ok(Connection {
         sender,
         target: target.clone(),
-        _driver: driver,
+        driver,
     })
 }
 
 impl Connection {
+    /// Returns once the stream is closed. A body still open keeps it, and is not waited for.
+    pub async fn close(self) {
+        drop(self.sender);
+        if let Some(driver) = Arc::into_inner(self.driver) {
+            let _ = driver.await;
+        }
+    }
+
     /// Redirects are not followed. A body longer than `limit` is an error.
     pub async fn send(
         &mut self,
@@ -236,7 +244,7 @@ impl Connection {
             headers: parts.headers,
             body,
             budget: ByteBudget::new(limit),
-            _driver: Arc::clone(&self._driver),
+            _driver: Arc::clone(&self.driver),
         })
     }
 }

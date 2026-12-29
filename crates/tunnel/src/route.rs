@@ -185,7 +185,10 @@ impl Decision {
         let open = self.smart
             || self.rematched
             || self.exit_group.is_some()
-            || matches!(self.leaf.underlay(), Underlay::Policy(_) | Underlay::Dialer)
+            || matches!(
+                self.leaf.underlay(),
+                Underlay::Policy(_) | Underlay::Dialer(_)
+            )
             || runtime.usable_mesh(flow).is_some()
             || matches!(info.kind, OutboundKind::Tailscale | OutboundKind::EasyTier);
         (!open).then(|| {

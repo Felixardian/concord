@@ -1,4 +1,5 @@
 mod build;
+mod references;
 mod select;
 mod smart;
 
@@ -30,6 +31,7 @@ use crate::node::{Ghost, Item, Leaf, Node};
 use crate::provider::{self, ProviderNodes, ProxyProvider};
 use crate::shared::Shared;
 
+use self::references::Referenced;
 pub use self::select::{Prepared, SelectError, Staged};
 
 pub(crate) enum Entry {
@@ -148,7 +150,8 @@ pub(crate) fn take_refresh_visits() -> usize {
 }
 
 struct PickEntry {
-    pick: String,
+    /// The node itself: two members may share a name.
+    pick: Pick,
     members_id: u64,
 }
 
@@ -170,6 +173,7 @@ pub struct Outbounds {
     checks: Vec<Arc<Check>>,
     last_picks: Mutex<PickCache>,
     background: AtomicBool,
+    referenced: Mutex<Referenced>,
 }
 
 pub(crate) fn dummy_flow(dst: Address, network: Network) -> FlowMeta {
@@ -301,7 +305,7 @@ impl Outbounds {
 
     pub fn counts_direct(&self, leaf: &dyn Outbound) -> bool {
         match leaf.underlay() {
-            Underlay::Own | Underlay::Dialer => leaf.info().kind.is_direct(),
+            Underlay::Own | Underlay::Dialer(_) => leaf.info().kind.is_direct(),
             Underlay::Device => true,
             Underlay::Policy(name) => self.node(name).is_some_and(|node| node.only_direct()),
         }
@@ -481,11 +485,11 @@ impl Outbounds {
             }
             #[cfg(test)]
             REFRESH_VISITS.with(|visits| visits.set(visits.get() + 1));
-            let (pick, members_id) = group.now_with_members_id(&flow);
+            let (pick, members_id) = group.pick_with_members_id(&flow);
             match cache.picks.get_mut(group.name()) {
                 Some(previous) => {
                     previous.members_id = members_id;
-                    if previous.pick != pick {
+                    if !previous.pick.same(&pick) {
                         previous.pick = pick;
                         changed = true;
                     }

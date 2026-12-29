@@ -40,9 +40,8 @@ pub(crate) struct Terms {
     pub(crate) authentication: std::collections::HashMap<String, String>,
 }
 
-/// The clients a port let in under the same terms, which a reload that leaves those as they are
-/// keeps. `until` ends them once the terms change or a reload drops the port; those of a port
-/// that only stopped listening stay until the next start compares its terms.
+/// The clients a port let in under the same terms. `until` ends them once a reload changes those
+/// or drops the port; a stop alone leaves them for the next start to compare.
 #[derive(Default)]
 pub(crate) struct Admission {
     terms: Terms,
@@ -244,7 +243,6 @@ impl Slot {
         (!self.retired.is_cancelled()).then_some(live)
     }
 
-    /// The admission in force, unless `terms` are others or its clients were ended.
     pub(crate) fn admission(&self, terms: &Terms) -> Option<Arc<Admission>> {
         let current = &self.load().tcp.admission;
         (current.terms == *terms && !current.until.is_cancelled()).then(|| current.clone())

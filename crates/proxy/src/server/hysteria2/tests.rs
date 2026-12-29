@@ -13,7 +13,8 @@ use quinn::Runtime;
 
 use super::super::packets::{IdleSession, UDP_IDLE};
 use super::super::quic_testing::{
-    Flows, Running, client_endpoint, close_and_drain, inbound_cx_on, tls_setup, unnamed_tls,
+    Flows, Running, client_endpoint, client_lets_go_when_idle, close_and_drain, inbound_cx_on,
+    tls_setup, unnamed_tls,
 };
 use super::*;
 use crate::hysteria2::wire::{UdpHeader, put_udp_header, put_varint, read_varint, tcp_request};
@@ -139,6 +140,15 @@ async fn requests_tcp(conn: &quinn::Connection) -> bool {
     send.write_all(&tcp_request("1.2.3.4:80")).await.unwrap();
     let mut first = [0u8; 1];
     matches!(recv.read(&mut first).await, Ok(Some(1)))
+}
+
+#[tokio::test]
+async fn a_node_not_kept_idle_closes_its_connection_after_the_last_stream() {
+    let node = serde_json::json!({
+        "name": "hy2", "type": "hysteria2", "server": "127.0.0.1", "password": "secret",
+        "sni": "localhost", "skip-cert-verify": true,
+    });
+    client_lets_go_when_idle(server(&[("alice", "secret")]), node).await;
 }
 
 #[tokio::test]

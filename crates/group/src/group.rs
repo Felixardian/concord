@@ -92,6 +92,14 @@ impl Pick {
             Pick::Rejected { shown, .. } => shown,
         }
     }
+
+    pub(crate) fn same(&self, other: &Pick) -> bool {
+        match (self, other) {
+            (Pick::Node(a), Pick::Node(b)) => a.same(b),
+            (Pick::Rejected { shown: a, .. }, Pick::Rejected { shown: b, .. }) => a == b,
+            _ => false,
+        }
+    }
 }
 
 pub(crate) struct GroupParts {
@@ -619,17 +627,16 @@ impl Group {
 
     /// The name the host shows as the current pick; empty for load balancing.
     pub fn now(self: &Arc<Self>, flow: &FlowMeta) -> String {
-        self.now_with_members_id(flow).0
+        if self.is_load_balance() {
+            return String::new();
+        }
+        self.pick_with_members_id(flow).0.name().to_string()
     }
 
-    pub(crate) fn now_with_members_id(self: &Arc<Self>, flow: &FlowMeta) -> (String, u64) {
-        if self.is_load_balance() {
-            return (String::new(), 0);
-        }
+    pub(crate) fn pick_with_members_id(self: &Arc<Self>, flow: &FlowMeta) -> (Pick, u64) {
         let members = self.members();
-        let id = members.id();
         let pick = self.pick_with_members(&members, flow, None, Touch::No);
-        (pick.name().to_string(), id)
+        (pick, members.id())
     }
 
     /// The manual pick, empty for one the group does not list.

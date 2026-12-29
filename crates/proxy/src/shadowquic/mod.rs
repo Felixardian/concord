@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use concord_common::session_slot::SessionSlot;
-use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
+use concord_common::{
+    Address, BoxStream, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession,
+};
 use concord_config::proxy::{ProxyDef, ShadowQuicOpts};
 use concord_quic::{
     BbrProfile, Brutal, CONN_WINDOW, MAX_IDLE, ObfsSpec, QuicStream, STREAM_WINDOW, SharedConn,
@@ -227,6 +229,10 @@ impl Outbound for ShadowQuic {
                 .conn
                 .close(VarInt::from_u32(0), b"client closed");
         }
+    }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(&self.current)
     }
 }
 

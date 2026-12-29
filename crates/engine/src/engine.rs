@@ -45,6 +45,8 @@ mod dns_reload_tests;
 mod events;
 #[cfg(test)]
 mod fetch_tests;
+#[cfg(test)]
+mod idle_tests;
 mod install;
 mod life;
 mod lifecycle;

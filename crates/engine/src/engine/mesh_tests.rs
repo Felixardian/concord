@@ -25,7 +25,7 @@ use super::*;
 const TESTED: &str = "url: 'http://127.0.0.1:9/', max-failed-times: 2, lazy: true";
 
 #[derive(Default)]
-struct Tailnet {
+pub(super) struct Tailnet {
     asked: AtomicUsize,
 }
 

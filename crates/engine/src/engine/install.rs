@@ -203,6 +203,11 @@ impl Live {
         let answered = engine.resources.answered();
         self.outbounds
             .start_background(applied.stop.clone(), answered.clone());
+        engine.own.spawn_to_end(crate::references::follow(
+            self.runtime.clone(),
+            engine.route.changes(),
+            applied.stop.clone(),
+        ));
         engine
             .own
             .spawn_to_end(super::proxies::report_selection_changes(
@@ -275,6 +280,8 @@ impl Engine {
             runtime.dns.set_system_servers(servers);
         }
         runtime.program.set_stats_enabled(settings.rule_stats);
+        // Before the first flow, so none finds the node it takes about to close its connection.
+        runtime.keep_referenced();
         self.env.tunnel.install(runtime.clone());
     }
 }

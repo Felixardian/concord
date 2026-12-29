@@ -339,6 +339,7 @@ impl Outbounds {
                 checks,
                 last_picks: Mutex::new(PickCache::default()),
                 background: AtomicBool::new(false),
+                referenced: Mutex::default(),
             }
         });
         let _ = outbounds.shared.owner.set(Arc::downgrade(&outbounds));
