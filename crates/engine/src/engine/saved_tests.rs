@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use concord_common::{CoreOptions, Origin};
+use concord_common::{CoreOptions, Origin, Picks};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -107,6 +107,140 @@ async fn a_pick_whose_caller_goes_once_it_is_handed_over_is_still_made_whole() {
         picks(&engine, home.path()).await,
         [reject.clone(), reject.clone(), reject]
     );
+    engine.shutdown().await;
+}
+
+/// Applies the working profile as `label`'s, with `REJECT` picked in `G` as of the pick `known`.
+async fn applied(
+    engine: &Arc<Engine>,
+    label: &str,
+    known: Option<u64>,
+) -> Result<Installed, Failure> {
+    let request = SetupRequest {
+        selected: BTreeMap::from([("G".into(), "REJECT".into())]),
+        ..setup_request()
+    };
+    let admission = PeerAdmission {
+        selection_seq: known,
+        label: Some(label.into()),
+        ..PeerAdmission::default()
+    };
+    let ticket = engine.life_ticket()?;
+    let applied = engine.setup(ticket, Origin::Host, request, None, None, admission);
+    applied.await
+}
+
+/// [`applied`], with `during` picked once the config is made and not in force yet.
+async fn applied_while_picking(
+    engine: &Arc<Engine>,
+    label: &'static str,
+    known: Option<u64>,
+    during: &str,
+) -> Result<Installed, Failure> {
+    let (reached, resume) = engine.pause_next_setup();
+    let applying = tokio::spawn({
+        let engine = engine.clone();
+        async move { applied(&engine, label, known).await }
+    });
+    tokio::time::timeout(PATIENCE, reached)
+        .await
+        .expect("the apply never stopped")
+        .unwrap();
+    engine
+        .select_as(Origin::Controller, "G", during)
+        .await
+        .unwrap();
+    resume.send(()).unwrap();
+    applying.await.unwrap()
+}
+
+async fn all_picks(engine: &Engine) -> Picks {
+    engine.general().await.unwrap().picks.unwrap()
+}
+
+fn picks_of(label: Option<&str>, seq: u64, g: Option<&str>, changed: Option<u64>) -> Picks {
+    Picks {
+        label: label.map(str::to_owned),
+        seq,
+        selection: g
+            .map(|proxy| ("G".into(), proxy.into()))
+            .into_iter()
+            .collect(),
+        changed: changed.map(|at| ("G".into(), at)).into_iter().collect(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_picked_or_cleared_while_a_config_is_made_outlasts_it() {
+    for (during, left) in [("DIRECT", Some("DIRECT")), ("", None)] {
+        let (engine, _, home) = running_as(super::tests::bare_engine(), GROUPS).await;
+        applied(&engine, "7", Some(4)).await.unwrap();
+        assert_eq!(
+            all_picks(&engine).await,
+            picks_of(Some("7"), 4, Some("REJECT"), None)
+        );
+        let again = applied_while_picking(&engine, "7", Some(4), during).await;
+        let expected = picks_of(Some("7"), 5, left, Some(5));
+        assert_eq!(again.unwrap().replaced.as_ref(), Some(&expected));
+        assert_eq!(all_picks(&engine).await, expected, "{during:?}");
+        let everywhere = [(); 3].map(|()| left.map(str::to_owned));
+        assert_eq!(picks(&engine, home.path()).await, everywhere, "{during:?}");
+        engine.host_setup(replay_request()).await.unwrap();
+        assert_eq!(all_picks(&engine).await, expected, "{during:?}");
+        assert_eq!(picks(&engine, home.path()).await, everywhere, "{during:?}");
+        engine.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_config_whose_picks_are_later_or_another_profiles_has_its_own() {
+    let (engine, _, home) = running_as(super::tests::bare_engine(), GROUPS).await;
+    let given = [(); 3].map(|()| Some("REJECT".to_string()));
+    applied(&engine, "7", Some(0)).await.unwrap();
+    applied_while_picking(&engine, "7", None, "DIRECT")
+        .await
+        .unwrap();
+    assert_eq!(picks(&engine, home.path()).await, given);
+
+    engine.select("G", "DIRECT").await.unwrap();
+    applied(&engine, "7", Some(2)).await.unwrap();
+    assert_eq!(picks(&engine, home.path()).await, given, "the host had it");
+
+    let other = applied_while_picking(&engine, "8", Some(0), "DIRECT").await;
+    let left = picks_of(Some("7"), 3, Some("DIRECT"), Some(3));
+    assert_eq!(other.unwrap().replaced, Some(left));
+    assert_eq!(picks(&engine, home.path()).await, given);
+    assert_eq!(
+        all_picks(&engine).await,
+        picks_of(Some("8"), 3, Some("REJECT"), None)
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fallback_is_no_profiles_and_the_numbers_go_on_through_it() {
+    let (engine, _, home) = running_as(super::tests::bare_engine(), GROUPS).await;
+    applied(&engine, "7", Some(0)).await.unwrap();
+    let working = home.path().join("config.yaml");
+    std::fs::write(&working, "rules:\n  - NOT-A-RULE\n").unwrap();
+    let refused = applied_while_picking(&engine, "7", Some(0), "DIRECT").await;
+    assert!(refused.is_err());
+    let fallback = all_picks(&engine).await;
+    assert_eq!((fallback.label, fallback.seq), (None, 1));
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_core_that_lost_its_numbers_goes_on_from_the_hosts() {
+    let (engine, _, _home) = running_as(super::tests::bare_engine(), GROUPS).await;
+    applied(&engine, "7", Some(40)).await.unwrap();
+    let expected = picks_of(Some("7"), 41, Some("DIRECT"), Some(41));
+    for _ in ["picked", "picked already"] {
+        engine.select("G", "DIRECT").await.unwrap();
+        assert_eq!(all_picks(&engine).await, expected);
+    }
+    applied(&engine, "8", Some(3)).await.unwrap();
+    assert_eq!(all_picks(&engine).await.seq, 41);
     engine.shutdown().await;
 }
 

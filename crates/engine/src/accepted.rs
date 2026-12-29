@@ -49,9 +49,22 @@ pub(crate) struct Header {
     pub(crate) selection: BTreeMap<String, String>,
     #[serde(default, with = "Inbound")]
     pub(crate) inbound: InboundPorts,
+    /// The host's name for the config. Concord 0.1.1 refuses a header with this or the next two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) label: Option<String>,
+    /// The number of the last pick: it goes on from one config to the next.
+    #[serde(default, skip_serializing_if = "is_unnumbered")]
+    pub(crate) seq: u64,
+    /// The number of the last pick in each group since the host's own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) changed: BTreeMap<String, u64>,
     /// What Concord 0.1.1 saved beside a profile a recipe made, read so that its header still does.
     #[serde(default, rename = "recipe", skip_serializing)]
     _recipe: Option<serde::de::IgnoredAny>,
+}
+
+fn is_unnumbered(seq: &u64) -> bool {
+    *seq == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -386,6 +399,9 @@ impl Header {
             },
             selection,
             inbound,
+            label: None,
+            seq: 0,
+            changed: BTreeMap::new(),
             _recipe: None,
         }
     }

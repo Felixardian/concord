@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -223,12 +224,27 @@ pub struct GeneralView {
     pub tun: TunView,
     pub selections: Vec<(String, String)>,
     pub fell_back: bool,
+    pub picks: Option<Picks>,
+}
+
+/// What is picked in the config a host applied as `label`. `changed` holds the number of the last
+/// change of each group picked or cleared since, `seq` that of the last of all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Picks {
+    pub label: Option<String>,
+    pub seq: u64,
+    pub selection: BTreeMap<String, String>,
+    pub changed: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     /// An empty `proxy` clears the pick.
-    Selected { group: String, proxy: String },
+    Selected {
+        group: String,
+        proxy: String,
+        picks: Option<Box<Picks>>,
+    },
     /// The settings in force once the change took effect.
     General(Box<GeneralView>),
     /// A config apply replaced the picks with the ones it was given.

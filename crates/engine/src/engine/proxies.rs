@@ -7,11 +7,13 @@ use concord_group::{
     SelectionStore, StatusRanges, TestUrl,
 };
 use serde_json::Value;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::config::Picked;
 use super::events::Changes;
 use super::{Engine, NOT_INITIALIZED, selected_file};
+use crate::accepted::Target;
 use crate::error::Failure;
 use crate::ops;
 use crate::views::Selected;
@@ -148,6 +150,7 @@ pub(super) async fn report_selection_changes(
     selections: Arc<SelectionStore>,
     outbounds: Weak<concord_group::Outbounds>,
     tunnel: concord_tunnel::Tunnel,
+    target: Arc<Mutex<Option<Target>>>,
     changes: Changes,
     stop: CancellationToken,
 ) {
@@ -156,20 +159,29 @@ pub(super) async fn report_selection_changes(
             () = stop.cancelled() => return,
             picks = selections.take_changes() => picks,
         };
-        let mut numbering = changes.lock().await;
+        // Held as a pick holds it, so no apply replaces the runtime in between.
+        let mut target = target.lock().await;
         if !tunnel.runtime().is_some_and(|installed| {
             std::ptr::eq(Arc::as_ptr(&installed.outbounds), outbounds.as_ptr())
         }) {
             return;
         }
         for (group, pick) in picks {
-            if selections.get(&group) == pick {
-                let change = Change::Selected {
-                    group: group.to_string(),
-                    proxy: pick.as_deref().unwrap_or_default().to_owned(),
-                };
-                numbering.publish(Origin::Core, change);
+            if selections.get(&group) != pick {
+                continue;
             }
+            let proxy = pick.as_deref().unwrap_or_default();
+            if let Some(target) = &mut *target
+                && let Err(failure) = target.pick(&group, proxy).await
+            {
+                tracing::warn!("what is picked in {group} now is not saved: {failure}");
+            }
+            let change = Change::Selected {
+                group: group.to_string(),
+                proxy: proxy.to_owned(),
+                picks: target.as_ref().map(|target| Box::new(target.picks())),
+            };
+            changes.lock().await.publish(Origin::Core, change);
         }
     }
 }

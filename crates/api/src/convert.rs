@@ -472,7 +472,15 @@ pub fn state_event(change: StateChange) -> CoreEvent {
             Origin::Core => ChangeOrigin::Core,
         },
         change: match change.change {
-            Change::Selected { group, proxy } => StateChangeKind::Selected { group, proxy },
+            Change::Selected {
+                group,
+                proxy,
+                picks: made,
+            } => StateChangeKind::Selected {
+                group,
+                proxy,
+                picks: made.map(|made| picks(*made)),
+            },
             Change::General(general) => StateChangeKind::General(Box::new(general_state(*general))),
             Change::Applied => StateChangeKind::Applied,
         },
@@ -523,6 +531,16 @@ pub fn general_state(view: GeneralView) -> GeneralState {
         },
         selections: view.selections.into_iter().collect(),
         fell_back: view.fell_back,
+        picks: view.picks.map(picks),
+    }
+}
+
+pub fn picks(picks: concord_common::Picks) -> concord_proto::types::Picks {
+    concord_proto::types::Picks {
+        label: picks.label,
+        seq: picks.seq,
+        selection: picks.selection,
+        changed: picks.changed,
     }
 }
 

@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    EngineStatus, FindProcessMode, Issue, LogLevel, Network, ProfileRef, TunnelMode, Warning,
+    EngineStatus, FindProcessMode, Issue, LogLevel, Network, Picks, ProfileRef, TunnelMode, Warning,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -157,6 +157,15 @@ dto! {
         /// none. A core a host drives takes them from here only, never from the profile.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tailscale_inbound: Option<TailscaleInbound>,
+        /// The number of the last pick `selection` reflects, as `Picks.seq` counts them: a group
+        /// whose number is higher in the config in force stays as it was left there, where that
+        /// has the same `label`. Absent takes `selection` whole.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub selection_seq: Option<u64>,
+        /// Names what the config is of to its host, which finds it in `Picks`. Saved with the
+        /// apply; a fallback has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub label: Option<String>,
     }
 
     /// What a replay takes from the platform at this start. Nothing here is saved: an absent or
@@ -252,6 +261,9 @@ dto! {
 
     pub struct ConfigApplyResult {
         pub warnings: Vec<Warning>,
+        /// What was picked in the config this one replaced, up to where it did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub replaced: Option<Picks>,
     }
 
     pub struct TunPatch {

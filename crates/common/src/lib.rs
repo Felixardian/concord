@@ -114,8 +114,8 @@ pub use error::{CoreError, Joined, io_error, is_refused, no_retry, shared};
 #[cfg(feature = "io")]
 pub use event::{
     Change, CoreEvent, DelayResult, DnsRecord, EventSink, Fetch, GeneralView, Initiator, LogRecord,
-    NullSink, Origin, Refresh, ResourceKind, ResourcePhase, ResourceUpdate, RouteStamp, RouteView,
-    SUPERSEDED, ScriptNotification, StateChange, TrafficDelta, TunView, first_load,
+    NullSink, Origin, Picks, Refresh, ResourceKind, ResourcePhase, ResourceUpdate, RouteStamp,
+    RouteView, SUPERSEDED, ScriptNotification, StateChange, TrafficDelta, TunView, first_load,
 };
 #[cfg(feature = "io")]
 pub use flow::{

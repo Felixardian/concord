@@ -54,7 +54,7 @@ pub struct Features {
 }
 
 /// `seq` is the change this select made, or the last change when it made none.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Selected {
     pub changed: bool,
     pub seq: u64,

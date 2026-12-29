@@ -167,26 +167,26 @@ backed up, the refusal is dropped and the request times out on the host's side.
 
 ## Saved Apply
 
-Every `config.apply` names its `source`: `whole` (a file that is the whole config), `fallback` (the built-in empty config, with the `reason` the host had for it) or
-`replay`. A host that wrote the `whole` file itself gives its `sha256`, in lowercase hex: a core running elevated then
-takes only the bytes the host wrote, whatever another program of the same user puts in the file, and answers
-`conflict` with state `profile_changed`, the config in force staying.
-The first two carry, beside their own fields, the `selection`, `options`, `host` and `tailscaleInbound` of the
-apply; `replay` carries only `platform` and `legacy`, and any other field there, even an
-empty one, makes the request invalid. While a host drives the core, an apply that is accepted, or rejected and
-replaced by the fallback, is saved before it takes effect: `<home>/accepted.json` names a body under
-`<home>/accepted/` that holds the profile's file as the host gave it, the text of each module it loads by path and the
-local MITM resources those name, together with the `selection`, the `options` (not `mitmTrustedCa`), the
-`tailscaleInbound` table, the controller address and CORS, and every later `config.patch` and pick. The body keeps
-what the profile itself holds, proxy passwords, `authentication`, provider credentials and the tailnet auth key among
-it. The keys a host owns (`external-controller`, `secret`, `external-controller-cors`, `external-ui`,
-`external-ui-name`) are ignored in a profile and in what is saved of it, but the body keeps them, so a host takes them
-out of the file it writes. Nothing under `host` that grants access (`secret`, `hostCredential`) and no platform trust
-is written. A pick or patch that cannot be saved, or that would put one of the core's own listeners on a port
-`tailscaleInbound` opens, is refused and changes nothing. A fallback is saved with the patches made over it and
-replays with them. What is saved goes with the config in force: after `core.init` moves the core to another home, a
-patch or pick is checked against the running config and saved with it in the home it was saved in, until an apply or
-replay installs a config of the new home. `config.yaml` is neither written nor removed.
+Every `config.apply` names its `source`: `whole` (a file that is the whole config), `fallback` (the built-in empty
+config, with the `reason` the host had for it) or `replay`. A host that wrote the `whole` file itself gives its
+`sha256`, in lowercase hex: a core running elevated then takes only the bytes the host wrote, whatever another program
+of the same user puts in the file, and answers `conflict` with state `profile_changed`, the config in force staying. The
+first two carry, beside their own fields, the `selection`, `options`, `host`, `tailscaleInbound`, `selectionSeq` and
+`label` of the apply; `replay` carries only `platform` and `legacy`, and any other field there, even an empty one, makes
+the request invalid. While a host drives the core, an apply that is accepted, or rejected and replaced by the fallback,
+is saved before it takes effect: `<home>/accepted.json` names a body under `<home>/accepted/` that holds the profile's
+file as the host gave it, the text of each module it loads by path and the local MITM resources those name, together
+with the `selection`, the `options` (not `mitmTrustedCa`), the `tailscaleInbound` table, the `label`, the controller
+address and CORS, and every later `config.patch` and pick with its number. The body keeps what the profile itself holds,
+proxy passwords, `authentication`, provider credentials and the tailnet auth key among it. The keys a host owns
+(`external-controller`, `secret`, `external-controller-cors`, `external-ui`, `external-ui-name`) are ignored in a
+profile and in what is saved of it, but the body keeps them, so a host takes them out of the file it writes. Nothing
+under `host` that grants access (`secret`, `hostCredential`) and no platform trust is written. A pick or patch that
+cannot be saved, or that would put one of the core's own listeners on a port `tailscaleInbound` opens, is refused and
+changes nothing. A fallback is saved with the patches made over it and replays with them. What is saved goes with the
+config in force: after `core.init` moves the core to another home, a patch or pick is checked against the running config
+and saved with it in the home it was saved in, until an apply or replay installs a config of the new home. `config.yaml`
+is neither written nor removed.
 
 `replay` installs what was saved and writes nothing; `platform` holds what the host knows now and the saved state
 never carries (`secret`, `hostCredential`, `mitmTrustedCa`, and the controller address and CORS for `legacy`). The
@@ -203,6 +203,16 @@ given and `config.yaml` opens: then the working profile runs with the `selection
 `legacy`, and nothing is saved. `legacy` is part of `source.replay` and is read, and its table checked, only then: a
 saved apply that verifies runs whatever `legacy` holds. A host keeps the data it builds `legacy` from until it retires
 the old contract.
+
+`label` is the host's own name for what the config is of, which the core only compares. The picks of a config go with it
+as `Picks`: the `label`, the whole `selection`, the number of the last pick (`seq`) and that of the last one in each
+group since the host's own (`changed`; a group that is there and not in `selection` was cleared). `config.general`, a
+`selected` change and, as `replaced`, the answer of `config.apply` carry them, and `accepted.json` holds the same
+fields, saved before a pick that was asked for is in force or answered, and after one the core drops itself, so a host
+may read them there whether a core runs or not. The numbers go on through every apply, a replay and a fallback, and
+start from `selectionSeq` where that is higher, so for one label a later pick always has a higher number. A replay keeps
+the label and the fallback has none. Concord 0.1.1 answers `accepted_damaged` for a header with these fields until the
+next apply.
 
 The exit node is part of the config a host applies: another one takes another apply.
 
@@ -264,11 +274,18 @@ that lets a dashboard in keeps its own copy in step:
    `seq` to drop stale events, but do not adopt the fallback's general settings or selections over the host's own.
 2. Apply every later `stateChanged` in order, whatever its `origin`: a `selected` sets or clears one pick, a
    `general` carries every general setting as it stands after the change, in the shape `config.general` answers
-   and under step 1's `fellBack` rule, an `applied` means a `config.apply` replaced the picks with its `selection`.
+   and under step 1's `fellBack` rule, an `applied` means a `config.apply` replaced the picks with its `selection`, but for
+   those step 4 keeps.
    Changes the host made itself come back too, with `origin: host`. A fallback group that drops a pick because its
    node died sends `selected` with an empty `proxy` and `origin: core`, once, as mihomo forgets such a pick.
 3. On `Resync`, start again from step 1.
 4. Build the next `config.apply` (`selection`) and `config.patch` from that copy; otherwise they undo the dashboard.
+   Give a `label` with the config and, as `selectionSeq`, the number up to which the copy has the picks of that label,
+   read together with the `selection`: a group with a higher number in a config of the same label, until the new one is
+   in force, stays as it was left. Another label takes the `selection` whole.
+5. Keep that number for each label beside the copy. From any `Picks`, take the groups whose number in `changed` is
+   higher into the copy of its `label`, then move the number on to `seq`. The order the `Picks` arrive in does not
+   matter, and a lost one is made up by the next.
 
 The latest change wins by `seq`, not by clock. `proxy.select` and `config.patch` answer with the `seq` of the change
 they made (or the last one when they made none), so a host that shows its own change at once can ignore an older

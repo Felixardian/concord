@@ -6,6 +6,7 @@ use concord_common::{Excerpt, PacketBuf, RouteView};
 use concord_tun::Congestion;
 
 use super::{Applied, Engine};
+use crate::accepted::Target;
 use crate::faults::ServiceFault;
 use crate::lan;
 use crate::probe::{OutboundIpResult, ServiceItem};
@@ -97,8 +98,12 @@ impl Engine {
     pub async fn general(&self) -> Option<GeneralView> {
         let state = self.config.turn.lock().await;
         let applied = state.applied.as_ref()?;
+        let target = self.config.target.lock().await;
         let seq = self.config.changes.lock().await.last();
-        Some(self.general_view(applied, seq))
+        Some(GeneralView {
+            picks: target.as_ref().map(Target::picks),
+            ..self.general_view(applied, seq)
+        })
     }
 
     pub(super) fn general_view(&self, applied: &Applied, seq: u64) -> GeneralView {
@@ -164,6 +169,7 @@ impl Engine {
             },
             selections: Vec::new(),
             fell_back: applied.fell_back,
+            picks: None,
         }
     }
 

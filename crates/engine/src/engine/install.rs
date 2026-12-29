@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use concord_common::sync::lock;
-use concord_common::{Change, CoreOptions, Origin};
+use concord_common::{Change, CoreOptions, Origin, Picks};
 use concord_group::SelectionStore;
 use concord_platform::HomeDir;
 use concord_tunnel::{Runtime, TunnelStatus};
@@ -32,6 +32,8 @@ pub(super) struct Prepared {
     pub(super) target: Option<Target>,
     /// A replay's hold on the target, taken before it read the header it installs.
     pub(super) held: Option<HeldTarget>,
+    /// The number of the last pick the ones it was asked with reflect.
+    pub(super) selection_seq: Option<u64>,
     pub(super) host_credential: Option<String>,
     pub(super) on_committed: Option<OnCommitted>,
 }
@@ -58,6 +60,7 @@ struct Live {
     rule_providers: Arc<crate::resources::RuleProviders>,
     deferred_geo: Vec<concord_rules::geo::GeoFile>,
     durable: Option<(Durable, Header)>,
+    replaced: Option<Picks>,
     retiring: Option<CancellationToken>,
     mitm: PostCommitWork,
 }
@@ -88,7 +91,12 @@ impl Prepared {
             Some(held) => held,
             None => engine.config.target.clone().lock_owned().await,
         };
-        let save = std::mem::replace(&mut self.save, Save::Nothing);
+        let mut save = std::mem::replace(&mut self.save, Save::Nothing);
+        if let (Some(target), Save::Header(header)) = (&mut self.target, &mut save) {
+            target.go_on_from(accepted.as_ref(), self.selection_seq);
+            self.selections.replace_all(target.header.selection.clone());
+            **header = target.header.clone();
+        }
         let durable = write_save(&self.home, save).await?;
         Ok(Steps {
             mesh,
@@ -129,7 +137,7 @@ impl Saved {
         if refuses_all {
             engine.close_all_connections();
         }
-        *steps.accepted = setup.target;
+        let replaced = std::mem::replace(&mut *steps.accepted, setup.target);
         engine.memory.start(steps.watchdog);
         let Exclusive {
             applied, listeners, ..
@@ -160,6 +168,7 @@ impl Saved {
             rule_providers: built.rule_providers,
             deferred_geo: built.deferred_geo,
             durable: steps.durable,
+            replaced: replaced.map(|target| target.picks()),
             retiring,
             mitm,
         }
@@ -223,6 +232,7 @@ impl Live {
                 self.selections,
                 Arc::downgrade(&self.outbounds),
                 env.tunnel.clone(),
+                engine.config.target.clone(),
                 engine.config.changes.clone(),
                 applied.stop.clone(),
             ));
@@ -270,11 +280,14 @@ async fn sweep_replaced(home: &Arc<HomeDir>, header: Header) {
 }
 
 impl Engine {
-    pub(super) async fn commit_setup(&self, prepared: Prepared) -> Result<(), Failure> {
+    /// Answers the picks of the config it replaced.
+    pub(super) async fn commit_setup(&self, prepared: Prepared) -> Result<Option<Picks>, Failure> {
         let committed = match prepared.save(self).await {
             Ok(saved) => {
-                saved.install(self).await.settle(self).await;
-                Ok(())
+                let mut live = saved.install(self).await;
+                let replaced = live.replaced.take();
+                live.settle(self).await;
+                Ok(replaced)
             }
             Err(failure) => Err(failure),
         };

@@ -171,6 +171,42 @@ fn an_error_object_has_the_documented_shape() {
 }
 
 #[test]
+fn an_apply_and_a_change_read_with_and_without_the_later_fields() {
+    let setup_of = |source: serde_json::Value| {
+        let params = json!({"source": {"whole": source}});
+        match serde_json::from_value::<ConfigApplyParams>(params).unwrap() {
+            ConfigApplyParams {
+                source: ApplySource::Whole { setup, .. },
+            } => setup,
+            _ => panic!("a whole source"),
+        }
+    };
+    let earlier = setup_of(json!({"path": "p.yaml", "selection": {"G": "a"}}));
+    assert_eq!((earlier.selection_seq, &earlier.label), (None, &None));
+    let wire = serde_json::to_value(&earlier).unwrap();
+    assert!(wire.get("selectionSeq").is_none() && wire.get("label").is_none());
+
+    let given = json!({"path": "p.yaml", "selectionSeq": 4, "label": "2", "future": 1});
+    let later = setup_of(given);
+    assert_eq!(
+        (later.selection_seq, later.label.as_deref()),
+        (Some(4), Some("2"))
+    );
+
+    let event = json!({"type": "selected", "group": "G", "proxy": "a"});
+    let selected: StateChangeKind = serde_json::from_value(event.clone()).unwrap();
+    assert!(matches!(
+        &selected,
+        StateChangeKind::Selected { picks: None, .. }
+    ));
+    assert_eq!(serde_json::to_value(&selected).unwrap(), event);
+    let answer = json!({"warnings": []});
+    let applied: ConfigApplyResult = serde_json::from_value(answer.clone()).unwrap();
+    assert_eq!(applied.replaced, None);
+    assert_eq!(serde_json::to_value(&applied).unwrap(), answer);
+}
+
+#[test]
 fn payloads_follow_the_conventions() {
     let params: ConfigApplyParams = serde_json::from_value(json!({
         "source": {"whole": {

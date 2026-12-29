@@ -51,17 +51,19 @@ impl Plan {
     /// Accepted as the target the request and the controller `current` has in force make.
     fn hosted(
         mut self,
-        controller: &crate::accepted::ControllerPatch,
+        admission: &PeerAdmission,
         current: Option<&crate::accepted::Target>,
     ) -> Self {
         let in_force = current
             .map(|target| target.header.settings.controller.clone())
             .unwrap_or_default();
         let mut next = in_force.clone();
-        controller.fold(&mut next);
+        admission.host_controller.fold(&mut next);
         let (selected, inbound) = (self.selected.clone(), self.inbound.clone());
+        let mut header = crate::accepted::Header::new(&self.options, next, selected, inbound);
+        header.label.clone_from(&admission.label);
         self.accept = Accept::Fresh {
-            header: crate::accepted::Header::new(&self.options, next, selected, inbound),
+            header,
             controller: in_force,
         };
         self
@@ -196,9 +198,7 @@ impl Engine {
             .await?;
 
         let engine = Arc::clone(self);
-        let returned = Installed {
-            warnings: built.warnings.read(),
-        };
+        let warnings = built.warnings.read();
         let prepared = install::Prepared {
             state,
             home,
@@ -210,18 +210,20 @@ impl Engine {
             save,
             target,
             held,
+            selection_seq: admission.selection_seq,
             host_credential,
             on_committed,
         };
-        self.hand_over(async move {
-            let committed = engine.commit_setup(prepared).await;
-            engine.publish_standing();
-            committed
-        })
-        .await?;
+        let replaced = self
+            .hand_over(async move {
+                let committed = engine.commit_setup(prepared).await;
+                engine.publish_standing();
+                committed
+            })
+            .await?;
         match fallback.and_then(|fallback| fallback.rejected) {
             Some(rejected) => Err(rejected),
-            None => Ok(returned),
+            None => Ok(Installed { warnings, replaced }),
         }
     }
 
@@ -278,7 +280,7 @@ impl Engine {
                 };
                 Ok(match standalone {
                     true => plan,
-                    false => plan.hosted(&admission.host_controller, current.as_ref()),
+                    false => plan.hosted(admission, current.as_ref()),
                 })
             }
             Requested::Replay(legacy) => {
@@ -343,10 +345,7 @@ impl Engine {
             inbound: header.inbound.clone(),
             patch: settings.general.clone(),
             accept: Accept::Replay(
-                Target {
-                    header,
-                    kept: Kept::Saved(home.clone()),
-                },
+                Target::new(header, Kept::Saved(home.clone())),
                 Arc::new(pins),
             ),
         })
@@ -386,10 +385,7 @@ impl Engine {
             inbound,
             patch: Default::default(),
             accept: Accept::Replay(
-                crate::accepted::Target {
-                    header,
-                    kept: Kept::Legacy(home.clone()),
-                },
+                crate::accepted::Target::new(header, Kept::Legacy(home.clone())),
                 Arc::default(),
             ),
         })
@@ -431,6 +427,7 @@ impl Engine {
                 header.outcome = Saved::Fallback {
                     reason: fallback.reason.clone(),
                 };
+                header.label = None;
                 Arc::default()
             }
             (None, Some((profile, modules))) => {
@@ -451,10 +448,7 @@ impl Engine {
             (None, None) => return Err(Failure::core("a host's profile left nothing to save")),
         };
         let save = Save::Header(Box::new(header.clone()));
-        let target = Target {
-            header,
-            kept: Kept::Saved(home.clone()),
-        };
+        let target = Target::new(header, Kept::Saved(home.clone()));
         Ok(Saving {
             save,
             target: Some(target),

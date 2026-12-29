@@ -154,6 +154,8 @@ pub struct ProfileFile {
 #[derive(Debug)]
 pub struct Installed {
     pub warnings: Vec<crate::views::WarningView>,
+    /// What was picked in the config it replaced, up to where it did.
+    pub replaced: Option<concord_common::Picks>,
 }
 
 pub struct SetupRequest {

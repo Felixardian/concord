@@ -417,7 +417,8 @@ async fn proxies_list_groups_and_nodes_and_a_pick_reaches_the_host_as_a_change()
             ChangeOrigin::Controller,
             StateChangeKind::Selected {
                 group: "G".into(),
-                proxy: "REJECT".into()
+                proxy: "REJECT".into(),
+                picks: rig.control.config_general(Empty {}).await.unwrap().picks,
             }
         )
     );

@@ -2554,7 +2554,7 @@ impl concord_common::EventSink for Picks {
         if let CoreEvent::State(state) = event {
             let what = match state.change {
                 concord_common::Change::Applied => "applied".to_string(),
-                concord_common::Change::Selected { group, proxy } => format!("{group}={proxy}"),
+                concord_common::Change::Selected { group, proxy, .. } => format!("{group}={proxy}"),
                 _ => return,
             };
             concord_common::sync::lock(&self.0).push((state.seq, state.origin, what));
@@ -2593,6 +2593,7 @@ async fn a_selection_change_of_a_config_taken_over_is_not_reported_after_the_one
             store,
             Arc::downgrade(outbounds),
             engine.env.tunnel.clone(),
+            engine.config.target.clone(),
             engine.config.changes.clone(),
             stop.clone(),
         ));

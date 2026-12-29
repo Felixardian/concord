@@ -16,7 +16,7 @@ use crate::views::WarningView;
 #[path = "peer_ports_tests.rs"]
 mod tests;
 
-/// What an apply's request says about peer ports.
+/// What an apply's request says about peer ports, and beside its profile.
 #[derive(Default)]
 pub struct PeerAdmission {
     /// The whole table of a host that drives the core. A core that owns its profile ignores it.
@@ -27,6 +27,10 @@ pub struct PeerAdmission {
     /// What a host's request changes of where its controller listens and the secret it opens
     /// with; saved with the apply but for the secret. A replay's opens with the secret it gives.
     pub host_controller: crate::accepted::ControllerPatch,
+    /// The number of the last pick its own reflect: a group picked or cleared later in a config
+    /// of the same label stays as it is.
+    pub selection_seq: Option<u64>,
+    pub label: Option<String>,
 }
 
 pub(super) enum Source<'a> {

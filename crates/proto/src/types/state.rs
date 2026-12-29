@@ -59,6 +59,21 @@ dto! {
         /// True while the built-in empty fallback is in force after a rejected apply.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub fell_back: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub picks: Option<Picks>,
+    }
+
+    /// Reads `accepted.json` too. Its numbers are not a `ChangeSeq`.
+    #[derive(Default)]
+    pub struct Picks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub label: Option<String>,
+        #[serde(default)]
+        pub seq: u64,
+        #[serde(default)]
+        pub selection: BTreeMap<String, String>,
+        #[serde(default)]
+        pub changed: BTreeMap<String, u64>,
     }
 }
 
@@ -75,7 +90,12 @@ pub enum ChangeOrigin {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum StateChangeKind {
     /// An empty `proxy` clears the pick.
-    Selected { group: String, proxy: String },
+    Selected {
+        group: String,
+        proxy: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picks: Option<Picks>,
+    },
     /// The settings in force once the change took effect, numbered as the change is.
     General(Box<GeneralState>),
     /// A config apply replaced the picks with the ones it was given.

@@ -1962,6 +1962,7 @@ rules:
     std::fs::write(home.path().join("config.yaml"), cfg).unwrap();
     apply(&engine).await;
     engine.select("G", "REJECT").await.unwrap();
+    let picks = engine.general().await.unwrap().picks;
     timeout(PATIENCE, async {
         while concord_common::sync::lock(&sink.0).len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1978,6 +1979,7 @@ rules:
                 Change::Selected {
                     group: "G".into(),
                     proxy: "REJECT".into(),
+                    picks: picks.map(Box::new),
                 }
             ),
         ]
@@ -2209,6 +2211,7 @@ async fn setup_cancelled_before_handover_preserves_old_services_options_and_even
                 let fence = Change::Selected {
                     group: String::new(),
                     proxy: String::new(),
+                    picks: None,
                 };
                 seq.publish(Origin::Host, fence);
             }

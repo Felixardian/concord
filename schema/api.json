@@ -1975,6 +1975,22 @@
                       "type": "null"
                     }
                   ]
+                },
+                "selectionSeq": {
+                  "description": "The number of the last pick `selection` reflects, as `Picks.seq` counts them: a group\nwhose number is higher in the config in force stays as it was left there, where that\nhas the same `label`. Absent takes `selection` whole.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "label": {
+                  "description": "Names what the config is of to its host, which finds it in `Picks`. Saved with the\napply; a fallback has none.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -2034,6 +2050,22 @@
                     {
                       "type": "null"
                     }
+                  ]
+                },
+                "selectionSeq": {
+                  "description": "The number of the last pick `selection` reflects, as `Picks.seq` counts them: a group\nwhose number is higher in the config in force stays as it was left there, where that\nhas the same `label`. Absent takes `selection` whole.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "label": {
+                  "description": "Names what the config is of to its host, which finds it in `Picks`. Saved with the\napply; a fallback has none.",
+                  "type": [
+                    "string",
+                    "null"
                   ]
                 }
               },
@@ -2309,11 +2341,56 @@
           "items": {
             "$ref": "#/$defs/Warning"
           }
+        },
+        "replaced": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Picks"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What was picked in the config this one replaced, up to where it did."
         }
       },
       "required": [
         "warnings"
       ]
+    },
+    "Picks": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "selection": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "changed": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "default": {}
+        }
+      },
+      "description": "Reads `accepted.json` too. Its numbers are not a `ChangeSeq`."
     },
     "ConfigPatchParams": {
       "type": "object",
@@ -2695,6 +2772,16 @@
         "fellBack": {
           "type": "boolean",
           "description": "True while the built-in empty fallback is in force after a rejected apply."
+        },
+        "picks": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Picks"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -5249,6 +5336,16 @@
             },
             "proxy": {
               "type": "string"
+            },
+            "picks": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Picks"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [

@@ -192,6 +192,8 @@ impl Control {
             host_ports: self.host_peer_ports(params.tailscale_inbound)?,
             keep_listener_settings,
             host_controller: controller_patch(host),
+            selection_seq: params.selection_seq,
+            label: params.label,
         };
         let installed = self
             .engine
@@ -215,6 +217,7 @@ impl Control {
                 .into_iter()
                 .map(convert::warning)
                 .collect(),
+            replaced: installed.replaced.map(convert::picks),
         })
     }
 

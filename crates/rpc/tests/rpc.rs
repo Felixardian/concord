@@ -155,7 +155,10 @@ impl ControlService for Mock {
         self.release.notified().await;
         self.running.fetch_sub(1, Ordering::SeqCst);
         self.note(format!("end {name}"));
-        Ok(ConfigApplyResult { warnings: vec![] })
+        Ok(ConfigApplyResult {
+            warnings: vec![],
+            replaced: None,
+        })
     }
 
     async fn delay_test(&self, params: DelayTestParams) -> Result<DelayResult, ApiError> {
