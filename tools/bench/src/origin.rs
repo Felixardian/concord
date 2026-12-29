@@ -22,7 +22,6 @@ pub fn encode_report(elapsed_ns: u64, total: u64) -> [u8; REPORT_BYTES] {
     out
 }
 
-/// An upload as of one of the origin's reports, on the origin's clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Received {
     pub at: Duration,
@@ -37,8 +36,7 @@ pub fn decode_report(raw: [u8; REPORT_BYTES]) -> Received {
     }
 }
 
-/// Reports arrive up to `REPORT_EVERY` after what they count, so the rate comes from the two reports'
-/// own times and is carried over the client's window.
+/// The rate between two reports' own times, over the client's window: a report comes late by up to `REPORT_EVERY`.
 pub fn uploaded(start: Received, end: Received, window: Duration) -> u64 {
     let span = end.at.saturating_sub(start.at);
     if span.is_zero() {

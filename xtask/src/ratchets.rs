@@ -9,13 +9,12 @@ use std::path::Path;
 
 use syn::visit::{self, Visit};
 
-use crate::stream_policy::rust_files;
+use crate::sources::{self, cfg_test_only, holds_only_in_tests, test_only};
 
 const FILE: &str = "xtask/ratchets.txt";
 const ROOTS: &[&str] = &["crates", "bins", "tools"];
 const FILE_LINES: usize = 800;
 const FN_LINES: usize = 120;
-const TEST_FEATURES: &[&str] = &["test-support", "testing", "fuzzing"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
@@ -253,27 +252,12 @@ fn compare(recorded: &Recorded, measured: &Table) -> Vec<String> {
 }
 
 fn measure(root: &Path) -> Result<Table, String> {
-    let mut files = Vec::new();
-    for dir in ROOTS {
-        rust_files(&root.join(dir), &mut files)?;
-    }
-    files.sort();
     let mut table = Table::new();
-    for file in files {
-        let name = file
-            .strip_prefix(root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if is_test_file(&name) {
-            continue;
-        }
-        let source =
-            std::fs::read_to_string(&file).map_err(|err| format!("{}: {err}", file.display()))?;
-        let parsed = syn::parse_file(&source).map_err(|err| format!("{name}: {err}"))?;
+    for source in sources::live(root, ROOTS)? {
+        let name = source.name;
         let mut sizes = Sizes::default();
-        sizes.visit_file(&parsed);
-        let lines = source.lines().count().saturating_sub(sizes.test_lines);
+        sizes.visit_file(&source.syntax);
+        let lines = source.text.lines().count().saturating_sub(sizes.test_lines);
         if lines > 0 {
             table.insert((Kind::FileLines, name.clone()), lines);
         }
@@ -288,21 +272,13 @@ fn measure(root: &Path) -> Result<Table, String> {
                 .or_default() += sizes.string_errors;
         }
         let mut hooks = TestOnly::default();
-        hooks.visit_file(&parsed);
+        hooks.visit_file(&source.syntax);
         if hooks.0 > 0 {
             *table.entry((Kind::TestOnly, crate_of(&name))).or_default() += hooks.0;
         }
     }
     table.retain(|(kind, _), value| kind.is_count() || *value > kind.limit());
     Ok(table)
-}
-
-pub(crate) fn is_test_file(name: &str) -> bool {
-    let file = name.rsplit('/').next().unwrap_or_default();
-    name.split('/')
-        .any(|part| part == "tests" || part == "benches")
-        || file == "tests.rs"
-        || file.ends_with("_tests.rs")
 }
 
 fn crate_of(name: &str) -> String {
@@ -317,90 +293,20 @@ struct Sizes {
     owner: Vec<String>,
 }
 
-pub(crate) fn is_test(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        let path = attr.path();
-        if path.is_ident("cfg") {
-            let mut test = false;
-            let _ = attr.parse_nested_meta(|meta| {
-                test |= mentions_test(&meta);
-                Ok(())
-            });
-            test
-        } else {
-            path.segments
-                .last()
-                .is_some_and(|last| last.ident == "test")
-        }
-    })
-}
-
-/// Whether a `cfg` predicate turns on with `test`: `test` itself, or `all(...)`/`any(...)`
-/// naming it. `not(test)` does not count.
-fn mentions_test(meta: &syn::meta::ParseNestedMeta<'_>) -> bool {
-    if meta.path.is_ident("test") {
-        return true;
-    }
-    if meta.path.is_ident("all") || meta.path.is_ident("any") {
-        let mut test = false;
-        let _ = meta.parse_nested_meta(|inner| {
-            test |= mentions_test(&inner);
-            Ok(())
-        });
-        return test;
-    }
-    let _ = meta.parse_nested_meta(|_| Ok(()));
-    false
-}
-
 /// Each attribute in a non-test file that gates code on [`holds_only_in_tests`], and each such `cfg!`. A test module
 /// is where that code belongs and an import follows from its user, so neither counts.
 #[derive(Default)]
 struct TestOnly(usize);
 
-fn gates_on_tests(attr: &syn::Attribute) -> bool {
-    attr.path().is_ident("cfg")
-        && attr
-            .parse_args::<syn::Meta>()
-            .is_ok_and(|meta| holds_only_in_tests(&meta))
-}
-
-/// `any(test, windows)` is code a platform runs, so an `any` counts only when each of its branches does.
-fn holds_only_in_tests(meta: &syn::Meta) -> bool {
-    match meta {
-        syn::Meta::Path(path) => path.is_ident("test"),
-        syn::Meta::NameValue(pair) => {
-            pair.path.is_ident("feature")
-                && matches!(&pair.value, syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(name), ..
-                }) if TEST_FEATURES.contains(&name.value().as_str()))
-        }
-        syn::Meta::List(list) => {
-            let Ok(args) = list.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            ) else {
-                return false;
-            };
-            if list.path.is_ident("all") {
-                args.iter().any(holds_only_in_tests)
-            } else if list.path.is_ident("any") {
-                !args.is_empty() && args.iter().all(holds_only_in_tests)
-            } else {
-                false
-            }
-        }
-    }
-}
-
 impl<'ast> Visit<'ast> for TestOnly {
     fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
-        if gates_on_tests(attr) {
+        if cfg_test_only(attr) {
             self.0 += 1;
         }
     }
 
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-        if !item.attrs.iter().any(gates_on_tests) {
+        if !item.attrs.iter().any(cfg_test_only) {
             visit::visit_item_mod(self, item);
         }
     }
@@ -440,7 +346,7 @@ impl Sizes {
 
 impl<'ast> Visit<'ast> for Sizes {
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-        if is_test(&item.attrs) {
+        if test_only(&item.attrs) {
             if let Some((brace, _)) = &item.content {
                 self.test_lines += span_lines(
                     first_token(&item.attrs, item.mod_token.span),
@@ -455,7 +361,7 @@ impl<'ast> Visit<'ast> for Sizes {
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        if is_test(&item.attrs) {
+        if test_only(&item.attrs) {
             self.test_lines += span_lines(
                 first_token(&item.attrs, item.sig.fn_token.span),
                 item.block.brace_token.span.close(),
@@ -467,7 +373,7 @@ impl<'ast> Visit<'ast> for Sizes {
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-        if is_test(&item.attrs) {
+        if test_only(&item.attrs) {
             self.test_lines += span_lines(
                 first_token(&item.attrs, item.impl_token.span),
                 item.brace_token.span.close(),
@@ -488,7 +394,7 @@ impl<'ast> Visit<'ast> for Sizes {
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        if is_test(&item.attrs) {
+        if test_only(&item.attrs) {
             return;
         }
         self.function(&item.sig.ident, &item.sig, &item.block);

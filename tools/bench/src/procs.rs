@@ -48,8 +48,37 @@ impl Proc {
     }
 }
 
-/// The process `case` is measured against.
 pub fn pid_for(procs: &[Proc], case: &str) -> Option<u32> {
     let proc = procs.iter().find(|p| p.cases.contains(&case))?;
     proc.child.id()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_that_exits_is_named_with_its_own_log() {
+        let log = std::env::temp_dir().join(format!("bench-proc-{}.log", std::process::id()));
+        let mut server = Proc::start(
+            "EasyTier peer",
+            vec!["easytier"],
+            Command::new("sh").args(["-c", "exit 3"]),
+            log.clone(),
+            &Placement::default(),
+        )
+        .unwrap();
+        let exited = loop {
+            match server.exited() {
+                Some(exited) => break exited,
+                None => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+            }
+        };
+        let _ = std::fs::remove_file(&log);
+        assert!(exited.starts_with("the EasyTier peer exited: "), "{exited}");
+        assert!(
+            exited.ends_with(&format!("see {}", log.display())),
+            "{exited}"
+        );
+    }
 }

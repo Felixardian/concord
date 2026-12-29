@@ -88,7 +88,6 @@ impl Counters {
             .map(Counters)
     }
 
-    /// The total of each config, in the order they were given.
     pub fn read(self) -> Vec<u64> {
         self.0
             .into_iter()

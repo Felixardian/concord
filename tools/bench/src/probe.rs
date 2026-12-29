@@ -20,7 +20,6 @@ pub struct Usage {
     pub threads: BTreeMap<u64, Scheduled>,
     pub syscalls: Option<u64>,
     pub io: Option<IoCounts>,
-    pub mem: Memory,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,12 +29,13 @@ pub struct Scheduled {
     pub context_switches: u64,
 }
 
-/// Each thread against its own start, so one that ended inside the window takes nothing off the others' counts.
+/// Each thread against its own start; `None` once one of them has ended and taken its count with it.
 fn scheduled(
     before: &BTreeMap<u64, Scheduled>,
     after: &BTreeMap<u64, Scheduled>,
 ) -> Option<Scheduled> {
-    (!after.is_empty()).then(|| {
+    let all_left = !before.is_empty() && before.keys().all(|id| after.contains_key(id));
+    all_left.then(|| {
         after.iter().fold(Scheduled::default(), |sum, (id, now)| {
             let start = before.get(id).copied().unwrap_or_default();
             Scheduled {
@@ -180,7 +180,8 @@ impl Window {
         };
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(counters) = self.counters
-            && let [instructions, cycles @ 1..] = counters.read()[..]
+            && let [instructions, cycles] = counters.read()[..]
+            && cycles > 0
         {
             delta.instructions = Some(instructions);
             delta.cycles = Some(cycles);
@@ -364,17 +365,17 @@ mod macos {
                 .collect(),
             syscalls: task.map(|t| t.pti_syscalls_unix as u64 + t.pti_syscalls_mach as u64),
             io: None,
-            mem: Memory {
-                footprint: info.ri_phys_footprint,
-                rss: info.ri_resident_size,
-                peak: info.ri_lifetime_max_phys_footprint,
-                threads: task.map_or(0, |t| t.pti_threadnum as u64),
-            },
         })
     }
 
     pub fn memory(pid: u32, _precise: bool) -> Option<Memory> {
-        usage(pid).map(|u| u.mem)
+        let info = rusage(pid)?;
+        Some(Memory {
+            footprint: info.ri_phys_footprint,
+            rss: info.ri_resident_size,
+            peak: info.ri_lifetime_max_phys_footprint,
+            threads: task(pid).map_or(0, |t| t.pti_threadnum as u64),
+        })
     }
 
     pub fn open_fds(pid: u32) -> Option<u64> {
@@ -472,7 +473,6 @@ mod linux {
                 .collect(),
             syscalls: None,
             io: io(pid),
-            mem: memory(pid, false)?,
         })
     }
 
@@ -602,7 +602,6 @@ mod windows {
             threads: BTreeMap::new(),
             syscalls: None,
             io: None,
-            mem: counters(&process, false).unwrap_or_default(),
         })
     }
 
@@ -664,5 +663,50 @@ mod windows {
         let process = Process::open(pid)?;
         let mut count = 0u32;
         (unsafe { GetProcessHandleCount(process.0, &mut count) } != 0).then_some(u64::from(count))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn threads(counts: &[(u64, u64)]) -> BTreeMap<u64, Scheduled> {
+        let one = |&(id, n): &(u64, u64)| {
+            let (wait_ns, context_switches) = (n * 10, n);
+            (
+                id,
+                Scheduled {
+                    wait_ns,
+                    context_switches,
+                },
+            )
+        };
+        counts.iter().map(one).collect()
+    }
+
+    #[test]
+    fn switches_are_counted_only_while_every_thread_stays() {
+        let before = threads(&[(1, 100), (2, 7)]);
+        let grown = scheduled(&before, &threads(&[(1, 103), (2, 9), (3, 4)])).unwrap();
+        assert_eq!((grown.context_switches, grown.wait_ns), (9, 90));
+        assert_eq!(scheduled(&before, &threads(&[(1, 103), (3, 4)])), None);
+        assert_eq!(scheduled(&BTreeMap::new(), &before), None);
+    }
+
+    #[test]
+    fn a_dropped_sampler_ends_its_thread() {
+        let (alive, ended) = channel::<()>();
+        let sampler = Sampler::reading(
+            move || {
+                let _ = &alive;
+                None
+            },
+            Duration::from_millis(1),
+        );
+        drop(sampler);
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected)
+        );
     }
 }

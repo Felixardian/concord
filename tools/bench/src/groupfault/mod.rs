@@ -379,3 +379,14 @@ fn write_results(
         serde_json::to_string_pretty(&results)?,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::group_key;
+
+    #[test]
+    fn a_group_key_needs_a_value() {
+        assert_eq!(group_key("a=b=c"), Ok(("a".into(), "b=c".into())));
+        assert_eq!(group_key("strategy"), Err("expected KEY=VALUE"));
+    }
+}

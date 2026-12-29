@@ -197,10 +197,12 @@ nodes, resolver and groups get one whose tasks end when that part is dropped or 
 connection table get one the stop leaves alone, because closing every connection ends their flows. The listeners,
 the TUN stack and MITM outlive a shutdown, so they take the config's `Tasks` each time they start or apply, not once:
 the stop is replaced at shutdown, and what they leave running (accepted connections, DNS answers, sessions) ends with
-it. The engine's own work runs on its `Tasks` too. xtask's `task_owner` test keeps `tokio::spawn`, runtime handles,
-`JoinSet` and `TokioExecutor` out of `proxy`, `quic`, `mesh`, `transport`, `net`, `tls`, `dns`, `group`, `tunnel`, `inbound`,
-`tun`, `mitm`, `engine` and `api`, and out of `controller`, whose sessions run on a `Tasks` over its listener's own
-tracker and have ended before `serve` moves the listener or returns. No tracker holds a `std::thread`, and shutdown does not
+it. The engine's own work runs on its `Tasks` too. xtask's `task_owner` test finds each path and import of
+`tokio::spawn`, runtime handles, `JoinSet` and `TokioExecutor` in every crate but `test-support`, and fails on one its list
+does not give a reason for; it does not recognise a method call, such as a spawn on a handle a listed import brought in,
+nor look inside the macros it lists as spawning nothing.
+`controller`'s sessions run on a `Tasks` over its listener's own tracker and have ended before `serve` moves the
+listener or returns. No tracker holds a `std::thread`, and shutdown does not
 wait for one. Those there are, each for its stack size or because it blocks: a profile's parse (`engine/src/ops.rs`);
 in MITM a script's run, the modules' compile, the script store's flush and a jq body rewrite, which owns its body
 budget and jq slot until it exits, so a rewrite that times out only stops being waited for; the first load of the

@@ -55,8 +55,9 @@ measured.
 that needs every cell reads `errors` in `results.json`.
 
 `concord-bench compare <base.json> <new.json>` matches two runs by case and workload. It exits 1 when a headline metric
-got worse beyond `--threshold` (5% by default) with significance, or when a cell of either run has no completed trial in
-both, so CI can use it as a gate; give both runs the same cases and workloads.
+got worse beyond `--threshold` (5% by default) with significance, or when a cell of either run has no headline metric to
+judge that both measured, or there is no cell at all, so CI can use it as a gate; give both runs the same cases and
+workloads.
 
 `concord-bench run --core ref=ssrust:/path/to/sslocal` adds a shadowsocks-rust TCP reference for plain `ss-aes128`
 and `ss-chacha` cases. It derives the endpoint and cipher from the case and enables TCP_NODELAY to match the other
@@ -417,8 +418,9 @@ Two counters on Linux serve the mechanism-count and targeted-signal layers of `p
   or GSO packet counts as its MSS-sized parts.
 
 `ctx_per_mb` is the context switches per MB; per GB it is a thousand times that. Linux keeps the count and the run
-delay per thread, so a thread that ends inside the window takes what it added there with it. Records from before each
-thread was held to its own start lost its whole life's count instead, and read too low.
+delay per thread, and a thread that ends takes both with it: when one that was there as the window opened is gone at its
+close, the trial reports neither. A thread that both starts and ends inside the window goes unseen, so its switches are
+missing. Records from before this took the ended thread's whole life off the count, and read too low.
 
 `--count-syscalls` (Linux, as root) adds system call counts for the core and the server, read per thread from the
 `syscalls:sys_enter_*` and `raw_syscalls:sys_enter` tracepoints with `perf_event_open` in counting mode, so the
@@ -457,10 +459,10 @@ window and never inside it, at the instants the socket counters above are alread
 ## Reading the report
 
 Each cell shows the median over rounds and the half-width of its 95% bootstrap interval. The comparison columns show the
-subject (the first `--core`) relative to each other core, with the 95% interval of the ratio. ▲ means better, ▼ worse,
-and ≈ that the difference is not significant: the interval spans zero, the exact Mann-Whitney p is at least 0.05, or the
-difference is under 2%. Where the other core's median is 0, as a loss rate's often is, the column shows the bare
-difference in the metric's own unit, and any significant one counts.
+subject (the first `--core`) relative to each other core, with the 95% interval of the difference as a share of that
+core's median. ▲ means better, ▼ worse, and ≈ that the difference is not significant: the interval spans zero, the exact
+Mann-Whitney p is at least 0.05, or the difference is under 2%. Where the other core's median is not above 0, as a loss rate's or the memory a closed
+connection keeps can be, the column shows the bare difference in the metric's own unit, and any significant one counts.
 
 A run that decides anything has at least 5 rounds. With 3 a side the smallest possible p is 0.1, so nothing could ever
 count as significant. With 4 a side it is 0.029, enough only for differences that never overlap: read on their first 4

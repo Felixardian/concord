@@ -68,6 +68,9 @@ Size every run to the change; none of the steps below runs the full gate.
     cargo test -p "$crate" --no-default-features
   done
   ```
+
+  `concord-proxy` has no default features, but the workspace build turns its `server` on too, so CI also runs
+  `cargo clippy -p concord-proxy --all-targets -- -D warnings`.
 - When that run fails, a repair that touches only tests reruns those tests. One that touches product code goes back to
   review, and once accepted reruns only the tests it affects.
 - A test holds behaviour a user would notice, or a severe outcome: traffic that bypasses the proxy or takes the wrong
@@ -141,7 +144,7 @@ platform whose code the change touches.
   the two reads of that frame, so the Snell interop cases retry TCP once. Run the ones a change touches, for example
   `CONCORD_MIHOMO=<mihomo> cargo test -p concord-proxy --test interop -- --ignored`.
   CI's `interop` job fetches each peer through an action in `.github/actions/` and skips a test only with a comment
-  that names it; `cargo xtask check-interop-peers` (in the lint job and `cargo test -p xtask`) holds the two together.
+  that names it; xtask's `interop_peers` test holds the two together.
 
   | Variable | Peer |
   |---|---|

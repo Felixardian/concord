@@ -3,7 +3,9 @@
 //! forward compiles and silently takes a slower path, so the policy is checked from source.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+use crate::sources::{self, Source};
 
 const TRAIT_FILE: &str = "crates/common/src/stream.rs";
 const SOURCE_ROOTS: &[&str] = &["crates", "bins", "tools"];
@@ -14,23 +16,11 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
         .map_err(|err| format!("{TRAIT_FILE}: {err}"))?;
     let methods = trait_methods(&blank(&trait_source))?;
     let mut problems = macro_problems(&blank(&trait_source), &methods);
-    let mut files = Vec::new();
-    for dir in SOURCE_ROOTS {
-        rust_files(&root.join(dir), &mut files)?;
-    }
-    files.sort();
-    for file in files {
-        let source =
-            std::fs::read_to_string(&file).map_err(|err| format!("{}: {err}", file.display()))?;
-        let name = file
-            .strip_prefix(root)
-            .unwrap_or(&file)
-            .display()
-            .to_string();
-        if name != TRAIT_FILE && defines_own_stream_trait(&blank(&source)) {
+    for Source { name, text } in sources::read(root, SOURCE_ROOTS)? {
+        if name != TRAIT_FILE && defines_own_stream_trait(&blank(&text)) {
             continue;
         }
-        problems.extend(impl_problems(&name, &source, &methods));
+        problems.extend(impl_problems(&name, &text, &methods));
     }
     if problems.is_empty() {
         Ok(())
@@ -39,25 +29,9 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
     }
 }
 
-pub(crate) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
-    for entry in entries {
-        let path = entry.map_err(|err| err.to_string())?.path();
-        if path.is_dir() {
-            if path.file_name().is_some_and(|name| name == "target") {
-                continue;
-            }
-            rust_files(&path, out)?;
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
 /// Replaces comments and the contents of string and char literals with spaces, keeping line
 /// breaks, so braces and names inside them do not count.
-pub(crate) fn blank(source: &str) -> String {
+fn blank(source: &str) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len());
     let mut i = 0;

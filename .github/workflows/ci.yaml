@@ -86,9 +86,6 @@ jobs:
       - name: Check generated schema
         run: cargo run --locked -p xtask -- schema --check
 
-      - name: Check that the interop job has every peer
-        run: cargo run --locked -p xtask -- check-interop-peers
-
       - name: Check dependencies
         run: cargo deny check
 
@@ -191,13 +188,10 @@ jobs:
         uses: ./.github/actions/ca-bundle
 
       - name: Build release core
-        env:
-          CFLAGS: -DNDEBUG
-          CXXFLAGS: -DNDEBUG
-        run: cargo build --release --locked -p concord-desktop
+        run: cargo run --locked -p xtask -- dist --target x86_64-unknown-linux-gnu --out target/dist
 
       - name: Check binary size
-        run: cargo run --locked -p xtask -- check-size target/release/concord "$CORE_MAX_BYTES"
+        run: cargo run --locked -p xtask -- check-size target/dist/concord "$CORE_MAX_BYTES"
 
       - name: Check that no tracked file changed
         run: git diff --exit-code -- . ':!assets/ca-certificates.crt'
@@ -324,16 +318,11 @@ jobs:
 
       - name: Build release libconcord.so
         if: matrix.budget
-        env:
-          CFLAGS: -DNDEBUG
-          CXXFLAGS: -DNDEBUG
-        run: cargo build --release --locked --target ${{ matrix.target }} -p concord-android
+        run: cargo run --locked -p xtask -- dist --target ${{ matrix.target }} --out target/dist
 
       - name: Check library size
         if: matrix.budget
-        run: >-
-          cargo run --locked -p xtask --
-          check-size target/${{ matrix.target }}/release/libconcord.so ${{ matrix.budget }}
+        run: cargo run --locked -p xtask -- check-size target/dist/libconcord.so ${{ matrix.budget }}
 
   windows:
     name: Windows clippy

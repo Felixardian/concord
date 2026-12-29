@@ -410,7 +410,7 @@ fn ratio_text(subject: &[f64], reference: &[f64], higher: bool, seed: u64, judge
 }
 
 fn change(c: &Comparison) -> String {
-    if c.from_zero {
+    if c.by_difference {
         format!("{:+.3}", c.change)
     } else {
         format!("{:+.1}%", c.change * 100.0)
@@ -419,7 +419,7 @@ fn change(c: &Comparison) -> String {
 
 fn interval(c: &Comparison) -> String {
     let [low, high] = c.ci;
-    if c.from_zero {
+    if c.by_difference {
         format!("[{low:+.3},{high:+.3}]")
     } else {
         format!("[{:+.0},{:+.0}]", low * 100.0, high * 100.0)
@@ -627,10 +627,12 @@ pub fn terminal(results: &Results) -> String {
                 let _ = write!(out, "\n{name:<12} {case:<14} {metric:<22}");
                 for m in &medians {
                     let cell = m.as_ref().map_or("–".to_string(), |s| {
-                        let half =
-                            (s.ci[1] - s.ci[0]) / 2.0 / s.median.abs().max(f64::MIN_POSITIVE)
-                                * 100.0;
-                        format!("{} ±{half:.0}%", number(s.median))
+                        let half = (s.ci[1] - s.ci[0]) / 2.0;
+                        if s.median > 0.0 {
+                            format!("{} ±{:.0}%", number(s.median), half / s.median * 100.0)
+                        } else {
+                            format!("{} ±{}", number(s.median), number(half))
+                        }
                     });
                     let _ = write!(out, " {cell:>16}");
                 }
@@ -674,7 +676,7 @@ pub fn terminal(results: &Results) -> String {
 
 /// `new` against `base`, matching cells by case, workload and the chosen core names. Returns the
 /// report and what fails it: a headline metric that regressed beyond `threshold` with
-/// significance, or a cell that only one run, or neither, completed a trial of.
+/// significance, or a cell without one that both runs measured.
 pub fn compare(
     base: &Results,
     new: &Results,
@@ -688,28 +690,37 @@ pub fn compare(
         out,
         "| case | workload | metric | base `{base_core}` | new `{new_core}` | change | p | |\n|---|---|---|---:|---:|---:|---:|---|"
     );
-    let measured = |results: &Results, core: &str| -> BTreeMap<(String, String), bool> {
+    let cells = |results: &Results, core: &str| -> Vec<(String, String)> {
         let cells = results.cells.iter().filter(|c| c.core == core);
         cells
-            .map(|c| ((c.case.clone(), c.workload.clone()), !c.trials.is_empty()))
+            .map(|c| (c.case.clone(), c.workload.clone()))
             .collect()
     };
-    let (in_base, in_new) = (measured(base, base_core), measured(new, new_core));
-    let keys: BTreeSet<_> = in_base.keys().chain(in_new.keys()).collect();
-    for key @ (case, workload) in keys {
-        for (run, cells) in [("base", &in_base), ("new", &in_new)] {
-            if cells.get(key) != Some(&true) {
-                failures.push(format!(
-                    "{case} {workload}: the {run} run completed no trial"
-                ));
-            }
-        }
+    let mut keys = BTreeSet::from_iter(cells(base, base_core));
+    keys.extend(cells(new, new_core));
+    if keys.is_empty() {
+        failures.push(format!(
+            "no cell to compare: neither `{base_core}` in the base run nor `{new_core}` in the new one"
+        ));
+    }
+    for (case, workload) in &keys {
+        let mut shared = Vec::new();
         for metric in primary(workload) {
             let a = base.samples(case, workload, base_core, metric);
             let b = new.samples(case, workload, new_core, metric);
-            if a.is_empty() || b.is_empty() {
-                continue;
+            if !a.is_empty() && !b.is_empty() {
+                shared.push((metric, a, b));
             }
+        }
+        if !shared
+            .iter()
+            .any(|(metric, ..)| meta(metric).better != Better::Neither)
+        {
+            failures.push(format!(
+                "{case} {workload}: no headline metric to judge was measured in both runs"
+            ));
+        }
+        for (metric, a, b) in shared {
             let better = meta(metric).better;
             let c = stats::compare(
                 &b,
@@ -719,11 +730,11 @@ pub fn compare(
             );
             let bad = better != Better::Neither
                 && c.verdict == Verdict::Worse
-                && (c.from_zero || c.change.abs() > threshold);
+                && (c.by_difference || c.change.abs() > threshold);
             if bad {
                 failures.push(format!(
-                    "{case} {workload}: {metric} regressed beyond {:.0}% with significance",
-                    threshold * 100.0
+                    "{case} {workload}: {metric} regressed with significance, {}",
+                    change(&c)
                 ));
             }
             let _ = writeln!(
@@ -790,6 +801,56 @@ mod tests {
         assert!(far_states(&results).contains("| trojan-tls | main | small | 1 |"));
         results.env = serde_json::json!({"link": {"rtt_ms": 0.0, "usec_ts": true}});
         assert!(far_states(&results).is_empty());
+    }
+
+    fn gate(base: &[(&str, &[f64])], new: &[(&str, &[f64])], workload: &str) -> Vec<String> {
+        let run = |metrics: &[(&str, &[f64])]| {
+            let rounds = metrics.first().map_or(0, |(_, values)| values.len());
+            let trial = |i: usize| metrics.iter().map(|(k, v)| (k.to_string(), v[i])).collect();
+            Results {
+                cells: vec![Cell {
+                    case: "direct".into(),
+                    workload: workload.into(),
+                    core: "main".into(),
+                    trials: (0..rounds).map(trial).collect(),
+                    errors: Vec::new(),
+                }],
+                ..Results::default()
+            }
+        };
+        compare(&run(base), &run(new), "main", "main", 0.05).1
+    }
+
+    #[test]
+    fn a_loss_rate_that_leaves_zero_fails_the_comparison() {
+        let failures = gate(
+            &[("loss_pct", &[0.0; 4])],
+            &[("loss_pct", &[1.0, 1.1, 0.9, 1.05])],
+            "udp-rr",
+        );
+        assert_eq!(
+            failures,
+            ["direct udp-rr: loss_pct regressed with significance, +1.025"]
+        );
+        let same = [("loss_pct", [0.0; 4].as_slice())];
+        assert!(gate(&same, &same, "udp-rr").is_empty());
+    }
+
+    #[test]
+    fn a_comparison_with_nothing_to_judge_fails() {
+        let neither: [(&str, &[f64]); 2] = [("cores", &[0.1; 4]), ("sys_futex_per_min", &[3.0; 4])];
+        for (base, new) in [
+            (neither.as_slice(), neither.as_slice()),
+            (&[("ctx_per_min", &[9.0; 4])], neither.as_slice()),
+            (&[("ctx_per_min", &[9.0; 4])], &[]),
+        ] {
+            let failures = gate(base, new, "quiet");
+            assert_eq!(failures.len(), 1, "{failures:?}");
+            assert!(failures[0].contains("no headline metric"), "{failures:?}");
+        }
+        let empty = Results::default();
+        let failures = compare(&empty, &empty, "main", "main", 0.05).1;
+        assert!(failures[0].contains("no cell to compare"), "{failures:?}");
     }
 
     fn measured(references: serde_json::Value) -> Results {

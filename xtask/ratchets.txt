@@ -5,8 +5,7 @@
 # load.rs is over the limit for the first time, which a `raised from` note cannot record: its UDP stream now waits out
 # Darwin's `ENOBUFS`. Back down when the UDP workloads leave load.rs.
 file-lines crates/netstack/src/wire.rs 807
-file-lines tools/bench/src/load.rs 819 raised from 808: the `tcp-duplex` workload is listed, named and dispatched here, with its own module for the rest; back down when the UDP workloads leave load.rs
-file-lines tools/bench/src/runner.rs 855 raised from 852: the TUN device check takes macOS `utun*` too, as `is_tun` with its test, and a launch carries the `mesh` section of the case it profiles; back down when the `--attach` checks leave runner.rs
+file-lines tools/bench/src/load.rs 811 raised from 808: the `tcp-duplex` workload is listed, named and dispatched here, with its own module for the rest; back down when the UDP workloads leave load.rs
 fn-lines crates/config/src/profile.rs::load_raw 161 raised from 152: each rule set is marked as a module's or the profile's where both are first together, so a host need not tell them apart by name, and the proxies marked `standalone` are noted as they are read and kept out of the names a group can take; back down when the providers are read in a function of their own
 fn-lines crates/config/src/profile.rs::resolve_groups 132 raised from 129: a quarantined `standalone` proxy is no member a group has lost, which only the call that expands the group can tell it; back down when expanding a group is a function of its own
 fn-lines crates/dns/src/build.rs::Resolver::assemble 126
@@ -21,21 +20,21 @@ string-errors crates/proxy 15
 string-errors crates/rules 3
 string-errors crates/tls 1
 string-errors crates/tunnel 1
-string-errors tools/bench 87
+string-errors tools/bench 84
 test-only crates/common 6
 test-only crates/config 2
 test-only crates/dns 2
 test-only crates/engine 9
 test-only crates/group 44
 test-only crates/inbound 2
-test-only crates/mesh 16
+test-only crates/mesh 15
 test-only crates/mitm 59
 test-only crates/net 1
 test-only crates/netstack 7
 test-only crates/platform 2
-test-only crates/proxy 21
+test-only crates/proxy 20
 test-only crates/rules 15
-test-only crates/tls 10
+test-only crates/tls 9
 test-only crates/transport 12
 test-only crates/tun 1
 test-only crates/tunnel 12

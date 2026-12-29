@@ -5,11 +5,10 @@ use quote::ToTokens;
 use syn::visit::{self, Visit};
 
 use super::value::{Eval, Value, is_gated_type, leaf, source_text};
-use crate::ratchets::is_test_file;
-use crate::stream_policy::rust_files;
+use crate::sources::{self, test_only};
 
 const ROOTS: &[&str] = &["crates", "bins"];
-const SKIPPED: &[&str] = &["crates/test-support"];
+const SKIPPED: &[&str] = &["crates/test-support/"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Item {
@@ -39,41 +38,12 @@ pub(super) fn module_of(file: &str) -> String {
 }
 
 pub(super) fn scan(root: &Path) -> Result<Vec<Item>, String> {
-    let mut files = Vec::new();
-    for dir in ROOTS {
-        rust_files(&root.join(dir), &mut files)?;
-    }
-    files.sort();
-    let mut parsed = Vec::new();
-    let mut test_modules = Vec::new();
-    for file in files {
-        let name = file
-            .strip_prefix(root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if is_test_file(&name)
-            || SKIPPED
-                .iter()
-                .any(|skip| name.starts_with(&format!("{skip}/")))
-        {
-            continue;
-        }
-        let source =
-            std::fs::read_to_string(&file).map_err(|err| format!("{}: {err}", file.display()))?;
-        let syntax = syn::parse_file(&source).map_err(|err| format!("{name}: {err}"))?;
-        test_modules.extend(test_module_files(&name, &syntax));
-        parsed.push((name, syntax));
-    }
     let mut items: BTreeMap<String, Item> = BTreeMap::new();
-    for (name, syntax) in parsed {
-        if test_modules
-            .iter()
-            .any(|prefix| name == format!("{prefix}.rs") || name.starts_with(&format!("{prefix}/")))
-        {
+    for file in sources::live(root, ROOTS)? {
+        if SKIPPED.iter().any(|skip| file.name.starts_with(skip)) {
             continue;
         }
-        for item in items_of(&name, &syntax) {
+        for item in items_of(&file.name, &file.syntax) {
             match items.get_mut(&item.path) {
                 Some(seen) => seen.values.extend(item.values),
                 None => {
@@ -83,31 +53,6 @@ pub(super) fn scan(root: &Path) -> Result<Vec<Item>, String> {
         }
     }
     Ok(items.into_values().collect())
-}
-
-/// The files of the out-of-line modules a file declares under `cfg(test)`, without `.rs`:
-/// `crates/tun/src/lib.rs` declaring `mod testing;` gives `crates/tun/src/testing`.
-fn test_module_files(file: &str, syntax: &syn::File) -> Vec<String> {
-    let (dir, stem) = file.rsplit_once('/').unwrap_or(("", file));
-    let stem = stem.strip_suffix(".rs").unwrap_or(stem);
-    let dir = if matches!(stem, "lib" | "main" | "mod") {
-        dir.to_string()
-    } else {
-        format!("{dir}/{stem}")
-    };
-    syntax
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            syn::Item::Mod(module)
-                if module.content.is_none()
-                    && test_only(&module.attrs, TestCfg::TestOrTestingFeature) =>
-            {
-                Some(format!("{dir}/{}", module.ident))
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 pub(super) fn scan_source(file: &str, source: &str) -> Result<Vec<Item>, String> {
@@ -172,7 +117,7 @@ impl Finder<'_> {
 
 impl<'ast> Visit<'ast> for Finder<'_> {
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
+        if test_only(&item.attrs) {
             return;
         }
         self.nested(item.ident.to_string(), |this| {
@@ -181,7 +126,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
+        if test_only(&item.attrs) {
             return;
         }
         self.nested(item.sig.ident.to_string(), |this| {
@@ -190,7 +135,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
+        if test_only(&item.attrs) {
             return;
         }
         self.nested(item.sig.ident.to_string(), |this| {
@@ -199,7 +144,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
+        if test_only(&item.attrs) {
             return;
         }
         let owner = leaf(&item.self_ty).unwrap_or_else(|| "impl".to_string());
@@ -213,7 +158,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
+        if test_only(&item.attrs) {
             return;
         }
         self.record(&item.ident, &item.ty, &item.expr);
@@ -221,7 +166,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
-        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
+        if test_only(&item.attrs) {
             return;
         }
         self.record(&item.ident, &item.ty, &item.expr);
@@ -229,7 +174,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
-        if test_only(&item.attrs, TestCfg::TestOrTestingFeature) {
+        if test_only(&item.attrs) {
             return;
         }
         self.record(&item.ident, &item.ty, &item.expr);
@@ -241,52 +186,5 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             self.record(&item.ident, &item.ty, expr);
         }
         visit::visit_trait_item_const(self, item);
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TestCfg {
-    TestOnly,
-    TestOrTestingFeature,
-}
-
-/// Whether the attributes compile the item only for tests: `#[test]`, or a `cfg` that requires
-/// `test` (and `feature = "testing"` when `policy` allows it). `any(test, windows)` does not.
-pub(crate) fn test_only(attrs: &[syn::Attribute], policy: TestCfg) -> bool {
-    attrs.iter().any(|attr| {
-        let path = attr.path();
-        if path.is_ident("cfg") {
-            attr.parse_args::<syn::Meta>()
-                .is_ok_and(|meta| needs_test(&meta, policy))
-        } else {
-            path.segments
-                .last()
-                .is_some_and(|last| last.ident == "test")
-        }
-    })
-}
-
-fn needs_test(meta: &syn::Meta, policy: TestCfg) -> bool {
-    match meta {
-        syn::Meta::Path(path) => path.is_ident("test"),
-        syn::Meta::NameValue(pair) => {
-            policy == TestCfg::TestOrTestingFeature
-                && pair.path.is_ident("feature")
-                && matches!(&pair.value, syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) if s.value() == "testing")
-        }
-        syn::Meta::List(list) => {
-            let Ok(inner) = list.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            ) else {
-                return false;
-            };
-            if list.path.is_ident("all") {
-                inner.iter().any(|m| needs_test(m, policy))
-            } else if list.path.is_ident("any") {
-                !inner.is_empty() && inner.iter().all(|m| needs_test(m, policy))
-            } else {
-                false
-            }
-        }
     }
 }

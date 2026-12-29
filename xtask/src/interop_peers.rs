@@ -1,4 +1,4 @@
-//! `xtask check-interop-peers`: every peer an ignored test needs, in an integration test target that CI's
+//! Every peer an ignored test needs, in an integration test target that CI's
 //! `interop` job runs with `--ignored`, is either provided to that step (by an action or a `run` line that
 //! writes `$GITHUB_ENV`, the step's `env:`, or an `export`) or the test is left out with `--skip`, which a
 //! comment right above the step names. A test names its peers in `#[ignore = "needs CONCORD_…"]` and
@@ -7,18 +7,10 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::sources;
+
 const WORKFLOW: &str = ".github/workflows/ci.yaml";
 const JOB: &str = "interop";
-
-pub fn check() -> Result<(), String> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let problems = problems(&root)?;
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(problems.join("\n"))
-    }
-}
 
 struct Step {
     comment: String,
@@ -209,13 +201,7 @@ fn ignored_tests(root: &Path, package: &str, target: &str) -> Result<Vec<Test>, 
     for (path, prefix) in files {
         let text =
             std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-        let shown = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .display()
-            .to_string()
-            .replace('\\', "/");
-        tests.extend(file_tests(&text, &prefix, &shown));
+        tests.extend(file_tests(&text, &prefix, &sources::name_of(root, &path)));
     }
     Ok(tests)
 }
@@ -268,23 +254,12 @@ fn function_name(line: &str) -> Option<&str> {
 }
 
 fn package_dir(root: &Path, package: &str) -> Result<PathBuf, String> {
-    let manifest = read(root, "Cargo.toml")?;
-    let wanted = format!("name = \"{package}\"");
-    manifest
-        .lines()
-        .skip_while(|line| !line.starts_with("members"))
-        .skip(1)
-        .take_while(|line| !line.starts_with(']'))
-        .filter_map(|line| {
-            line.trim()
-                .trim_end_matches(',')
-                .strip_prefix('"')?
-                .strip_suffix('"')
-        })
+    sources::members(root)?
+        .into_iter()
         .map(|member| root.join(member))
         .find(|dir| {
-            std::fs::read_to_string(dir.join("Cargo.toml"))
-                .is_ok_and(|text| text.lines().any(|line| line.trim() == wanted))
+            sources::manifest(dir)
+                .is_ok_and(|manifest| manifest["package"]["name"].as_str() == Some(package))
         })
         .ok_or(format!("no workspace member is the package `{package}`"))
 }

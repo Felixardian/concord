@@ -690,7 +690,25 @@ fn is_tun(device: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_tun;
+    use super::{is_tun, turns};
+
+    #[test]
+    fn fresh_cores_take_turns_at_going_first() {
+        let fresh: Vec<_> = turns(2, 3, true).collect();
+        let expected = [
+            (0..1, 0),
+            (0..1, 1),
+            (1..2, 1),
+            (1..2, 0),
+            (2..3, 0),
+            (2..3, 1),
+        ];
+        assert_eq!(fresh, expected);
+        assert_eq!(
+            turns(2, 3, false).collect::<Vec<_>>(),
+            [(0..3, 0), (0..3, 1)]
+        );
+    }
 
     #[test]
     fn linux_and_darwin_tunnel_interfaces_count_as_tun() {
