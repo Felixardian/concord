@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use build_plan::Refusal;
+use sha2::{Digest, Sha256};
 
 struct Cargo {
     target: String,
@@ -160,16 +161,10 @@ fn build(cargo: &Cargo, required: bool) -> Result<Built, Refusal> {
     } else {
         ("-buildmode=c-shared", staged.clone())
     };
-    let mut command = build_plan::go_command(&go, &cargo.sources, &environment);
-    command.args(["build", mode, "-trimpath", "-buildvcs=false"]);
-    if target.ohos {
-        command
-            .arg("-overlay")
-            .arg(ohos_overlay(&go, cargo, &environment, &work)?);
-    }
     run(
         "go build",
-        command
+        build_plan::go_command(&go, &cargo.sources, &environment)
+            .args(["build", mode, "-trimpath", "-buildvcs=false"])
             .args(["-tags", &tags, "-ldflags", "-s -w -buildid=", "-o"])
             .arg(&built)
             .arg("."),
@@ -187,8 +182,13 @@ fn build(cargo: &Cargo, required: bool) -> Result<Built, Refusal> {
                 .envs(build_plan::TEMPORARY.iter().map(|name| (name, &work))),
         )?;
     }
-    let pin = if build_plan::pins(required, &cargo.os, &cargo.env) {
-        Some(build_plan::sha256(&fs::read(&staged)?))
+    let pin = if build_plan::pins(required, &cargo.os) {
+        Some(
+            Sha256::digest(fs::read(&staged)?)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
     } else {
         None
     };
@@ -271,42 +271,6 @@ fn link_framework(
             .envs(build_plan::TEMPORARY.iter().map(|name| (name, work))),
     )?;
     Ok(())
-}
-
-/// Writes the changed runtime files of `OHOS_OVERLAY` and names the file `go build` reads them
-/// from.
-fn ohos_overlay(
-    go: &Path,
-    cargo: &Cargo,
-    environment: &[(String, std::ffi::OsString)],
-    work: &Path,
-) -> Result<PathBuf, Refusal> {
-    let goroot = run(
-        "go env",
-        build_plan::go_command(go, &cargo.sources, environment).args(["env", "GOROOT"]),
-    )?;
-    let runtime = Path::new(goroot.trim()).join("src").join("runtime");
-    let mut replace = serde_json::Map::new();
-    for (file, checked, old, new) in build_plan::OHOS_OVERLAY {
-        let original = runtime.join(file);
-        watch_file(&original);
-        let changed = work.join(file);
-        let source = fs::read_to_string(&original)?;
-        fs::write(
-            &changed,
-            build_plan::overlaid(file, &source, checked, old, new)?,
-        )?;
-        replace.insert(
-            build_plan::cargo_path(&original)?.to_string(),
-            build_plan::cargo_path(&changed)?.into(),
-        );
-    }
-    let overlay = work.join("overlay.json");
-    fs::write(
-        &overlay,
-        serde_json::json!({ "Replace": replace }).to_string(),
-    )?;
-    Ok(overlay)
 }
 
 fn fetch_settings(

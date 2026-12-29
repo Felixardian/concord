@@ -322,6 +322,8 @@ impl ResourceStore {
                     return Err(FetchFailure::other(first));
                 }
                 failure.get_or_insert_with(|| first.to_string());
+                // Two candidates at once would be more than an iOS extension has room for.
+                drop(checked);
                 checked = job
                     .mitm
                     .prepare(Self::target(&index, &job.applied), &job.applied.tasks)

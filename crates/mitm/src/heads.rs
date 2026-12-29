@@ -1,10 +1,12 @@
 //! Concord's conditions on a request's or a response's head, and the heads they read.
 
 use std::cell::OnceCell;
+use std::sync::Arc;
 
 use concord_config::mitm::HeadConditionsDef;
 
 use crate::pattern::{Pattern, PatternError};
+use crate::regexes::Regexes;
 
 /// Concord's `request-head <re>` and `response-head <re>` after a header or body rewrite's
 /// URL: patterns over a head as [crate::headers::head_text] writes it.
@@ -15,8 +17,14 @@ pub(crate) struct HeadConditions {
 }
 
 impl HeadConditions {
-    pub(crate) fn compile(def: &HeadConditionsDef) -> Result<Self, PatternError> {
-        let compile = |pattern: &Option<String>| pattern.as_deref().map(Pattern::new).transpose();
+    pub(crate) fn compile(
+        def: &HeadConditionsDef,
+        regexes: &Arc<Regexes>,
+    ) -> Result<Self, PatternError> {
+        let compile = |pattern: &Option<String>| {
+            let pattern = pattern.as_deref();
+            pattern.map(|p| Pattern::new(p, regexes)).transpose()
+        };
         Ok(HeadConditions {
             request: compile(&def.request)?,
             response: compile(&def.response)?,

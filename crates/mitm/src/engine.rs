@@ -31,6 +31,7 @@ use crate::leave::{Authorization, Section};
 use crate::limits::{
     JqGate, Limits, PRESSURE_NO_SCRIPTS, PRESSURE_RELAY, Pressure, ScriptPermit, ScriptPool,
 };
+use crate::regexes::RegexPool;
 use crate::script::{Grant, OUT_OF_MEMORY, Script, ScriptHost, ScriptInvocation, ScriptResult};
 use crate::session::{Scheme, Session};
 use crate::shortage::{self, Room, Shortage, Unrun};
@@ -62,6 +63,7 @@ pub(crate) struct Shared {
     pub authority: Arc<Authority>,
     pub captures: Arc<CaptureStore>,
     pub pressure: Arc<Pressure>,
+    pub regexes: RegexPool,
     pub trust: Arc<ArcSwap<TrustStore>>,
     pub dialer: Arc<dyn UpstreamDialer>,
     pub scripts: Arc<ScriptHost>,

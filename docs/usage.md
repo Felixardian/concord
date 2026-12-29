@@ -281,5 +281,6 @@ for 60 s from the last such report; a lower one, `0` included, does not lift it 
 - `1`: no HTTP, cron or event script starts, nor one run by hand. An HTTP request or response goes on unchanged, a
   cron or event run is skipped rather than put off, and a script run by hand answers with the reason. `SCRIPT` rules
   and `dns` scripts run at every level, since skipping one could route around what it rejects.
-- `2`: bodies are not rewritten, and capture keeps none, dropping those it holds.
+- `2`: bodies are not rewritten, and capture keeps none, dropping those it holds. The compiled patterns of the rules are
+  let go, and each is compiled again for every match until the level is back down.
 - `3`: new connections are not intercepted.

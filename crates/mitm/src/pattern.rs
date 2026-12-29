@@ -1,9 +1,10 @@
-use std::sync::OnceLock;
+use std::sync::Arc;
 
 use concord_config::mitm::{IssueKind, LineError, parses, regex_source};
 use fancy_regex::{Captures, Regex};
 
 use crate::body::{BoundedText, Charge};
+use crate::regexes::Regexes;
 use crate::shortage::Shortage;
 
 pub(crate) enum ReplaceOutcome {
@@ -25,34 +26,27 @@ impl From<PatternError> for LineError {
     }
 }
 
-/// Built on first use: a module can list thousands of patterns that most traffic never
-/// reaches, and every built regex keeps a match cache for each thread that ran it.
+/// Compiled on first use: most traffic never reaches the thousands a module can list.
 #[derive(Clone, Debug)]
 pub struct Pattern {
-    source: String,
-    regex: OnceLock<Option<Regex>>,
+    source: Arc<str>,
+    regexes: Arc<Regexes>,
 }
 
 impl Pattern {
-    pub fn new(pattern: &str) -> Result<Pattern, PatternError> {
-        Self::build(pattern, false)
-    }
-
-    pub fn multiline(pattern: &str) -> Result<Pattern, PatternError> {
-        Self::build(pattern, true)
-    }
-
-    fn build(pattern: &str, multiline: bool) -> Result<Pattern, PatternError> {
-        let source = if multiline {
-            concord_config::mitm::multiline(pattern)
-        } else {
-            pattern.to_string()
-        };
-        check(&regex_source(&source))?;
+    pub(crate) fn new(pattern: &str, regexes: &Arc<Regexes>) -> Result<Pattern, PatternError> {
+        check(&regex_source(pattern))?;
         Ok(Pattern {
-            source,
-            regex: OnceLock::new(),
+            source: Arc::from(pattern),
+            regexes: regexes.clone(),
         })
+    }
+
+    pub(crate) fn multiline(
+        pattern: &str,
+        regexes: &Arc<Regexes>,
+    ) -> Result<Pattern, PatternError> {
+        Self::new(&concord_config::mitm::multiline(pattern), regexes)
     }
 
     /// The regex as compiled, `(?m)` included for a multiline one.
@@ -60,21 +54,13 @@ impl Pattern {
         &self.source
     }
 
-    fn regex(&self) -> Option<&Regex> {
-        self.regex
-            .get_or_init(|| {
-                Regex::new(&regex_source(&self.source))
-                    .inspect_err(|err| {
-                        tracing::warn!("[MITM] {} matches nothing: {err}", self.source);
-                    })
-                    .ok()
-            })
-            .as_ref()
+    fn regex(&self) -> Option<Arc<Regex>> {
+        self.regexes.get(&self.source)
     }
 
     #[cfg(test)]
     pub(crate) fn is_built(&self) -> bool {
-        self.regex.get().is_some()
+        self.regexes.holds(&self.source)
     }
 
     pub fn is_match(&self, text: &str) -> bool {
@@ -153,7 +139,7 @@ impl Pattern {
             };
             let grown = buf
                 .push_str(prefix)
-                .and_then(|()| Self::expand(regex, &caps, template, text, &mut buf));
+                .and_then(|()| Self::expand(&regex, &caps, template, text, &mut buf));
             if let Err(why) = grown {
                 return ReplaceOutcome::Overflow(why);
             }
@@ -320,9 +306,9 @@ mod tests {
     #[test]
     fn a_pattern_is_checked_when_read_and_built_on_first_use() {
         for bad in ["(a", r"\p{Nope}", "[z-a]", r"(?<n>a)\k<m>"] {
-            assert!(Pattern::new(bad).is_err(), "{bad}");
+            assert!(Pattern::new(bad, &Arc::default()).is_err(), "{bad}");
         }
-        let p = Pattern::new(r"^https://(?>a|b)(?=\.)\.c/(\w+)\1").unwrap();
+        let p = Pattern::new(r"^https://(?>a|b)(?=\.)\.c/(\w+)\1", &Arc::default()).unwrap();
         assert!(!p.is_built());
         assert!(p.is_match("https://a.c/xx"));
         assert!(p.is_built());
@@ -330,10 +316,10 @@ mod tests {
 
     #[test]
     fn replaces_with_dotnet_templates() {
-        let p = Pattern::new(r"^https://a\.test/(\w+)/(\d+)").unwrap();
+        let p = Pattern::new(r"^https://a\.test/(\w+)/(\d+)", &Arc::default()).unwrap();
         let got = p.replace("https://a.test/item/42", "https://b.test/$2/$1", false);
         assert_eq!(got.as_deref(), Some("https://b.test/42/item"));
-        let p = Pattern::new(r"(?<k>a)(b)").unwrap();
+        let p = Pattern::new(r"(?<k>a)(b)", &Arc::default()).unwrap();
         assert_eq!(
             p.replace("xaby", "[${k}$2$$$1x]", true).as_deref(),
             Some("x[ab$ax]y")
@@ -346,15 +332,15 @@ mod tests {
 
     #[test]
     fn digits_take_the_longest_valid_group() {
-        let p = Pattern::new("(a)").unwrap();
+        let p = Pattern::new("(a)", &Arc::default()).unwrap();
         assert_eq!(p.replace("a", "$10", true).as_deref(), Some("a0"));
     }
 
     #[test]
     fn first_only_and_multiline() {
-        let p = Pattern::new("a").unwrap();
+        let p = Pattern::new("a", &Arc::default()).unwrap();
         assert_eq!(p.replace("aaa", "b", false).as_deref(), Some("baa"));
-        let m = Pattern::multiline("^line$").unwrap();
+        let m = Pattern::multiline("^line$", &Arc::default()).unwrap();
         assert_eq!(
             m.replace("x\nline\ny", "r", true).as_deref(),
             Some("x\nr\ny")
@@ -363,17 +349,17 @@ mod tests {
 
     #[test]
     fn a_control_escape_matches_its_control_character() {
-        let p = Pattern::new(r"^https?:\/\/res\.a\.test\/ad.\cnews\/").unwrap();
+        let p = Pattern::new(r"^https?:\/\/res\.a\.test\/ad.\cnews\/", &Arc::default()).unwrap();
         assert!(!p.is_match("https://res.a.test/ad.news/"));
         assert!(p.is_match("https://res.a.test/ad.\u{e}ews/"));
-        let p = Pattern::new(r"^[\ca-\cz]\\cn$").unwrap();
+        let p = Pattern::new(r"^[\ca-\cz]\\cn$", &Arc::default()).unwrap();
         assert!(p.is_match("\u{1}\\cn"));
         assert!(!p.is_match("\u{1}\u{e}"));
     }
 
     #[test]
     fn a_runaway_pattern_matches_nothing() {
-        let p = Pattern::new(r"(a+)+\1b").unwrap();
+        let p = Pattern::new(r"(a+)+\1b", &Arc::default()).unwrap();
         assert!(!p.is_match(&"a".repeat(40)));
         assert!(
             p.replace_if_matched(&"a".repeat(40), "x", true)
@@ -384,7 +370,7 @@ mod tests {
 
     #[test]
     fn replace_if_matched_skips_allocating_when_nothing_matches() {
-        let p = Pattern::new(r"ad-\d+").unwrap();
+        let p = Pattern::new(r"ad-\d+", &Arc::default()).unwrap();
         assert_eq!(p.replace_if_matched("clean payload", "x", true), Some(None));
         assert_eq!(
             p.replace_if_matched("hit ad-1 and ad-2", "ok", false),

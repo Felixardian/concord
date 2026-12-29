@@ -23,6 +23,7 @@ use crate::engine::{MitmEngine, Shared};
 use crate::leave::{HostPin, Section};
 use crate::limits::{HostCeilings, JQ_MEMORY, JqGate, Limits, Pressure, ScriptPool};
 use crate::module_view::{ModuleView, view_module};
+use crate::regexes::RegexPool;
 use crate::rules::{Pins, PreparedResources};
 use crate::script::{EVENT_ENGINE_STARTED, EVENT_PROFILE_RELOADED, ScriptHost, ScriptRuntime};
 use crate::shortage::Room;
@@ -286,6 +287,7 @@ impl Mitm {
             authority: Arc::new(Authority::new(env.home)),
             captures: CaptureStore::new(pressure.clone()),
             pressure,
+            regexes: RegexPool::default(),
             trust,
             dialer: env.dialer,
             scripts: Arc::new(ScriptHost::new(runtime)),
@@ -338,6 +340,7 @@ impl Mitm {
             ),
             scripts: self.shared.scripts.clone(),
             ceilings: self.ceilings,
+            regexes: self.shared.regexes.section(&self.shared.pressure),
         }
     }
 
@@ -633,6 +636,7 @@ impl Mitm {
     pub fn set_pressure(&self, level: u8) {
         if self.shared.pressure.set(level) {
             self.shared.captures.shed();
+            self.shared.regexes.shed();
         }
     }
 

@@ -41,10 +41,7 @@ fn each_platform_concord_ships_has_a_go_target() {
     }
     assert_eq!(build_plan::go_target("ios", "", "x86_64"), None);
     assert_eq!(build_plan::go_target("linux", "", "arm"), None);
-    assert_eq!(build_plan::go_target("linux", "ohos", "x86_64"), None);
-    let harmony = build_plan::go_target("linux", "ohos", "aarch64").unwrap();
-    assert_eq!((harmony.os, harmony.ohos), ("linux", true));
-    assert!(!target("linux", "aarch64").ohos);
+    assert_eq!(build_plan::go_target("linux", "ohos", "aarch64"), None);
 }
 
 /// Programs a build looks for, each a file made to be run, in a directory on a `PATH`.
@@ -618,13 +615,11 @@ fn a_path_cargo_cannot_carry_on_one_line_is_refused() {
 
 #[test]
 fn only_a_required_build_outside_a_phone_pins() {
-    assert!(build_plan::pins(true, "macos", ""));
-    assert!(build_plan::pins(true, "windows", "msvc"));
-    assert!(build_plan::pins(true, "linux", "gnu"));
-    for (os, env) in [("android", ""), ("ios", ""), ("linux", "ohos")] {
-        assert!(!build_plan::pins(true, os, env));
-    }
-    assert!(!build_plan::pins(false, "linux", "gnu"));
+    assert!(build_plan::pins(true, "macos"));
+    assert!(build_plan::pins(true, "windows"));
+    assert!(!build_plan::pins(true, "android"));
+    assert!(!build_plan::pins(true, "ios"));
+    assert!(!build_plan::pins(false, "linux"));
 }
 
 #[test]
@@ -673,18 +668,4 @@ fn an_iphones_compiler_names_its_platform_to_cgo_and_the_link() {
     }
     let (folder, binary) = build_plan::IOS_FRAMEWORK.split_once('/').unwrap();
     assert_eq!(folder, format!("{binary}.framework"));
-}
-
-#[test]
-fn a_runtime_file_is_changed_only_when_it_is_the_one_checked() {
-    for (file, _, old, new) in build_plan::OHOS_OVERLAY {
-        let source = format!("before\n{old}after\n");
-        let checked = build_plan::sha256(source.as_bytes());
-        assert_eq!(
-            build_plan::overlaid(file, &source, &checked, old, new).unwrap(),
-            format!("before\n{new}after\n")
-        );
-        let changed_elsewhere = format!("changed\n{old}after\n");
-        assert!(build_plan::overlaid(file, &changed_elsewhere, &checked, old, new).is_err());
-    }
 }

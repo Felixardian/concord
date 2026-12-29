@@ -81,6 +81,7 @@ fn corpus_rules(resources: &Path) -> Rules {
         resources: crate::rules::ResourceDir::from_dir(resources),
         scripts: Arc::new(ScriptHost::default()),
         ceilings: None,
+        regexes: Arc::default(),
     };
     let started = Instant::now();
     let config =

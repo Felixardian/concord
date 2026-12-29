@@ -1312,7 +1312,8 @@
         "rss": {
           "type": "integer",
           "format": "uint64",
-          "minimum": 0
+          "minimum": 0,
+          "description": "Resident bytes of the core's process, the physical footprint on iOS. Zero when the\nsystem gave no figure."
         },
         "process": {
           "anyOf": [

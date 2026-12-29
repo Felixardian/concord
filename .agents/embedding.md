@@ -51,8 +51,8 @@ file `libconcord_ohos.so`, its soname is `libconcord.so`, and a host packages it
 | `concord_start()` | Build the core, once per process. Its own log lines go to hilog |
 | `concord_set_platform_host(host)` | Register the `ConcordOhosHost`, before listeners or TUN start; null clears it. With `protect` null the VPN itself must exclude the app's sockets (`blockedApplications`). With `protect` set the core calls it for every outbound socket and waits for the answer: it cannot interrupt the call, so a host that answers from its JS thread bounds its own wait and returns `false` past it. While no host is registered, and for a socket whose `protect` returns `false`, the core does not use the socket and the dial or listen fails |
 
-The core does not create the interface, change routes, bind to interfaces or look up the process behind a connection
-here. `mesh.tailscale` loads `libconcord_tsnet.so` by name, which the host packages beside the library (`commands.md`).
+The core does not create the interface, change routes, bind to interfaces, look up the process behind a connection or
+load the Tailscale library here.
 
 ## In-Process (iOS)
 
@@ -215,9 +215,10 @@ A host that makes one from a source, a script and a patch can use the `concord-c
 ## Memory Views
 
 `core.stats` without a view returns only `rss`, the resident bytes of the process hosting the core (the working set
-on Windows). It returns zero if the query fails. Extended views fall back to this shape outside an initialized
-engine lifetime. An absent field means unavailable, including a busy cache or an incomplete aggregate. Zero is a
-measurement. Samples across components can span an update.
+on Windows, the physical footprint on iOS). Zero there means the system gave no figure, and a warning says why, once per
+process. Extended views fall back to this shape outside an initialized engine lifetime. An absent field means
+unavailable, including a busy cache or an incomplete aggregate. Zero in any other field is a measurement. Samples across
+components can span an update.
 
 - `summary` and `detail` report the same component estimates. Use `rules.programEstimatedBytes` **or** its legacy
   subset `mainTableBytes`. The program estimate includes sub-rules, compiled operations and indexes, estimated

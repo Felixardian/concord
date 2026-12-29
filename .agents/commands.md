@@ -26,22 +26,7 @@ rest. A changed `PATH` alone does not rerun a successful build: name another com
 Windows, where cgo's MinGW compiler is fixed: after changing it, `touch crates/tsnet/build.rs`).
 
 For iOS and the simulator (arm64), Go links no shared library, so its c-archive is linked by `clang` with the SDK
-`xcrun` names, for `IPHONEOS_DEPLOYMENT_TARGET`, into what a framework named `ConcordTSNet` holds. HarmonyOS (arm64,
-`CC_aarch64_unknown_linux_ohos` the SDK's clang) takes Go's Linux port with two runtime files changed by `-overlay`
-(`OHOS_OVERLAY` in `build_plan.rs`).
-
-Go has no HarmonyOS port, and a c-shared library of its Linux one needs glibc (golang/go#13492): HarmonyOS's musl
-refuses to `dlopen` initial-exec TLS and gives a library's constructors no arguments. A new Go release rechecks both
-changes and the SHA-256 it holds for each file, without which the build refuses them, and golang/go#75048 or an
-equivalent ends them:
-
-- `tls_arm64.s`: `g` lives in the word at thread pointer + 8 instead of in TLS. It is one of the two words the AArch64
-  ABI reserves below the first TLS block, and HarmonyOS's musl leaves it unused: in openharmony/third_party_musl,
-  `arch/aarch64/pthread_arch.h` sets `GAP_ABOVE_TP` to 16, TLS blocks start at or above it (`src/env/__init_tls.c`), and
-  `struct pthread` lies wholly below the thread pointer (`src/internal/pthread_impl.h`). A HarmonyOS release that used
-  the word would corrupt Go's `g` or its own data.
-- `rt0_linux_arm64.s`: the library's entry gives its own `argv`, with no environment, so `os.Getenv` finds nothing in
-  the Go runtime.
+`xcrun` names, for `IPHONEOS_DEPLOYMENT_TARGET`, into what a framework named `ConcordTSNet` holds.
 
 Cargo asks a build script to write only under `OUT_DIR`. This one also lets go use the user's own caches and
 telemetry files: `GOCACHE` and `GOMODCACHE`, which are content addressed (go.sum verifies modules), safe to share

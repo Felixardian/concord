@@ -103,10 +103,12 @@ impl Control {
 
     pub(super) async fn rule_match(&self, params: RuleMatchParams) -> Result<RuleMatch, ApiError> {
         self.require_configured()?;
-        if params.host.is_empty() {
-            return Err(ApiError::invalid_field("host", "host is empty"));
-        }
-        let target = Address::new(&params.host, params.port.unwrap_or(443));
+        let target = match Address::new(&params.host, params.port.unwrap_or(443)) {
+            Address::Domain(host, port) => ops::ascii_host(&host)
+                .map(|host| Address::new(&host, port))
+                .ok_or_else(|| ApiError::invalid_field("host", "invalid host"))?,
+            literal => literal,
+        };
         let network = convert::engine_network(params.network.unwrap_or(Network::Tcp));
         let found = self.engine.match_route(target, network).await;
         found.map(convert::rule_match).map_err(core_error)

@@ -27,6 +27,7 @@ mod module_view;
 mod pattern;
 #[cfg(feature = "script")]
 mod quickjs;
+mod regexes;
 #[cfg(test)]
 mod reload_tests;
 mod rewrite;

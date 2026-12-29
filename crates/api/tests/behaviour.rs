@@ -2639,6 +2639,50 @@ async fn a_rule_match_answers_for_a_connection_nobody_made() {
     rig.finish().await;
 }
 
+#[tokio::test]
+async fn a_typed_name_is_looked_up_as_connections_carry_it() {
+    let rig = Rig::new().await;
+    let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dns_port = dns.local_addr().unwrap().port();
+    let (sent, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    let answering = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((len, from)) = dns.recv_from(&mut buf).await {
+            let _ = sent.send(buf[12..len].to_ascii_lowercase());
+            let _ = dns.send_to(&answer(&buf[..len]).unwrap(), from).await;
+        }
+    });
+    rig.write_config(&format!(
+        "dns: {{enable: true, nameserver: ['127.0.0.1:{dns_port}']}}\nrules:\n  - DOMAIN,中国.test,REJECT\n  - DOMAIN,xn--fiqs8s.test,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    let route = |host: &str| {
+        let params = serde_json::from_value(json!({ "host": host })).unwrap();
+        rig.control.rule_match(params)
+    };
+    let query = |name: &str| {
+        let params = serde_json::from_value(json!({ "name": name })).unwrap();
+        rig.control.dns_query(params)
+    };
+    for typed in ["中国.test", "中国。TEST", "XN--FIQS8S.test"] {
+        assert_eq!(route(typed).await.unwrap().index, Some(1), "{typed}");
+        rig.control.dns_clear_cache(Empty {}).await.unwrap();
+        query(typed).await.unwrap();
+        let question = asked.try_recv().unwrap();
+        assert!(question.starts_with(b"\x0axn--fiqs8s\x04test\0"), "{typed}");
+    }
+    let service = query("_dmarc.example.test").await.unwrap();
+    assert_eq!(service.questions[0].name, "_dmarc.example.test.");
+    for wrong in ["", "a b.test", "中 国.test"] {
+        let data = route(wrong).await.unwrap_err().data;
+        assert!(format!("{data:?}").contains("host"), "{wrong}: {data:?}");
+    }
+    let data = query("中 国.test").await.unwrap_err().data;
+    assert!(format!("{data:?}").contains("name"), "{data:?}");
+    answering.abort();
+    rig.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_smart_redial_that_fails_through_every_member_is_watched_as_one_failure() {
     let rig = Rig::new().await;

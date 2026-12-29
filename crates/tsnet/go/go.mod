@@ -2,7 +2,6 @@ module concord/tsnet
 
 go 1.26.0
 
-// HarmonyOS builds change two runtime files of this release: see OHOS_OVERLAY in ../build_plan.rs.
 toolchain go1.27.5
 
 require (

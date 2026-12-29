@@ -13,6 +13,7 @@ pub use concord_proto::types::{
 
 use crate::hostlist::{HostList, hosts_view};
 use crate::limits::{HostCeilings, LimitError, Limits, Lowered, resolve_limits, script_slot_bytes};
+use crate::regexes::Regexes;
 use crate::rules::{
     FileRecord, PreparedResources, ResourceDir, Rules, UsedFiles, compile_body_rewrite,
     compile_header_rewrite, compile_map_local, compile_url_rewrite,
@@ -25,6 +26,7 @@ pub struct ParseEnv {
     pub resources: ResourceDir,
     pub scripts: Arc<ScriptHost>,
     pub ceilings: Option<HostCeilings>,
+    pub(crate) regexes: Arc<Regexes>,
 }
 
 pub struct Config {
@@ -264,7 +266,7 @@ impl Config {
                 .iter()
                 .flat_map(|line| &line.read.items),
         );
-        let mut files = self.add_rules(def, prepared, visit);
+        let mut files = self.add_rules(def, prepared, &env.regexes, visit);
         files.extend(self.add_scripts(
             &def.script,
             env,
@@ -283,35 +285,44 @@ impl Config {
         &mut self,
         def: &MitmDef,
         prepared: &PreparedResources,
+        regexes: &Arc<Regexes>,
         visit: &mut Visit<'_>,
     ) -> Vec<FileRecord> {
         let rules = &mut self.rules;
         let mut files = UsedFiles::default();
         each("url-rewrite", &def.url_rewrite, visit, |read, module| {
-            compiled(read, compile_url_rewrite, |mut rule| {
-                rule.module = module.cloned();
-                let view = rule.view();
-                rules.url_rewrites.push(rule);
-                view
-            })
+            compiled(
+                read,
+                |def| compile_url_rewrite(def, regexes),
+                |mut rule| {
+                    rule.module = module.cloned();
+                    let view = rule.view();
+                    rules.url_rewrites.push(rule);
+                    view
+                },
+            )
         });
         each(
             "header-rewrite",
             &def.header_rewrite,
             visit,
             |read, module| {
-                compiled(read, compile_header_rewrite, |mut rule| {
-                    rule.module = module.cloned();
-                    let view = rule.view();
-                    rules.header_rewrites.push(rule);
-                    view
-                })
+                compiled(
+                    read,
+                    |def| compile_header_rewrite(def, regexes),
+                    |mut rule| {
+                        rule.module = module.cloned();
+                        let view = rule.view();
+                        rules.header_rewrites.push(rule);
+                        view
+                    },
+                )
             },
         );
         each("body-rewrite", &def.body_rewrite, visit, |read, module| {
             compiled(
                 read,
-                |def| compile_body_rewrite(def, prepared, &mut files),
+                |def| compile_body_rewrite(def, prepared, &mut files, regexes),
                 |mut rule| {
                     rule.module = module.cloned();
                     let view = rule.view();
@@ -323,7 +334,7 @@ impl Config {
         each("map-local", &def.map_local, visit, |read, module| {
             compiled(
                 read,
-                |def| compile_map_local(def, prepared, &mut files),
+                |def| compile_map_local(def, prepared, &mut files, regexes),
                 |(mut rule, view)| {
                     rule.module = module.cloned();
                     rules.map_locals.push(rule);
@@ -338,7 +349,7 @@ impl Config {
             |read, module| {
                 compiled(
                     read,
-                    |def| compile_map_local(def, prepared, &mut files),
+                    |def| compile_map_local(def, prepared, &mut files, regexes),
                     |(mut rule, view)| {
                         rule.module = module.cloned();
                         rules.request_mocks.push(rule);
@@ -364,7 +375,7 @@ impl Config {
         let checked: Vec<_> = lines
             .iter()
             .map(|line| match &line.read {
-                Read::Ok(def) => CheckedScript::new(def).map_err(|err| (err, false)),
+                Read::Ok(def) => CheckedScript::new(def, &env.regexes).map_err(|err| (err, false)),
                 Read::Err(err) => Err((err.clone(), true)),
             })
             .collect();
@@ -581,6 +592,7 @@ mod tests {
             resources: ResourceDir::from_dir(home.path().join("resources")),
             scripts: Arc::new(ScriptHost::default()),
             ceilings: None,
+            regexes: Arc::default(),
         };
         (home, env)
     }

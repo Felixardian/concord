@@ -9,10 +9,31 @@ pub struct ProcessMemory {
     pub native_heap_reserved_bytes: Option<u64>,
 }
 
+/// Says why the resident memory could not be read, once per process and not before a log takes it.
+fn unread(why: impl std::fmt::Display) -> u64 {
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    if tracing::enabled!(tracing::Level::WARN) {
+        TOLD.call_once(|| tracing::warn!("reading this process's memory failed: {why}"));
+    }
+    0
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn proc_status() -> (u64, ProcessMemory) {
+    match std::fs::read_to_string("/proc/self/status") {
+        Ok(status) => status_memory(&status),
+        Err(err) => (
+            unread(format_args!("/proc/self/status: {err}")),
+            ProcessMemory::default(),
+        ),
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 fn status_memory(status: &str) -> (u64, ProcessMemory) {
     (
-        status_bytes(status, "VmRSS:").unwrap_or(0),
+        status_bytes(status, "VmRSS:")
+            .unwrap_or_else(|| unread("/proc/self/status has no usable VmRSS")),
         ProcessMemory {
             rss_anon_bytes: status_bytes(status, "RssAnon:"),
             rss_file_bytes: status_bytes(status, "RssFile:"),
@@ -25,9 +46,7 @@ fn status_memory(status: &str) -> (u64, ProcessMemory) {
 pub fn process_memory() -> (u64, ProcessMemory) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let (rss, details) = std::fs::read_to_string("/proc/self/status")
-            .map(|status| status_memory(&status))
-            .unwrap_or_default();
+        let (rss, details) = proc_status();
         #[cfg(target_os = "android")]
         let details = ProcessMemory {
             // SAFETY: Bionic returns the calling process's allocator statistics by value.
@@ -81,8 +100,20 @@ pub fn process_memory() -> (u64, ProcessMemory) {
         }
         (resident_memory(), ProcessMemory::default())
     }
+    #[cfg(target_os = "ios")]
+    {
+        let rss = resident_memory();
+        (
+            rss,
+            ProcessMemory {
+                physical_footprint_bytes: (rss != 0).then_some(rss),
+                ..Default::default()
+            },
+        )
+    }
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "ios",
         target_os = "linux",
         target_os = "android",
         windows
@@ -99,10 +130,7 @@ fn status_bytes(status: &str, key: &str) -> Option<u64> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn resident_memory() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| status_bytes(&status, "VmRSS:"))
-        .unwrap_or(0)
+    proc_status().0
 }
 
 #[cfg(target_os = "macos")]
@@ -117,8 +145,16 @@ pub fn resident_memory() -> u64 {
         if written == size {
             info.pti_resident_size
         } else {
-            0
+            unread(std::io::Error::last_os_error())
         }
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub fn resident_memory() -> u64 {
+    match task_memory() {
+        Ok((footprint, _)) => footprint,
+        Err(status) => unread(format_args!("task_info returned {status}")),
     }
 }
 
@@ -140,13 +176,14 @@ fn windows_working_set_bytes() -> Option<u64> {
 
 #[cfg(windows)]
 pub fn resident_memory() -> u64 {
-    windows_working_set_bytes().unwrap_or(0)
+    windows_working_set_bytes().unwrap_or_else(|| unread(std::io::Error::last_os_error()))
 }
 
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
+    target_os = "ios",
     windows
 )))]
 pub fn resident_memory() -> u64 {
@@ -224,7 +261,7 @@ fn parse_meminfo_available(meminfo: &str) -> Option<u64> {
 /// Process physical memory footprint for memory-pressure decisions, matching
 /// `sing/common/memory` (`statm` RSS on Linux/Android, `TASK_VM_INFO.phys_footprint` on Apple,
 /// `WorkingSetSize` on Windows). Kept separate from [`resident_memory`] so `core.stats.rss`
-/// keeps its existing reporting semantics. Returns `None` when the OS query fails.
+/// keeps its own reporting semantics off iOS. Returns `None` when the OS query fails.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn process_memory_footprint() -> Option<u64> {
     use std::io::Read;
@@ -240,7 +277,7 @@ pub fn process_memory_footprint() -> Option<u64> {
 
 #[cfg(target_vendor = "apple")]
 pub fn process_memory_footprint() -> Option<u64> {
-    task_memory().map(|(footprint, _)| footprint)
+    task_memory().ok().map(|(footprint, _)| footprint)
 }
 
 /// What [`process_memory_footprint`] may come to without another allocation. Apple's systems
@@ -248,14 +285,16 @@ pub fn process_memory_footprint() -> Option<u64> {
 /// they compress the process's memory.
 pub fn process_memory_reach() -> Option<u64> {
     #[cfg(target_vendor = "apple")]
-    return task_memory().map(|(footprint, reusable)| footprint.saturating_add(reusable));
+    return task_memory()
+        .ok()
+        .map(|(footprint, reusable)| footprint.saturating_add(reusable));
     #[cfg(not(target_vendor = "apple"))]
     process_memory_footprint()
 }
 
 /// The footprint and the reusable pages outside it.
 #[cfg(target_vendor = "apple")]
-fn task_memory() -> Option<(u64, u64)> {
+fn task_memory() -> Result<(u64, u64), i32> {
     const TASK_VM_INFO: u32 = 22;
 
     // Prefix of `struct task_vm_info` through rev1 (`phys_footprint`) from `<mach/task_info.h>`.
@@ -307,7 +346,11 @@ fn task_memory() -> Option<(u64, u64)> {
             std::ptr::from_mut(&mut info).cast(),
             &raw mut count,
         );
-        (kr == 0 && count >= REV1_COUNT).then_some((info.phys_footprint, info.reusable))
+        if kr == 0 && count >= REV1_COUNT {
+            Ok((info.phys_footprint, info.reusable))
+        } else {
+            Err(kr)
+        }
     }
 }
 
@@ -536,6 +579,55 @@ mod tests {
         assert_eq!(available_memory_in(&cg, &meminfo), Some(0));
 
         assert_eq!(parse_meminfo_available("MemTotal: 100 kB\n"), None);
+    }
+
+    #[test]
+    fn a_failed_reading_is_told_once_and_not_before_a_log_takes_it() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<(AtomicBool, AtomicUsize)>);
+
+        impl tracing::Subscriber for Log {
+            fn register_callsite(
+                &self,
+                _: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                tracing::subscriber::Interest::sometimes()
+            }
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                self.0.0.load(Ordering::SeqCst)
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, _: &tracing::Event<'_>) {
+                self.0.1.fetch_add(1, Ordering::SeqCst);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let log = Log::default();
+        tracing::subscriber::with_default(log.clone(), || {
+            assert_eq!(status_memory("Name: core\n").0, 0);
+            log.0.0.store(true, Ordering::SeqCst);
+            assert_eq!(status_memory("Name: core\n").0, 0);
+            assert_eq!(status_memory("Name: core\n").0, 0);
+        });
+        assert_eq!(log.0.1.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(target_os = "ios")]
+    #[test]
+    fn the_core_on_ios_reads_its_footprint() {
+        let (rss, details) = process_memory();
+        assert!(rss > 1024 * 1024);
+        assert_eq!(details.physical_footprint_bytes, Some(rss));
+        assert!(resident_memory() > 1024 * 1024);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]

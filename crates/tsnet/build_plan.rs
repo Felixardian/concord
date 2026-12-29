@@ -4,8 +4,6 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use sha2::{Digest, Sha256};
-
 /// The caller's variables go reads as the caller set them. The first three shape the library, so
 /// the script also declares them to cargo.
 const OUTPUT: &[&str] = &[
@@ -129,12 +127,12 @@ pub struct GoTarget {
     pub os: &'static str,
     pub arch: &'static str,
     pub arm: Option<&'static str>,
-    pub ohos: bool,
 }
 
 pub fn go_target(os: &str, env: &str, arch: &str) -> Option<GoTarget> {
-    let ohos = env == "ohos";
     let os = match os {
+        // Go has no HarmonyOS port, and its Linux one assumes glibc or musl's ABI.
+        _ if env == "ohos" => return None,
         "macos" => "darwin",
         "windows" => "windows",
         "linux" => "linux",
@@ -144,67 +142,12 @@ pub fn go_target(os: &str, env: &str, arch: &str) -> Option<GoTarget> {
     };
     let (arch, arm) = match (arch, os) {
         ("aarch64", _) => ("arm64", None),
-        _ if ohos || os == "ios" => return None,
+        _ if os == "ios" => return None,
         ("x86_64", _) => ("amd64", None),
         ("arm", "android") => ("arm", Some("7")),
         _ => return None,
     };
-    Some(GoTarget {
-        os,
-        arch,
-        arm,
-        ohos,
-    })
-}
-
-/// Why, and what a new Go release rechecks: `.agents/commands.md`, The Tailscale Library.
-/// Drop these once golang/go#75048 or an equivalent ships.
-pub const OHOS_OVERLAY: &[(&str, &str, &str, &str)] = &[
-    (
-        "tls_arm64.s",
-        "b710ccbed6a02b80cd44a6289fedc6adced85b91ca67fb7893bcfa57a99b4b0e",
-        "#else\nGLOBL runtime\u{b7}tls_g+0(SB), TLSBSS, $8\n",
-        "#else\nDATA runtime\u{b7}tls_g+0(SB)/8, $8\nGLOBL runtime\u{b7}tls_g+0(SB), NOPTR, $8\n",
-    ),
-    (
-        "rt0_linux_arm64.s",
-        "0a25385a273553caac35617f06e62ae6c33dd9f2cdf579af3be666022137edfc",
-        "\tJMP\t_rt0_arm64_lib(SB)\n",
-        concat!(
-            "\tMOVD\t$1, R0\n",
-            "\tMOVD\t$concord_argv<>(SB), R1\n",
-            "\tJMP\t_rt0_arm64_lib(SB)\n",
-            // argv[0], the NULLs that end argv and envp, and AT_NULL.
-            "DATA concord_arg0<>+0(SB)/8, $\"tsnet\\x00\\x00\\x00\"\n",
-            "GLOBL concord_arg0<>(SB), RODATA, $8\n",
-            "DATA concord_argv<>+0(SB)/8, $concord_arg0<>(SB)\n",
-            "GLOBL concord_argv<>(SB), NOPTR, $48\n",
-        ),
-    ),
-];
-
-pub fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-pub fn overlaid(
-    file: &str,
-    source: &str,
-    checked: &str,
-    old: &str,
-    new: &str,
-) -> Result<String, Refusal> {
-    if sha256(source.as_bytes()) == checked && source.contains(old) {
-        Ok(source.replacen(old, new, 1))
-    } else {
-        Err(Refusal(format!(
-            "Go's runtime/{file} is not the one the HarmonyOS build changes: recheck it, as \
-             .agents/commands.md, The Tailscale Library, says"
-        )))
-    }
+    Some(GoTarget { os, arch, arm })
 }
 
 pub fn ios_compiler(
@@ -515,6 +458,6 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// A release build pins the library it ships beside. A phone's is inside the signed package,
 /// where nothing can be swapped beside it.
-pub fn pins(required: bool, os: &str, env: &str) -> bool {
-    required && !matches!(os, "android" | "ios") && env != "ohos"
+pub fn pins(required: bool, os: &str) -> bool {
+    required && !matches!(os, "android" | "ios")
 }

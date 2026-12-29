@@ -269,6 +269,11 @@ pub fn decode_share_links(lines: &[String]) -> Vec<Vec<Map>> {
         .collect()
 }
 
+/// A typed host as connections carry it, `中国。Test` as `xn--fiqs8s.test`.
+pub fn ascii_host(host: &str) -> Option<String> {
+    url::Host::parse(host).ok().map(|host| host.to_string())
+}
+
 pub fn validate_filters(filters: &[String]) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
     for (index, value) in filters.iter().enumerate() {

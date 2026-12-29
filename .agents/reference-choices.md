@@ -71,10 +71,13 @@ commit. xtask's
   feature. `tikv-jemalloc-ctl 0.7.0` is not used because it pulls unmaintained `paste 1.0.15` (`RUSTSEC-2024-0436`),
   has no typed wrapper for `arena.4096.purge`, and its `raw::write` passes a non-null `newp` that jemalloc's
   `NEITHER_READ_NOR_WRITE()` guard (`jemalloc/src/ctl.c:1828-1835,2737`) rejects with `EPERM`. The iOS library (`bins/ios`)
-  allocates with it on phones, `narenas:2,dirty_decay_ms:0,muzzy_decay_ms:0`: pages the system allocator marks reusable
-  leave the extension's footprint and return to it when the system compresses the process. With decryption, scripts
-  and jq all busy on 256 KiB bodies the footprint with those pages peaked at 31 MiB against 38 at a 100 ms decay and
-  39 at 1 s, for no CPU that could be told from the noise in plain forwarding (Mac, iOS host profile).
+  allocates with it on phones, `narenas:2,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false`: pages the system allocator
+  marks reusable leave the extension's footprint and return to it when the system compresses the process. With
+  decryption, scripts and jq all busy on 256 KiB bodies the footprint with those pages peaked at 31 MiB against 38 at a
+  100 ms decay and 39 at 1 s, for no CPU that could be told from the noise in plain forwarding (Mac, iOS host profile).
+  A thread's cache keeps objects whose pages could otherwise go: 20,000 rules and a module of thousands of rewrites,
+  applied 11 times over, peaked at 39 MiB with the caches and 33 without. A new connection takes a quarter more CPU
+  without them, about 0.04 ms, and forwarding none that shows (the same Mac and profile).
 - A clean mihomo source archive and the sing-box build provenance are kept with the bench reference builds.
 
 ### Reference by area

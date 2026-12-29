@@ -27,6 +27,8 @@ dto! {
 
     #[derive(Default)]
     pub struct CoreStats {
+        /// Resident bytes of the core's process, the physical footprint on iOS. Zero when the
+        /// system gave no figure.
         pub rss: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub process: Option<ProcessStats>,

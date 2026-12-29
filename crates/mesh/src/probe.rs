@@ -39,7 +39,7 @@ mod silent {
     use super::Point;
 
     #[derive(Clone, Default)]
-    pub(crate) struct Probes;
+    pub(crate) struct Probes {}
 
     const _: () = assert!(size_of::<Probes>() == 0);
 

@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::heads::{HeadConditions, Heads};
 use crate::jq::{Jq, JqOutcome};
 use crate::pattern::Pattern;
+use crate::regexes::Regexes;
 use crate::script::{Script, ScriptKind};
 use crate::shortage::Shortage;
 use crate::view::{HeaderAction, LineView};
@@ -24,6 +25,7 @@ use crate::view::{HeaderAction, LineView};
 pub(crate) use concord_config::mitm::UrlAction;
 
 mod index;
+mod literals;
 mod resource;
 mod views;
 
@@ -40,7 +42,7 @@ const TINY_GIF_BASE64: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAA
 
 #[derive(Debug)]
 pub struct UrlRewrite {
-    pattern: Pattern,
+    pub(crate) pattern: Pattern,
     /// Quantumult X's `url-and-header`: matched against the request head once the URL matches.
     head: Option<Pattern>,
     pub replacement: String,
@@ -132,32 +134,39 @@ pub fn tiny_gif() -> Vec<u8> {
     decode_base64(TINY_GIF_BASE64).unwrap_or_default()
 }
 
-pub(crate) fn compile_url_rewrite(def: &UrlRewriteDef) -> Result<UrlRewrite, LineError> {
+pub(crate) fn compile_url_rewrite(
+    def: &UrlRewriteDef,
+    regexes: &Arc<Regexes>,
+) -> Result<UrlRewrite, LineError> {
+    let head = def.head.as_deref();
     Ok(UrlRewrite {
-        pattern: Pattern::new(&def.pattern)?,
-        head: def.head.as_deref().map(Pattern::new).transpose()?,
+        pattern: Pattern::new(&def.pattern, regexes)?,
+        head: head.map(|p| Pattern::new(p, regexes)).transpose()?,
         replacement: def.replacement.clone(),
         action: def.action,
         module: None,
     })
 }
 
-pub(crate) fn compile_header_rewrite(def: &HeaderRewriteDef) -> Result<HeaderRewrite, LineError> {
+pub(crate) fn compile_header_rewrite(
+    def: &HeaderRewriteDef,
+    regexes: &Arc<Regexes>,
+) -> Result<HeaderRewrite, LineError> {
     let edit = match &def.edit {
         HeaderEditDef::Add(name, value) => HeaderEdit::Add(name.clone(), value.clone()),
         HeaderEditDef::Del(name) => HeaderEdit::Del(name.clone()),
         HeaderEditDef::Replace(name, value) => HeaderEdit::Replace(name.clone(), value.clone()),
         HeaderEditDef::ReplaceRegex(name, pattern, with) => {
-            HeaderEdit::ReplaceRegex(name.clone(), Pattern::new(pattern)?, with.clone())
+            HeaderEdit::ReplaceRegex(name.clone(), Pattern::new(pattern, regexes)?, with.clone())
         }
         HeaderEditDef::Text(pattern, with) => {
-            HeaderEdit::Text(Pattern::new(pattern)?, with.clone())
+            HeaderEdit::Text(Pattern::new(pattern, regexes)?, with.clone())
         }
     };
     Ok(HeaderRewrite {
         response: def.response,
-        pattern: Pattern::new(&def.pattern)?,
-        conditions: HeadConditions::compile(&def.conditions)?,
+        pattern: Pattern::new(&def.pattern, regexes)?,
+        conditions: HeadConditions::compile(&def.conditions, regexes)?,
         edit,
         module: None,
     })
@@ -237,6 +246,7 @@ pub(crate) fn compile_body_rewrite(
     def: &BodyRewriteDef,
     prepared: &PreparedResources,
     files: &mut UsedFiles,
+    regexes: &Arc<Regexes>,
 ) -> Result<BodyRewrite, LineError> {
     let action = match &def.action {
         BodyActionDef::Replace(pairs) => BodyAction::Replace(
@@ -244,7 +254,7 @@ pub(crate) fn compile_body_rewrite(
                 .iter()
                 .map(|(pattern, with)| {
                     Ok(BodyReplacement {
-                        pattern: Pattern::multiline(pattern)?,
+                        pattern: Pattern::multiline(pattern, regexes)?,
                         with: with.clone(),
                     })
                 })
@@ -257,8 +267,8 @@ pub(crate) fn compile_body_rewrite(
     };
     Ok(BodyRewrite {
         response: def.response,
-        pattern: Pattern::new(&def.pattern)?,
-        conditions: HeadConditions::compile(&def.conditions)?,
+        pattern: Pattern::new(&def.pattern, regexes)?,
+        conditions: HeadConditions::compile(&def.conditions, regexes)?,
         action,
         module: None,
     })
@@ -335,6 +345,7 @@ pub(crate) fn compile_map_local(
     def: &MapLocalDef,
     prepared: &PreparedResources,
     files: &mut UsedFiles,
+    regexes: &Arc<Regexes>,
 ) -> Result<(MapLocal, LineView), LineError> {
     let body = match &def.body {
         MapLocalBody::Text => LocalBody::Bytes(Bytes::copy_from_slice(def.data.as_bytes())),
@@ -351,8 +362,8 @@ pub(crate) fn compile_map_local(
         header.insert(CONTENT_TYPE, HeaderValue::from_static(def.content_type));
     }
     let rule = MapLocal {
-        pattern: Pattern::new(&def.pattern)?,
-        conditions: HeadConditions::compile(&def.conditions)?,
+        pattern: Pattern::new(&def.pattern, regexes)?,
+        conditions: HeadConditions::compile(&def.conditions, regexes)?,
         status: def.status,
         header,
         body,
@@ -368,12 +379,18 @@ pub(crate) fn compile_map_local(
 
 #[cfg(test)]
 pub(crate) fn parse_url_rewrite(line: &str) -> Result<UrlRewrite, LineError> {
-    compile_url_rewrite(&concord_config::mitm::parse_url_rewrite(line)?)
+    compile_url_rewrite(
+        &concord_config::mitm::parse_url_rewrite(line)?,
+        &Arc::default(),
+    )
 }
 
 #[cfg(test)]
 pub(crate) fn parse_header_rewrite(line: &str) -> Result<HeaderRewrite, LineError> {
-    compile_header_rewrite(&concord_config::mitm::parse_header_rewrite(line)?)
+    compile_header_rewrite(
+        &concord_config::mitm::parse_header_rewrite(line)?,
+        &Arc::default(),
+    )
 }
 
 #[cfg(test)]
@@ -385,7 +402,7 @@ pub(crate) fn parse_body_rewrite(line: &str) -> Result<BodyRewrite, LineError> {
         }
         _ => PreparedResources::default(),
     };
-    compile_body_rewrite(&def, &prepared, &mut UsedFiles::default())
+    compile_body_rewrite(&def, &prepared, &mut UsedFiles::default(), &Arc::default())
 }
 
 #[cfg(test)]
@@ -403,7 +420,7 @@ pub(crate) fn parse_map_local(
         }
         _ => PreparedResources::default(),
     };
-    compile_map_local(&def, &prepared, &mut UsedFiles::default())
+    compile_map_local(&def, &prepared, &mut UsedFiles::default(), &Arc::default())
 }
 
 fn first_local<'r>(
@@ -1183,8 +1200,8 @@ mod tests {
         jq.action = BodyActionDef::JqFile("f.jq".into());
         let prepared = PreparedResources::read_whole(&dir, "jq file", "f.jq");
         let mut files = UsedFiles::default();
-        let [one, two] =
-            [(); 2].map(|()| compile_body_rewrite(&jq, &prepared, &mut files).unwrap());
+        let [one, two] = [(); 2]
+            .map(|()| compile_body_rewrite(&jq, &prepared, &mut files, &Arc::default()).unwrap());
         let (BodyAction::Jq(a, _), BodyAction::Jq(b, _)) = (&one.action, &two.action) else {
             panic!("{one:?} {two:?}");
         };
@@ -1200,7 +1217,7 @@ mod tests {
         local.body = MapLocalBody::File { base64: true };
         let prepared = PreparedResources::read_whole(&dir, "data", "f.b64");
         let [one, two] = [(); 2].map(|()| {
-            match compile_map_local(&local, &prepared, &mut files)
+            match compile_map_local(&local, &prepared, &mut files, &Arc::default())
                 .unwrap()
                 .0
                 .body
@@ -1276,7 +1293,15 @@ mod tests {
         )
         .unwrap();
         let prep_ok = PreparedResources::read_local(&res, &raw_ok.data);
-        assert!(compile_map_local(&raw_ok, &prep_ok, &mut UsedFiles::default()).is_ok());
+        assert!(
+            compile_map_local(
+                &raw_ok,
+                &prep_ok,
+                &mut UsedFiles::default(),
+                &Arc::default()
+            )
+            .is_ok()
+        );
 
         let raw_hard = concord_config::mitm::parse_map_local(
             r#"^https://a\.test/x data-type=file data="hard.txt""#,
@@ -1285,7 +1310,13 @@ mod tests {
         .unwrap();
         let prep_hard = PreparedResources::read_local(&res, &raw_hard.data);
         assert!(
-            compile_map_local(&raw_hard, &prep_hard, &mut UsedFiles::default()).is_err(),
+            compile_map_local(
+                &raw_hard,
+                &prep_hard,
+                &mut UsedFiles::default(),
+                &Arc::default()
+            )
+            .is_err(),
             "hard-linked map-local file must be rejected when elevated"
         );
 
@@ -1293,7 +1324,13 @@ mod tests {
         b64_hard.body = MapLocalBody::File { base64: true };
         let prep_b64 = PreparedResources::read_whole(&res, "data", &b64_hard.data);
         assert!(
-            compile_map_local(&b64_hard, &prep_b64, &mut UsedFiles::default()).is_err(),
+            compile_map_local(
+                &b64_hard,
+                &prep_b64,
+                &mut UsedFiles::default(),
+                &Arc::default()
+            )
+            .is_err(),
             "hard-linked base64 map-local file must be rejected when elevated"
         );
 
@@ -1304,7 +1341,13 @@ mod tests {
         .unwrap();
         let prep_link = PreparedResources::read_local(&res, &raw_link_parent.data);
         assert!(
-            compile_map_local(&raw_link_parent, &prep_link, &mut UsedFiles::default()).is_err()
+            compile_map_local(
+                &raw_link_parent,
+                &prep_link,
+                &mut UsedFiles::default(),
+                &Arc::default()
+            )
+            .is_err()
         );
 
         let mut jq_def =
@@ -1312,11 +1355,25 @@ mod tests {
                 .unwrap();
         jq_def.action = BodyActionDef::JqFile("ok.jq".into());
         let prep_jq_ok = PreparedResources::read_whole(&res, "jq file", "ok.jq");
-        assert!(compile_body_rewrite(&jq_def, &prep_jq_ok, &mut UsedFiles::default()).is_ok());
+        assert!(
+            compile_body_rewrite(
+                &jq_def,
+                &prep_jq_ok,
+                &mut UsedFiles::default(),
+                &Arc::default()
+            )
+            .is_ok()
+        );
         jq_def.action = BodyActionDef::JqFile("hard.jq".into());
         let prep_jq_hard = PreparedResources::read_whole(&res, "jq file", "hard.jq");
         assert!(
-            compile_body_rewrite(&jq_def, &prep_jq_hard, &mut UsedFiles::default()).is_err(),
+            compile_body_rewrite(
+                &jq_def,
+                &prep_jq_hard,
+                &mut UsedFiles::default(),
+                &Arc::default()
+            )
+            .is_err(),
             "hard-linked jq file must be rejected when elevated"
         );
 

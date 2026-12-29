@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use concord_common::ConnRecord;
-use concord_engine::UsageMeasure;
+use concord_engine::{UsageMeasure, ops};
 use concord_proto::ApiError;
 use concord_proto::types::*;
 use futures_util::StreamExt;
@@ -124,8 +124,14 @@ impl Control {
     ) -> Result<DnsQueryResult, ApiError> {
         self.require_configured()?;
         let qtype = params.qtype.unwrap_or_else(|| "A".to_string());
+        // The query encodes a label itself, but takes only an ASCII dot between two.
+        let name = match params.name {
+            name if name.is_ascii() => name,
+            name => ops::ascii_host(&name)
+                .ok_or_else(|| ApiError::invalid_field("name", "invalid name"))?,
+        };
         self.engine
-            .dns_query(&params.name, &qtype)
+            .dns_query(&name, &qtype)
             .await
             .map(convert::dns_query)
             .map_err(core_error)

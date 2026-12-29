@@ -1014,3 +1014,23 @@ async fn a_load_compiles_each_script_once_together_and_every_line_says_why_one_f
         );
     }
 }
+
+#[tokio::test]
+async fn rules_still_match_while_memory_pressure_lets_their_regexes_go() {
+    let (_server, rig) = rig_knowing(Vec::new()).await;
+    let rejecting = json!({
+        "enable": true,
+        "hostname": ["example.test"],
+        "skip-server-cert-verify": true,
+        "url-rewrite": [r"^https://example\.test/ad\d _ reject-200"],
+    });
+    assert!(rig.config(rejecting).await.is_empty());
+    let engine = rig.mitm.engine().unwrap();
+    let built = || engine.config().rules.url_rewrites[0].pattern.is_built();
+    for (level, kept) in [(0, true), (2, false), (0, true)] {
+        rig.mitm.set_pressure(level);
+        let mut client = rig.client().await;
+        assert_eq!(client.get("/ad1").await.text(), "", "level {level}");
+        assert_eq!(built(), kept, "level {level}");
+    }
+}
