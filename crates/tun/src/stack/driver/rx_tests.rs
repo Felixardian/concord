@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use concord_common::pressure::PressurePublisher;
 use concord_common::sync::lock;
-use concord_common::{BoxStream, FlowKey, MemoryPressure, Tasks, UdpPayload, UdpReply, UdpRound};
+use concord_common::{
+    BoxStream, FlowKey, MemoryPressure, PacketBuf, Tasks, UdpPayload, UdpReply, UdpRound,
+};
 use concord_netstack::Congestion;
 use concord_netstack::wire::{L4Checksum, build_udp, finish, sum_bytes};
 use tokio::time::Instant;
@@ -68,14 +70,17 @@ impl Device for Script {
 struct Handed {
     at: usize,
     range: Range<usize>,
+    whole: Option<PacketBuf>,
 }
 
-/// Leaves every datagram where it was read.
+/// Leaves every datagram where it was read, or in the buffer it came with.
 #[derive(Default)]
 struct Keeping {
     handed: Mutex<Vec<Handed>>,
-    /// What each datagram's range holds once its round has been read.
+    /// What each datagram holds when it is sent.
     seen: Mutex<Vec<Vec<u8>>>,
+    /// How many datagrams each send took.
+    sent: Mutex<Vec<usize>>,
 }
 
 impl FlowSink for Keeping {
@@ -83,25 +88,39 @@ impl FlowSink for Keeping {
 
     fn udp(&self, _: FlowKey, payload: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {
         let at = payload.as_slice().as_ptr() as usize;
-        let UdpPayload::Round(payload) = payload else {
-            panic!("a datagram read in a round came without its place");
+        let (range, whole) = match payload {
+            UdpPayload::Round(payload) => (payload.keep(), None),
+            UdpPayload::Owned(packet) => (0..0, Some(packet)),
+            UdpPayload::Borrowed(_) => panic!("a datagram came without its place"),
         };
-        let range = payload.keep();
-        lock(&self.handed).push(Handed { at, range });
+        lock(&self.handed).push(Handed { at, range, whole });
     }
 
     fn udp_round(&self, round: &mut dyn UdpRound) {
         lock(&self.handed).clear();
-        round.read();
-        let buffer = round.buffer();
-        *lock(&self.seen) = lock(&self.handed)
-            .iter()
-            .map(|handed| {
-                let bytes = &buffer[handed.range.clone()];
-                assert_eq!(bytes.as_ptr() as usize, handed.at, "the payload moved");
-                bytes.to_vec()
-            })
-            .collect();
+        lock(&self.seen).clear();
+        lock(&self.sent).clear();
+        let mut done = 0;
+        loop {
+            let goes_on = round.read();
+            let handed = lock(&self.handed);
+            let held = &handed[done..];
+            let rebuilt = held.last().is_some_and(|last| last.whole.is_some());
+            assert_eq!(goes_on, rebuilt, "only a rebuilt datagram is sent early");
+            lock(&self.sent).push(held.len());
+            for one in held {
+                let bytes = match &one.whole {
+                    Some(packet) => packet.as_slice(),
+                    None => &round.buffer()[one.range.clone()],
+                };
+                assert_eq!(bytes.as_ptr() as usize, one.at, "the payload moved");
+                lock(&self.seen).push(bytes.to_vec());
+            }
+            done = handed.len();
+            if !goes_on {
+                return;
+            }
+        }
     }
 }
 
@@ -212,6 +231,113 @@ async fn the_read_buffer_comes_back_however_a_round_ends() {
     assert_eq!(*lock(&sink.seen), [b"one", b"two"]);
 }
 
+/// Cuts `packet` after every 512 bytes of its IP payload.
+fn fragments(packet: &[u8], id: u8) -> Vec<Vec<u8>> {
+    const SIZE: usize = 512;
+    let v6 = packet[0] >> 4 == 6;
+    let header = if v6 {
+        40
+    } else {
+        usize::from(packet[0] & 15) * 4
+    };
+    let (header, body) = packet.split_at(header);
+    let count = body.len().div_ceil(SIZE);
+    let cut = |(index, piece): (usize, &[u8])| {
+        let offset = u16::try_from(index * SIZE).unwrap();
+        let more = index + 1 < count;
+        let mut out = header.to_vec();
+        if v6 {
+            out[6] = 44;
+            let field = offset | u16::from(more);
+            out.extend([17, 0]);
+            out.extend(field.to_be_bytes());
+            out.extend([0, 0, 0, id]);
+            out.extend(piece);
+            let len = u16::try_from(out.len() - 40).unwrap();
+            out[4..6].copy_from_slice(&len.to_be_bytes());
+        } else {
+            out.extend(piece);
+            let len = u16::try_from(out.len()).unwrap();
+            let field = (offset / 8) | (u16::from(more) << 13);
+            out[2..4].copy_from_slice(&len.to_be_bytes());
+            out[4..6].copy_from_slice(&[0, id]);
+            out[6..8].copy_from_slice(&field.to_be_bytes());
+            out[10..12].fill(0);
+            let sum = finish(sum_bytes(0, &out[..header.len()]));
+            out[10..12].copy_from_slice(&sum.to_be_bytes());
+        }
+        out
+    };
+    body.chunks(SIZE).enumerate().map(cut).collect()
+}
+
+fn halves(payload: &[u8], id: u8) -> [Vec<u8>; 2] {
+    fragments(&datagram(false, payload), id).try_into().unwrap()
+}
+
+#[tokio::test]
+async fn a_rebuilt_datagram_leaves_at_once_behind_those_before_it_and_the_read_goes_on() {
+    let sink = Arc::new(Keeping::default());
+    let mut driver = driver(&sink);
+    let [x, y, z] = [vec![1; 600], vec![2; 700], vec![3; 800]];
+    let ([x0, x1], [y0, y1], [z0, z1]) = (halves(&x, 1), halves(&y, 2), halves(&z, 3));
+    let plain = |payload: &[u8]| datagram(false, payload);
+    // Three packets to a read: they complete first, in the middle and last in theirs.
+    let reads = [
+        [plain(b"a"), x0, plain(b"b")],
+        [x1, plain(b"c"), y0],
+        [plain(b"d"), y1, z1],
+        [plain(b"e"), plain(b"f"), z0],
+    ];
+    let reads = reads.into_iter().flatten().chain([plain(b"g")]);
+
+    assert!(round(&mut driver, &sink, reads.map(Ok)).unwrap());
+
+    let expected: [&[u8]; 10] = [b"a", b"b", &x, b"c", b"d", &y, b"e", b"f", &z, b"g"];
+    assert_eq!(*lock(&sink.seen), expected);
+    assert_eq!(*lock(&sink.sent), [3, 3, 3, 1]);
+}
+
+#[tokio::test]
+async fn a_rebuilt_datagram_is_handed_over_as_its_udp_payload_alone() {
+    let sink = Arc::new(Keeping::default());
+    let mut driver = driver(&sink);
+    let payload: Vec<u8> = (0..=250).cycle().take(1300).collect();
+    let padded = |mut packet: Vec<u8>| {
+        packet.extend([0xee; 16]);
+        packet
+    };
+    let packets = [
+        datagram(false, &payload),
+        with_ip_options(datagram(false, &payload)),
+        padded(datagram(false, &payload)),
+        datagram(true, &payload),
+        padded(datagram(true, &payload)),
+    ];
+    let reads = (1..)
+        .zip(&packets)
+        .flat_map(|(id, packet)| fragments(packet, id));
+
+    assert!(round(&mut driver, &sink, reads.map(Ok)).unwrap());
+
+    assert_eq!(*lock(&sink.seen), vec![payload; packets.len()]);
+}
+
+#[tokio::test]
+async fn a_read_that_fails_after_a_rebuilt_datagram_was_sent_still_ends_the_round_with_its_error() {
+    let sink = Arc::new(Keeping::default());
+    let mut driver = driver(&sink);
+    let whole = vec![1; 600];
+    let failed = io::Error::from(io::ErrorKind::BrokenPipe);
+    let reads = halves(&whole, 1).map(Ok).into_iter().chain([Err(failed)]);
+
+    let cut = round(&mut driver, &sink, reads);
+
+    assert_eq!(cut.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(*lock(&sink.seen), [whole]);
+    assert_eq!(*lock(&sink.sent), [1, 0]);
+}
+
 const QUIET: Duration = Duration::from_micros(RX_IDLE);
 const TICK: Duration = Duration::from_millis(1);
 
@@ -297,6 +423,27 @@ async fn datagrams_that_grew_the_read_buffer_give_it_back_at_one_wake_per_quiet_
         tokio::time::advance(QUIET * 10).await;
         assert_eq!(rig.woken(), spell + 1, "woken with nothing to give back");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_read_in_parts_starts_the_quiet_time_anew() {
+    let _calm = PRESSURE.lock().await;
+    let mut rig = Rig::new();
+    let buffer = rig.buffer();
+    rig.reads(&[&[1; 1000], &[2; 1000]]);
+    tokio::time::advance(QUIET - TICK).await;
+
+    let parts = halves(&[3; 600], 1).map(Ok);
+    assert!(round(&mut rig.driver, &rig.sink, parts).unwrap());
+    assert_eq!(*lock(&rig.sink.sent), [1, 0]);
+    rig.pass();
+    tokio::time::advance(QUIET - TICK).await;
+    rig.pass();
+    assert_eq!(rig.buffer(), buffer, "timed from the round before");
+
+    tokio::time::advance(TICK * 2).await;
+    rig.pass();
+    assert_ne!(rig.buffer(), buffer);
 }
 
 #[tokio::test(start_paused = true)]

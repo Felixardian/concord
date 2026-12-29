@@ -6,6 +6,9 @@ mod rx_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions")]
 mod shutdown_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test setup and assertions")]
+mod sweep_tests;
 mod tx;
 
 use std::collections::VecDeque;
@@ -259,7 +262,6 @@ struct Driver<D: Device> {
     udp: UdpTable,
     replies: ReplySources,
     fragments: Reassembler,
-    reassembled: Vec<u8>,
     inflight: VecDeque<Slot>,
     blocked_frame: Option<BlockedFrame>,
     /// Room for one batch of reads: a batch's TCP payload goes to attached sockets straight
@@ -273,7 +275,7 @@ struct Driver<D: Device> {
     rx_batch: usize,
     options: StackOptions,
     sleep: Pin<Box<Sleep>>,
-    next_sweep: u64,
+    next_sweep: Option<u64>,
     queue: QueueRole,
     tcp_reported: usize,
     udp_reported: usize,
@@ -330,7 +332,6 @@ impl<D: Device> Driver<D> {
             handlers: options.tasks.clone(),
             dns: options.dns.clone(),
             fragments: Reassembler::default(),
-            reassembled: Vec::new(),
             inflight: VecDeque::with_capacity(device_batch),
             blocked_frame: None,
             rx_buf: SparseBuf::zeroed(rx_stride * RX_BATCH),
@@ -341,7 +342,7 @@ impl<D: Device> Driver<D> {
             rx_batch: device_batch.min(RX_BATCH_START),
             options: StackOptions { mtu, ..options },
             sleep: Box::pin(tokio::time::sleep(Duration::ZERO)),
-            next_sweep: SWEEP_INTERVAL,
+            next_sweep: None,
             queue,
             tcp_reported: 0,
             udp_reported: 0,
@@ -390,19 +391,22 @@ impl<D: Device> Driver<D> {
         }
         let now = self.tcp.now();
         self.fragments.expire(now);
-        if now >= self.next_sweep {
+        if self.next_sweep.is_some_and(|due| now >= due) {
             let now_i = i64::try_from(now).unwrap_or(i64::MAX);
             self.udp.sweep(now_i);
-            report(
-                &self.pool.stats.udp_sessions,
-                &mut self.udp_reported,
-                self.udp.len(),
-            );
             if let QueueRole::Multi { index, queues } = &self.queue {
                 queues.retain(*index, |(local, remote)| self.tcp.owns(*local, *remote));
             }
-            self.next_sweep = now + SWEEP_INTERVAL;
+            self.next_sweep = None;
         }
+        if self.udp.len() > 0 {
+            self.want_sweep(now);
+        }
+        report(
+            &self.pool.stats.udp_sessions,
+            &mut self.udp_reported,
+            self.udp.len(),
+        );
         report(
             &self.pool.stats.tcp_active,
             &mut self.tcp_reported,
@@ -423,16 +427,26 @@ impl<D: Device> Driver<D> {
         Poll::Pending
     }
 
+    fn want_sweep(&mut self, now: u64) {
+        self.next_sweep.get_or_insert(now + SWEEP_INTERVAL);
+    }
+
     fn arm_timer(&mut self, cx: &mut Context<'_>, [tcp, rx]: [Option<u64>; 2]) {
         let next = [
             tcp,
             rx,
             self.fragments.next_deadline(),
             self.blocked_frame.as_ref().map(|frame| frame.deadline),
+            self.next_sweep,
         ]
         .into_iter()
         .flatten()
-        .fold(self.next_sweep, u64::min);
+        .min();
+        let Some(next) = next else {
+            // One never polled is not registered with the runtime's timer.
+            self.sleep.set(tokio::time::sleep(Duration::ZERO));
+            return;
+        };
         self.sleep.as_mut().reset(self.tcp.instant_at(next));
         if self.sleep.as_mut().poll(cx).is_ready() {
             cx.waker().wake_by_ref();
@@ -679,9 +693,10 @@ mod owner_tests {
                 Driver::new(options, whole(), Starved::default(), Arc::new(Idle), role);
             driver.udp.reply_for(local);
             assert!(
-                !driver
+                driver
                     .fragments
-                    .push(&fragment(1), driver.tcp.now(), &mut Vec::new())
+                    .push(&fragment(1), driver.tcp.now())
+                    .is_none()
             );
             let mut cx = Context::from_waker(Waker::noop());
             assert!(driver.poll_run(&mut cx).is_ready());
@@ -1155,17 +1170,18 @@ mod owner_tests {
             Arc::new(Idle),
             QueueRole::Single,
         );
-        let mut out = Vec::new();
         assert!(
-            !driver
+            driver
                 .fragments
-                .push(&fragment(1), driver.tcp.now(), &mut out)
+                .push(&fragment(1), driver.tcp.now())
+                .is_none()
         );
         tokio::time::advance(Duration::from_millis(1500)).await;
         assert!(
-            !driver
+            driver
                 .fragments
-                .push(&fragment(2), driver.tcp.now(), &mut out)
+                .push(&fragment(2), driver.tcp.now())
+                .is_none()
         );
 
         for remaining in [1, 0] {
@@ -1286,7 +1302,12 @@ mod owner_tests {
         driver.pool.take_up_to(&mut held, usize::MAX);
         assert_eq!(driver.pool.free_count(), 0);
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        assert!(driver.drain_rx(&mut cx).unwrap());
+        assert!(
+            driver
+                .drain_rx(&mut cx, &mut Default::default())
+                .unwrap()
+                .unwrap()
+        );
         assert_eq!(
             driver.dev.0.load(Ordering::Relaxed),
             0,
@@ -1402,7 +1423,12 @@ mod owner_tests {
             QueueRole::Single,
         );
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        assert!(driver.drain_rx(&mut cx).unwrap());
+        assert!(
+            driver
+                .drain_rx(&mut cx, &mut Default::default())
+                .unwrap()
+                .unwrap()
+        );
         let reads = driver.dev.0.load(Ordering::Relaxed);
         assert!(
             reads < RX_BATCH && reads * driver.rx_stride >= ROUND_READ_BYTES,

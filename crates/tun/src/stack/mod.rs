@@ -56,7 +56,7 @@ pub trait FlowSink: Send + Sync + 'static {
     /// One receive round, so the sink can send that round's datagrams together; see
     /// [`FlowHandler::udp_round`].
     fn udp_round(&self, round: &mut dyn UdpRound) {
-        round.read();
+        while round.read() {}
     }
 }
 

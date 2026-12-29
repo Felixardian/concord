@@ -37,7 +37,7 @@ impl FlowSink for Recording {
 
     fn udp_round(&self, round: &mut dyn UdpRound) {
         self.push(Event::Begin);
-        round.read();
+        while round.read() {}
         self.push(Event::End);
     }
 }

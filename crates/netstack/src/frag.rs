@@ -1,10 +1,13 @@
 use std::net::IpAddr;
 
+use concord_common::PacketBuf;
+
 use crate::wire::{FragmentView, IPV4_HEADER, IPV6_HEADER, be16, finish, put16, sum_bytes};
 
 pub(crate) const MAX_ENTRIES: usize = if cfg!(target_os = "ios") { 4 } else { 8 };
 pub(crate) const MAX_RANGES: usize = 8;
 const MAX_PAYLOAD: usize = u16::MAX as usize;
+const _: () = assert!(PacketBuf::CAPACITY - PacketBuf::DEFAULT_HEADROOM >= MAX_PAYLOAD);
 pub(crate) const TIMEOUT: u64 = 3_000_000;
 
 type Key = (IpAddr, IpAddr, u32, u8);
@@ -12,7 +15,9 @@ type Key = (IpAddr, IpAddr, u32, u8);
 struct Entry {
     key: Key,
     header: Vec<u8>,
-    data: Vec<u8>,
+    /// Empty until the datagram is whole: the fragments lie in its spare room. It is recycled,
+    /// so bytes outside `ranges` belong to earlier datagrams.
+    packet: PacketBuf,
     ranges: Vec<(usize, usize)>,
     total: Option<usize>,
     started: u64,
@@ -27,6 +32,35 @@ impl Entry {
     /// last fragment set leaves the entry to expire (sing-tun `stack_go_engine.go:994-996`).
     fn complete(&self) -> bool {
         self.total.is_some_and(|total| self.ranges == [(0, total)])
+    }
+
+    fn build(self) -> Option<PacketBuf> {
+        let (mut header, mut packet, total) = (self.header, self.packet, self.total?);
+        let (src, _, _, proto) = self.key;
+        let v4 = src.is_ipv4();
+        if header.len() < if v4 { IPV4_HEADER } else { IPV6_HEADER } {
+            return None;
+        }
+        if v4 {
+            let len = u16::try_from(header.len() + total).ok()?;
+            let flags = be16(&header, 6)?;
+            put16(&mut header, 2, len)?;
+            put16(&mut header, 6, flags & 0xc000)?;
+            put16(&mut header, 10, 0)?;
+            let sum = finish(sum_bytes(0, &header));
+            put16(&mut header, 10, sum)?;
+        } else {
+            header.truncate(IPV6_HEADER);
+            put16(&mut header, 4, u16::try_from(total).ok()?)?;
+            *header.get_mut(6)? = proto;
+        }
+        packet.advance(total);
+        let front = packet.prepend(header.len());
+        if front.len() != header.len() {
+            return None;
+        }
+        front.copy_from_slice(&header);
+        Some(packet)
     }
 }
 
@@ -47,9 +81,8 @@ impl Reassembler {
         self.entries.is_empty()
     }
 
-    /// Adds a fragment. When it completes a packet, writes the packet to `out` and returns
-    /// true.
-    pub fn push(&mut self, frag: &FragmentView<'_>, now: u64, out: &mut Vec<u8>) -> bool {
+    /// Adds a fragment, and returns the packet it completes.
+    pub fn push(&mut self, frag: &FragmentView<'_>, now: u64) -> Option<PacketBuf> {
         self.expire(now);
         let key = (frag.src, frag.dst, frag.id, frag.proto);
         let v6 = frag.src.is_ipv6();
@@ -59,10 +92,10 @@ impl Reassembler {
             .filter(|&end| end <= MAX_PAYLOAD)
         else {
             self.entries.retain(|entry| entry.key != key);
-            return false;
+            return None;
         };
         if v6 && frag.more && !frag.payload.len().is_multiple_of(8) {
-            return false;
+            return None;
         }
         let index = match self.entries.iter().position(|e| e.key == key) {
             Some(index) => index,
@@ -73,7 +106,7 @@ impl Reassembler {
                 self.entries.push(Entry {
                     key,
                     header: Vec::new(),
-                    data: Vec::new(),
+                    packet: PacketBuf::take(),
                     ranges: Vec::new(),
                     total: None,
                     started: now,
@@ -81,9 +114,7 @@ impl Reassembler {
                 self.entries.len() - 1
             }
         };
-        let Some(entry) = self.entries.get_mut(index) else {
-            return false;
-        };
+        let entry = self.entries.get_mut(index)?;
         let take_header = if v6 {
             entry.header.is_empty()
         } else {
@@ -93,7 +124,7 @@ impl Reassembler {
             entry.header = frag.header.to_vec();
         }
         if frag.payload.is_empty() {
-            return false;
+            return None;
         }
         let conflicting_end = !frag.more && entry.total.is_some_and(|t| t != end);
         if conflicting_end
@@ -101,22 +132,17 @@ impl Reassembler {
             || !merge(&mut entry.ranges, frag.offset, end)
         {
             self.entries.remove(index);
-            return false;
+            return None;
         }
         if !frag.more {
             entry.total = Some(end);
         }
-        if entry.data.len() < end {
-            entry.data.resize(end, 0);
-        }
-        if let Some(dst) = entry.data.get_mut(frag.offset..end) {
-            dst.copy_from_slice(frag.payload);
-        }
+        let room = entry.packet.spare_mut().get_mut(frag.offset..end)?;
+        room.copy_from_slice(frag.payload);
         if !entry.complete() || entry.header.is_empty() {
-            return false;
+            return None;
         }
-        let entry = self.entries.remove(index);
-        build(&entry, out)
+        self.entries.remove(index).build()
     }
 
     pub fn expire(&mut self, now: u64) {
@@ -149,55 +175,6 @@ fn merge(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) -> bool {
         _ => {
             ranges.insert(first, (start, end));
             true
-        }
-    }
-}
-
-fn build(entry: &Entry, out: &mut Vec<u8>) -> bool {
-    out.clear();
-    let (_, _, _, proto) = entry.key;
-    let Some(total) = entry.total else {
-        return false;
-    };
-    let Some(payload) = entry.data.get(..total) else {
-        return false;
-    };
-    match entry.key.0 {
-        IpAddr::V4(_) => {
-            let header = &entry.header;
-            if header.len() < IPV4_HEADER {
-                return false;
-            }
-            let Ok(len) = u16::try_from(header.len() + payload.len()) else {
-                return false;
-            };
-            let Some(flags) = be16(header, 6) else {
-                return false;
-            };
-            out.extend_from_slice(header);
-            out.extend_from_slice(payload);
-            let ok = put16(out, 2, len).is_some()
-                && put16(out, 6, flags & 0xc000).is_some()
-                && put16(out, 10, 0).is_some();
-            if !ok {
-                return false;
-            }
-            let sum = finish(sum_bytes(0, out.get(..header.len()).unwrap_or_default()));
-            put16(out, 10, sum).is_some()
-        }
-        IpAddr::V6(_) => {
-            let Some(header) = entry.header.get(..IPV6_HEADER) else {
-                return false;
-            };
-            out.extend_from_slice(header);
-            out.extend_from_slice(payload);
-            let Ok(len) = u16::try_from(payload.len()) else {
-                return false;
-            };
-            if let Some(next) = out.get_mut(6) {
-                *next = proto;
-            }
-            put16(out, 4, len).is_some()
         }
     }
 }
@@ -244,26 +221,25 @@ mod tests {
         )
         .unwrap();
         packet.truncate(n);
-        let mut frags = fragments(&packet, 1200);
-        frags.reverse();
-        let mut reassembler = Reassembler::default();
-        let mut out = Vec::new();
-        let mut done = 0;
-        for frag in &frags {
-            let Ok(Parsed::Fragment(view)) = parse_packet(frag) else {
-                panic!("expected a fragment");
-            };
-            if reassembler.push(&view, 0, &mut out) {
-                done += 1;
+        let frags = fragments(&packet, 1200);
+        for order in [[2, 1, 0], [0, 2, 1]] {
+            let mut reassembler = Reassembler::default();
+            let mut whole = Vec::new();
+            for index in order {
+                assert!(whole.is_empty(), "handed over with a piece missing");
+                let Ok(Parsed::Fragment(view)) = parse_packet(&frags[index]) else {
+                    panic!("expected a fragment");
+                };
+                whole.extend(reassembler.push(&view, 0));
             }
+            assert_eq!(whole.len(), 1);
+            let Ok(Parsed::Packet(view)) = parse_packet(whole[0].as_slice()) else {
+                panic!("expected a whole packet");
+            };
+            assert_eq!(view.kind, L4Kind::Udp);
+            assert_eq!(parse_udp(&view).unwrap().payload, &payload[..]);
+            assert!(reassembler.is_empty());
         }
-        assert_eq!(done, 1);
-        let Ok(Parsed::Packet(view)) = parse_packet(&out) else {
-            panic!("expected a whole packet");
-        };
-        assert_eq!(view.kind, L4Kind::Udp);
-        assert_eq!(parse_udp(&view).unwrap().payload, &payload[..]);
-        assert!(reassembler.is_empty());
     }
 
     fn first_of_three(packet: &mut [u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
@@ -289,7 +265,6 @@ mod tests {
         let mut packet = vec![0u8; 64];
         let (frags, original) = first_of_three(&mut packet);
         let mut reassembler = Reassembler::default();
-        let mut out = Vec::new();
         let parsed: Vec<_> = frags
             .iter()
             .map(|frag| match parse_packet(frag) {
@@ -297,17 +272,17 @@ mod tests {
                 _ => panic!("expected a fragment"),
             })
             .collect();
-        assert!(!reassembler.push(&parsed[0], 0, &mut out));
+        assert!(reassembler.push(&parsed[0], 0).is_none());
         let empty = FragmentView {
             offset: parsed[1].offset,
             more: false,
             payload: &[],
             ..parsed[0]
         };
-        assert!(!reassembler.push(&empty, 0, &mut out));
-        assert!(!reassembler.push(&parsed[1], 0, &mut out));
-        assert!(reassembler.push(&parsed[2], 0, &mut out));
-        assert_eq!(&out[IPV4_HEADER..], &original[..]);
+        assert!(reassembler.push(&empty, 0).is_none());
+        assert!(reassembler.push(&parsed[1], 0).is_none());
+        let out = reassembler.push(&parsed[2], 0).unwrap();
+        assert_eq!(&out.as_slice()[IPV4_HEADER..], &original[..]);
     }
 
     #[test]
@@ -315,7 +290,6 @@ mod tests {
         let mut packet = vec![0u8; 64];
         let (frags, _) = first_of_three(&mut packet);
         let mut reassembler = Reassembler::default();
-        let mut out = Vec::new();
         let parsed: Vec<_> = frags
             .iter()
             .map(|frag| match parse_packet(frag) {
@@ -323,7 +297,7 @@ mod tests {
                 _ => panic!("expected a fragment"),
             })
             .collect();
-        assert!(!reassembler.push(&parsed[0], 0, &mut out));
+        assert!(reassembler.push(&parsed[0], 0).is_none());
         let mut header = parsed[0].header.to_vec();
         header[8] = 7;
         let empty = FragmentView {
@@ -331,10 +305,10 @@ mod tests {
             payload: &[],
             ..parsed[0]
         };
-        assert!(!reassembler.push(&empty, 0, &mut out));
-        assert!(!reassembler.push(&parsed[1], 0, &mut out));
-        assert!(reassembler.push(&parsed[2], 0, &mut out));
-        assert_eq!(out[8], 7);
+        assert!(reassembler.push(&empty, 0).is_none());
+        assert!(reassembler.push(&parsed[1], 0).is_none());
+        let out = reassembler.push(&parsed[2], 0).unwrap();
+        assert_eq!(out.as_slice()[8], 7);
     }
 
     #[test]
@@ -342,18 +316,17 @@ mod tests {
         let mut packet = vec![0u8; 64];
         let (frags, original) = first_of_three(&mut packet);
         let mut reassembler = Reassembler::default();
-        let mut out = Vec::new();
         let Ok(Parsed::Fragment(first)) = parse_packet(&frags[0]) else {
             panic!()
         };
-        assert!(!reassembler.push(&first, 0, &mut out));
+        assert!(reassembler.push(&first, 0).is_none());
         let repeat = [0xee; 16];
         for _ in 0..3 {
             let view = FragmentView {
                 payload: &repeat,
                 ..first
             };
-            assert!(!reassembler.push(&view, 0, &mut out));
+            assert!(reassembler.push(&view, 0).is_none());
         }
         assert_eq!(reassembler.entries[0].ranges, [(0, 16)]);
         let overlap = [0xdd; 16];
@@ -362,18 +335,18 @@ mod tests {
             payload: &overlap,
             ..first
         };
-        assert!(!reassembler.push(&shifted, 0, &mut out));
+        assert!(reassembler.push(&shifted, 0).is_none());
         assert_eq!(reassembler.entries[0].ranges, [(0, 24)]);
 
-        let mut done = false;
+        let mut out = None;
         for frag in &frags[1..] {
             let Ok(Parsed::Fragment(view)) = parse_packet(frag) else {
                 panic!()
             };
-            done = reassembler.push(&view, 0, &mut out);
+            out = reassembler.push(&view, 0);
         }
-        assert!(done);
-        let payload = &out[IPV4_HEADER..];
+        let out = out.unwrap();
+        let payload = &out.as_slice()[IPV4_HEADER..];
         assert_eq!(payload[..8], [0xee; 8]);
         assert_eq!(payload[8..16], [0xdd; 8]);
         assert_eq!(payload[16..], original[16..]);
@@ -388,7 +361,6 @@ mod tests {
         };
         let piece = [1u8; 8];
         let mut reassembler = Reassembler::default();
-        let mut out = Vec::new();
         let later = [2u8; 16];
         let beyond = FragmentView {
             offset: 16,
@@ -406,7 +378,7 @@ mod tests {
             ..first
         };
         for view in [&beyond, &last, &head] {
-            assert!(!reassembler.push(view, 0, &mut out));
+            assert!(reassembler.push(view, 0).is_none());
         }
         assert_eq!(reassembler.entries[0].ranges, [(0, 32)]);
     }
@@ -420,14 +392,13 @@ mod tests {
         };
         let piece = [1u8; 8];
         let mut reassembler = Reassembler::default();
-        let mut out = Vec::new();
         for i in 0..MAX_RANGES {
             let view = FragmentView {
                 offset: 1000 + 16 * i,
                 payload: &piece,
                 ..first
             };
-            assert!(!reassembler.push(&view, 0, &mut out));
+            assert!(reassembler.push(&view, 0).is_none());
         }
         assert_eq!(reassembler.entries[0].ranges.len(), MAX_RANGES);
         let gap = FragmentView {
@@ -435,7 +406,7 @@ mod tests {
             payload: &piece,
             ..first
         };
-        assert!(!reassembler.push(&gap, 0, &mut out));
+        assert!(reassembler.push(&gap, 0).is_none());
         assert!(reassembler.is_empty());
     }
 
@@ -444,15 +415,14 @@ mod tests {
         let mut packet = vec![0u8; 64];
         let (frags, _) = first_of_three(&mut packet);
         let mut reassembler = Reassembler::default();
-        let mut out = Vec::new();
         let Ok(Parsed::Fragment(first)) = parse_packet(&frags[0]) else {
             panic!()
         };
-        assert!(!reassembler.push(&first, 0, &mut out));
+        assert!(reassembler.push(&first, 0).is_none());
         let Ok(Parsed::Fragment(second)) = parse_packet(&frags[1]) else {
             panic!()
         };
-        assert!(!reassembler.push(&second, TIMEOUT, &mut out));
+        assert!(reassembler.push(&second, TIMEOUT).is_none());
         assert_eq!(reassembler.len(), 1);
         assert_eq!(reassembler.entries[0].ranges, [(16, 32)]);
     }
@@ -460,10 +430,9 @@ mod tests {
     #[test]
     fn the_saturated_deadline_also_expires_the_entry() {
         let mut table = Reassembler::default();
-        let mut out = Vec::new();
         let first = fragment(false, &[], &[0; 8]);
         let start = u64::MAX - 1;
-        assert!(!table.push(&first, start, &mut out));
+        assert!(table.push(&first, start).is_none());
         assert_eq!(table.next_deadline(), Some(u64::MAX));
         table.expire(start);
         assert_eq!(table.len(), 1);
@@ -494,9 +463,8 @@ mod tests {
     fn only_ipv6_requires_aligned_nonfinal_fragment_length() {
         for v6 in [false, true] {
             let mut table = Reassembler::default();
-            let mut out = Vec::new();
             let frag = fragment(v6, &[], &[0; 9]);
-            assert!(!table.push(&frag, 0, &mut out));
+            assert!(table.push(&frag, 0).is_none());
             assert_eq!(table.is_empty(), v6);
         }
     }
@@ -509,7 +477,6 @@ mod tests {
             (true, &[0; 9][..]),
         ] {
             let mut table = Reassembler::default();
-            let mut out = Vec::new();
             let first = fragment(v6, &[], &[0; 8]);
             let excess = FragmentView {
                 offset: 65_528,
@@ -517,16 +484,16 @@ mod tests {
                 ..first
             };
             for id in 1..=MAX_ENTRIES as u32 {
-                assert!(!table.push(&FragmentView { id, ..first }, 0, &mut out));
+                assert!(table.push(&FragmentView { id, ..first }, 0).is_none());
             }
             let unmatched = FragmentView {
                 id: MAX_ENTRIES as u32 + 1,
                 ..excess
             };
-            assert!(!table.push(&unmatched, 0, &mut out));
+            assert!(table.push(&unmatched, 0).is_none());
             assert_eq!(table.len(), MAX_ENTRIES);
             assert_eq!(table.entries[0].key.2, first.id);
-            assert!(!table.push(&excess, 0, &mut out));
+            assert!(table.push(&excess, 0).is_none());
             assert_eq!(table.len(), MAX_ENTRIES - 1);
             assert_eq!(table.entries[0].key.2, first.id + 1);
         }
@@ -545,7 +512,6 @@ mod tests {
         header[20..24].copy_from_slice(&[1, 1, 0, 0]);
         for (payload_len, fits) in [(65_511, true), (65_512, false)] {
             let mut table = Reassembler::default();
-            let mut out = Vec::new();
             let payload = vec![7; payload_len];
             let first = fragment(false, &header, &payload[..1024]);
             let last = FragmentView {
@@ -554,15 +520,17 @@ mod tests {
                 payload: &payload[1024..],
                 ..first
             };
-            assert!(!table.push(&first, 0, &mut out));
-            assert_eq!(table.push(&last, 0, &mut out), fits);
+            assert!(table.push(&first, 0).is_none());
+            let out = table.push(&last, 0);
+            assert_eq!(out.is_some(), fits);
             assert!(table.is_empty());
-            if fits {
+            if let Some(out) = out {
+                let out = out.as_slice();
                 assert_eq!(out.len(), 65_535);
                 assert_eq!(out[0], 0x46);
                 assert_eq!(&out[6..8], &[0x40, 0]);
                 assert_eq!(&out[20..24], &header[20..24]);
-                let Ok(Parsed::Packet(view)) = parse_packet(&out) else {
+                let Ok(Parsed::Packet(view)) = parse_packet(out) else {
                     panic!("the full IPv4 header must have a valid checksum");
                 };
                 assert_eq!(view.l4, &payload);
@@ -588,9 +556,9 @@ mod tests {
             ..head
         };
         let mut table = Reassembler::default();
-        let mut out = Vec::new();
-        assert!(!table.push(&last, 0, &mut out));
-        assert!(table.push(&head, 0, &mut out));
+        assert!(table.push(&last, 0).is_none());
+        let out = table.push(&head, 0).unwrap();
+        let out = out.as_slice();
         assert_eq!(out[6], 17);
         assert_eq!(out[7], 31);
         assert_eq!(u16::from_be_bytes([out[4], out[5]]), 65_535);
@@ -605,10 +573,13 @@ mod tests {
 
         let capacity = if cfg!(target_os = "ios") { 4 } else { 8 };
         let mut table = Reassembler::default();
-        let mut out = Vec::new();
         let frag = fragment(false, &[], &[0; 8]);
         for id in 0..=capacity {
-            assert!(!table.push(&FragmentView { id, ..frag }, u64::from(id), &mut out));
+            assert!(
+                table
+                    .push(&FragmentView { id, ..frag }, u64::from(id))
+                    .is_none()
+            );
         }
         assert_eq!(table.len(), capacity as usize);
         assert!(table.entries.iter().all(|entry| entry.key.2 != 0));

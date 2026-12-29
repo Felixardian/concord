@@ -7,7 +7,10 @@ mod relay;
 mod stream;
 
 #[cfg(all(test, unix))]
-pub(crate) use self::relay::refused::{assert_sealed_anew_in_place, assert_two_layers_keep_order};
+pub(crate) use self::relay::refused::{
+    assert_query_survives_refusal, assert_sealed_anew_in_place, assert_two_layers_keep_order,
+    framed,
+};
 pub(crate) use self::relay::{UdpRelay, Watch};
 #[cfg(feature = "server")]
 pub(crate) use self::stream::INITIAL_READ_BUFFER;
@@ -29,7 +32,8 @@ pub(crate) trait Encoder: Send + 'static {
     fn headroom(&self) -> usize;
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()>;
 
-    /// The part of `headroom` a datagram to `dst` needs.
+    /// The part of `headroom` a datagram to `dst` needs, without padding, for which `encode`
+    /// finds room itself.
     fn headroom_to(&self, _dst: &Address) -> usize {
         self.headroom()
     }

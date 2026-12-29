@@ -476,8 +476,8 @@ pub(crate) mod tests {
     use std::task::Poll;
 
     use concord_common::{
-        ConnRecord, InboundInfo, InboundKind, Network, NullSink, Outbound, Replies, ReplyOut,
-        ReplySource, RoundPayload,
+        ConnRecord, FlowHandler, InboundInfo, InboundKind, Network, NullSink, Outbound, Replies,
+        ReplyOut, ReplySource, RoundPayload, UdpRound,
     };
     use concord_net::LoopbackGuard;
     use tokio::time::sleep;
@@ -546,8 +546,8 @@ pub(crate) mod tests {
         stall_once: AtomicBool,
         sent: Mutex<Vec<(usize, Vec<u8>)>>,
         batches: bool,
-        /// Frames a batch where it is held, with one byte in front.
-        in_place: bool,
+        /// Frames a batch where it is held, given this much front room, with one byte of it.
+        in_place: Option<usize>,
         /// How many of each batch call to take; an empty script takes them all, 0 is Pending.
         accepts: Mutex<VecDeque<usize>>,
         batched: Mutex<Vec<Vec<Vec<u8>>>>,
@@ -659,7 +659,7 @@ pub(crate) mod tests {
         }
 
         fn batch_room(&self) -> Option<usize> {
-            self.in_place.then_some(1)
+            self.in_place
         }
 
         /// `LOST` cannot be turned back into its payload.
@@ -669,7 +669,7 @@ pub(crate) mod tests {
             batch: &mut [HeldDatagram],
         ) -> Poll<io::Result<usize>> {
             for held in batch.iter_mut().filter(|held| !held.framed) {
-                assert_eq!(held.packet.headroom(), 1);
+                assert!((1..=self.in_place.unwrap()).contains(&held.packet.headroom()));
                 assert_eq!(held.packet.len(), held.payload_len);
                 held.packet.prepend(1).fill(b'+');
                 held.framed = true;
@@ -684,6 +684,7 @@ pub(crate) mod tests {
                 return Poll::Pending;
             }
             let wire = batch[..take].iter().map(|held| held.packet.as_slice());
+            lock(&self.lay_at).extend(wire.clone().map(|wire| wire[1..].as_ptr() as usize));
             lock(&self.batched).push(wire.map(<[u8]>::to_vec).collect());
             Poll::Ready(Ok(take))
         }
@@ -1553,9 +1554,30 @@ pub(crate) mod tests {
     fn framing() -> Arc<Wire> {
         Arc::new(Wire {
             batches: true,
-            in_place: true,
+            in_place: Some(1),
             ..Wire::default()
         })
+    }
+
+    #[tokio::test]
+    async fn a_datagram_near_the_longest_is_held_whole_behind_a_long_front_room() {
+        let (_tunnel, inner) = inner();
+        let wire = Arc::new(Wire {
+            batches: true,
+            in_place: Some(2000),
+            ..Wire::default()
+        });
+        let session = session(&inner, wire.clone(), Arc::default());
+        let sent = [100, 65_000, 65_500].map(|len| vec![b'x'; len]);
+
+        let round = BatchRound::begin(&inner);
+        for payload in &sent {
+            send(&inner, &session, UdpPayload::Borrowed(payload), &target());
+        }
+        drop(round);
+
+        let framed = sent.map(|payload| [b"+", &payload[..]].concat());
+        assert!(payloads(&wire) == [framed.to_vec()]);
     }
 
     #[tokio::test]
@@ -1585,6 +1607,64 @@ pub(crate) mod tests {
         assert_eq!(per_packet(&wire), [b"c".to_vec(), b"d".to_vec()]);
         let record = &session.registration.tracked().record;
         assert_eq!(record.upload.load(Ordering::Relaxed), 4);
+    }
+
+    /// Reads twice into one buffer, and hands over a datagram in its own buffer between.
+    struct TwoReads<'a> {
+        inner: &'a Arc<Inner>,
+        session: &'a Arc<Session>,
+        buffer: Vec<u8>,
+        kept: Cell<bool>,
+        whole: Option<PacketBuf>,
+    }
+
+    impl UdpRound for TwoReads<'_> {
+        fn read(&mut self) -> bool {
+            let whole = self.whole.take();
+            let goes_on = whole.is_some();
+            self.buffer = if goes_on { b"ab" } else { b"cd" }.to_vec();
+            for at in 0..2 {
+                let payload = read_in(&self.buffer, at..at + 1, &self.kept);
+                send(self.inner, self.session, payload, &target());
+            }
+            if let Some(whole) = whole {
+                let payload = UdpPayload::Owned(whole);
+                send(self.inner, self.session, payload, &target());
+            }
+            goes_on
+        }
+
+        fn buffer(&self) -> &[u8] {
+            &self.buffer
+        }
+    }
+
+    #[tokio::test]
+    async fn an_owned_datagram_leaves_from_its_buffer_with_those_before_it_as_the_round_goes_on() {
+        for (wire, front) in [(batching(), ""), (framing(), "+")] {
+            let (tunnel, inner) = inner();
+            let session = session(&inner, wire.clone(), Arc::default());
+            let mut whole = PacketBuf::with_headroom(1);
+            whole.extend_from_slice(b"whole");
+            let lies_at = whole.as_slice().as_ptr() as usize;
+
+            tunnel.udp_round(&mut TwoReads {
+                inner: &inner,
+                session: &session,
+                buffer: Vec::new(),
+                kept: Cell::new(false),
+                whole: Some(whole),
+            });
+
+            let framed = |payloads: &[&str]| -> Vec<Vec<u8>> {
+                let framed = payloads.iter().map(|payload| format!("{front}{payload}"));
+                framed.map(String::into_bytes).collect()
+            };
+            let expected = [framed(&["a", "b", "whole"]), framed(&["c", "d"])];
+            assert_eq!(payloads(&wire), expected);
+            assert_eq!(lock(&wire.lay_at)[2], lies_at, "the datagram was copied");
+            assert_eq!(held(), (0, 0, 0));
+        }
     }
 
     #[tokio::test]

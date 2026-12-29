@@ -1052,18 +1052,15 @@ mod tests {
 
     fn rebuilt(frags: &[Vec<u8>]) -> Vec<u8> {
         let mut reassembler = crate::frag::Reassembler::default();
-        let mut out = Vec::new();
-        let mut done = 0;
+        let mut whole = Vec::new();
         for frag in frags {
             let Ok(Parsed::Fragment(view)) = parse_packet(frag) else {
                 panic!("expected a fragment");
             };
-            if reassembler.push(&view, 0, &mut out) {
-                done += 1;
-            }
+            whole.extend(reassembler.push(&view, 0));
         }
-        assert_eq!(done, 1);
-        out
+        assert_eq!(whole.len(), 1);
+        whole[0].as_slice().to_vec()
     }
 
     #[test]

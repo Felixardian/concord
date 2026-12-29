@@ -132,7 +132,7 @@ pub use owned_tcp::{Guarded, OwnedTcp, TcpRead};
 #[cfg(feature = "io")]
 pub use packet::{
     Datagram, PacketBuf, PacketSession, PacketSessionExt, RecvBatch, RoundPayload, SendFuture,
-    UdpIp, UdpPayload, recv_packet, send_packet,
+    UdpIp, UdpPayload, recv_packet, send_packet, send_slice,
 };
 #[cfg(feature = "io")]
 pub use stream::{

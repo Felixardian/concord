@@ -15,14 +15,13 @@ pub fn reassembly(data: &[u8]) -> usize {
     let mut real = Reassembler::default();
     let mut model = Model::default();
     let mut now = 0u64;
-    let mut out = Vec::new();
     let mut whole = 0;
     while !input.is_empty() {
         let op = input.u8();
         match op & 3 {
             0 | 1 => {
                 let packet = fragment(op >> 2, &mut input);
-                whole += usize::from(feed(&mut real, &mut model, &packet, now, &mut out, true));
+                whole += usize::from(feed(&mut real, &mut model, &packet, now, true));
             }
             2 => {
                 now = if op >> 2 == 0x3f {
@@ -36,7 +35,7 @@ pub fn reassembly(data: &[u8]) -> usize {
             _ => {
                 let len = usize::from(input.u16());
                 let packet = input.take(len);
-                whole += usize::from(feed(&mut real, &mut model, packet, now, &mut out, false));
+                whole += usize::from(feed(&mut real, &mut model, packet, now, false));
             }
         }
         assert_eq!(real.len(), model.entries.len(), "held datagrams differ");
@@ -49,14 +48,7 @@ pub fn reassembly(data: &[u8]) -> usize {
 /// Pushes one packet into both. `built` packets come from `fragment` and must parse, as a
 /// fragment or, at offset 0 without more to come, as a whole IPv4 datagram that neither
 /// takes; a datagram made only of built fragments must parse as a whole packet once rebuilt.
-fn feed(
-    real: &mut Reassembler,
-    model: &mut Model,
-    packet: &[u8],
-    now: u64,
-    out: &mut Vec<u8>,
-    built: bool,
-) -> bool {
+fn feed(real: &mut Reassembler, model: &mut Model, packet: &[u8], now: u64, built: bool) -> bool {
     let frag = match parse_packet(packet) {
         Ok(Parsed::Fragment(frag)) => frag,
         Err(reason) if built => {
@@ -64,19 +56,25 @@ fn feed(
         }
         _ => return false,
     };
-    let done = real.push(&frag, now, out);
+    let done = real.push(&frag, now);
     let Some((expected, all_built)) = model.push(&frag, now, built) else {
-        assert!(!done, "a datagram came out that the model holds incomplete");
+        assert!(
+            done.is_none(),
+            "a datagram came out that the model holds incomplete"
+        );
         return false;
     };
-    assert!(done, "a complete datagram did not come out");
+    let Some(out) = done else {
+        panic!("a complete datagram did not come out")
+    };
     assert_eq!(
-        *out, expected,
+        out.as_slice(),
+        expected,
         "the rebuilt datagram differs from its fragments"
     );
     if all_built {
         assert!(
-            matches!(parse_packet(out), Ok(Parsed::Packet(_))),
+            matches!(parse_packet(out.as_slice()), Ok(Parsed::Packet(_))),
             "a datagram rebuilt from well-formed fragments does not parse"
         );
     }

@@ -158,6 +158,31 @@ impl PacketSession for MeteredSession {
         Poll::Ready(sent)
     }
 
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        let (original, target) = &self.aimed;
+        let sent = ready!(if dst != original {
+            self.inner.poll_send_slice(cx, ticket, copy, payload, dst)
+        } else if let Address::Socket(addr) = target.addr {
+            let exit = target.exit;
+            self.inner
+                .poll_target_slice(cx, ticket, copy, payload, UdpTarget { addr, exit })
+        } else {
+            self.inner
+                .poll_send_slice(cx, ticket, copy, payload, &target.addr)
+        });
+        if sent.is_ok() {
+            self.registration.tracked().uploaded(payload.len() as u64);
+        }
+        Poll::Ready(sent)
+    }
+
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
         let received = ready!(self.inner.poll_recv(cx, buf));
         if received.is_ok() {
@@ -177,6 +202,10 @@ impl PacketSession for MeteredSession {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use concord_common::sync::lock;
     use concord_common::{
         FlowMeta, InboundInfo, InboundKind, Network, NullSink, PacketSessionExt as _,
     };
@@ -211,6 +240,131 @@ mod tests {
         }
     }
 
+    fn metered(
+        table: &Arc<ConnTable>,
+        inner: Arc<dyn PacketSession>,
+        aimed: (Address, UdpTarget<Address>),
+    ) -> MeteredSession {
+        let state = FlowState::new(FlowMeta {
+            dscp: 0,
+            network: Network::Udp,
+            inbound: InboundInfo::new(InboundKind::Inner),
+            src: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+            dst: aimed.0.clone(),
+        });
+        let record = Arc::new(concord_common::ConnRecord::new(
+            state.conn_meta(String::new()),
+            Box::new([]),
+            Box::new([]),
+            Arc::from(""),
+            Arc::from(""),
+            false,
+            0,
+        ));
+        MeteredSession {
+            inner,
+            registration: table.register(record, 0),
+            aimed,
+        }
+    }
+
+    /// Refuses its first two polls, then keeps where each payload lay and went, with the exit
+    /// permission that came along.
+    #[derive(Default)]
+    struct Refusing {
+        polls: AtomicUsize,
+        taken: Mutex<Vec<(usize, Address, Option<bool>)>>,
+    }
+
+    impl Refusing {
+        fn take(&self, payload: &[u8], dst: Address, exit: Option<bool>) -> Poll<io::Result<()>> {
+            if self.polls.fetch_add(1, Ordering::Relaxed) < 2 {
+                return Poll::Pending;
+            }
+            let at = payload.as_ptr().addr();
+            lock(&self.taken).push((at, dst, exit));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl PacketSession for Refusing {
+        fn poll_send_with(
+            &self,
+            _cx: &mut Context<'_>,
+            _ticket: Option<&mut Ticket>,
+            pkt: &mut PacketBuf,
+            dst: &Address,
+        ) -> Poll<io::Result<()>> {
+            self.take(pkt.as_slice(), dst.clone(), None)
+        }
+
+        fn poll_send_slice(
+            &self,
+            _cx: &mut Context<'_>,
+            _ticket: Option<&mut Ticket>,
+            _copy: &mut Option<PacketBuf>,
+            payload: &[u8],
+            dst: &Address,
+        ) -> Poll<io::Result<()>> {
+            self.take(payload, dst.clone(), None)
+        }
+
+        fn poll_target_slice(
+            &self,
+            _cx: &mut Context<'_>,
+            _ticket: Option<&mut Ticket>,
+            _copy: &mut Option<PacketBuf>,
+            payload: &[u8],
+            target: UdpTarget,
+        ) -> Poll<io::Result<()>> {
+            self.take(payload, Address::Socket(target.addr), Some(target.exit))
+        }
+
+        fn poll_recv(&self, _: &mut Context<'_>, _: &mut PacketBuf) -> Poll<io::Result<Address>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_datagram_keeps_its_target_and_exit_and_counts_once() {
+        let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+        let asked = Address::new("example.com", 53);
+        let routed = Address::new("192.0.2.1", 53);
+        let named = Address::new("other.example", 53);
+        let other = Address::new("192.0.2.2", 53);
+        for (addr, dst, expected) in [
+            (&routed, &asked, (&routed, true)),
+            (&named, &asked, (&named, false)),
+            (&routed, &other, (&other, false)),
+        ] {
+            for exit in [false, true] {
+                let inner = Arc::new(Refusing::default());
+                let target = UdpTarget {
+                    addr: addr.clone(),
+                    exit,
+                };
+                let session = metered(&table, inner.clone(), (asked.clone(), target));
+                let payload = b"query";
+                let mut send = std::pin::pin!(concord_common::send_slice(&session, payload, dst));
+                let cx = &mut Context::from_waker(std::task::Waker::noop());
+                assert!(send.as_mut().poll(cx).is_pending());
+                assert!(matches!(send.poll(cx), Poll::Ready(Ok(()))));
+                let (to, admitted) = expected;
+                assert_eq!(
+                    *lock(&inner.taken),
+                    [(
+                        payload.as_ptr().addr(),
+                        to.clone(),
+                        admitted.then_some(exit)
+                    )]
+                );
+                let record = &session.registration.tracked().record;
+                let sent = record.upload.load(Ordering::Relaxed);
+                assert_eq!(sent, payload.len() as u64);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_dropped_send_withdraws_its_waiter_through_the_meter() {
         struct Unwoken;
@@ -230,33 +384,11 @@ mod tests {
             (named.clone(), named.clone()),
             (socket, named),
         ] {
-            let state = FlowState::new(FlowMeta {
-                dscp: 0,
-                network: Network::Udp,
-                inbound: InboundInfo::new(InboundKind::Inner),
-                src: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-                dst: aimed.clone(),
-            });
-            let record = Arc::new(concord_common::ConnRecord::new(
-                state.conn_meta(String::new()),
-                Box::new([]),
-                Box::new([]),
-                Arc::from(""),
-                Arc::from(""),
-                false,
-                0,
-            ));
-            let session = MeteredSession {
-                inner: Arc::new(Kept::default()),
-                registration: table.register(record, 0),
-                aimed: (
-                    aimed.clone(),
-                    UdpTarget {
-                        addr: aimed,
-                        exit: false,
-                    },
-                ),
+            let target = UdpTarget {
+                addr: aimed.clone(),
+                exit: false,
             };
+            let session = metered(&table, Arc::new(Kept::default()), (aimed, target));
             let waiter = Arc::new(Unwoken);
             let waker = std::task::Waker::from(waiter.clone());
             let mut pkt = PacketBuf::from_slice(b"waits");

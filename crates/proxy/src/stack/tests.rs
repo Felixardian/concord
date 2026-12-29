@@ -165,9 +165,8 @@ async fn a_datagram_past_the_mtu_leaves_in_fragments_that_rebuild_it() {
     for peer in [peer_at(53), SocketAddr::new(PEER6.into(), 53)] {
         port.send_to(&data, peer).await.unwrap();
         let mut reassembler = Reassembler::default();
-        let mut whole = Vec::new();
-        let mut rebuilt = false;
-        while !rebuilt {
+        let mut whole = None;
+        while whole.is_none() {
             let mut out = Vec::new();
             let received = wired.recv.recv_many(&mut out, 8);
             let received = tokio::time::timeout(Duration::from_secs(5), received).await;
@@ -177,10 +176,11 @@ async fn a_datagram_past_the_mtu_leaves_in_fragments_that_rebuild_it() {
                 let Ok(Parsed::Fragment(view)) = parse_packet(packet) else {
                     panic!("expected a fragment");
                 };
-                rebuilt |= reassembler.push(&view, 0, &mut whole);
+                whole = whole.or(reassembler.push(&view, 0));
             }
         }
-        let Ok(Parsed::Packet(view)) = parse_packet(&whole) else {
+        let whole = whole.unwrap();
+        let Ok(Parsed::Packet(view)) = parse_packet(whole.as_slice()) else {
             panic!("expected a whole packet");
         };
         assert_eq!(view.dst, peer.ip());
@@ -865,6 +865,26 @@ async fn an_idle_stack_without_tcp_timers_stays_parked() {
     wake.notify_one();
     yield_until(|| wakeups.load(Ordering::SeqCst) > parked).await;
     drop(wired);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_stack_gives_back_a_datagram_whose_fragments_stop_coming() {
+    let wired = unwired();
+    let mut raw = [0; 28];
+    emit_ip(&mut raw, peer_at(0).ip(), ADDR.into(), 17, 8).unwrap();
+    raw[6] = 0x20;
+    raw[10..12].fill(0);
+    let sum = finish(sum_bytes(0, &raw[..20]));
+    raw[10..12].copy_from_slice(&sum.to_be_bytes());
+    let packet = Packet::from_bytes(raw.as_slice().into());
+    wired.send.tx.try_send(packet).unwrap();
+    let held = || lock(&wired.stack.inner).fragments.len();
+    yield_until(|| held() == 1).await;
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(held(), 1);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(held(), 0, "kept until the next fragment");
 }
 
 /// Lets the driver run without moving the paused clock.

@@ -311,7 +311,7 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         let mut reassembler = concord_netstack::frag::Reassembler::default();
-        let mut whole = Vec::new();
+        let mut whole = None;
         let mut count = 0;
         while let Some(slot) = pool.pop_filled() {
             assert!(slot.len <= 256);
@@ -320,11 +320,12 @@ mod tests {
             else {
                 panic!("expected a fragment");
             };
-            reassembler.push(&view, 0, &mut whole);
+            whole = whole.or(reassembler.push(&view, 0));
             count += 1;
         }
         assert_eq!(count, 3);
-        let view = parse_ip(&whole).unwrap();
+        let whole = whole.unwrap();
+        let view = parse_ip(whole.as_slice()).unwrap();
         assert_eq!(parse_udp(&view).unwrap().payload, &payload[..]);
         assert_eq!(table.pool.stats.udp_replies.load(Ordering::Relaxed), 1);
     }

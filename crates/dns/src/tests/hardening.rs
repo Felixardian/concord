@@ -289,6 +289,73 @@ async fn proxied_udp_ignores_reply_from_wrong_peer_and_accepts_genuine_peer() {
     assert_eq!(msg::answer_ips(&resp), vec![ip("10.0.54.1")]);
 }
 
+/// Full until opened; keeps where each query it took lay.
+#[derive(Default)]
+struct FullSession {
+    open: std::sync::atomic::AtomicBool,
+    waiting: concord_common::waiters::Waiters,
+    taken: std::sync::Mutex<Vec<(usize, Vec<u8>, Address)>>,
+}
+
+impl PacketSession for FullSession {
+    fn poll_send_with(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut concord_common::waiters::Ticket>,
+        packet: &mut PacketBuf,
+        target: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.poll_send_slice(cx, ticket, &mut None, packet.as_slice(), target)
+    }
+
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut concord_common::waiters::Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        target: &Address,
+    ) -> Poll<io::Result<()>> {
+        if !self.open.load(Ordering::Relaxed) {
+            self.waiting.register(ticket, cx.waker());
+            return Poll::Pending;
+        }
+        let at = payload.as_ptr().addr();
+        let query = (at, payload.to_vec(), target.clone());
+        concord_common::sync::lock(&self.taken).push(query);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_recv(&self, _: &mut Context<'_>, _: &mut PacketBuf) -> Poll<io::Result<Address>> {
+        Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn a_query_a_full_session_refuses_is_sent_once_from_the_resolvers_buffer() {
+    let session = Arc::new(FullSession::default());
+    let peer: SocketAddr = "198.51.100.53:53".parse().unwrap();
+    let link = UdpLink::Session {
+        session: session.clone(),
+        peer,
+    };
+    let query = b"query".to_vec();
+    let open = async {
+        tokio::task::yield_now().await;
+        session.open.store(true, Ordering::Relaxed);
+        session.waiting.wake_all();
+    };
+    let both = async { tokio::join!(link.send(&query), open).0 };
+    tokio::time::timeout(Duration::from_secs(5), both)
+        .await
+        .expect("the refused query was not woken")
+        .unwrap();
+    assert_eq!(
+        *concord_common::sync::lock(&session.taken),
+        [(query.as_ptr().addr(), query.clone(), Address::Socket(peer))]
+    );
+}
+
 #[tokio::test]
 async fn doq_late_exchange_failure_does_not_evict_replacement_connection() {
     let endpoint =

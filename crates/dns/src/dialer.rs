@@ -6,10 +6,9 @@ use std::sync::{Arc, OnceLock, Weak};
 use async_trait::async_trait;
 use concord_common::dial::{DnsHop, THROUGH};
 use concord_common::mesh::{MeshClaims, policy_for};
-use concord_common::packet::PacketBuf;
 use concord_common::{
     Address, BoxStream, CoreError, Initiator, PacketSession, SockOpts, SocketFactory, Tasks,
-    recv_packet, send_packet,
+    recv_packet, send_slice,
 };
 use concord_quic::SessionSocket;
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime};
@@ -178,9 +177,7 @@ impl UdpLink {
         match self {
             UdpLink::Socket(sock) => sock.send(data).await.map(|_| ()),
             UdpLink::Session { session, peer } => {
-                let mut packet = PacketBuf::with_headroom(session.headroom());
-                packet.extend_from_slice(data);
-                send_packet(session.as_ref(), &mut packet, &Address::Socket(*peer)).await
+                send_slice(session.as_ref(), data, &Address::Socket(*peer)).await
             }
         }
     }

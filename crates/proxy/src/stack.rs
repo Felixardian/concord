@@ -118,7 +118,7 @@ impl Inner {
         port
     }
 
-    fn feed_packets<'a>(&mut self, packets: impl Iterator<Item = &'a [u8]>, whole: &mut Vec<u8>) {
+    fn feed_packets<'a>(&mut self, packets: impl Iterator<Item = &'a [u8]>) {
         let mut gather = Gather::default();
         let mut now = self.tcp.now();
         self.tcp.set_batch_now(Some(now));
@@ -131,8 +131,8 @@ impl Inner {
                 Ok(Parsed::Packet(view)) => self.dispatch(&view, &mut gather),
                 Ok(Parsed::Fragment(frag)) => {
                     self.tcp.flush(&mut gather);
-                    if self.fragments.push(&frag, now, whole)
-                        && let Ok(Parsed::Packet(view)) = parse_packet(whole)
+                    if let Some(whole) = self.fragments.push(&frag, now)
+                        && let Ok(Parsed::Packet(view)) = parse_packet(whole.as_slice())
                     {
                         let mut own = Gather::default();
                         self.dispatch(&view, &mut own);
@@ -147,16 +147,15 @@ impl Inner {
     }
 
     fn handle_rx(&mut self) {
-        let mut whole = Vec::new();
         if !self.rx.is_empty() {
             let mut packets = std::mem::take(&mut self.rx);
-            self.feed_packets(packets.iter().map(Packet::as_ref), &mut whole);
+            self.feed_packets(packets.iter().map(Packet::as_ref));
             packets.clear();
             self.rx = packets;
         }
         if let Some(mut direct) = self.direct.take() {
             direct.source.drain_batches(&mut |slices| {
-                self.feed_packets(slices.iter().copied(), &mut whole);
+                self.feed_packets(slices.iter().copied());
             });
             self.direct = Some(direct);
         }
@@ -215,7 +214,7 @@ impl Inner {
         }
     }
 
-    fn poll_tcp(&mut self) -> Option<Instant> {
+    fn poll(&mut self) -> Option<Instant> {
         let out = &mut self.tx;
         let next = self.tcp.poll(out);
         while let Some(accepted) = self.tcp.take_accepted() {
@@ -231,6 +230,8 @@ impl Inner {
                 let _ = listener.send(accepted.stream);
             }
         }
+        self.fragments.expire(self.tcp.now());
+        let next = next.into_iter().chain(self.fragments.next_deadline()).min();
         next.map(|at| self.tcp.instant_at(at))
     }
 
@@ -623,7 +624,7 @@ async fn drive_loop(
             if stop.is_cancelled() {
                 break;
             }
-            let deadline = inner.poll_tcp();
+            let deadline = inner.poll();
             inner.drain(out, &stack.channel_units);
             let backlog = !inner.tx.queue.is_empty();
             let blocked = inner.tcp.has_blocked() && inner.tx.has_room();

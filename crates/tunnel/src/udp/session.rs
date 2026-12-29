@@ -272,15 +272,15 @@ pub(super) fn send(
     inner: &Arc<Inner>,
     session: &Arc<Session>,
     now: u32,
-    payload: UdpPayload<'_>,
+    mut payload: UdpPayload<'_>,
     target: UdpTarget,
 ) {
     session.last_active.store(now, Ordering::Relaxed);
     // Behind datagrams already staged, one waits even when the overflow has filled meanwhile:
-    // the round's end queues them all in order.
+    // the next flush queues them all in order.
     if session.inner.batches()
         && (session.overflow.idle() || is_staged(session))
-        && stage(session, &payload, target.addr)
+        && stage(session, &mut payload, target.addr)
     {
         return;
     }

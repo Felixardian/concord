@@ -78,8 +78,9 @@ pub struct PacketBuf {
 
 impl PacketBuf {
     pub const CAPACITY: usize = u16::MAX as usize + Self::DEFAULT_HEADROOM;
-    /// The longest header a protocol writes in front of a datagram: a Shadowsocks 2022 UDP
-    /// header to a 255-byte domain (`proxy::ss::udp`, 24 + 16 + 11 + 259 + 32).
+    /// The longest header a protocol writes in front of a datagram: a Shadowsocks 2022 UDP header
+    /// to a 255-byte domain without padding or identity headers (`proxy::ss::udp`,
+    /// 24 + 16 + 11 + 259 + 32).
     pub const DEFAULT_HEADROOM: usize = 342;
 
     pub fn take() -> Self {
@@ -93,6 +94,13 @@ impl PacketBuf {
             start,
             end: start,
         }
+    }
+
+    /// `with_headroom` for a payload of `len`. One too long for that much gets less, down to the
+    /// default, so that it still fits with a tail behind it.
+    pub fn with_headroom_for(headroom: usize, len: usize) -> Self {
+        let most = (Self::CAPACITY - Self::DEFAULT_HEADROOM).saturating_sub(len);
+        Self::with_headroom(headroom.min(most.max(Self::DEFAULT_HEADROOM)))
     }
 
     pub fn shared_bytes() -> Option<u64> {
@@ -347,7 +355,8 @@ pub trait PacketSession: Send + Sync {
         Poll::Ready(Err(io::Error::from(io::ErrorKind::Unsupported)))
     }
 
-    /// Front room, fixed for a session, for a batch that goes to `poll_send_in_place` and not `poll_send_batch`.
+    /// Front room, fixed for a session, for a batch that goes to `poll_send_in_place` and not
+    /// `poll_send_batch`, as [`PacketBuf::with_headroom_for`] gives it.
     fn batch_room(&self) -> Option<usize> {
         None
     }
@@ -626,6 +635,23 @@ pub async fn send_packet(
         return result;
     }
     session.send(pkt, dst).await
+}
+
+/// [`send_packet`] for a payload the caller keeps, which the session copies where it frames it.
+pub async fn send_slice(
+    session: &dyn PacketSession,
+    payload: &[u8],
+    dst: &Address,
+) -> io::Result<()> {
+    let (mut ticket, mut copy) = (Ticket::default(), None);
+    let first = {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        session.poll_send_slice(&mut cx, None, &mut copy, payload, dst)
+    };
+    if let Poll::Ready(sent) = first {
+        return sent;
+    }
+    poll_fn(|cx| session.poll_send_slice(cx, Some(&mut ticket), &mut copy, payload, dst)).await
 }
 
 pub fn poll_recv_lent(

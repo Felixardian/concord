@@ -576,7 +576,9 @@ impl FlowHandler for Tunnel {
 
     fn udp_round(&self, round: &mut dyn UdpRound) {
         let batch = crate::udp::BatchRound::begin(&self.inner);
-        round.read();
+        while round.read() {
+            batch.flush(round.buffer());
+        }
         batch.finish(round.buffer());
     }
 

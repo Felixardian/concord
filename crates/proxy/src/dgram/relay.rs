@@ -122,9 +122,8 @@ impl<C: Encoder + Opener> UdpRelay<C> {
     /// `payload` as it goes on the wire, with `below` bytes of front room for a carrier that
     /// frames it again.
     fn frame(&self, payload: &[u8], dst: &Address, below: usize) -> io::Result<PacketBuf> {
-        // More front room than the default would leave less than a whole datagram's.
-        let front = (self.codec.headroom() + below).min(PacketBuf::DEFAULT_HEADROOM);
-        let mut wire = PacketBuf::with_headroom(front);
+        let front = self.codec.headroom() + below;
+        let mut wire = PacketBuf::with_headroom_for(front, payload.len());
         self.codec.encode_from(&mut wire, dst, payload)?;
         Ok(wire)
     }
@@ -415,7 +414,7 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
         let in_place = matches!(self.carrier, Carrier::Socket(..))
             && self.codec.prefix().is_none()
             && self.codec.unframe().is_some();
-        in_place.then(|| self.codec.headroom().min(PacketBuf::DEFAULT_HEADROOM))
+        in_place.then(|| self.codec.headroom())
     }
 
     fn poll_send_in_place(
@@ -591,8 +590,15 @@ pub(super) mod refused {
             assert!(matches!(sent, Poll::Ready(Ok(()))));
         }
 
+        {
+            let mut send = std::pin::pin!(concord_common::send_slice(&*relay, payload, &dst));
+            assert!(send.as_mut().poll(cx).is_pending());
+            queue.room.store(1, Ordering::Relaxed);
+            assert!(matches!(send.poll(cx), Poll::Ready(Ok(()))));
+        }
+
         let taken = std::mem::take(&mut *lock(&queue.taken));
-        assert_eq!(taken.len(), 4);
+        assert_eq!(taken.len(), 5);
         for (_, wire) in taken {
             let mut wire = PacketBuf::from_slice(&wire);
             relay.codec.unframe().unwrap()(&relay.codec, &mut wire).unwrap();
@@ -700,25 +706,78 @@ pub(super) mod refused {
         relay.codec.unframe().unwrap()(&relay.codec, &mut pkt).unwrap();
         assert_eq!(pkt.as_slice(), payload);
         assert_carried(&mut relay, &payload, nonce);
-        assert_held_is_restored(relay, &payload).await;
+        assert_held_is_restored(relay, &payload, 443).await;
+    }
+
+    pub(crate) fn framed<C: Encoder + Opener>(
+        codec: C,
+        payload: &[u8],
+        dst: &Address,
+    ) -> PacketBuf {
+        let carrier = Carrier::Session(Arc::new(Queue::default()));
+        let relay = UdpRelay::with_carrier(carrier, SocketAddr::from(([0; 4], 1)), codec, None);
+        relay.frame(payload, dst, 0).unwrap()
+    }
+
+    /// Sends a query to port 53 through a full carrier and again once it has room: one the caller
+    /// owns, a borrowed one, and one held for a batch.
+    pub(crate) async fn assert_query_survives_refusal<C: Encoder + Opener>(codec: C, query: &[u8]) {
+        let queue = Arc::new(Queue::default());
+        let codec = Recorded(codec, Arc::default());
+        let carrier = Carrier::Session(queue.clone());
+        let relay = UdpRelay::with_carrier(carrier, SocketAddr::from(([0; 4], 1)), codec, None);
+        let dst = Address::new("203.0.113.9", 53);
+        let cx = &mut Context::from_waker(Waker::noop());
+        let mut owned = PacketBuf::from_slice(query);
+        let mut copy = None;
+        for _ in 0..2 {
+            assert!(
+                relay
+                    .poll_send_with(cx, None, &mut owned, &dst)
+                    .is_pending()
+            );
+            assert_eq!(owned.as_slice(), query);
+        }
+        let borrowed = relay.poll_send_slice(cx, None, &mut copy, query, &dst);
+        assert!(borrowed.is_pending());
+        let mut copy = copy.expect("a borrowed query was not kept");
+        assert_eq!(copy.as_slice(), query);
+        queue.room.store(2, Ordering::Relaxed);
+        for pkt in [&mut owned, &mut copy] {
+            let sent = relay.poll_send_with(cx, None, pkt, &dst);
+            assert!(matches!(sent, Poll::Ready(Ok(()))));
+        }
+        let taken = std::mem::take(&mut *lock(&queue.taken));
+        assert_eq!(taken.len(), 2);
+        for (_, wire) in taken {
+            let mut wire = PacketBuf::from_slice(&wire);
+            relay.codec.unframe().unwrap()(&relay.codec, &mut wire).unwrap();
+            assert_eq!(wire.as_slice(), query);
+        }
+        {
+            let sealed = lock(&relay.codec.1);
+            assert!((1..sealed.len()).all(|at| !sealed[at..].contains(&sealed[at - 1])));
+        }
+        assert_held_is_restored(relay, query, 53).await;
     }
 
     async fn assert_held_is_restored<C: Encoder + Opener>(
         mut relay: UdpRelay<Recorded<C>>,
         payload: &[u8],
+        port: u16,
     ) {
         let (socket, mut far) = full_socket().await;
         relay.carrier = Carrier::Socket(socket, UdpBatch::default());
         let Some(room) = relay.batch_room() else {
             return;
         };
-        let mut packet = PacketBuf::with_headroom(room);
+        let mut packet = PacketBuf::with_headroom_for(room, payload.len());
         packet.extend_from_slice(payload);
         let at = packet.as_slice().as_ptr();
         let mut held = [HeldDatagram {
             payload_len: payload.len(),
             packet,
-            dst: SocketAddr::from(([203, 0, 113, 9], 443)),
+            dst: SocketAddr::from(([203, 0, 113, 9], port)),
             framed: false,
         }];
         let before = lock(&relay.codec.1).len();
@@ -1342,6 +1401,9 @@ mod tests {
         let cx = &mut Context::from_waker(Waker::noop());
         let dst = Address::new("example.com", 53);
         assert!(outer.poll_send_with(cx, None, &mut packet, &dst).is_ready());
-        assert_eq!(lock(&gate.sent)[0].len(), payload.len() + 2);
+        let borrowed = std::pin::pin!(concord_common::send_slice(&outer, &payload, &dst));
+        assert!(borrowed.poll(cx).is_ready());
+        let whole = [b"++".as_slice(), &payload].concat();
+        assert!(*lock(&gate.sent) == [whole.clone(), whole]);
     }
 }

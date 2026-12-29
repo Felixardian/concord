@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use concord_common::{Network, RoundPayload, UdpPayload};
+use concord_common::{Network, PacketBuf, RoundPayload, UdpPayload};
 use concord_netstack::wire::{
     DropReason, IpView, L4Checksum, L4Kind, Parsed, UDP_HEADER, UdpView, build_echo_reply,
     parse_packet, parse_udp, parse_udp_unverified,
@@ -76,41 +76,81 @@ fn is_echo_request(view: &IpView<'_>) -> bool {
     )
 }
 
+fn endpoints(view: &IpView<'_>, udp: &UdpView<'_>) -> (SocketAddr, SocketAddr) {
+    (
+        SocketAddr::new(view.src, udp.src_port),
+        SocketAddr::new(view.dst, udp.dst_port),
+    )
+}
+
+fn udp_headers(view: &IpView<'_>) -> usize {
+    view.packet.len() - view.l4.len() + UDP_HEADER
+}
+
 impl<D: Device> Driver<D> {
+    /// True when `packet` completed a datagram that is to be sent, and its buffer given back,
+    /// before more is handled, as in sing-tun (`stack_go_engine.go:1101-1103`).
     pub(super) fn handle_packet<'a>(
         &mut self,
         packet: &'a [u8],
         at: Option<InRound<'_>>,
         gather: &mut Gather<'a>,
-    ) {
+    ) -> bool {
         let parsed = match parse_packet(packet) {
             Ok(parsed) => parsed,
-            Err(reason) => return self.pool.stats.count_drop(reason),
+            Err(reason) => {
+                self.pool.stats.count_drop(reason);
+                return false;
+            }
         };
         let dst = match &parsed {
             Parsed::Packet(view) => view.dst,
             Parsed::Fragment(view) => view.dst,
         };
         if self.options.broadcast == Some(dst) {
-            return self.pool.stats.count_drop(DropReason::Martian);
+            self.pool.stats.count_drop(DropReason::Martian);
+            return false;
         }
         match parsed {
-            Parsed::Packet(view) => self.dispatch(&view, at, gather),
+            Parsed::Packet(view) => {
+                self.dispatch(&view, at, gather);
+                false
+            }
             Parsed::Fragment(frag) => {
                 self.tcp.flush(gather);
-                let mut whole = std::mem::take(&mut self.reassembled);
-                if self.fragments.push(&frag, self.tcp.now(), &mut whole) {
-                    match parse_packet(&whole) {
-                        Ok(Parsed::Packet(view)) => {
-                            let mut own = Gather::default();
-                            self.dispatch(&view, None, &mut own);
-                            self.tcp.flush(&mut own);
-                        }
-                        Ok(Parsed::Fragment(_)) => self.pool.stats.count_drop(DropReason::Fragment),
-                        Err(reason) => self.pool.stats.count_drop(reason),
-                    }
-                }
-                self.reassembled = whole;
+                let whole = self.fragments.push(&frag, self.tcp.now());
+                whole.is_some_and(|whole| self.on_reassembled(whole))
+            }
+        }
+    }
+
+    fn on_reassembled(&mut self, mut whole: PacketBuf) -> bool {
+        let udp = match parse_packet(whole.as_slice()) {
+            Ok(Parsed::Packet(view)) if view.kind == L4Kind::Udp => {
+                self.parse_udp(&view).map(|udp| {
+                    let (src, dst) = endpoints(&view, &udp);
+                    (src, dst, udp_headers(&view), udp.payload.len())
+                })
+            }
+            Ok(Parsed::Packet(view)) => {
+                let mut own = Gather::default();
+                self.dispatch(&view, None, &mut own);
+                self.tcp.flush(&mut own);
+                return false;
+            }
+            Ok(Parsed::Fragment(_)) => Err(DropReason::Fragment),
+            Err(reason) => Err(reason),
+        };
+        match udp {
+            Ok((src, dst, headers, len)) => {
+                whole.consume(headers);
+                whole.truncate(len);
+                self.on_udp(src, dst, UdpPayload::Owned(whole));
+                true
+            }
+            Err(reason) => {
+                self.pool.stats.count_drop(reason);
+                false
             }
         }
     }
@@ -131,7 +171,17 @@ impl<D: Device> Driver<D> {
         match view.kind {
             L4Kind::Icmp => self.on_icmp(view, gather),
             L4Kind::Udp => match self.parse_udp(view) {
-                Ok(udp) => self.on_udp(view, &udp, at),
+                Ok(udp) => {
+                    let (src, dst) = endpoints(view, &udp);
+                    let payload = match at {
+                        Some(InRound { start, kept }) => {
+                            let start = start + udp_headers(view);
+                            UdpPayload::Round(RoundPayload::new(udp.payload, start, kept))
+                        }
+                        None => UdpPayload::Borrowed(udp.payload),
+                    };
+                    self.on_udp(src, dst, payload);
+                }
                 Err(reason) => self.pool.stats.count_drop(reason),
             },
             L4Kind::Tcp => self.on_tcp(view, gather),
@@ -166,15 +216,13 @@ impl<D: Device> Driver<D> {
         dns.is_some_and(|dns| dns.matcher.matches(dst))
     }
 
-    fn on_udp(&mut self, view: &IpView<'_>, udp: &UdpView<'_>, at: Option<InRound<'_>>) {
-        let src = SocketAddr::new(view.src, udp.src_port);
-        let dst = SocketAddr::new(view.dst, udp.dst_port);
+    fn on_udp(&mut self, src: SocketAddr, dst: SocketAddr, payload: UdpPayload<'_>) {
         self.pool.stats.udp_packets.fetch_add(1, Ordering::Relaxed);
         if Self::hijacks(self.dns.as_deref(), dst) {
             self.pool.stats.dns_hijacked.fetch_add(1, Ordering::Relaxed);
             if let Some(dns) = self.dns.as_ref() {
                 let handler = Arc::clone(&dns.handler);
-                let query = udp.payload.to_vec();
+                let query = payload.as_slice().to_vec();
                 let pool = Arc::clone(&self.pool);
                 let mtu = self.options.mtu;
                 self.handlers.spawn(async move {
@@ -186,13 +234,6 @@ impl<D: Device> Driver<D> {
             return;
         }
         let reply = self.udp.reply_for(src);
-        let payload = match at {
-            Some(InRound { start, kept }) => {
-                let headers = view.packet.len() - view.l4.len() + UDP_HEADER;
-                UdpPayload::Round(RoundPayload::new(udp.payload, start + headers, kept))
-            }
-            None => UdpPayload::Borrowed(udp.payload),
-        };
         self.sink
             .udp(flow_key(Network::Udp, src, dst), payload, reply);
     }
@@ -201,9 +242,12 @@ impl<D: Device> Driver<D> {
         let QueueRole::Multi { index, queues } = &self.queue else {
             return false;
         };
-        let packets = queues.take(*index);
-        let any = !packets.is_empty();
-        for packet in packets {
+        let handoffs = queues.take(*index);
+        if handoffs.refused {
+            self.want_sweep(self.tcp.now());
+        }
+        let any = !handoffs.packets.is_empty();
+        for packet in handoffs.packets {
             let mut own = Gather::default();
             self.handle_packet(&packet, None, &mut own);
             self.tcp.flush(&mut own);
