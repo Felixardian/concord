@@ -57,6 +57,8 @@ pub(crate) struct FlowState {
     pub observed: Observed,
     /// The request a MITM upstream is dialed for, which HTTP rules read.
     pub http: Option<Arc<HttpFacts>>,
+    /// See `UpstreamRequest::retry`.
+    pub retry: bool,
     /// Every address the rules' lookup gave.
     pub resolved: Vec<IpAddr>,
     pub mesh_use: MeshUse,
@@ -142,6 +144,7 @@ impl FlowState {
             ip_resolved: false,
             observed: Observed::default(),
             http: None,
+            retry: false,
             resolved: Vec::new(),
             mesh_use: MeshUse::Allowed,
             timing: ConnTiming::start(),

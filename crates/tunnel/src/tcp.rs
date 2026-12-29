@@ -295,13 +295,16 @@ pub(crate) struct FailedDial {
 
 impl FailedDial {
     pub(crate) fn logged(flow: &FlowState, decision: Decision, error: io::Error) -> Self {
-        tracing::warn!(
-            "[{}] dial {} {} --> {} error: {error}",
-            flow.network_name(),
-            decision.dial_label(),
-            flow.source_detail(),
-            flow.remote_text()
-        );
+        let line = || {
+            let (network, label) = (flow.network_name(), decision.dial_label());
+            let (from, to) = (flow.source_detail(), flow.remote_text());
+            format!("[{network}] dial {label} {from} --> {to} error: {error}")
+        };
+        if flow.retry {
+            tracing::debug!("{}", line());
+        } else {
+            tracing::warn!("{}", line());
+        }
         FailedDial {
             error,
             decision: Some(Box::new(decision)),
@@ -336,7 +339,11 @@ pub(crate) async fn route_traced(
     route(flow, runtime, live, Touch::Yes)
         .await
         .inspect_err(|err| {
-            tracing::warn!("[Metadata] parse failed: {err}");
+            if flow.retry {
+                tracing::debug!("[Metadata] parse failed: {err}");
+            } else {
+                tracing::warn!("[Metadata] parse failed: {err}");
+            }
         })
 }
 
@@ -392,9 +399,11 @@ async fn dial_plain(
             Ok((remote, decision, None))
         }
         Err(err) => {
-            runtime
-                .outbounds
-                .note_dial_failed(&decision.chain, kind, Network::Tcp, &err);
+            if !flow.retry {
+                runtime
+                    .outbounds
+                    .note_dial_failed(&decision.chain, kind, Network::Tcp, &err);
+            }
             Err(FailedDial::logged(flow, decision, err))
         }
     }

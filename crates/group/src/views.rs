@@ -6,7 +6,7 @@ use concord_common::{Address, Excerpt, Network, Underlay};
 use crate::group::Group;
 use crate::health::HealthSnapshot;
 use crate::node::{Item, Leaf, Node};
-use crate::outbounds::{Entry, Outbounds, dummy_flow};
+use crate::outbounds::{Outbounds, dummy_flow};
 
 pub use concord_config::listing::{GroupView, NodeView, ProxyView, ProxyViews};
 
@@ -46,7 +46,7 @@ impl Outbounds {
     fn own_leaves(&self) -> impl Iterator<Item = &Arc<Leaf>> {
         let names = self.node_order().iter();
         names.filter_map(|name| match self.table().get(name) {
-            Some(Entry::Leaf(leaf)) => Some(leaf),
+            Some(Item::Live(Node::Leaf(leaf))) => Some(leaf),
             _ => None,
         })
     }
@@ -79,14 +79,11 @@ impl Outbounds {
     }
 
     fn visit_routable(&self, mut visit: impl FnMut(Node)) {
-        for name in self.node_order() {
-            if let Some(Entry::Leaf(leaf)) = self.table().get(name) {
-                visit(Node::Leaf(leaf.clone()));
-            }
-        }
+        self.own_leaves()
+            .for_each(|leaf| visit(Node::Leaf(leaf.clone())));
         // One the core does not run is not listed, so it hides no provider's node either.
         let own = self.table().iter();
-        let own = own.filter(|(_, entry)| !matches!(entry, Entry::Ghost(_)));
+        let own = own.filter(|(_, item)| matches!(item, Item::Live(_)));
         let mut taken: HashSet<_> = own.map(|(name, _)| name.clone()).collect();
         for provider in self.providers() {
             for item in provider.nodes().winners() {

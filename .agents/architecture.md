@@ -68,7 +68,9 @@ The control crates take what they need below `api` from the crate that owns it: 
    under a 5 s deadline. Within it, `net/src/dial.rs` tries each resolved address of the target or server (in order,
    all at once with `tcp-concurrent`; with both families the preferred one has 300 ms to win) and stops at a
    `no_retry` error or descriptor exhaustion. A failed dial is not retried; it is reported to the url-test, fallback
-   and load-balance groups on the chain. A chain through a smart group is the exception (`tunnel/src/smart.rs`):
+   and load-balance groups on the chain. MITM (`mitm/src/session/connect.rs`) dials again for a client it is to
+   decrypt, and only its first try may report a failed dial. A chain through a smart group is the exception
+   (`tunnel/src/smart.rs` connects, `group/src/outbounds/smart/dial.rs` says through which member and for how long):
    after a node-level failure (a timeout, a refused connect or another node error, not a target refusal) the
    group's next member is dialed, at most four more within the same 5 s, ejected members last. An attempt that a
    member not yet tried, not ejected and with a route could still follow is bounded by what its member's connects

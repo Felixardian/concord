@@ -89,9 +89,11 @@ impl Drop for IgnoreLevel {
 
 /// The level a line is published at, or none when it is dropped. easytier-core's crates log each
 /// connection's handshake at INFO, every packet below that, and wrap both in spans.
+/// Other libraries log each HTTP/2 frame below INFO, where only Concord's own lines are published.
 fn level_of(metadata: &Metadata<'_>) -> Option<LogLevel> {
     match *metadata.level() {
         level if of_easytier(metadata) && (level > Level::INFO || metadata.is_span()) => None,
+        level if level > Level::INFO && !metadata.target().starts_with("concord") => None,
         Level::ERROR => Some(LogLevel::Error),
         Level::WARN => Some(LogLevel::Warning),
         Level::INFO if !of_easytier(metadata) => Some(LogLevel::Info),
@@ -147,6 +149,7 @@ impl<S: Subscriber> Layer<S> for LogBridge {
         let text = if redacts { "[EasyTier] " } else { "" }.to_owned();
         let mut message = MessageVisitor { text, redacts };
         event.record(&mut message);
+        hide_query_values(&mut message.text);
         if to_stderr {
             eprintln!("[ERROR] {}", message.text);
         }
@@ -157,6 +160,44 @@ impl<S: Subscriber> Layer<S> for LogBridge {
             }));
         }
     }
+}
+
+/// A value in the query or the fragment of a URL may be a login.
+fn hide_query_values(text: &mut String) {
+    enum At {
+        Text,
+        Colon,
+        Slash,
+        Url,
+        Name,
+        Value,
+        Fragment,
+    }
+    if !text.contains(['?', '#']) {
+        return;
+    }
+    let mut at = At::Text;
+    text.retain(|c| {
+        let next = match (&at, c) {
+            (At::Text | At::Colon | At::Slash, ':') => At::Colon,
+            (At::Colon, '/') => At::Slash,
+            (At::Slash, '/') => At::Url,
+            (At::Text | At::Colon | At::Slash, _) => At::Text,
+            (_, '"' | '<' | '>') => At::Text,
+            (_, c) if c.is_whitespace() => At::Text,
+            (At::Fragment, _) | (_, '#') => At::Fragment,
+            (At::Url, '?') | (At::Name | At::Value, '&') => At::Name,
+            (At::Name, '=') | (At::Value, _) => At::Value,
+            (At::Name, _) => At::Name,
+            (At::Url, _) => At::Url,
+        };
+        let keep = !matches!(
+            (&at, &next),
+            (At::Value, At::Value) | (At::Fragment, At::Fragment)
+        );
+        at = next;
+        keep
+    });
 }
 
 struct MessageVisitor {
@@ -272,5 +313,29 @@ mod tests {
                 (LogLevel::Info, "ours network_secret=kept".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn a_line_keeps_the_names_of_a_query_and_neither_values_nor_fragment() {
+        for (line, told) in [
+            (
+                "GET https://a.test/x?token=s3cret&id=7#k=v done",
+                "GET https://a.test/x?token=&id=# done",
+            ),
+            (
+                "\"https://a.test/?next=https://b.test/?key=s3cret\", why?=yes",
+                "\"https://a.test/?next=\", why?=yes",
+            ),
+            (
+                "to https://a.test/#/login/s3cret?k=v&x, ok",
+                "to https://a.test/# ok",
+            ),
+            ("https://a.test/?id=7#s3cret", "https://a.test/?id=#"),
+            ("is it a=b? c=d", "is it a=b? c=d"),
+        ] {
+            let mut text = line.to_owned();
+            hide_query_values(&mut text);
+            assert_eq!(text, told);
+        }
     }
 }

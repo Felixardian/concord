@@ -429,7 +429,7 @@ pub(super) fn site_choice(
 ) -> usize {
     let current = position(rows, &entry.node)
         .filter(|&index| rows.get(index).is_some_and(|row| !row.ejected));
-    if entry.problem {
+    if entry.is_problem() {
         return current
             .or_else(|| least_wait(rows, entry, |row| !row.ejected))
             .unwrap_or(global);

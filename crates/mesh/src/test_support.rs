@@ -61,7 +61,7 @@ impl StubBridge {
     }
 }
 
-pub type StubDnsHandler = Arc<dyn Fn(&[u8], Reply<Vec<u8>>, &StubBridge) + Send + Sync>;
+pub type StubDnsHandler = Arc<dyn Fn(&[u8], Reply<Vec<u8>>) + Send + Sync>;
 
 pub type TestNodeStarter = Arc<dyn Fn(StartArgs, Tasks) -> StartedNode + Send + Sync>;
 
@@ -75,16 +75,14 @@ pub fn spawn_stub(
 ) -> (StartedNode, StubBridge) {
     let state = Arc::new(TestState::default());
     let changes = state.link_changes.clone();
-    let launch = Launch::spawn_with(start.0, tasks, |bridge| {
+    let launch = Launch::spawn_with(start.0, tasks, |_| {
         if let Some(sent) = sent_packets {
             *lock(&state.on_send) = Some(Box::new(move |_| {
                 sent.fetch_add(1, Ordering::SeqCst);
             }));
         }
         if let Some(handler) = dns {
-            let bridge = StubBridge(bridge.clone(), changes.clone());
-            *lock(&state.on_dns) =
-                Some(Box::new(move |query, reply| handler(query, reply, &bridge)));
+            *lock(&state.on_dns) = Some(Box::new(move |query, reply| handler(query, reply)));
         }
         TestNode::holding(state, tasks, guard).ready()
     })

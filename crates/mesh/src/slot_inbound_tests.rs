@@ -5,8 +5,8 @@ use concord_common::SockOpts;
 
 use super::super::tests::stub_tunnel;
 use super::super::{
-    ClosingTarget, DirReceipts, ExitReason, GenerationEnv, SlotEvent, StartLease, StartRequest,
-    TailnetSlot, TeardownEvent, TunnelUpdate,
+    Close, DirReceipts, ExitReason, GenerationEnv, SlotEvent, StartLease, StartRequest,
+    TailnetSlot, TunnelUpdate,
 };
 use crate::launch::Attempt;
 use crate::tailnet::Tailnet;
@@ -113,14 +113,11 @@ async fn a_rejected_target_revokes_nothing() {
 }
 
 #[tokio::test]
-async fn declaring_teardown_revokes_before_it_returns() {
+async fn closing_a_slot_revokes_before_it_returns() {
     let rig = Rig::ready_with(&[53]);
-    let teardown = rig.slot.declare_teardown(TeardownEvent::Admin {
-        target: ClosingTarget::Stopped,
-        reason: Some(ExitReason::Halted),
-    });
-    assert!(teardown.into_stop().is_some());
+    let closed = rig.slot.close(Close::Stopped);
     assert_eq!(rig.probe.open(), 0);
+    closed.run();
 }
 
 #[tokio::test]
@@ -135,13 +132,10 @@ async fn a_failed_attempt_revokes_before_the_event_returns() {
 }
 
 #[tokio::test]
-async fn a_ready_that_comes_after_teardown_admits_nothing() {
+async fn a_ready_that_comes_after_the_close_admits_nothing() {
     let rig = Rig::starting();
     rig.commit(&[53]);
-    let _ = rig.slot.declare_teardown(TeardownEvent::Admin {
-        target: ClosingTarget::Stopped,
-        reason: None,
-    });
+    rig.slot.close(Close::Stopped).run();
     rig.ready(0);
     assert_eq!(rig.probe.opened(), 0);
 }

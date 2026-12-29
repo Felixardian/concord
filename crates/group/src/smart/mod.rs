@@ -52,7 +52,8 @@ pub use owner::SmartFlow;
 pub(crate) use owner::{CandidateView, Owner, answered, run};
 #[cfg(test)]
 pub(crate) use owner::{set_candidates_mid_scan, take_table_builds};
-pub use redial::{Budget, Cut, Redial, Slow, Verdict};
+pub use redial::{Budget, Cut};
+pub(crate) use redial::{Redial, Slow, Verdict};
 #[cfg(test)]
 pub(crate) use select::take_row_allocs;
 use select::{Move, Row, Scorer, Summary};
@@ -263,9 +264,9 @@ impl SmartState {
             return Move::to(current.unwrap_or_else(|| summary().global));
         }
         if let Some(index) = current
-            && (entry.problem || !entry.is_demoted(&entry.node))
+            && (entry.is_problem() || !entry.is_demoted(&entry.node))
         {
-            if entry.problem || !entry.has_waited() || candidates.is_ambiguous(index) {
+            if entry.is_problem() || !entry.has_waited() || candidates.is_ambiguous(index) {
                 return Move::to(index);
             }
             return scorer

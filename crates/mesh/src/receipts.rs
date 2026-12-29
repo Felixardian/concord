@@ -34,7 +34,7 @@ pub(crate) type LifecycleReceipt = TaskTracker;
 /// Shared per-`state-dir` shutdown receipt ledger keyed by canonical directory identity.
 ///
 /// Global lock order (never reversed): `Mesh::Inner.current` -> `SlotInner.state` -> `DirReceipts.map`.
-/// Writes occur exclusively inside `SlotState` teardown/publish (Step 3), fixing each entry's
+/// Written only as `SlotState` closes an attempt, fixing each entry's
 /// `now + STOP_TIMEOUT` deadline at recording time.
 #[derive(Clone, Default)]
 pub(crate) struct DirReceipts {

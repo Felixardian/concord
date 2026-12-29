@@ -4,7 +4,6 @@
 |---|---|---|---|
 | `tunnel::runtime::OWNER_CACHE_CAPACITY` | 256 | B | sing-box caches process lookups in a 256-entry LRU keyed by network, source and destination, misses included (`route/router.go:203`, `route/process_cache.go:13-36`); same size, same key. |
 | `tunnel::runtime::OWNER_LIFETIME` | 200 ms | B | sing-box gives a process-cache entry a 200 ms lifetime (`route/router.go:204`); same value. |
-| `tunnel::smart::MAX_ATTEMPTS` | 5 | B | Analogue: vernesong/mihomo Alpha `6a80483` bounds smart-group dial rounds at `maxRetries = 5` (`adapter/outboundgroup/smart.go:56`, loop at `:259`, running three single-node attempts then two parallel batches); Concord tries up to 5 different members one after another within `DIAL_TIMEOUT` (5 s), as many as attempts of `RTO_FLOOR` (1 s) fit in one dial; one left early may be dialed again for the rest of its own (`crates/group/src/smart/redial.rs`, `Redial`). |
 | `tunnel::sniff::dispatcher::FIRST_BYTE_WAIT` | 1 s | B | mihomo gives the first sniff byte its own 1 s deadline (`component/sniffer/dispatcher.go:229`); same value. |
 | `tunnel::sniff::dispatcher::MAX_SNIFF_BUFFER` | 65536 | B | mihomo maxSniffBufferSize = 64 * 1024 (`component/sniffer/dispatcher.go:30`); same value. |
 | `tunnel::sniff::dispatcher::READ_CHUNK` | 4096 | B | mihomo sniffs through a bufio.Reader (`common/net/bufconn.go:22`), whose defaultBufSize = 4096 (Go `bufio/bufio.go:19`); same read size. |

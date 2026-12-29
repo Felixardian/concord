@@ -10,8 +10,8 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::testing::{
-    Client, Diagnostics, Handler, Reply, Rig, Service, Wire, client_config, decrypting, echo, flow,
-    flow_of, full_body, leave_free, offer_on, rig_for, start_server, start_service,
+    Client, Diagnostics, Fault, Handler, Reply, Rig, Service, Wire, client_config, decrypting,
+    echo, flow, flow_of, full_body, leave_free, offer_on, rig_for, start_server, start_service,
 };
 use concord_test_support::eventually;
 
@@ -1014,7 +1014,87 @@ async fn leaves_a_connection_its_server_fails() {
         wire,
         "the self-signed server fails verification"
     );
+    assert_eq!(lock(&rig.dialer.flows).len(), 1, "dialed again in vain");
     drop(server);
+}
+
+/// What becomes of a connection whose upstream meets `faults` before it recovers. The clock is
+/// paused until then, and runs for the real sockets after.
+async fn after_faults(faults: &[Fault]) -> &'static str {
+    let (_server, rig) = decrypting_rig().await;
+    lock(&rig.dialer.faults).extend(faults);
+    let faulty = faults.iter().filter(|fault| **fault != Fault::Route);
+    let faulty = faulty.count();
+    tokio::time::pause();
+    let (near, offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
+    let name = rustls::pki_types::ServerName::try_from("example.test").unwrap();
+    let connector = tokio_rustls::TlsConnector::from(client_config(&rig.root, &["http/1.1"]));
+    let handshake = tokio::spawn(connector.connect(name, near));
+    let limit = tokio::time::Instant::now() + Duration::from_secs(20);
+    while lock(&rig.dialer.flows).len() <= faulty && tokio::time::Instant::now() < limit {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::resume();
+    let offered = tokio::time::timeout(Duration::from_secs(10), offer);
+    tokio::select! {
+        biased;
+        shaken = handshake => if shaken.unwrap().is_ok() { "decrypted" } else { "closed" },
+        offered = offered => match offered.expect("neither served nor given up").unwrap() {
+            Offer::Declined { .. } => "relayed",
+            Offer::Taken => "closed",
+            Offer::Serve(_) => unreachable!("the rig serves what it is given"),
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_server_out_of_reach_for_a_moment_is_still_decrypted() {
+    for fault in [Fault::Route, Fault::Dial, Fault::Cut, Fault::Silent] {
+        assert_eq!(after_faults(&[fault]).await, "decrypted", "{fault:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_whose_handshakes_are_cut_is_relayed_and_a_refused_one_closed() {
+    assert_eq!(after_faults(&[Fault::Cut, Fault::Cut]).await, "relayed");
+    assert_eq!(after_faults(&[Fault::Refused]).await, "closed");
+}
+
+#[tokio::test]
+async fn a_server_that_stays_out_of_reach_is_dialed_four_times_and_its_client_closed() {
+    let (_server, rig) = decrypting_rig().await;
+    lock(&rig.dialer.faults).extend([Fault::Dial; 16]);
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let tasks = tokio::runtime::Handle::current().metrics();
+    let before = tasks.num_alive_tasks();
+    let (mut near, mut offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
+    near.write_all(&hello("example.test", &["http/1.1"]))
+        .await
+        .unwrap();
+    let outcome = ended_within(&mut offer, Duration::from_secs(15)).await;
+    assert!(matches!(outcome, Some(Offer::Taken)), "not closed");
+    assert_eq!(started.elapsed().as_secs(), 3);
+    assert_eq!(near.read(&mut [0]).await.unwrap(), 0, "relayed or answered");
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(lock(&rig.dialer.flows).len(), 4);
+    assert_eq!(tasks.num_alive_tasks(), before, "something is left running");
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_ends_the_dials_for_it() {
+    let (_server, rig) = decrypting_rig().await;
+    lock(&rig.dialer.faults).extend([Fault::Dial; 16]);
+    tokio::time::pause();
+    let (mut near, mut offer) = offer_on(rig.mitm.interceptor(), flow("example.test", 443));
+    near.write_all(&hello("example.test", &["http/1.1"]))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(near);
+    let outcome = ended_within(&mut offer, Duration::from_millis(100)).await;
+    assert!(matches!(outcome, Some(Offer::Taken)), "still waiting");
+    assert_eq!(lock(&rig.dialer.flows).len(), 2);
 }
 
 #[tokio::test]
@@ -1212,6 +1292,7 @@ async fn a_connection_dropped_before_decrypting_lists_as_plain() {
     tokio::io::AsyncWriteExt::write_all(&mut near, &hello("example.test", &["http/1.1"]))
         .await
         .unwrap();
+    assert!(eventually(|| !rig.dialer.marks().is_empty()).await);
     drop(near);
     let _ = tokio::time::timeout(Duration::from_secs(10), offer).await;
     assert!(eventually(|| rig.dialer.marks() == vec![Some(ConnMark::Plain)]).await);

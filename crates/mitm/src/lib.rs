@@ -55,6 +55,7 @@ mod target;
 mod task;
 #[cfg(test)]
 mod testing;
+mod undecrypted;
 mod view;
 #[cfg(test)]
 mod view_tests;

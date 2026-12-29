@@ -29,15 +29,9 @@ impl SlotPhase {
     fn refusal(&self) -> Option<io::Error> {
         let (kind, why) = match self {
             Self::Staged { .. } | Self::Active { .. } => return None,
-            Self::Closing {
-                plan: ClosePlan::Failed(_) | ClosePlan::Sealed(_),
-                reason: Some(reason),
-                ..
-            } => (io::ErrorKind::Unsupported, reason.as_str()),
-            Self::Closing { .. } => (io::ErrorKind::NotConnected, "tailscale mesh is stopping"),
-            Self::Failed { reason, .. } | Self::Sealed { reason, .. } => {
-                (io::ErrorKind::Unsupported, reason.as_str())
-            }
+            Self::Ended { reason, .. }
+            | Self::Failed { reason, .. }
+            | Self::Sealed { reason, .. } => (io::ErrorKind::Unsupported, reason.as_str()),
             Self::Stopped { .. } => (io::ErrorKind::NotConnected, "tailscale mesh is not running"),
             Self::Retired { .. } => (
                 io::ErrorKind::NotConnected,
@@ -192,14 +186,8 @@ impl TailnetSlot {
         result
     }
 
-    /// Step 1 of 3-step teardown (safe under `Mesh.current` lock; acquires only `SlotInner.state`).
-    pub(crate) fn declare_teardown(&self, event: TeardownEvent) -> Teardown {
-        let (teardown, transitioned, revoked) = self.lock_state().declare_teardown(event);
-        drop(revoked);
-        if transitioned {
-            self.0.notify.notify_waiters();
-        }
-        teardown
+    pub(crate) fn close(&self, to: Close) -> SlotDeferred {
+        self.transition(|state| state.close(to)).1
     }
 
     pub(crate) fn swap_env(&self, env: &DialEnv, opts: &SockOpts) {
@@ -208,49 +196,24 @@ impl TailnetSlot {
         }
     }
 
-    /// Atomic single-slot-lock decision for `Mesh::start_current`.
-    pub(crate) fn prepare_start_current(&self, env: &DialEnv, opts: &SockOpts) -> SameSlotDecision {
-        self.lock_state().prepare_start_current(env, opts)
-    }
-
-    /// Atomic single-slot-lock decision for same-slot candidate commits.
-    pub(crate) fn prepare_same_slot_commit(
+    /// Whether the node runs, which leaves it as it is on the given environment and takes `lease`.
+    pub(crate) fn keep_running(
         &self,
-        target: CommitTarget,
-        lease: &AtomicBool,
+        lease: Option<&AtomicBool>,
         env: &DialEnv,
         opts: &SockOpts,
-    ) -> SameSlotDecision {
-        let (decision, transitioned, revoked) = self
-            .lock_state()
-            .prepare_same_slot_commit(target, lease, env, opts);
-        drop(revoked);
-        if transitioned {
-            self.0.notify.notify_waiters();
-        }
-        decision
+    ) -> bool {
+        self.lock_state().keep_running(lease, env, opts)
     }
 
-    /// Step 3 of 3-step teardown returning off-lock effects (safe under `Mesh.current`).
-    pub(crate) fn finish_close_deferred(&self, revoked: Revoked) -> SlotDeferred {
-        self.transition(|state| state.finish_close(revoked)).1
-    }
-
-    /// Step 3 of 3-step teardown (idempotent; acquires only `SlotInner.state` then runs off-lock
-    /// stop cancel / launch drop).
-    pub(crate) fn finish_close(&self, revoked: Revoked) {
-        self.finish_close_deferred(revoked).run();
-    }
-
-    /// Full 3-step teardown executed by `AttemptExit` (always called off `Mesh.current` and
-    /// `SlotInner.state` locks): declare if still `Active` -> off-lock revoke -> idempotent publish.
     pub(crate) fn complete_attempt_exit(&self, attempt: &Attempt, reason: ExitReason) {
-        let _ = self.declare_teardown(TeardownEvent::AttemptFail {
-            attempt_id: attempt.id,
-            generation: attempt.generation,
-            reason,
+        let (_, deferred) = self.transition(|state| {
+            if !state.is_attempt(attempt.id, attempt.generation) {
+                return StepOutcome::rejected();
+            }
+            state.close(Close::Failed(reason))
         });
-        self.finish_close(attempt.teardown().revoke());
+        deferred.run();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -267,8 +230,7 @@ impl TailnetSlot {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_running(&self) -> bool {
-        let phase = &lock(&self.0.state).phase;
-        phase.is_active() || phase.is_closing()
+        lock(&self.0.state).phase.attempt().is_some()
     }
 
     pub(crate) fn is_sealed_terminal(&self) -> bool {
@@ -415,11 +377,13 @@ impl TailnetSlot {
         }
     }
 
-    pub(crate) fn retire_deferred(&self, revoked: Revoked) -> (Arc<FrozenClaims>, SlotDeferred) {
+    pub(crate) fn retire_deferred(&self) -> (Arc<FrozenClaims>, SlotDeferred) {
         let mut frozen = Arc::default();
         let (_, deferred) = self.transition(|state| {
-            let (claims, outcome) = state.retire(revoked);
-            frozen = claims;
+            let outcome = state.retire();
+            if let SlotPhase::Retired { frozen: held } = &state.phase {
+                frozen = held.clone();
+            }
             outcome
         });
         (frozen, deferred)

@@ -71,7 +71,6 @@ pub(super) struct Site {
     used: Stamp,
     pub node: Arc<str>,
     pub demoted: Vec<Arc<str>>,
-    pub problem: bool,
     /// Unused for an hour, or remembered from another network or run: it only says where to start.
     pub aged: bool,
     pub cut: bool,
@@ -118,6 +117,10 @@ impl Site {
         self.demoted.iter().any(|name| name.as_ref() == node)
     }
 
+    pub fn is_problem(&self) -> bool {
+        self.demoted.len() >= SITE_PROBLEM_NODES
+    }
+
     /// Takes the flow out of its entry; `Some(judged)` when it was still there.
     pub fn unregister(&mut self, id: u64) -> Option<bool> {
         let at = self.flows.iter().position(|flow| flow.id == id)?;
@@ -155,7 +158,6 @@ impl Site {
     fn age(&mut self) {
         self.aged = true;
         self.cut = false;
-        self.problem = false;
         self.demoted.clear();
         self.recent = [None; 2];
         self.trial = None;
@@ -191,7 +193,6 @@ impl SiteBook {
         self.watch.clear();
         for site in self.map.values_mut() {
             site.demoted.clear();
-            site.problem = false;
             site.cut = false;
             site.flows.clear();
         }
@@ -278,7 +279,6 @@ impl SiteBook {
             used: now,
             node: node.clone(),
             demoted: Vec::new(),
-            problem: false,
             aged: false,
             cut: false,
             recent: [None; 2],
@@ -296,13 +296,13 @@ impl SiteBook {
         };
         // The failure is of now, and says more than what is remembered.
         entry.aged = false;
-        if !entry.is_demoted(node) {
-            entry.demoted.push(node.clone());
-        }
-        if entry.problem || entry.demoted.len() < SITE_PROBLEM_NODES {
+        if entry.is_demoted(node) {
             return;
         }
-        entry.problem = true;
+        entry.demoted.push(node.clone());
+        if entry.demoted.len() != SITE_PROBLEM_NODES {
+            return;
+        }
         let fastest = entry
             .demoted
             .iter()

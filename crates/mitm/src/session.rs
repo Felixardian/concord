@@ -12,7 +12,7 @@ use concord_common::intercept::{
     ConnMark, ConnTag, HeldConn, InterceptFlow, Route, RuleLabel, UpstreamRequest,
 };
 use concord_common::sync::lock;
-use concord_common::{BoxStream, ConnStep, Tasks};
+use concord_common::{BoxStream, Tasks};
 use hyper::client::conn::{http1 as client1, http2 as client2};
 use hyper::server::conn::{http1 as server1, http2 as server2};
 use hyper::service::service_fn;
@@ -30,6 +30,10 @@ use crate::body::Body;
 use crate::capture::Cap;
 use crate::engine::{ALPN_H2, ALPN_HTTP1, Core, HANDSHAKE_TIMEOUT};
 use crate::script::ScriptDial;
+
+mod connect;
+
+pub(crate) use connect::Unopened;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_IDLE_PER_HOST: usize = 2;
@@ -204,60 +208,6 @@ impl Session {
         self.flow.retarget(host, port)
     }
 
-    /// Opens the connection the first request goes out on before the client's
-    /// handshake is answered: a server the rules reject, or one that cannot be
-    /// reached or verified, leaves the client to the tunnel as if its host were
-    /// not listed. One the joined network refuses (`Refused`) is not: routed again it
-    /// could leave the network. A server rejected only until its requests are read is not
-    /// dialed, and its requests are routed one by one.
-    pub async fn connect(&self) -> io::Result<()> {
-        let attempt = async {
-            let dialer = &self.core.shared.dialer;
-            let request = UpstreamRequest {
-                flow: self.flow.clone(),
-                hold: true,
-                http: None,
-            };
-            let route = dialer
-                .route(&request)
-                .await
-                .map_err(|failure| failure.error)?;
-            self.per_request
-                .store(route.http_pending, Ordering::Relaxed);
-            if route.reject_kind().is_some() && route.http_pending {
-                return Ok(());
-            }
-            let hop = Hop::of(&route);
-            let upstream = route.dial(request).await.map_err(|failure| failure.error)?;
-            let conn = upstream
-                .conn
-                .clone()
-                .or_else(|| upstream.held.as_ref().map(|held| held.conn().clone()));
-            *lock(&self.held) = upstream.held;
-            lock(&self.opened).clone_from(&conn);
-            let tls = self
-                .tls_connect(
-                    upstream.stream,
-                    &self.host,
-                    self.flow.port,
-                    &[ALPN_H2, ALPN_HTTP1],
-                )
-                .await?;
-            if let Some(held) = lock(&self.held).as_ref() {
-                held.mark(ConnStep::TargetTls);
-            }
-            *lock(&self.ready) = Some(Ready { tls, conn, hop });
-            Ok(())
-        };
-        let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt)
-            .await
-            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-        if result.is_err() {
-            self.release();
-        }
-        result
-    }
-
     /// The connection `connect` opened, when a request to `host` and `port` would go out on it.
     pub(crate) fn opened_for(&self, host: &str, port: u16) -> Option<u64> {
         if self.per_request.load(Ordering::Relaxed)
@@ -290,16 +240,15 @@ impl Session {
         self.mark(ConnMark::Plain);
     }
 
-    async fn tls_connect(
+    fn tls_client(
         &self,
-        stream: BoxStream,
         host: &str,
         port: u16,
         protocols: &[&str],
-    ) -> io::Result<tokio_rustls::client::TlsStream<BoxStream>> {
+    ) -> io::Result<(TlsConnector, ServerName<'static>)> {
         let config = self.core.client_config(protocols, host, port)?;
         let name = ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
-        TlsConnector::from(config).connect(name, stream).await
+        Ok((TlsConnector::from(config), name))
     }
 
     /// Whether a request to `host` and `port` is routed on its own: the session's route
@@ -338,6 +287,7 @@ impl Session {
         let request = UpstreamRequest {
             flow: flow.clone(),
             hold: false,
+            retry: false,
             http: routed.as_ref().map(|routed| routed.http.clone()),
         };
         let route = match routed.and_then(|routed| routed.route.take()) {
@@ -414,8 +364,8 @@ impl Session {
             } else {
                 &[ALPN_H2, ALPN_HTTP1]
             };
-            let handshake = self.tls_connect(stream, &key.host, key.port, protocols);
-            let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+            let (connector, name) = self.tls_client(&key.host, key.port, protocols)?;
+            let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(name, stream))
                 .await
                 .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))?;
             let h2 = tls.get_ref().1.alpn_protocol() == Some(ALPN_H2.as_bytes());
@@ -641,6 +591,7 @@ impl ScriptDial for SessionDial {
             .dial(UpstreamRequest {
                 flow,
                 hold: false,
+                retry: false,
                 http: None,
             })
             .await

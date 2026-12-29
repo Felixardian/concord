@@ -153,7 +153,7 @@ enum OutPhase {
     Stopped,
     Starting,
     Running,
-    Closing,
+    Ended,
     Failed,
     Sealed,
     Retired,
@@ -168,7 +168,7 @@ impl OutPhase {
             SlotPhase::Active {
                 launch: Some(_), ..
             } => Self::Running,
-            SlotPhase::Closing { .. } => Self::Closing,
+            SlotPhase::Ended { .. } => Self::Ended,
             SlotPhase::Failed { .. } => Self::Failed,
             SlotPhase::Sealed { .. } => Self::Sealed,
             SlotPhase::Retired { .. } => Self::Retired,
@@ -181,7 +181,7 @@ impl OutPhase {
             Self::Stopped => "Stopped",
             Self::Starting => "Starting",
             Self::Running => "Running",
-            Self::Closing => "Closing",
+            Self::Ended => "Ended",
             Self::Failed => "Failed",
             Self::Sealed => "Sealed",
             Self::Retired => "Retired",
@@ -195,8 +195,6 @@ enum ResKind {
     LeaseAcquired,
     Kept,
     Ready,
-    Terminal,
-    AssistTeardown,
     Started,
     Retired,
     Rejected,
@@ -208,16 +206,7 @@ impl ResKind {
             ApplyResult::Applied => Self::Applied,
             ApplyResult::LeaseAcquired => Self::LeaseAcquired,
             ApplyResult::Started { .. } => Self::Started,
-            ApplyResult::Rejected | ApplyResult::Refused(_) => Self::Rejected,
-        }
-    }
-
-    fn of_decision(decision: &SameSlotDecision) -> Self {
-        match decision {
-            SameSlotDecision::Kept => Self::Kept,
-            SameSlotDecision::Ready => Self::Ready,
-            SameSlotDecision::Terminal => Self::Terminal,
-            SameSlotDecision::AssistTeardown(_) => Self::AssistTeardown,
+            ApplyResult::Rejected => Self::Rejected,
         }
     }
 
@@ -227,8 +216,6 @@ impl ResKind {
             Self::LeaseAcquired => "LeaseAcquired",
             Self::Kept => "Kept",
             Self::Ready => "Ready",
-            Self::Terminal => "Terminal",
-            Self::AssistTeardown => "AssistTeardown",
             Self::Started => "Started",
             Self::Retired => "Retired",
             Self::Rejected => "Rejected",
@@ -652,11 +639,7 @@ fn make_slot(kind: PhaseKind, dir: PathBuf, tasks: &Tasks) -> SlotFixture {
         state.generation = generation;
         state.phase = phase;
         if kind == PhaseKind::Retired {
-            let (teardown, ..) = state.declare_teardown(TeardownEvent::Admin {
-                target: ClosingTarget::Retired,
-                reason: None,
-            });
-            let _ = state.retire(teardown.revoke());
+            let _ = state.retire();
         }
         state.staged_leases = staged_leases;
         slot.0.view.store(Arc::new(state.view()));
@@ -731,7 +714,6 @@ fn expected_cell(phase: PhaseKind, event: EventKind) -> Expected {
                     ..noop(R::Kept)
                 }
             }
-            K::Retired => noop(R::Terminal),
             _ => noop(R::Ready),
         },
         Release => match phase {
@@ -835,7 +817,7 @@ fn expected_cell(phase: PhaseKind, event: EventKind) -> Expected {
             if phase.is_active() {
                 Expected {
                     res: R::Applied,
-                    phase: P::Closing,
+                    phase: P::Ended,
                     claims: base_claims,
                     sealed: true,
                     publish_watch: false,
@@ -900,12 +882,7 @@ fn claims_label(claims: Claimed) -> &'static str {
 }
 
 fn phase_receipt(phase: &SlotPhase) -> Option<&LifecycleReceipt> {
-    match phase {
-        SlotPhase::Active { attempt, .. } | SlotPhase::Closing { attempt, .. } => {
-            Some(&attempt.receipt)
-        }
-        _ => None,
-    }
+    phase.attempt().map(|attempt| &attempt.receipt)
 }
 
 struct CellCheck<'a> {
@@ -1139,12 +1116,11 @@ async fn slot_phase_by_event_transition_matrix() {
             tunnel_wait.as_mut().enable();
 
             let res_kind = if event == EventKind::PrepareKeep {
-                ResKind::of_decision(&slot.prepare_same_slot_commit(
-                    CommitTarget::Running,
-                    &lease_flag,
-                    &env,
-                    &opts,
-                ))
+                if slot.keep_running(Some(&lease_flag), &env, &opts) {
+                    ResKind::Kept
+                } else {
+                    ResKind::Ready
+                }
             } else if matches!(event, EventKind::Retire) {
                 let _ = slot.retire();
                 ResKind::Retired
@@ -1369,11 +1345,7 @@ async fn halt_and_restart_inherits_ephemeral_in_memory_suffixes() {
     );
     let slot = fixture.slot;
     assert_eq!(slot.name("db.corp.example"), NameClaim::Yes);
-    let teardown = slot.declare_teardown(TeardownEvent::Admin {
-        target: ClosingTarget::Stopped,
-        reason: Some(ExitReason::Halted),
-    });
-    slot.finish_close(teardown.revoke());
+    slot.close(Close::Stopped).run();
     assert!(!slot.is_running());
 
     let (next_attempt, _) = Attempt::new(2, &tracked.tasks);
@@ -1509,7 +1481,7 @@ async fn node_slot_gates_reject_after_revoke() {
     assert!(attempt.node.while_open(|| ()).is_ok());
     assert_eq!(attempt.node.with(|_| 42).unwrap(), 42);
 
-    attempt.revoke();
+    attempt.node.revoke();
     assert!(attempt.node.while_open(|| ()).is_err());
     assert_eq!(
         attempt.node.with(|_| 42).unwrap_err().kind(),
@@ -1522,11 +1494,11 @@ async fn node_slot_gates_reject_after_revoke() {
 }
 
 #[tokio::test]
-async fn closing_phase_rejects_mutations_and_preserves_first_declarer_reason() {
+async fn an_ended_node_rejects_mutations_and_its_slot_closes_with_its_own_reason() {
     let tracked = crate::testing::Tracked::new();
     let fixture = make_slot(
         PhaseKind::StartingUnleased,
-        PathBuf::from("/tmp/slot-closing"),
+        PathBuf::from("/tmp/slot-ended"),
         &tracked.tasks,
     );
     let slot = fixture.slot;
@@ -1544,21 +1516,20 @@ async fn closing_phase_rejects_mutations_and_preserves_first_declarer_reason() {
     assert_eq!(ResKind::of(&res), ResKind::Applied);
     assert!(
         slot.is_running(),
-        "is_running stays true during Closing until Step 3 publishes terminal phase"
+        "an ended node keeps its slot until the slot is closed"
     );
     assert!(
         !slot.is_healthy(),
-        "Closing slot must reject healthy reuse leases"
+        "the slot of an ended node must reject healthy reuse leases"
     );
     assert!(slot.stage_lease_if_healthy().is_none());
 
-    // Gate 1 (`tunnel_for_gen()`) closes immediately at Step 1 and surfaces the declared failure reason.
     let err = match slot
         .tunnel_for_gen(1, std::time::Duration::from_millis(50))
         .await
     {
         Err(crate::slot::TunnelGenErr::Io(err)) => err,
-        _ => panic!("tunnel_for_gen() must immediately reject during Closing"),
+        _ => panic!("tunnel_for_gen() must immediately reject once the node ended"),
     };
     assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
     assert_eq!(err.to_string(), "first-reason");
@@ -1579,13 +1550,7 @@ async fn closing_phase_rejects_mutations_and_preserves_first_declarer_reason() {
         })),
         ResKind::Rejected
     );
-    assert!(matches!(
-        slot.prepare_same_slot_commit(CommitTarget::Running, &lease_flag, &env, &opts,),
-        SameSlotDecision::AssistTeardown(_)
-    ));
-    let SameSlotDecision::AssistTeardown(closing) = slot.prepare_start_current(&env, &opts) else {
-        panic!("expected Closing");
-    };
+    assert!(!slot.keep_running(Some(&lease_flag), &env, &opts));
     let (_a, launch, _tx) = stub_launch(&tracked.tasks);
     assert_eq!(
         ResKind::of(&slot.apply(SlotEvent::RegisterLaunch {
@@ -1608,43 +1573,39 @@ async fn closing_phase_rejects_mutations_and_preserves_first_declarer_reason() {
         ResKind::Rejected
     );
 
-    let (closing_start, _) = Attempt::new(99, &tracked.tasks);
+    let (early_start, _) = Attempt::new(99, &tracked.tasks);
     assert_eq!(
         ResKind::of(&slot.apply(SlotEvent::Start(StartRequest {
-            attempt: closing_start,
+            attempt: early_start,
             gen_env: GenerationEnv::new(env.clone(), opts.clone()),
             lease: StartLease::Current,
         }))),
         ResKind::Rejected,
-        "Start must reject Closing so it can never bypass Sealed or first declarer reason"
+        "Start must not skip the close, which may seal the slot"
     );
     assert_eq!(
         ResKind::of(&slot.apply(SlotEvent::ConfigureStopped { lease: &lease_flag })),
         ResKind::Rejected,
-        "ConfigureStopped must reject Closing until finish_close completes"
+        "ConfigureStopped must not skip the close"
     );
-    slot.finish_close(closing.revoke());
+    slot.close(Close::Stopped).run();
     assert!(!slot.is_running());
     assert_eq!(slot.failed_reason().as_deref(), Some("first-reason"));
 
-    // Competing Retire declaration upgrades ClosingTarget to Retired.
-    let fixture2 = make_slot(
+    let slot = make_slot(
         PhaseKind::StartingUnleased,
-        PathBuf::from("/tmp/slot-closing-retire"),
+        PathBuf::from("/tmp/slot-ended-retire"),
         &tracked.tasks,
-    );
-    let slot2 = fixture2.slot;
-    let stopped = slot2.declare_teardown(TeardownEvent::Admin {
-        target: ClosingTarget::Stopped,
-        reason: None,
+    )
+    .slot;
+    let _ = slot.apply(SlotEvent::Fail {
+        attempt_id: 1,
+        generation: 1,
+        reason: ExitReason::NodeFailed("ended".into()),
     });
-    let _ = slot2.declare_teardown(TeardownEvent::Admin {
-        target: ClosingTarget::Retired,
-        reason: None,
-    });
-    slot2.finish_close(stopped.revoke());
-    assert!(slot2.is_retired());
-    assert!(!slot2.is_running());
+    slot.retire();
+    assert!(slot.is_retired());
+    assert!(!slot.is_running());
     ready_stop.cancel();
 }
 
@@ -1668,60 +1629,93 @@ async fn stopping_a_failed_node_ends_the_wait_for_its_restart() {
 }
 
 #[tokio::test]
-async fn both_retirement_orders_publish_the_claims_captured_at_declaration() {
-    for exit_first in [false, true] {
+async fn retirement_freezes_the_claims_of_a_running_and_of_an_ended_node_once() {
+    let tracked = crate::testing::Tracked::new();
+    for ended_first in [false, true] {
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let generation = slot.start_for_unit();
+        let (mut attempt, _tasks) = Attempt::new(1, &tracked.tasks);
+        attempt.generation = 1;
+        let _ = slot.apply(SlotEvent::Start(StartRequest {
+            attempt: attempt.clone(),
+            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+            lease: StartLease::Current,
+        }));
         let json = r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"dns":{"extra":[{"name":"old.mesh.test","type":"A","value":"100.64.0.2"}]}}"#;
         assert!(matches!(
             slot.apply(SlotEvent::Digest {
-                generation,
+                generation: 1,
                 digest: digest(json),
                 links: &[]
             }),
             ApplyResult::Applied
         ));
-        let closing = slot.declare_teardown(TeardownEvent::Admin {
-            target: ClosingTarget::Retired,
-            reason: None,
-        });
-        let (attempt, expected) = {
-            let state = lock(&slot.0.state);
-            let SlotPhase::Closing {
-                attempt,
-                plan: ClosePlan::Retired(claims),
-                ..
-            } = &state.phase
-            else {
-                panic!("retirement must freeze claims when declared");
-            };
-            (attempt.clone(), claims.clone())
+        let end = || SlotEvent::Fail {
+            attempt_id: 1,
+            generation: 1,
+            reason: ExitReason::NodeFailed("ended".into()),
         };
-        let competing = slot.declare_teardown(TeardownEvent::Admin {
-            target: ClosingTarget::Retired,
-            reason: None,
-        });
-        assert!(competing.revoke().is(&attempt));
+        if ended_first {
+            assert!(matches!(slot.apply(end()), ApplyResult::Applied));
+        }
         let receipts = lock(&slot.0.state).receipts.clone();
         let assert_recorded_once = || {
             let pending = receipts.all_pending();
             assert_eq!(pending.len(), 1);
             assert!(TaskTracker::ptr_eq(&pending[0], &attempt.receipt));
         };
-        let revoked = closing.revoke();
-        if exit_first {
-            slot.finish_close(revoked);
-            assert_recorded_once();
-        }
         let frozen = slot.retire();
         assert_recorded_once();
-        assert!(Arc::ptr_eq(&frozen, &expected));
+        assert_eq!(frozen.layers.len(), 1);
+        assert!(attempt.node.while_open(|| ()).is_err());
         assert_eq!(slot.view().judge_name("old.mesh.test"), NameVerdict::Refuse);
-        slot.finish_close(revoked);
-        assert_recorded_once();
+
+        assert!(matches!(slot.apply(end()), ApplyResult::Rejected));
+        slot.complete_attempt_exit(&attempt, ExitReason::SupervisorDropped);
+        slot.close(Close::Stopped).run();
         assert!(Arc::ptr_eq(&slot.retire(), &frozen));
         assert_recorded_once();
     }
+}
+
+/// A call that is being made on the node is over before the view that follows the stop is out.
+#[tokio::test]
+async fn a_stop_publishes_only_after_the_call_being_made_on_the_node() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
+    let tracked = crate::testing::Tracked::new();
+    let (attempt, _tasks) = Attempt::new(1, &tracked.tasks);
+    assert!(attempt.node.launch(|| TestNode::idle().ready()).is_some());
+    let _ = slot.apply(SlotEvent::Start(StartRequest {
+        attempt: attempt.clone(),
+        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        lease: StartLease::Current,
+    }));
+    let before = slot.0.view.load_full();
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let node = attempt.node.clone();
+    let call = std::thread::spawn(move || {
+        node.while_open(|| {
+            entered_tx.send(()).unwrap();
+            released.recv().unwrap();
+        })
+    });
+    entered.recv().unwrap();
+    let stopping = slot.clone();
+    let (stopped_tx, stopped) = mpsc::channel();
+    let stop = std::thread::spawn(move || {
+        stopping.close(Close::Stopped).run();
+        stopped_tx.send(()).unwrap();
+    });
+    assert!(stopped.recv_timeout(Duration::from_millis(50)).is_err());
+    assert!(Arc::ptr_eq(&before, &slot.0.view.load_full()));
+    release.send(()).unwrap();
+    assert!(call.join().unwrap().is_ok());
+    stop.join().unwrap();
+    assert!(!Arc::ptr_eq(&before, &slot.0.view.load_full()));
+    assert!(attempt.node.while_open(|| ()).is_err());
 }
 
 #[tokio::test]
@@ -1769,7 +1763,7 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
     assert_eq!(slot_a.name("solo.a.test"), NameClaim::Yes);
 
     // 2. Slot B1 adopts A, receives Running digest WITHOUT Ready tunnel -> MUST NOT confirm.
-    //    Halt declares Closing{Sealed}; late Ready is rejected; Step 3 seals with A U B.
+    //    Halt rejects a late Ready, keeps A U B held, and lets the node start again.
     let slot_b1 = TailnetSlot::for_test(
         Tailnet::ephemeral(),
         PathBuf::from("/tmp/auth-a"),
@@ -1790,10 +1784,7 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
     });
     assert!(slot_b1.has_subnets(), "must not confirm on digest alone");
     assert_eq!(slot_b1.name("solo.a.test"), NameClaim::Guarded);
-    let closing = slot_b1.declare_teardown(TeardownEvent::Admin {
-        target: ClosingTarget::Stopped,
-        reason: Some(ExitReason::Halted),
-    });
+    slot_b1.close(Close::Stopped).run();
     assert_eq!(
         ResKind::of(&slot_b1.apply(SlotEvent::Tunnel {
             generation: 1,
@@ -1802,8 +1793,8 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
         })),
         ResKind::Rejected
     );
-    slot_b1.finish_close(closing.revoke());
-    assert!(slot_b1.is_sealed_terminal());
+    assert!(!slot_b1.is_sealed_terminal());
+    assert_eq!(slot_b1.failed_reason(), None);
     assert!(slot_b1.has_subnets());
     assert!(slot_b1.addr("100.64.0.9".parse().unwrap()).is_some());
     assert!(slot_b1.addr("100.64.0.10".parse().unwrap()).is_some());
@@ -1815,8 +1806,9 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
             lease: StartLease::Current,
         }))),
-        ResKind::Rejected
+        ResKind::Started
     );
+    assert_eq!(slot_b1.name("solo.a.test"), NameClaim::Guarded);
 
     // 3. Slot B2 adopts A, gets BOTH Running digest AND Ready usable tunnel -> confirms to Own,
     //    dropping A's frozen subnet/peer/host; subsequent Halt yields ordinary Stopped (NOT Sealed).
@@ -1849,11 +1841,7 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
     );
     assert!(slot_b2.addr("100.64.0.9".parse().unwrap()).is_none());
     assert_eq!(slot_b2.name("solo.a.test"), NameClaim::No);
-    let halt_b2 = slot_b2.declare_teardown(TeardownEvent::Admin {
-        target: ClosingTarget::Stopped,
-        reason: Some(ExitReason::Halted),
-    });
-    slot_b2.finish_close(halt_b2.revoke());
+    slot_b2.close(Close::Stopped).run();
     assert!(!slot_b2.is_sealed_terminal());
 
     // 4. Restarting confirmed B2 (origin = Restart) and failing before confirm yields ordinary
@@ -1887,7 +1875,7 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
         tracked.tasks.clone(),
     );
     let _ = slot_b3.apply(SlotEvent::Adopt(frozen_a));
-    let (b3, _) = Attempt::new(7, &tracked.tasks);
+    let (mut b3, _) = Attempt::new(7, &tracked.tasks);
     let _ = slot_b3.apply(SlotEvent::Start(StartRequest {
         attempt: b3.clone(),
         gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
@@ -1914,7 +1902,8 @@ async fn authority_confirm_requires_digest_and_ready_tunnel_and_seals_unconfirme
         })),
         ResKind::Rejected
     );
-    slot_b3.finish_close(b3.teardown().revoke());
+    b3.generation = 1;
+    slot_b3.complete_attempt_exit(&b3, ExitReason::SupervisorDropped);
     assert!(slot_b3.is_sealed_terminal());
     assert_eq!(slot_b3.failed_reason().as_deref(), Some("watcher failed"));
     assert!(slot_b3.has_subnets());
@@ -2117,7 +2106,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier() {
         digest: digest(r#"{"state":"Running","self":{"id":"e","addrs":["100.64.0.1"]},"dns":{"extra":[{"name":"only-a.corp","type":"A","value":"100.64.0.9"}]}}"#),
         links: &[],
     });
-    e_attempt.revoke();
+    e_attempt.node.revoke();
     slot_e.fail_active_for_test(ExitReason::NodeFailed("restart".into()));
     let _ = slot_e.apply(SlotEvent::Start(StartRequest {
         attempt: e2_attempt.clone(),
@@ -2159,9 +2148,9 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier() {
     stop_b.cancel();
     stop_e.cancel();
     stop_e2.cancel();
-    slot_a.finish_close(a_attempt.teardown().revoke());
-    slot_b.finish_close(b_attempt.teardown().revoke());
-    slot_e.finish_close(e2_attempt.teardown().revoke());
+    a_attempt.node.revoke();
+    b_attempt.node.revoke();
+    e2_attempt.node.revoke();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2222,11 +2211,7 @@ async fn stop_drained_and_next_admit_wait_for_the_driver_after_the_node_stopped(
     .await
     .expect("driver did not enter paused visit");
 
-    let closing_b = slot_b.declare_teardown(TeardownEvent::Admin {
-        target: ClosingTarget::Stopped,
-        reason: Some(ExitReason::Halted),
-    });
-    slot_b.finish_close(closing_b.revoke());
+    slot_b.close(Close::Stopped).run();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while !mock_state.dropped.load(Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -2339,7 +2324,7 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed()
         ResKind::Rejected
     );
     ready_stop.cancel();
-    slot_a.finish_close(a_attempt.teardown().revoke());
+    a_attempt.node.revoke();
 }
 
 #[tokio::test]
@@ -2392,7 +2377,7 @@ async fn a_view_is_published_while_a_call_under_the_old_one_is_being_made() {
     let late = attempt.node.with_admitted_rev(old, |_| ());
     assert_eq!(late, Err(GateReject::StaleRev));
     assert_eq!(attempt.node.with_admitted_rev(view.rev, |_| ()), Ok(()));
-    slot.finish_close(attempt.teardown().revoke());
+    attempt.node.revoke();
 }
 
 #[tokio::test]
@@ -2455,11 +2440,7 @@ fn while_open_runs_only_on_an_open_node_and_holds_off_revocation() {
 
 impl TailnetSlot {
     pub(crate) fn fail_active_for_test(&self, reason: ExitReason) {
-        let teardown = self.declare_teardown(TeardownEvent::Admin {
-            target: ClosingTarget::Failed,
-            reason: Some(reason),
-        });
-        self.finish_close(teardown.revoke());
+        self.close(Close::Failed(reason)).run();
     }
 
     pub(crate) fn current_suffixes(&self) -> Vec<String> {
@@ -2475,11 +2456,7 @@ impl TailnetSlot {
     }
 
     pub(crate) fn retire(&self) -> Arc<FrozenClaims> {
-        let teardown = self.declare_teardown(TeardownEvent::Admin {
-            target: ClosingTarget::Retired,
-            reason: None,
-        });
-        let (frozen, deferred) = self.retire_deferred(teardown.revoke());
+        let (frozen, deferred) = self.retire_deferred();
         deferred.run();
         frozen
     }

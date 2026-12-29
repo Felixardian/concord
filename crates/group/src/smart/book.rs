@@ -16,6 +16,7 @@ use super::{
     Actions, Arbitrate, CandidateView, Cut, Learned, NO_RESPONSE, SITE_LIMIT, Salt, Settings,
     SiteKey, Stamp, TRIAL_MISSES,
 };
+use crate::members::Names;
 
 #[cfg(test)]
 std::thread_local! {
@@ -55,6 +56,7 @@ pub(super) struct Side {
     /// In member order once a touching pick synced it, so a pick reads each member's state by position.
     pub nodes: IndexMap<Arc<str>, NodeState>,
     synced_members: Option<u64>,
+    names: Arc<Names>,
     /// The same probe table fixes both membership and delays. Only time-invariant scores qualify.
     cached: Option<(Arc<[Probe]>, Summary)>,
     pub sites: SiteBook,
@@ -96,7 +98,7 @@ impl Side {
     /// Another member has taken the name of `node` since.
     fn is_replaced(&self, node: &Arc<str>) -> bool {
         let held = self.nodes.get_key_value(&**node);
-        held.is_some_and(|(held, _)| !Arc::ptr_eq(held, node))
+        held.is_some_and(|(held, _)| !Arc::ptr_eq(held, node) && !self.names.is_current(node))
     }
 
     pub fn is_synced(&self, candidates: &CandidateView<'_>) -> bool {
@@ -130,7 +132,7 @@ impl Side {
                     .is_some_and(|((held, _), name)| Arc::ptr_eq(held, name))
             });
         if matches {
-            self.synced_members = Some(candidates.id());
+            self.synced_with(candidates);
             return true;
         }
         self.sync_members(candidates, now);
@@ -141,22 +143,27 @@ impl Side {
     pub fn sync_members(&mut self, candidates: &CandidateView<'_>, now: Stamp) {
         self.cached = None;
         let mut old = std::mem::take(&mut self.nodes);
-        self.nodes = (0..candidates.len())
-            .filter_map(|index| {
-                let name = candidates.name(index)?;
-                let state = match old.swap_remove_entry(&**name) {
-                    Some((held, mut state)) => {
-                        if !Arc::ptr_eq(&held, name) {
-                            state.rebuilt(now);
-                        }
-                        state
+        self.nodes.reserve(candidates.len());
+        for name in (0..candidates.len()).filter_map(|index| candidates.name(index)) {
+            let Entry::Vacant(entry) = self.nodes.entry(name.clone()) else {
+                continue;
+            };
+            entry.insert(match old.swap_remove_entry(&**name) {
+                Some((held, mut state)) => {
+                    if !Arc::ptr_eq(&held, name) {
+                        state.rebuilt(now);
                     }
-                    None => NodeState::new(now),
-                };
-                Some((name.clone(), state))
-            })
-            .collect();
+                    state
+                }
+                None => NodeState::new(now),
+            });
+        }
+        self.synced_with(candidates);
+    }
+
+    fn synced_with(&mut self, candidates: &CandidateView<'_>) {
         self.synced_members = Some(candidates.id());
+        self.names = candidates.members.names().clone();
     }
 
     pub fn track_default_names(

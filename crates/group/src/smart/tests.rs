@@ -220,6 +220,25 @@ fn consecutive_failures_eject_and_the_multiplier_grows_then_decays() {
 }
 
 #[test]
+fn failures_of_either_member_of_one_name_add_up_to_an_ejection() {
+    let state = state();
+    let t0 = base();
+    let cands = cands(&names(&["a", "a", "b"]), &[10, 20, 100]);
+    let members: Vec<_> = cands.names().cloned().collect();
+    let failed = Failed {
+        kind: FailKind::Refused,
+        elapsed: Duration::from_millis(40),
+        cut: Cut::No,
+    };
+    for failure in 0..5 {
+        pick(&state, t0, None, &cands);
+        assert!(left(&state, "a", t0).is_zero(), "after {failure} failures");
+        state.dial_failed(t0, &members[failure % 2], tcp(None), failed, true);
+    }
+    assert!(!left(&state, "a", t0).is_zero());
+}
+
+#[test]
 fn ejection_time_is_capped_at_300_seconds() {
     let state = state();
     let mut now = base();

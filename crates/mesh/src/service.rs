@@ -14,7 +14,6 @@ use concord_platform::Platform;
 use concord_proxy::stack::TcpBufferCeilings;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 
-use crate::attempt::{Revoked, Teardown};
 use crate::launch::{Attempt, AttemptExit, Launch};
 use crate::outbound::TailscaleOutbound;
 use crate::probe::Probes;
@@ -22,9 +21,8 @@ use crate::remembered::DirTable;
 pub use crate::service_start::{Committed, NodeHost, Staged, StagedToken, TailscaleSpec};
 use crate::service_start::{StartConfig, StartTask, run_start, tailnet_starter};
 use crate::slot::{
-    ApplyResult, ClosingTarget, CommitTarget, DirReceipts, ExitReason, GenerationEnv, Inbound,
-    START_REFUSED, SameSlotDecision, SlotDeferred, SlotEvent, StartLease, StartRequest,
-    TailnetSlot, TeardownEvent,
+    ApplyResult, Close, CommitTarget, DirReceipts, GenerationEnv, Inbound, SlotDeferred, SlotEvent,
+    StartLease, StartRequest, TailnetSlot,
 };
 use crate::slot_view::bump_watch;
 use crate::tunnel::Start;
@@ -36,6 +34,8 @@ mod active;
 mod stage;
 
 static NEXT_MESH_ID: AtomicU64 = AtomicU64::new(1);
+
+const START_REFUSED: &str = "start refused";
 
 /// mihomo's `applyPrefs` timeout; a dial waits no longer than this, or than its own deadline.
 pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,11 +71,6 @@ pub struct Mesh {
     starter: NodeStarter,
     tcp_buffers: Option<TcpBufferCeilings>,
     inner: Arc<Inner>,
-}
-
-enum Superseded {
-    SameSlot(Revoked),
-    Slot(TailnetSlot, Revoked),
 }
 
 pub struct Candidate {
@@ -225,127 +220,54 @@ impl Mesh {
         drop(replaced);
     }
 
-    /// Declares the close of the current node under `current` and revokes its attempt off it. The
-    /// close is still to be finished, under `current` again with whatever goes with it there.
-    fn tear_down(
-        current: CurrentGuard<'_>,
-        target: ClosingTarget,
-        reason: Option<ExitReason>,
-    ) -> Option<(TailnetSlot, Revoked)> {
-        let slot = current.spec.as_ref()?.slot().clone();
-        let teardown = slot.declare_teardown(TeardownEvent::Admin { target, reason });
-        drop(current);
-        Some((slot, teardown.revoke()))
-    }
-
-    fn finish_close(&self, slot: &TailnetSlot, revoked: Revoked) {
-        let deferred = {
-            let _current = self.lock_current();
-            slot.finish_close_deferred(revoked)
-        };
-        deferred.run();
-    }
-
     fn clear(&self) -> Committed {
-        let torn = Self::tear_down(self.lock_current(), ClosingTarget::Retired, None);
         let mut current = self.lock_current();
-        let deferred = current
-            .spec
-            .clone()
-            .zip(torn)
-            .map(|(prev, (slot, revoked))| {
-                // Retire first so the slot cannot plan new suffix writes, then transition
-                // persistent `dirs[dir]` to `Draining` or `Vacant` with a fresh `ver`.
-                let deferred = slot.retire_deferred(revoked).1;
-                let store = slot.suffix_store();
-                current.dirs.clear_persistent(prev.canonical_dir(), &store);
-                deferred
-            });
+        let deferred = current.spec.clone().map(|prev| {
+            // Retired before its directory is cleared, so that it plans no new suffix write.
+            let (_, deferred) = prev.slot().retire_deferred();
+            let store = prev.slot().suffix_store();
+            current.dirs.clear_persistent(prev.canonical_dir(), &store);
+            deferred
+        });
         self.commit_active(current, None, deferred);
         Committed::Applied
     }
 
-    /// `None` when the current slot is kept as it is, which commits the candidate.
-    fn supersede(
-        &self,
-        Candidate {
-            spec,
-            target,
-            inbound,
-        }: &Candidate,
-    ) -> Option<Superseded> {
-        let current = self.lock_current();
-        let Some(prev) = current.spec.as_ref() else {
-            return Some(Superseded::SameSlot(Teardown::default().revoke()));
-        };
-        if !prev.same_slot(spec) {
-            return Self::tear_down(current, ClosingTarget::Retired, None)
-                .map(|(slot, revoked)| Superseded::Slot(slot, revoked));
-        }
-        let teardown = match spec.slot().prepare_same_slot_commit(
-            *target,
-            spec.lease_flag(),
-            &spec.env,
-            &spec.sock_opts,
-        ) {
-            SameSlotDecision::Terminal => {
-                unreachable!("only a commit retires a slot, and the plan holds the commit right")
-            }
-            SameSlotDecision::Kept => {
-                spec.slot().set_inbound(Some(inbound.clone()));
-                self.commit_active(current, Some(spec.clone()), []);
-                return None;
-            }
-            SameSlotDecision::AssistTeardown(teardown) => teardown,
-            SameSlotDecision::Ready => Teardown::default(),
-        };
-        drop(current);
-        Some(Superseded::SameSlot(teardown.revoke()))
-    }
-
     fn commit_candidate(self: &Arc<Self>, candidate: Candidate) -> Committed {
-        let Some(superseded) = self.supersede(&candidate) else {
-            return Committed::Applied;
-        };
         let Candidate {
             spec,
             target,
             inbound,
         } = candidate;
-
         let current = self.lock_current();
-        spec.slot().set_inbound(Some(inbound));
+        let slot = spec.slot();
+        let lease = spec.lease_flag();
+        if target == CommitTarget::Running
+            && slot.keep_running(Some(lease), &spec.env, &spec.sock_opts)
+        {
+            slot.set_inbound(Some(inbound));
+            self.commit_active(current, Some(spec), []);
+            return Committed::Applied;
+        }
+
         let mut deferreds = Vec::new();
-        match superseded {
-            Superseded::Slot(slot, revoked) => {
-                let (frozen, deferred) = slot.retire_deferred(revoked);
-                deferreds.push(deferred);
-                let (_, deferred) = spec.slot().apply_deferred(SlotEvent::Adopt(frozen));
-                deferreds.push(deferred);
-            }
-            Superseded::SameSlot(revoked) => {
-                deferreds.push(spec.slot().finish_close_deferred(revoked));
-                if spec.slot().is_sealed_terminal() {
-                    let (result, deferred) = spec.slot().apply_deferred(SlotEvent::Reopen {
-                        lease: spec.lease_flag(),
-                    });
-                    deferreds.push(deferred);
-                    if let ApplyResult::Refused(why) = result {
-                        return self.commit_with_fault(current, spec, deferreds, why);
-                    }
-                }
+        let replaced = current.spec.as_ref().filter(|prev| !prev.same_slot(&spec));
+        if let Some(prev) = replaced {
+            let (frozen, deferred) = prev.slot().retire_deferred();
+            deferreds.push(deferred);
+            deferreds.push(slot.apply_deferred(SlotEvent::Adopt(frozen)).1);
+        } else {
+            deferreds.push(slot.close(Close::Stopped));
+            if slot.is_sealed_terminal() {
+                deferreds.push(slot.apply_deferred(SlotEvent::Reopen { lease }).1);
             }
         }
+        slot.set_inbound(Some(inbound));
 
         match target {
             CommitTarget::Stopped => {
-                let (result, deferred) = spec.slot().apply_deferred(SlotEvent::ConfigureStopped {
-                    lease: spec.lease_flag(),
-                });
-                deferreds.push(deferred);
-                if let ApplyResult::Refused(why) = result {
-                    return self.commit_with_fault(current, spec, deferreds, why);
-                }
+                let stop = SlotEvent::ConfigureStopped { lease };
+                deferreds.push(slot.apply_deferred(stop).1);
                 self.commit_active(current, Some(spec), deferreds);
                 Committed::Applied
             }
@@ -357,47 +279,24 @@ impl Mesh {
         }
     }
 
-    /// Once the old slot's authority is revoked, a transition the candidate's slot
-    /// refuses still makes the candidate current, in the phase the refusal left its slot.
-    fn commit_with_fault(
-        &self,
-        current: CurrentGuard<'_>,
-        spec: TailscaleSpec,
-        deferreds: impl IntoIterator<Item = SlotDeferred>,
-        reason: &'static str,
-    ) -> Committed {
-        self.commit_active(current, Some(spec), deferreds);
-        Committed::AppliedWithFault(reason)
-    }
-
     /// Starts the node already configured, if there is one.
     pub async fn start_current(self: &Arc<Self>) -> Committed {
         let _right = self.commit_right().await;
-        loop {
-            let (slot, teardown) = {
-                let current = self.lock_current();
-                let Some(spec_ref) = current.spec.as_ref() else {
-                    return Committed::Applied;
-                };
-                match spec_ref
-                    .slot()
-                    .prepare_start_current(&spec_ref.env, &spec_ref.sock_opts)
-                {
-                    SameSlotDecision::Kept => return Committed::Applied,
-                    SameSlotDecision::Terminal => {
-                        return Committed::AppliedWithFault(START_REFUSED);
-                    }
-                    SameSlotDecision::AssistTeardown(teardown) => {
-                        (spec_ref.slot().clone(), teardown)
-                    }
-                    SameSlotDecision::Ready => {
-                        let spec = spec_ref.clone();
-                        return self.spawn_start_locked(current, spec, StartLease::Current, []);
-                    }
-                }
-            };
-            self.finish_close(&slot, teardown.revoke());
+        let current = self.lock_current();
+        let Some(spec) = current.spec.clone() else {
+            return Committed::Applied;
+        };
+        let slot = spec.slot();
+        if slot.keep_running(None, &spec.env, &spec.sock_opts) {
+            return Committed::Applied;
         }
+        let closed = slot.close(Close::Stopped);
+        if slot.is_sealed_terminal() {
+            drop(current);
+            closed.run();
+            return Committed::AppliedWithFault(START_REFUSED);
+        }
+        self.spawn_start_locked(current, spec, StartLease::Current, [closed])
     }
 
     /// `deferreds` are the commit's earlier ones, run after the start's own.
@@ -419,22 +318,17 @@ impl Mesh {
         });
         let (start_res, start_deferred) = spec.slot().apply_deferred(start);
         let deferreds = std::iter::once(start_deferred).chain(deferreds);
-        match start_res {
-            ApplyResult::Started { generation } => attempt.generation = generation,
-            ApplyResult::Refused(why) => {
-                return self.commit_with_fault(current, spec, deferreds, why);
-            }
-            _ => {
-                drop(current);
-                deferreds.for_each(SlotDeferred::run);
-                return Committed::AppliedWithFault(START_REFUSED);
-            }
-        }
+        let ApplyResult::Started { generation } = start_res else {
+            drop(current);
+            deferreds.for_each(SlotDeferred::run);
+            return Committed::AppliedWithFault(START_REFUSED);
+        };
+        attempt.generation = generation;
         self.commit_active(current, Some(spec.clone()), deferreds);
 
         // Construct `AttemptExit` off-lock BEFORE `node_tasks.spawn(run_start(..))` so even if
         // parent `Tasks` drops `run_start` before its first poll, the sole finalizer runs the
-        // 3-step teardown and closes the `NodeSlot`.
+        // close of the slot and of the `NodeSlot`.
         let exit = AttemptExit::for_start(spec.slot().clone(), attempt.clone());
         let platform = self.platform.clone();
         let starter = self.starter.clone();
@@ -461,12 +355,15 @@ impl Mesh {
         }
     }
 
-    /// Synchronous stop half: executes the 3-step teardown on the active slot (declare -> off-lock
-    /// revoke -> publish Stopped / Sealed and `running = false`) without waiting for the node to stop.
+    /// Synchronous stop half: closes the active slot without waiting for the node to stop.
     pub fn halt(&self) {
-        let (target, reason) = (ClosingTarget::Stopped, Some(ExitReason::Halted));
-        if let Some((slot, revoked)) = Self::tear_down(self.lock_current(), target, reason) {
-            self.finish_close(&slot, revoked);
+        let closed = {
+            let current = self.lock_current();
+            let spec = current.spec.as_ref();
+            spec.map(|spec| spec.slot().close(Close::Stopped))
+        };
+        if let Some(closed) = closed {
+            closed.run();
         }
     }
 
@@ -1579,77 +1476,43 @@ mod tests {
         (mesh, spawned)
     }
 
-    fn closing_attempt(slot: &TailnetSlot) -> Revoked {
-        slot.start_for_unit();
-        let teardown = slot.declare_teardown(TeardownEvent::Admin {
-            target: ClosingTarget::Stopped,
-            reason: None,
-        });
-        teardown.revoke()
-    }
-
     #[tokio::test]
-    async fn a_close_that_ends_right_after_the_refusal_keeps_the_refusal() {
-        let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
-        let attempt = closing_attempt(&slot);
-        let lease = std::sync::atomic::AtomicBool::new(false);
-        let (outcome, deferred) =
-            slot.apply_deferred(SlotEvent::ConfigureStopped { lease: &lease });
-        assert!(matches!(outcome, ApplyResult::Refused(_)));
-        slot.finish_close(attempt);
-        deferred.run();
-        assert_eq!(slot.failed_reason().as_deref(), Some("stop refused"));
-    }
-
-    async fn a_refused_candidate_is_made_current_and_started_later(target_running: bool) {
+    async fn a_node_stopped_before_it_took_over_starts_again_and_holds_the_old_addresses() {
         let tracked = crate::testing::Tracked::new();
-        let (mesh, spawned) = counting_mesh(&tracked);
+        let (mesh, _) = counting_mesh(&tracked);
         let spec_a = sample_spec(&mesh, true).await;
+        let slot_a = spec_a.slot().clone();
         assert_eq!(
-            mesh.commit(spec_a, CommitTarget::Stopped).await,
+            mesh.commit(spec_a, CommitTarget::Running).await,
             Ok(Committed::Applied)
         );
+        let applied = slot_a.apply(SlotEvent::Digest {
+            generation: 1,
+            digest: digest(r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"peers":[{"id":"p","name":"peer","addrs":["100.64.0.9"]}]}"#),
+            links: &[],
+        });
+        assert!(matches!(applied, ApplyResult::Applied));
+
         let mut cfg_b = base_config(true);
         cfg_b.hostname = "node-b".into();
         let spec_b = stage_spec(&mesh, cfg_b, PathBuf::from("/tmp/ts-state-b"), vec![], None).await;
-        let attempt = closing_attempt(spec_b.slot());
-        let target = if target_running {
-            CommitTarget::Running
-        } else {
-            CommitTarget::Stopped
-        };
-        let outcome = mesh.commit(spec_b.clone(), target).await;
-        assert!(
-            matches!(outcome, Ok(Committed::AppliedWithFault(_))),
-            "a refused transition after the revoke still commits: {outcome:?}"
+        let slot_b = spec_b.slot().clone();
+        assert_eq!(
+            mesh.commit(spec_b, CommitTarget::Running).await,
+            Ok(Committed::Applied)
         );
-        assert!(
-            lock(&mesh.inner.current)
-                .spec
-                .as_ref()
-                .is_some_and(|current| current.same_slot(&spec_b)),
-            "the candidate is current"
-        );
-        assert_eq!(spawned.load(Ordering::SeqCst), 0);
+        let old = "100.64.0.9".parse().unwrap();
+        for _ in 0..2 {
+            mesh.stop().await;
+            assert_eq!(mesh.error(), None);
+            assert!(!mesh.running());
+            assert_eq!(slot_b.view().judge_addr(old), AddrVerdict::Refuse);
 
-        spec_b.slot().finish_close_deferred(attempt).run();
-        let refused = if target_running {
-            "start refused"
-        } else {
-            "stop refused"
-        };
-        assert_eq!(mesh.error().as_deref(), Some(refused));
-
-        let mut changes = spec_b.slot().watch();
-        assert_eq!(mesh.start_current().await, Committed::Applied);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while spawned.load(Ordering::SeqCst) == 0 || !spec_b.slot().is_phase_running() {
-                changes.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("starting the current node starts the candidate");
-        assert_eq!(mesh.error(), None, "the start cleared the fault");
+            assert_eq!(mesh.start_current().await, Committed::Applied);
+            assert!(mesh.running());
+            let view = slot_b.view();
+            assert_eq!(view.judge_addr(old), AddrVerdict::Wait(view.rev));
+        }
         mesh.stop().await;
     }
 
@@ -1688,16 +1551,6 @@ mod tests {
             "the Clear came after the plan"
         );
         mesh.stop().await;
-    }
-
-    #[tokio::test]
-    async fn a_candidate_whose_slot_refuses_to_stop_is_still_made_current() {
-        a_refused_candidate_is_made_current_and_started_later(false).await;
-    }
-
-    #[tokio::test]
-    async fn a_candidate_whose_slot_refuses_to_start_is_still_made_current() {
-        a_refused_candidate_is_made_current_and_started_later(true).await;
     }
 
     #[tokio::test]
@@ -2079,18 +1932,8 @@ mod tests {
             slot.failed_reason().as_deref(),
             Some("tailscale start cancelled")
         );
-        // `prepare_same_slot_commit` must report `Ready` (not `Kept`) on the failed slot, and
-        // `mesh.stop()` must converge immediately without spinning on a false/closed receipt.
         let live = AtomicBool::new(true);
-        assert!(matches!(
-            slot.prepare_same_slot_commit(
-                CommitTarget::Running,
-                &live,
-                &test_env(),
-                &SockOpts::default(),
-            ),
-            crate::slot::SameSlotDecision::Ready
-        ));
+        assert!(!slot.keep_running(Some(&live), &test_env(), &SockOpts::default()));
         tokio::time::timeout(Duration::from_secs(2), mesh.stop())
             .await
             .expect("mesh.stop() spun on receipt after pre-poll cancel");
@@ -2921,10 +2764,7 @@ mod tests {
 
         // 5. `Clear` detaches in-memory snapshot & awaits in-flight writes -> re-enabling same dir
         // reads fresh from disk (NEVER reuses pre-Clear memory) and releases Weak entry on drop.
-        assert_eq!(
-            mesh.start_current().await,
-            Committed::AppliedWithFault(START_REFUSED)
-        );
+        assert_eq!(mesh.start_current().await, Committed::Applied);
         let spec2_b = stage_spec(&mesh, cfg2, dir.clone(), vec![], Some(file.clone())).await;
         let slot2_b = spec2_b.slot().clone();
         assert_eq!(
@@ -2941,7 +2781,7 @@ mod tests {
         file.inner.broken.store(true, Ordering::SeqCst);
         assert!(matches!(
             slot2_b.apply(SlotEvent::Digest {
-                generation: 1,
+                generation: 2,
                 digest: digest(r#"{"state":"Running","self":{"id":"b","addrs":["100.64.0.2"]},"dns":{"forward":["unwritten-pre-clear.example"]}}"#),
                 links: &[],
             }),
@@ -3404,7 +3244,7 @@ mod tests {
         .unwrap();
         assert_eq!(starts.load(Ordering::SeqCst), 1);
 
-        // 2. Handover to B (attempt #2) with supervise paused so Closing stays observable.
+        // 2. Handover to B (attempt #2) with supervise paused.
         let spec_b = stage_spec(&mesh, cfg_for("node-b"), dir.clone(), vec![], None).await;
         let slot_b = spec_b.slot().clone();
         assert_eq!(
@@ -3440,7 +3280,7 @@ mod tests {
         assert_eq!(
             mesh.start_current().await,
             Committed::AppliedWithFault(START_REFUSED),
-            "start_current must not bypass Sealed when slot is Closing from a failed node"
+            "start_current must not bypass Sealed when the node of an unclosed slot has failed"
         );
         assert_eq!(starts.load(Ordering::SeqCst), 2);
         assert!(slot_b.is_sealed_terminal());
@@ -3483,8 +3323,7 @@ mod tests {
             r#"{"state":"Running","self":{"id":"b","addrs":["100.64.0.2"]},"dns":{"extra":[{"name":"solo.b2.test","type":"A","value":"100.64.0.11"}]}}"#,
         );
 
-        // 4. Stage leased candidate `c_mid` while Active, then the failed node moves B to Closing;
-        //    commit `c_mid` DURING Closing -> must assist Closing->Sealed, then reopen ONCE!
+        // 4. A leased candidate committed before the supervisor closes B reopens B once.
         let spec_c_mid = stage_spec(&mesh, cfg_for("node-b"), dir.clone(), vec![], None).await;
         assert!(spec_c_mid.slot().same_slot(&slot_b));
         b_b2.ended("boom-2".into());
@@ -4189,7 +4028,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mesh_control_reports_closing_failed_and_sealed_nodes_as_disconnected() {
+    async fn mesh_control_reports_ended_failed_and_sealed_nodes_as_disconnected() {
         let tracked = crate::testing::Tracked::new();
         let mesh = Mesh::new(test_platform(), tracked.tasks.clone(), None);
         for handover in [false, true] {
@@ -4197,15 +4036,17 @@ mod tests {
             if handover {
                 let _ = slot.apply(SlotEvent::Adopt(Arc::new(FrozenClaims::default())));
             }
-            slot.start_for_unit();
+            let generation = slot.start_for_unit();
             mesh.inner.active.store(slot.clone());
-            let mut teardown = slot.declare_teardown(TeardownEvent::Admin {
-                target: ClosingTarget::Failed,
-                reason: Some(ExitReason::NodeFailed("node failed".into())),
+            let ended = slot.apply(SlotEvent::Fail {
+                attempt_id: 1,
+                generation,
+                reason: ExitReason::NodeFailed("node failed".into()),
             });
-            for closing in [true, false] {
-                if !closing {
-                    slot.finish_close(std::mem::take(&mut teardown).revoke());
+            assert!(matches!(ended, ApplyResult::Applied));
+            for closed in [false, true] {
+                if closed {
+                    slot.close(Close::Stopped).run();
                     assert_eq!(slot.is_sealed_terminal(), handover);
                 }
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

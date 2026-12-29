@@ -1,3 +1,5 @@
+mod dial;
+
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +15,8 @@ use crate::shared::Place;
 use crate::smart::{
     Budget, Cut, FailKind, Failed, Left, Owner, SmartFlow, Stamp, Stored, Traffic, hashed, run,
 };
+
+pub use self::dial::{Before, SmartAttempt, SmartDial};
 
 /// A smart group on a chain, with the member of it the chain went through.
 struct OnChain<'a> {
@@ -132,7 +136,7 @@ impl Outbounds {
     }
 
     /// The attempt through `chain` was left early, by no fault of its member.
-    pub fn smart_dial_cut(&self, epoch: u64, chain: &[Arc<str>]) {
+    fn smart_dial_cut(&self, epoch: u64, chain: &[Arc<str>]) {
         self.shared.network.publish_on(epoch, || {
             for on in self.smart_on(chain) {
                 on.owner.state().dial_cut(on.member);
@@ -185,11 +189,7 @@ impl Outbounds {
             let members = group.members();
             let own: Vec<(Arc<str>, bool)> = results
                 .iter()
-                .filter(|(node, _)| {
-                    members
-                        .find(node.name())
-                        .is_some_and(|member| member.same(node))
-                })
+                .filter(|(node, _)| members.names().is_current(node.name()))
                 .map(|(node, answered)| (node.name().clone(), *answered))
                 .collect();
             if !own.is_empty() {
@@ -214,7 +214,11 @@ impl Outbounds {
         self.move_network(network, || self.reset_sessions());
         self.link_changed();
         for group in &self.groups {
-            if matches!(group.policy(), Policy::UrlTest { .. } | Policy::Fallback) {
+            let retests = match group.policy() {
+                Policy::UrlTest { .. } | Policy::Fallback => true,
+                Policy::Select { .. } | Policy::Smart { .. } | Policy::LoadBalance(_) => false,
+            };
+            if retests {
                 group.checks().for_each(|check| check.retest());
             }
         }
@@ -310,14 +314,14 @@ impl Outbounds {
         self.shared.unsaved.moved().await;
     }
 
-    pub fn smart_retryable(err: &io::Error) -> bool {
+    pub(crate) fn smart_retryable(err: &io::Error) -> bool {
         matches!(
             fail_kind(err),
             Some(FailKind::Timeout | FailKind::Refused | FailKind::Other)
         )
     }
 
-    pub fn smart_returnable(err: &io::Error) -> bool {
+    pub(crate) fn smart_returnable(err: &io::Error) -> bool {
         fail_kind(err).is_some()
     }
 
@@ -334,7 +338,7 @@ impl Outbounds {
 
     /// Whether an attempt through `chain` may be cut short: not in a pinned group, nor when no member left untried is
     /// both live and routable. An ejected member is a redial's last resort, only for after a failure.
-    pub fn smart_has_more(
+    pub(crate) fn smart_has_more(
         &self,
         chain: &[Arc<str>],
         meta: &FlowMeta,
@@ -357,11 +361,11 @@ impl Outbounds {
         self.has_route(&members, &live, meta, host)
     }
 
-    pub fn smart_member(&self, chain: &[Arc<str>]) -> Option<Arc<str>> {
+    pub(crate) fn smart_member(&self, chain: &[Arc<str>]) -> Option<Arc<str>> {
         self.smart_on(chain).next().map(|on| on.member.clone())
     }
 
-    pub fn smart_retry(
+    pub(crate) fn smart_retry(
         &self,
         chain: &[Arc<str>],
         meta: &FlowMeta,
@@ -382,7 +386,7 @@ impl Outbounds {
         self.route_through(&on, &members, order, meta, host, Touch::Yes)
     }
 
-    pub fn smart_return(
+    pub(crate) fn smart_return(
         &self,
         chain: &[Arc<str>],
         meta: &FlowMeta,

@@ -132,8 +132,8 @@ impl TailscaleSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Committed {
     Applied,
-    /// The goal is in force but its slot refused the transition; `Mesh::error` reports why
-    /// until a later start clears it.
+    /// The node failed before it took over from another, and only a new commit starts it again;
+    /// `Mesh::error` reports why.
     AppliedWithFault(&'static str),
 }
 

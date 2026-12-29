@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::sync::lock;
-use concord_common::{CoreError, Excerpt, FlowMeta, OutboundKind, is_refused};
+use concord_common::{CoreError, Excerpt, FlowMeta, Network, OutboundKind, is_refused};
 use concord_config::group::GroupKind;
 use concord_config::members::{Selection, selected};
 use concord_platform::is_local_exhaustion;
@@ -250,9 +250,23 @@ impl Group {
         self.smart.is_some()
     }
 
-    /// Select, url-test, smart and fallback take a manual pick.
     pub fn is_selectable(&self) -> bool {
-        !self.is_load_balance()
+        match self.parts.policy {
+            Policy::Select { .. }
+            | Policy::UrlTest { .. }
+            | Policy::Smart { .. }
+            | Policy::Fallback => true,
+            Policy::LoadBalance(_) => false,
+        }
+    }
+
+    /// A fallback or load balancer only counts TCP, as mihomo's `ListenPacketContext` of those never reports.
+    pub(crate) fn counts_failed_dials(&self, network: Network) -> bool {
+        match self.parts.policy {
+            Policy::UrlTest { .. } | Policy::Smart { .. } => true,
+            Policy::Fallback | Policy::LoadBalance(_) => network == Network::Tcp,
+            Policy::Select { .. } => false,
+        }
     }
 
     pub fn empty_fallback(&self) -> &Arc<Leaf> {
@@ -272,10 +286,10 @@ impl Group {
     }
 
     fn watches_health(&self) -> bool {
-        matches!(
-            self.parts.policy,
-            Policy::UrlTest { .. } | Policy::Smart { .. } | Policy::Fallback
-        )
+        match self.parts.policy {
+            Policy::UrlTest { .. } | Policy::Smart { .. } | Policy::Fallback => true,
+            Policy::Select { .. } | Policy::LoadBalance(_) => false,
+        }
     }
 
     pub(crate) fn test_timeout(&self) -> Duration {

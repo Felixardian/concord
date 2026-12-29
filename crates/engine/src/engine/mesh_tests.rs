@@ -1169,7 +1169,7 @@ async fn live_reload_binds_dns_exchange_dns_listen_and_tailscale_outbound_per_ge
             } else {
                 (Ipv4Addr::new(100, 64, 10, 1), "100.64.10.1", aa, pa)
             };
-            let dns_handler: StubDnsHandler = Arc::new(move |query, answer, _| {
+            let dns_handler: StubDnsHandler = Arc::new(move |query, answer| {
                 asked.fetch_add(1, Ordering::SeqCst);
                 let reply = dns_a_reply(query, Some(sentinel_ip));
                 let _ = answer.send(Ok(reply));
@@ -1423,7 +1423,7 @@ async fn go_async_failed_same_config_reload_keeps_remembered_suffix_waiting_unti
                 *lock(&b1) = Some(bridge);
                 node
             } else {
-                let dns_handler: StubDnsHandler = Arc::new(|query, answer, _| {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
                     let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 30, 3)));
                     let _ = answer.send(Ok(reply));
                 });
@@ -1554,7 +1554,7 @@ async fn retired_unsettled_generation_unblocks_dns_wait_with_not_connected_and_z
         Arc::new(move |start, tasks| {
             let (aa, ab, ba, sb) = (aa.clone(), ab.clone(), ba.clone(), sb.clone());
             if start.config().state_dir.ends_with("ts-b") {
-                let dns_handler: StubDnsHandler = Arc::new(move |query, answer, _| {
+                let dns_handler: StubDnsHandler = Arc::new(move |query, answer| {
                     ab.fetch_add(1, Ordering::SeqCst);
                     let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 20, 2)));
                     let _ = answer.send(Ok(reply));
@@ -1573,7 +1573,7 @@ async fn retired_unsettled_generation_unblocks_dns_wait_with_not_connected_and_z
                 sb.fetch_add(1, Ordering::SeqCst);
                 node
             } else {
-                let dns_handler: StubDnsHandler = Arc::new(move |query, answer, _| {
+                let dns_handler: StubDnsHandler = Arc::new(move |query, answer| {
                     aa.fetch_add(1, Ordering::SeqCst);
                     let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 10, 1)));
                     let _ = answer.send(Ok(reply));
@@ -1700,7 +1700,7 @@ async fn go_async_failed_between_stage_and_reconcile_keeps_remembered_suffix_wai
                 *lock(&b1) = Some(bridge);
                 node
             } else {
-                let dns_handler: StubDnsHandler = Arc::new(|query, answer, _| {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
                     let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 40, 4)));
                     let _ = answer.send(Ok(reply));
                 });
@@ -1939,7 +1939,7 @@ async fn a_node_that_ends_before_its_launch_is_registered_never_leaks_and_is_sta
                 bridge.ends("failed before launch registration");
                 node
             } else {
-                let dns_handler: StubDnsHandler = Arc::new(|query, answer, _| {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
                     let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 52, 2)));
                     let _ = answer.send(Ok(reply));
                 });
@@ -2163,7 +2163,7 @@ async fn an_end_between_stage_and_reconcile_restarts_and_seals_a_late_digest() {
                     b1r.notify_one();
                     node
                 } else {
-                    let dns_handler: StubDnsHandler = Arc::new(|query, answer, _| {
+                    let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
                         let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 61, 1)));
                         let _ = answer.send(Ok(reply));
                     });
@@ -2374,7 +2374,7 @@ async fn ephemeral_in_memory_suffixes_survive_same_slot_restart_without_upstream
                 *lock(&b1) = Some(bridge);
                 node
             } else {
-                let dns_handler: StubDnsHandler = Arc::new(|query, answer, _| {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
                     let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 62, 2)));
                     let _ = answer.send(Ok(reply));
                 });
@@ -2544,7 +2544,7 @@ async fn register_launch_rejection_blocks_second_starter_until_old_node_drop_com
                 node
             } else {
                 s2e.fetch_add(1, Ordering::SeqCst);
-                let dns_handler: StubDnsHandler = Arc::new(|query, answer, _| {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
                     let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 63, 3)));
                     let _ = answer.send(Ok(reply));
                 });
@@ -2714,7 +2714,7 @@ async fn retired_in_flight_query_paused_before_recheck_absorbs_late_callbacks() 
         Arc::new(move |start, tasks| {
             let (aa, ab, ba, sb) = (aa.clone(), ab.clone(), ba.clone(), sb.clone());
             if start.config().state_dir.ends_with("ts-b") {
-                let dns_handler: StubDnsHandler = Arc::new(move |query, answer, _| {
+                let dns_handler: StubDnsHandler = Arc::new(move |query, answer| {
                     ab.fetch_add(1, Ordering::SeqCst);
                     let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 20, 2)));
                     let _ = answer.send(Ok(reply));
@@ -2733,7 +2733,7 @@ async fn retired_in_flight_query_paused_before_recheck_absorbs_late_callbacks() 
                 sb.fetch_add(1, Ordering::SeqCst);
                 node
             } else {
-                let dns_handler: StubDnsHandler = Arc::new(move |query, answer, _| {
+                let dns_handler: StubDnsHandler = Arc::new(move |query, answer| {
                     aa.fetch_add(1, Ordering::SeqCst);
                     let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 10, 1)));
                     let _ = answer.send(Ok(reply));
@@ -2942,7 +2942,7 @@ async fn ephemeral_explicit_stop_and_start_preserves_in_memory_suffixes_without_
                     node
                 } else {
                     s2e.notify_one();
-                    let dns_handler: StubDnsHandler = Arc::new(|query, answer, _| {
+                    let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
                         let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 64, 4)));
                         let _ = answer.send(Ok(reply));
                     });
@@ -3137,7 +3137,7 @@ async fn ephemeral_failed_before_stage_then_same_config_reload_waits_without_ups
                 *lock(&b1) = Some(bridge);
                 node
             } else {
-                let dns_handler: StubDnsHandler = Arc::new(|query, answer, _| {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
                     let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 65, 5)));
                     let _ = answer.send(Ok(reply));
                 });
@@ -3275,7 +3275,7 @@ async fn slot_rebuild_with_pending_suffix_write_keeps_profile_upstream_dns_at_ze
                 *lock(&b1) = Some(bridge);
                 node
             } else {
-                let dns_handler: StubDnsHandler = Arc::new(|query, answer, _| {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
                     let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 66, 6)));
                     let _ = answer.send(Ok(reply));
                 });
@@ -3470,7 +3470,7 @@ async fn same_dir_identity_change_waits_for_old_node_stop_and_keeps_profile_upst
                 *lock(&b1) = Some(bridge);
                 node
             } else {
-                let dns_handler: StubDnsHandler = Arc::new(|query, answer, _| {
+                let dns_handler: StubDnsHandler = Arc::new(|query, answer| {
                     let reply = dns_a_reply(query, Some(Ipv4Addr::new(100, 64, 77, 7)));
                     let _ = answer.send(Ok(reply));
                 });
@@ -4642,7 +4642,7 @@ impl ClaimRig {
             let (bridges, mesh_asked) = (bridges.clone(), mesh_asked.clone());
             Arc::new(move |start, tasks| {
                 let (bridges, mesh_asked) = (bridges.clone(), mesh_asked.clone());
-                let dns: StubDnsHandler = Arc::new(move |query, reply, _| {
+                let dns: StubDnsHandler = Arc::new(move |query, reply| {
                     mesh_asked.fetch_add(1, Ordering::SeqCst);
                     let answered = answer.map(|ip| dns_a_reply(query, Some(ip.into())));
                     let _ = reply.send(answered.map_err(std::io::Error::other));
@@ -4732,6 +4732,7 @@ impl ClaimRig {
         let request = UpstreamRequest {
             flow,
             hold: false,
+            retry: false,
             http: None,
         };
         let dialer = self.engine.env.tunnel.upstream_dialer();

@@ -41,12 +41,13 @@ pub use group::{Emptiness, Group, Members, Pick, Policy, Touch};
 pub use health::{DelayRecord, HealthSnapshot, NodeHealth, Outcome, StatusRanges, UrlHealth};
 pub use node::{Ghost, Item, Leaf, Node};
 pub use outbounds::{
-    DialFailure, Outbounds, Prepared, Resolved, Route, SelectError, Staged, node_exit,
+    Before, DialFailure, Outbounds, Prepared, Resolved, Route, SelectError, SmartAttempt,
+    SmartDial, Staged, node_exit,
 };
 pub use provider::{Claim, ProviderNodes, ProxyProvider, SubscriptionInfo, VehicleType};
 pub use public_suffix::registrable_domain;
 pub use selection::SelectionStore;
-pub use smart::{Budget, Cut, FlowEnd, Redial, Slow, SmartFlow, SmartMemory, Traffic, Verdict};
+pub use smart::{Budget, Cut, FlowEnd, SmartFlow, SmartMemory, Traffic};
 pub use strategy::Strategy;
 pub use urltest::{DelayTarget, DelayTest};
 pub use views::{GroupView, NodeStateView, NodeView, ProxyView, ProxyViews};

@@ -41,7 +41,8 @@ pub(crate) enum GateReject {
     StaleRev,
 }
 
-/// Lock order: never acquired under another of the mesh's locks.
+/// Lock order: the slot's lock comes first, as closing a slot revokes its node. What runs under
+/// this one takes neither that lock nor `Mesh.current`, and never waits.
 pub(crate) struct NodeSlot {
     rev: AtomicU64,
     inner: Mutex<NodeSlotInner>,
@@ -67,7 +68,7 @@ impl NodeSlot {
         self.rev.store(rev, Ordering::SeqCst);
     }
 
-    /// One-way revocation (Step 2 of teardown). Idempotent; must be called off slot/current locks.
+    /// One-way and idempotent. Returns once no call is being made on the node.
     pub(crate) fn revoke(&self) {
         lock(&self.inner).stage = GateStage::Revoked;
     }
@@ -164,42 +165,6 @@ impl Attempt {
             node_tasks,
         )
     }
-
-    pub(crate) fn revoke(&self) {
-        self.node.revoke();
-    }
-
-    pub(crate) fn teardown(&self) -> Teardown {
-        Teardown(Some(self.clone()))
-    }
-}
-
-#[must_use]
-#[derive(Default)]
-pub(crate) struct Teardown(Option<Attempt>);
-
-impl Teardown {
-    /// Off the current and slot locks, as `Attempt::revoke` is.
-    pub(crate) fn revoke(self) -> Revoked {
-        Revoked(self.0.map(|attempt| {
-            attempt.revoke();
-            attempt.id
-        }))
-    }
-
-    pub(crate) fn into_stop(self) -> Option<CancellationToken> {
-        self.0.map(|attempt| attempt.stop)
-    }
-}
-
-#[must_use]
-#[derive(Clone, Copy)]
-pub(crate) struct Revoked(Option<u64>);
-
-impl Revoked {
-    pub(crate) fn is(self, attempt: &Attempt) -> bool {
-        self.0 == Some(attempt.id)
-    }
 }
 
 struct AttemptExitState {
@@ -209,8 +174,8 @@ struct AttemptExitState {
 }
 
 /// Sole teardown owner for one start attempt: constructed BEFORE `node_tasks.spawn(run_start(..))`
-/// and transferred synchronously into `supervise` inside `Launch::spawn_supervise`. Runs the
-/// shared 3-step teardown (declare if still Active -> off-lock revoke -> idempotent publish)
+/// and transferred synchronously into `supervise` inside `Launch::spawn_supervise`. Closes the
+/// slot if the attempt is still the one in it, then drops the node.
 pub(crate) struct AttemptExit(Option<AttemptExitState>);
 
 impl AttemptExit {

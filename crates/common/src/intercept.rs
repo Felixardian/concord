@@ -156,6 +156,8 @@ pub struct UpstreamRequest {
     pub flow: InterceptFlow,
     /// Keep the connection out of the table until `Upstream::held` is released.
     pub hold: bool,
+    /// Another try of a connection for the same client: the groups are not told of its failed dial.
+    pub retry: bool,
     /// The request the connection is for, read in the clear, for the HTTP rules.
     pub http: Option<Arc<HttpFacts>>,
 }
@@ -231,6 +233,7 @@ impl Route {
                 chain: chain.to_vec(),
                 rule,
                 error: CoreError::Rejected("rejected by the rules".to_string()).into(),
+                record: None,
             }),
             RouteDecision::Dial(plan) => plan.dial(request).await,
         }
@@ -279,6 +282,9 @@ pub struct DialFailure {
     pub chain: Vec<Arc<str>>,
     pub rule: Option<RuleLabel>,
     pub error: io::Error,
+    /// The failed connection, for [`UpstreamDialer::list_failed`]; only of a dial with
+    /// [`UpstreamRequest::hold`].
+    pub record: Option<Arc<ConnRecord>>,
 }
 
 impl From<io::Error> for DialFailure {
@@ -287,6 +293,7 @@ impl From<io::Error> for DialFailure {
             chain: Vec::new(),
             rule: None,
             error,
+            record: None,
         }
     }
 }
@@ -313,6 +320,9 @@ pub trait UpstreamDialer: Send + Sync {
         chain: &[Arc<str>],
         rule: Option<&RuleLabel>,
     ) -> Option<Arc<ConnTag>>;
+
+    /// Lists the connection of a [`DialFailure`] whose client is closed for it.
+    fn list_failed(&self, _record: Arc<ConnRecord>) {}
 }
 
 #[cfg(test)]
@@ -349,6 +359,7 @@ mod tests {
                 dns_queries: Vec::new(),
             },
             hold: false,
+            retry: false,
             http: None,
         }
     }

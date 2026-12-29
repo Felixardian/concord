@@ -3,10 +3,10 @@ use std::time::Duration;
 
 use concord_common::{Address, Network};
 
-use super::{Found, Outbounds, dummy_flow};
+use super::{Outbounds, dummy_flow};
 use crate::group::{Group, Policy};
 use crate::health::History;
-use crate::node::Node;
+use crate::node::{Item, Node};
 use crate::selection::Probing;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -66,7 +66,7 @@ impl Outbounds {
     /// nothing: the pick and the pending one stand until [`Self::publish_selection`].
     pub fn prepare_selection(&self, group: &str, proxy: &str) -> Result<Prepared, SelectError> {
         let target = match self.lookup(group) {
-            Some(Found::Node(Node::Group(target))) => target,
+            Some(Item::Live(Node::Group(target))) => target,
             Some(_) => return Err(SelectError::NotSelectable),
             None => return Err(SelectError::NoGroup),
         };

@@ -26,25 +26,14 @@ use tokio_util::sync::CancellationToken;
 use crate::check::{self, Check};
 use crate::error::{GroupError, ProviderError};
 use crate::first_write::FirstWrite;
-use crate::group::{Group, Pick, Policy, Touch};
-use crate::node::{Ghost, Item, Leaf, Node};
+use crate::group::{Group, Pick, Touch};
+use crate::node::{Item, Leaf, Node};
 use crate::provider::{self, ProviderNodes, ProxyProvider};
 use crate::shared::Shared;
 
 use self::references::Referenced;
 pub use self::select::{Prepared, SelectError, Staged};
-pub use self::smart::DialFailure;
-
-pub(crate) enum Entry {
-    Leaf(Arc<Leaf>),
-    Group(Arc<Group>),
-    Ghost(Arc<Ghost>),
-}
-
-pub(crate) enum Found {
-    Node(Node),
-    Ghost(Arc<Ghost>),
-}
+pub use self::smart::{Before, DialFailure, SmartAttempt, SmartDial};
 
 pub struct Route {
     pub leaf: Arc<dyn Outbound>,
@@ -166,7 +155,7 @@ pub struct Outbounds {
     pub(crate) shared: Arc<Shared>,
     env: ArcSwap<DialEnv>,
     me: Weak<Outbounds>,
-    table: HashMap<Arc<str>, Entry>,
+    table: HashMap<Arc<str>, Item>,
     groups: Vec<Arc<Group>>,
     builtin_global: bool,
     node_order: Vec<Arc<str>>,
@@ -207,7 +196,7 @@ impl Outbounds {
         &self.node_order
     }
 
-    pub(crate) fn table(&self) -> &HashMap<Arc<str>, Entry> {
+    pub(crate) fn table(&self) -> &HashMap<Arc<str>, Item> {
         &self.table
     }
 
@@ -260,31 +249,24 @@ impl Outbounds {
     }
 
     /// No provider's node takes a name the profile has, not even that of one it dropped.
-    pub(crate) fn lookup(&self, name: &str) -> Option<Found> {
-        if let Some(entry) = self.table.get(name) {
-            return Some(match entry {
-                Entry::Leaf(leaf) => Found::Node(Node::Leaf(leaf.clone())),
-                Entry::Group(group) => Found::Node(Node::Group(group.clone())),
-                Entry::Ghost(ghost) => Found::Ghost(ghost.clone()),
-            });
+    pub(crate) fn lookup(&self, name: &str) -> Option<Item> {
+        if let Some(item) = self.table.get(name) {
+            return Some(item.clone());
         }
         let (_, snapshot, index) = self.provider_node(name)?;
-        Some(match snapshot.items().get(index)? {
-            Item::Live(node) => Found::Node(node.clone()),
-            Item::Ghost(ghost) => Found::Ghost(ghost.clone()),
-        })
+        snapshot.items().get(index).cloned()
     }
 
     pub fn node(&self, name: &str) -> Option<Node> {
         match self.lookup(name)? {
-            Found::Node(node) => Some(node),
-            Found::Ghost(_) => None,
+            Item::Live(node) => Some(node),
+            Item::Ghost(_) => None,
         }
     }
 
     pub fn group(&self, name: &str) -> Option<Arc<Group>> {
         match self.lookup(name)? {
-            Found::Node(Node::Group(group)) => Some(group),
+            Item::Live(Node::Group(group)) => Some(group),
             _ => None,
         }
     }
@@ -328,8 +310,8 @@ impl Outbounds {
         chains: Chains,
     ) -> Resolved {
         match self.lookup(name) {
-            Some(Found::Node(node)) => self.walk_with(node, flow, host, touch, chains),
-            Some(Found::Ghost(ghost)) => Resolved::Rejected(Arc::from(format!(
+            Some(Item::Live(node)) => self.walk_with(node, flow, host, touch, chains),
+            Some(Item::Ghost(ghost)) => Resolved::Rejected(Arc::from(format!(
                 "proxy {} is not supported by this core: {}",
                 ghost.name, ghost.reason
             ))),
@@ -432,7 +414,7 @@ impl Outbounds {
 
     fn chain_group(&self, name: &str) -> Option<&Arc<Group>> {
         match self.table.get(name)? {
-            Entry::Group(group) => Some(group),
+            Item::Live(Node::Group(group)) => Some(group),
             _ => None,
         }
     }
@@ -516,17 +498,14 @@ impl Outbounds {
     }
 
     fn each_leaf(&self, mut visit: impl FnMut(&dyn Outbound)) {
-        for entry in self.table.values() {
-            if let Entry::Leaf(leaf) = entry {
+        let mut visit = |item: &Item| {
+            if let Item::Live(Node::Leaf(leaf)) = item {
                 visit(&**leaf.outbound());
             }
-        }
+        };
+        self.table.values().for_each(&mut visit);
         for provider in &self.providers {
-            for item in provider.nodes().items() {
-                if let Item::Live(Node::Leaf(leaf)) = item {
-                    visit(&**leaf.outbound());
-                }
-            }
+            provider.nodes().items().iter().for_each(&mut visit);
         }
     }
 
@@ -607,8 +586,7 @@ impl Outbounds {
     }
 
     /// Counts a failed dial against the groups it went through, which test
-    /// their members after enough failures. A fallback or load balancer only
-    /// counts TCP, as mihomo's `ListenPacketContext` of those never reports.
+    /// their members after enough failures.
     pub fn note_dial_failed(
         &self,
         chain: &[Arc<str>],
@@ -617,15 +595,10 @@ impl Outbounds {
         err: &io::Error,
     ) {
         for (position, name) in chain.iter().enumerate().skip(1) {
-            let Some(Entry::Group(group)) = self.table.get(name) else {
+            let Some(group) = self.chain_group(name) else {
                 continue;
             };
-            let counts = match group.policy() {
-                Policy::UrlTest { .. } | Policy::Smart { .. } => true,
-                Policy::Fallback | Policy::LoadBalance(_) => network == Network::Tcp,
-                _ => false,
-            };
-            if !counts {
+            if !group.counts_failed_dials(network) {
                 continue;
             }
             let child = (position == 1).then_some(leaf_kind);
@@ -651,16 +624,8 @@ impl Outbounds {
         stream: BoxStream,
     ) -> BoxStream {
         let counted = chain.iter().skip(1).any(|name| {
-            matches!(
-                self.table.get(name),
-                Some(Entry::Group(group)) if matches!(
-                    group.policy(),
-                    Policy::UrlTest { .. }
-                        | Policy::Smart { .. }
-                        | Policy::Fallback
-                        | Policy::LoadBalance(_)
-                )
-            )
+            self.chain_group(name)
+                .is_some_and(|group| group.counts_failed_dials(Network::Tcp))
         });
         if !counted || !stream.needs_handshake() {
             return stream;
@@ -683,7 +648,7 @@ impl Outbounds {
 
     pub(crate) fn note_dial_succeeded(&self, chain: &[Arc<str>]) {
         for name in chain.iter().skip(1) {
-            if let Some(Entry::Group(group)) = self.table.get(name) {
+            if let Some(group) = self.chain_group(name) {
                 group.dial_succeeded();
             }
         }

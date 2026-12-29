@@ -10,7 +10,6 @@ use concord_tailscale::Digest;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::attempt::Teardown;
 use crate::claims::{Claims, under_any};
 use crate::launch::{Attempt, Launch};
 pub(crate) use crate::receipts::{
@@ -85,12 +84,13 @@ pub(crate) enum SlotPhase {
         tunnel_ver: u64,
         tunnel: TunnelState,
     },
-    Closing {
+    /// The node ended by itself and its attempt is still to be closed. The view of the running
+    /// node stays published, so its addresses are refused and not left to the rules.
+    Ended {
         authority: Authority,
         attempt: Attempt,
         launch: Option<Arc<Launch>>,
-        plan: ClosePlan,
-        reason: Option<ExitReason>,
+        reason: String,
     },
     Failed {
         authority: Authority,
@@ -111,7 +111,7 @@ impl SlotPhase {
             Self::Staged { authority }
             | Self::Stopped { authority }
             | Self::Active { authority, .. }
-            | Self::Closing { authority, .. }
+            | Self::Ended { authority, .. }
             | Self::Failed { authority, .. } => authority.clone(),
             Self::Sealed { frozen, .. } | Self::Retired { frozen, .. } => {
                 Authority::Frozen(frozen.clone())
@@ -121,19 +121,9 @@ impl SlotPhase {
 
     pub(crate) fn view_status(&self) -> ViewStatus {
         match self {
-            Self::Failed { reason, .. } | Self::Sealed { reason, .. } => {
-                ViewStatus::Simple(MeshState::Failed, reason.clone())
-            }
-            Self::Closing {
-                plan: ClosePlan::Failed(_) | ClosePlan::Sealed(_),
-                reason,
-                ..
-            } => ViewStatus::Simple(
-                MeshState::Failed,
-                reason
-                    .as_ref()
-                    .map_or_else(String::new, |r| r.as_str().into()),
-            ),
+            Self::Ended { reason, .. }
+            | Self::Failed { reason, .. }
+            | Self::Sealed { reason, .. } => ViewStatus::Simple(MeshState::Failed, reason.clone()),
             Self::Active { launch: None, .. } => {
                 ViewStatus::Simple(MeshState::Starting, String::new())
             }
@@ -157,7 +147,7 @@ impl SlotPhase {
     pub(crate) fn is_unhealthy(&self) -> bool {
         matches!(
             self,
-            Self::Failed { .. } | Self::Sealed { .. } | Self::Retired { .. } | Self::Closing { .. }
+            Self::Failed { .. } | Self::Sealed { .. } | Self::Retired { .. } | Self::Ended { .. }
         )
     }
 
@@ -173,9 +163,11 @@ impl SlotPhase {
         matches!(self, Self::Active { .. })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn is_closing(&self) -> bool {
-        matches!(self, Self::Closing { .. })
+    pub(crate) fn attempt(&self) -> Option<&Attempt> {
+        match self {
+            Self::Active { attempt, .. } | Self::Ended { attempt, .. } => Some(attempt),
+            _ => None,
+        }
     }
 
     pub(crate) fn allows_entry(&self) -> bool {
@@ -195,18 +187,10 @@ impl SlotPhase {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClosingTarget {
+pub(crate) enum Close {
     Stopped,
-    Failed,
+    Failed(ExitReason),
     Retired,
-}
-
-pub(crate) enum ClosePlan {
-    Stopped(Authority),
-    Failed(Authority),
-    Sealed(Arc<FrozenClaims>),
-    Retired(Arc<FrozenClaims>),
 }
 
 pub(crate) enum TunnelState {
@@ -293,7 +277,7 @@ pub(crate) fn bump_watch(events: &watch::Sender<u64>) {
 }
 
 /// Shared runtime dial environment and socket options for one node generation, updated in place
-/// by `prepare_start_current` / `prepare_same_slot_commit` across `Active` sub-phases.
+/// by `keep_running` and `swap_env` while the slot is `Active`.
 #[derive(Clone)]
 pub(crate) struct GenerationEnv {
     pub(crate) env: Arc<ArcSwap<DialEnv>>,
@@ -340,11 +324,9 @@ pub(crate) enum TunnelUpdate {
 pub(crate) enum ExitReason {
     StartCancelled,
     StopTimedOut,
-    Halted,
     NodeFailed(String),
     StackDriverEnded,
     HandoverLost(&'static str),
-    Refused(&'static str),
     SupervisorDropped,
 }
 
@@ -354,9 +336,8 @@ impl ExitReason {
             Self::NodeFailed(why) => why,
             Self::StartCancelled => "tailscale start cancelled",
             Self::StopTimedOut => "tailscale previous node stop timed out",
-            Self::Halted => "tailscale mesh halted",
             Self::StackDriverEnded => "tailscale stack driver exited unexpectedly",
-            Self::HandoverLost(why) | Self::Refused(why) => why,
+            Self::HandoverLost(why) => why,
             Self::SupervisorDropped => "tailscale supervisor stopped",
         }
     }
@@ -422,12 +403,8 @@ pub(crate) enum SlotEvent<'a> {
 pub(crate) enum ApplyResult {
     Applied,
     LeaseAcquired,
-    Started {
-        generation: u64,
-    },
+    Started { generation: u64 },
     Rejected,
-    /// A commit asked for it, and this is the fault the commit reports.
-    Refused(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -610,20 +587,6 @@ impl PublishedView {
     }
 }
 
-pub(crate) enum TeardownEvent {
-    /// Administrative teardown (`Halt`, `Clear`, `Retire`, `ConfigureStopped`).
-    Admin {
-        target: ClosingTarget,
-        reason: Option<ExitReason>,
-    },
-    /// Attempt-scoped failure (the end of the node, `supervise` RX/stack exit, `AttemptExit`).
-    AttemptFail {
-        attempt_id: u64,
-        generation: u64,
-        reason: ExitReason,
-    },
-}
-
 enum AddrOwner {
     Live,
     Frozen,
@@ -638,19 +601,6 @@ pub enum CommitTarget {
     Stopped,
     /// A node that already runs the same configuration is kept.
     Running,
-}
-
-/// Atomic single-slot-lock decision for `start_current` and same-slot candidate commits.
-pub(crate) enum SameSlotDecision {
-    /// Slot was kept alive (or already quiescently stopped for `ConfigureStopped`).
-    Kept,
-    /// Slot is `Retired` (or `Sealed` for `start_current`) and cannot proceed.
-    Terminal,
-    /// Slot has an active (just declared `Closing`) or already-`Closing` attempt whose teardown
-    /// must finish via Step 2 (`revoke`) + Step 3 (`finish_close`) before any new start/reopen.
-    AssistTeardown(Teardown),
-    /// Slot is quiescent (`Staged`/`Stopped`/`Failed`, or `Sealed` for candidate `reopen`).
-    Ready,
 }
 
 /// RAII lease held from `Mesh::stage` until its commit completes (or the staged build

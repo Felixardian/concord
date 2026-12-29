@@ -403,6 +403,7 @@ impl Session {
         let request = UpstreamRequest {
             flow: flow.clone(),
             hold: false,
+            retry: false,
             http: Some(http.clone()),
         };
         let route = match dialer.route(&request).await {

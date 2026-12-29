@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
+use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,8 +10,12 @@ use tokio::time::Instant;
 
 use crate::rules::BodyRewrite;
 use crate::script::ScriptError;
+use crate::undecrypted::Undecrypted;
 
 const TELL_AGAIN: Duration = Duration::from_secs(60);
+
+/// Hosts told of at once; past them the counts start over.
+const MAX_TOLD_HOSTS: usize = 256;
 
 /// The copies of a body alive at once while it is worked on: as it came, decoded, as the work
 /// returned it, and on its way out.
@@ -23,7 +29,6 @@ pub(crate) enum Shortage {
     Memory,
     Pressure,
     Bodies,
-    Sessions,
     Size,
     Encoding,
     Depth,
@@ -46,7 +51,6 @@ impl fmt::Display for Shortage {
             Shortage::Turn => "it got no turn in time",
             Shortage::Time => "it did not finish in time",
             Shortage::Failed => "it failed",
-            Shortage::Sessions => "as many connections as allowed are decrypted already",
         })
     }
 }
@@ -77,6 +81,35 @@ struct Told {
     since: u32,
 }
 
+/// What to add to the line of `key`, `None` while the last one is under [`TELL_AGAIN`] old.
+fn due<K: Eq + Hash>(told: &mut HashMap<K, Told>, key: K) -> Option<String> {
+    let now = Instant::now();
+    told.retain(|_, told| told.since > 0 || now.duration_since(told.at) < TELL_AGAIN);
+    let first = Told { at: now, since: 0 };
+    let since = match told.entry(key) {
+        Entry::Vacant(new) => {
+            new.insert(first);
+            0
+        }
+        Entry::Occupied(mut told) if now.duration_since(told.get().at) < TELL_AGAIN => {
+            let since = &mut told.get_mut().since;
+            *since = since.saturating_add(1);
+            return None;
+        }
+        Entry::Occupied(mut told) => told.insert(first).since,
+    };
+    Some(match since {
+        0 => String::new(),
+        more => format!(" ({more} more since last told)"),
+    })
+}
+
+#[derive(Default)]
+struct ToldAll {
+    work: HashMap<(Shortage, String), Told>,
+    hosts: HashMap<(Undecrypted, String), Told>,
+}
+
 pub struct MemoryLine {
     pub below: u64,
     pub armed: u64,
@@ -85,7 +118,7 @@ pub struct MemoryLine {
 
 pub(crate) struct Room {
     line: Option<MemoryLine>,
-    told: Mutex<HashMap<(Shortage, String), Told>>,
+    told: Mutex<ToldAll>,
 }
 
 impl Room {
@@ -120,33 +153,38 @@ impl Room {
     }
 
     pub(crate) fn tell(&self, why: Shortage, work: &str, host: &str) {
-        let now = Instant::now();
-        let mut told = lock(&self.told);
-        told.retain(|_, told| told.since > 0 || now.duration_since(told.at) < TELL_AGAIN);
-        let since = match told.get_mut(&(why, work.to_owned())) {
-            Some(told) if now.duration_since(told.at) < TELL_AGAIN => {
-                told.since = told.since.saturating_add(1);
-                return;
-            }
-            Some(told) => {
-                told.at = now;
-                std::mem::take(&mut told.since)
-            }
-            None => {
-                let first = Told { at: now, since: 0 };
-                told.insert((why, work.to_owned()), first);
-                0
-            }
-        };
-        drop(told);
-        let more = match since {
-            0 => String::new(),
-            more => format!(" ({more} more since last told)"),
+        let Some(more) = due(&mut lock(&self.told).work, (why, work.to_owned())) else {
+            return;
         };
         if self.minor(why) {
             tracing::info!("[MITM] {work} left {host} as it came: {why}{more}");
         } else {
             tracing::warn!("[MITM] {work} left {host} as it came: {why}{more}");
+        }
+    }
+
+    pub(crate) fn tell_undecrypted(
+        &self,
+        why: Undecrypted,
+        host: &str,
+        error: Option<&dyn fmt::Display>,
+    ) {
+        let more = {
+            let hosts = &mut lock(&self.told).hosts;
+            let key = (why, host.to_owned());
+            if hosts.len() >= MAX_TOLD_HOSTS && !hosts.contains_key(&key) {
+                hosts.clear();
+            }
+            due(hosts, key)
+        };
+        let Some(more) = more else {
+            return;
+        };
+        let error = error.map(|error| format!(": {error}")).unwrap_or_default();
+        if why.is_shortage() {
+            tracing::warn!("[MITM] {host} is not decrypted: {why}{error}{more}");
+        } else {
+            tracing::info!("[MITM] {host} is not decrypted: {why}{error}{more}");
         }
     }
 }

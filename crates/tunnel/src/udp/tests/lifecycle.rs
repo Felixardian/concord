@@ -673,6 +673,46 @@ proxy-groups:
     assert!(crate::tcp::record_of(&state, &decision, &remote).direct);
 }
 
+#[tokio::test]
+async fn a_dial_the_network_takes_over_teaches_the_smart_group_nothing() {
+    let (tunnel, inner) = inner();
+    let yaml = "
+proxy-groups:
+  - {name: s, type: smart, proxies: [DIRECT], url: 'http://probe.test/'}
+rules: ['MATCH,s']
+";
+    let node = Arc::new(Carried {
+        info: GateOutbound::node(TAILSCALE, false).info.clone(),
+        dialer_proxy: None,
+    });
+    let runtime = test_runtime_built(
+        &tunnel,
+        &inner,
+        GateOutbound::direct(true),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile_of(yaml),
+        None,
+        Some((Arc::new(Holding { subnet: false }), node)),
+    );
+    let mut state = udp_state(Address::new("sub.test", 443));
+    state.meta.network = Network::Tcp;
+    let routed = crate::tcp::route_traced(&runtime, &mut state, &LiveOptions::default())
+        .await
+        .unwrap();
+    assert!(routed.smart);
+    let chain = routed.chain.clone();
+    let held = Address::Socket(SocketAddr::new(held_ip(), 443));
+    let (_, decision, tap) = crate::tcp::dial_to(&inner, &runtime, &mut state, routed, held, None)
+        .await
+        .map_err(|failed| failed.error)
+        .unwrap();
+    assert_eq!(decision.target, TAILSCALE);
+    assert!(tap.is_none(), "the group would hear of the traffic");
+    let traffic = runtime.outbounds.smart_traffic(&state.meta, None);
+    let budget = runtime.outbounds.smart_budget(&chain, traffic).unwrap();
+    assert!(budget.short.is_none(), "the group learned a connect time");
+}
+
 /// The joined network's node with no dialer-proxy, whose stream waits to be let through.
 struct OnDevice {
     info: OutboundInfo,

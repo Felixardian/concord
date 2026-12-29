@@ -23,7 +23,7 @@ test-only crates/dns 2
 test-only crates/engine 9
 test-only crates/group 44
 test-only crates/inbound 2
-test-only crates/mesh 15
+test-only crates/mesh 14
 test-only crates/mitm 58
 test-only crates/net 1
 test-only crates/netstack 7

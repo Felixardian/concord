@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
@@ -13,8 +13,8 @@ use concord_common::intercept::{
 };
 use concord_common::sync::lock;
 use concord_common::{
-    Address, ConnStep, ConnTiming, CoreEvent, EventSink, FlowMeta, InboundInfo, InboundKind,
-    Network, ScriptNotification,
+    Address, BoxStream, ConnStep, ConnTiming, CoreEvent, EventSink, FlowMeta, InboundInfo,
+    InboundKind, Network, ScriptNotification,
 };
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -84,6 +84,16 @@ impl HeldConn for TestHeld {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fault {
+    Route,
+    Dial,
+    Refused,
+    Cut,
+    /// The connection opens and nothing ever answers on it.
+    Silent,
+}
+
 pub(crate) struct TestDialer {
     self_ref: Weak<TestDialer>,
     target: SocketAddr,
@@ -100,10 +110,16 @@ pub(crate) struct TestDialer {
     pub held: Mutex<Vec<Arc<TestHeld>>>,
     /// The next route tells the first and waits for the second.
     pub stall: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    pub faults: Mutex<VecDeque<Fault>>,
+    silent: Mutex<Vec<DuplexStream>>,
     next: AtomicUsize,
 }
 
 impl TestDialer {
+    fn fault(&self, of: &[Fault]) -> Option<Fault> {
+        lock(&self.faults).pop_front_if(|fault| of.contains(fault))
+    }
+
     pub fn new(target: SocketAddr) -> Arc<TestDialer> {
         Arc::new_cyclic(|self_ref| TestDialer {
             self_ref: self_ref.clone(),
@@ -118,6 +134,8 @@ impl TestDialer {
             routed: Mutex::default(),
             held: Mutex::default(),
             stall: Mutex::default(),
+            faults: Mutex::default(),
+            silent: Mutex::default(),
             next: AtomicUsize::new(1),
         })
     }
@@ -174,7 +192,23 @@ impl RoutePlan for TestPlan {
             .upgrade()
             .ok_or_else(|| io::Error::other("test dialer dropped"))?;
         lock(&dialer.flows).push((request.flow.clone(), request.hold));
-        let stream = tokio::net::TcpStream::connect(self.target).await?;
+        let stream: BoxStream =
+            match dialer.fault(&[Fault::Dial, Fault::Refused, Fault::Cut, Fault::Silent]) {
+                None | Some(Fault::Route) => {
+                    Box::new(tokio::net::TcpStream::connect(self.target).await?)
+                }
+                Some(Fault::Dial) => return Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+                Some(Fault::Refused) => {
+                    let kind = io::ErrorKind::ConnectionRefused;
+                    return Err(concord_common::mesh::Refused::error(kind, "refused").into());
+                }
+                Some(Fault::Cut) => Box::new(tokio::io::duplex(1 << 14).0),
+                Some(Fault::Silent) => {
+                    let (near, far) = tokio::io::duplex(1 << 14);
+                    lock(&dialer.silent).push(far);
+                    Box::new(near)
+                }
+            };
         let seq = dialer.next.fetch_add(1, Ordering::SeqCst);
         let conn = test_conn(format!("conn-{seq}"), seq);
         let held = request.hold.then(|| {
@@ -187,7 +221,7 @@ impl RoutePlan for TestPlan {
             held as Arc<dyn HeldConn>
         });
         Ok(Upstream {
-            stream: Box::new(stream),
+            stream,
             conn: Some(conn),
             held,
         })
@@ -201,6 +235,9 @@ impl UpstreamDialer for TestDialer {
         if let Some((entered, resume)) = stall {
             entered.notify_one();
             resume.notified().await;
+        }
+        if self.fault(&[Fault::Route]).is_some() {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
         }
         let host = crate::engine::host_of(&request.flow);
         let url = request.http.as_ref().map(|http| http.url.to_string());

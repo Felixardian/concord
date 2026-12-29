@@ -265,7 +265,7 @@ async fn a_connection_past_the_session_limit_is_named() {
     let warnings = lock(&warnings);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(
-        warnings[0].contains("decryption left second.test"),
+        warnings[0].contains("second.test is not decrypted"),
         "{warnings:?}"
     );
 }
@@ -298,7 +298,7 @@ async fn a_connection_that_finds_the_body_buffer_full_is_named() {
         assert!(
             warnings
                 .iter()
-                .all(|it| it.contains("decryption left example.test")
+                .all(|it| it.contains("example.test is not decrypted")
                     && it.contains("fill the buffer")),
             "{warnings:?}"
         );

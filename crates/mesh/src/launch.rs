@@ -979,10 +979,7 @@ pub(super) mod tests {
         tokio::time::timeout(SWAP_WAIT, h.attempt.stop.cancelled())
             .await
             .expect("the supervisor did not end the attempt");
-        let _ = h.slot.declare_teardown(crate::slot::TeardownEvent::Admin {
-            target: crate::slot::ClosingTarget::Stopped,
-            reason: Some(ExitReason::Halted),
-        });
+        h.slot.close(crate::slot::Close::Stopped).run();
         wait_until(|| !h.slot.is_running()).await;
         assert_eq!(
             h.slot.failed_reason().as_deref(),

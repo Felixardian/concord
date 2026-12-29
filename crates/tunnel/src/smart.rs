@@ -2,13 +2,11 @@
 
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use concord_common::tls_wire::RECORD_TYPE_HANDSHAKE as TLS_RECORD;
-use concord_common::{Address, BoxStream, Network, OutboundKind};
-use concord_group::{
-    Cut, DialFailure, FlowEnd, Outbounds, Redial, Slow, SmartFlow, Traffic, Verdict,
-};
+use concord_common::{Address, Network};
+use concord_group::{Before, Cut, DialFailure, FlowEnd, Outbounds, SmartFlow};
 use concord_net::{Direction, Meter, RelayEnd, RelayOutcome};
 use concord_platform::is_local_exhaustion;
 use tokio::time::{Instant, timeout_at};
@@ -19,9 +17,6 @@ use crate::route::Decision;
 use crate::runtime::{Inner, Runtime};
 use crate::table::Tracked;
 use crate::tcp::{DIAL_TIMEOUT, Dialed, FailedDial, dial_once};
-
-/// Of different members. Those left early are dialed once more after them.
-const MAX_ATTEMPTS: usize = 5;
 
 pub(crate) struct SmartMeter<'a> {
     pub tracked: &'a Arc<Tracked>,
@@ -64,26 +59,9 @@ pub(crate) fn classify(tap: SmartFlow, head: &[u8]) -> SmartFlow {
     tap.with_handshake(head.first() == Some(&TLS_RECORD))
 }
 
-/// What a dial's failure is judged against, read as the dial begins.
-#[derive(Clone, Copy)]
-pub(crate) struct Before {
-    epoch: u64,
-    proxied: u64,
-}
-
-impl Before {
-    pub fn now(inner: &Inner, outbounds: &Outbounds) -> Self {
-        #[cfg(test)]
-        tests::BEFORE_READS.with(|reads| reads.set(reads.get() + 1));
-        Before {
-            epoch: outbounds.network_epoch(),
-            proxied: inner.table.total(true).1,
-        }
-    }
-
-    fn corroborated(self, inner: &Inner) -> bool {
-        inner.table.total(true).1 > self.proxied
-    }
+/// What all proxied flows downloaded so far: growth while a dial runs shows that the local network works.
+fn proxied(inner: &Inner) -> u64 {
+    inner.table.total(true).1
 }
 
 /// An attempt to open a datagram session, whose failure the groups its chain went through hear of.
@@ -96,7 +74,11 @@ impl Associating {
     pub fn begin(inner: &Inner, outbounds: &Outbounds, decision: &Decision) -> Self {
         Associating {
             started: Instant::now(),
-            before: decision.smart.then(|| Before::now(inner, outbounds)),
+            before: decision.smart.then(|| {
+                #[cfg(test)]
+                tests::BEFORE_READS.with(|reads| reads.set(reads.get() + 1));
+                Before::new(outbounds, || proxied(inner))
+            }),
         }
     }
 
@@ -115,7 +97,7 @@ impl Associating {
                 err,
                 elapsed: self.started.elapsed(),
                 cut: Cut::No,
-                corroborated: before.corroborated(inner),
+                corroborated: before.corroborated(proxied(inner)),
             };
             outbounds.smart_dial_failed(before.epoch, chain, traffic, &failure);
         }
@@ -124,84 +106,6 @@ impl Associating {
     }
 }
 
-struct Attempt<'a> {
-    inner: &'a Inner,
-    runtime: &'a Runtime,
-    traffic: Traffic,
-}
-
-/// The rest of a `DialFailure` report of an attempt that ran out of its time.
-struct Held {
-    chain: Box<[Arc<str>]>,
-    kind: OutboundKind,
-    before: Before,
-}
-
-impl Attempt<'_> {
-    /// `elapsed` is `None` when the time taken says nothing about the member.
-    fn connected(
-        &self,
-        remote: BoxStream,
-        decision: Decision,
-        tap: Option<SmartFlow>,
-        elapsed: Option<Duration>,
-    ) -> Dialed {
-        let outbounds = &self.runtime.outbounds;
-        let tap = tap.filter(|_| decision.smart);
-        if let Some(elapsed) = elapsed {
-            outbounds.smart_dial_succeeded(&decision.chain, tap.as_ref(), elapsed);
-        }
-        let kind = decision.leaf.info().kind;
-        let remote = outbounds.watch_first_write(&decision.chain, kind, remote);
-        (remote, decision, tap)
-    }
-
-    fn report(
-        &self,
-        chain: &[Arc<str>],
-        kind: OutboundKind,
-        before: Before,
-        failure: &DialFailure<'_>,
-    ) {
-        let outbounds = &self.runtime.outbounds;
-        outbounds.smart_dial_failed(before.epoch, chain, self.traffic, failure);
-        outbounds.note_dial_failed(chain, kind, Network::Tcp, failure.err);
-    }
-
-    /// A node that let its budget run out while another member then connected did not answer a network
-    /// that works: a corroborated failure. When nothing connected, each stands on its own evidence. While the
-    /// local network was slow none failed, but those left early get longer next time.
-    fn settle(&self, verdict: Verdict<Held>, connected: bool) {
-        let err = &io::Error::from(io::ErrorKind::TimedOut);
-        let Verdict { slow, local } = verdict;
-        for Slow {
-            elapsed,
-            cut,
-            shortened,
-            held,
-            ..
-        } in slow
-        {
-            if local {
-                if shortened {
-                    let outbounds = &self.runtime.outbounds;
-                    outbounds.smart_dial_cut(held.before.epoch, &held.chain);
-                }
-                continue;
-            }
-            let failure = DialFailure {
-                err,
-                elapsed,
-                cut,
-                corroborated: connected || held.before.corroborated(self.inner),
-            };
-            self.report(&held.chain, held.kind, held.before, &failure);
-        }
-    }
-}
-
-/// Dials a flow whose chain has a smart group, redialling the group's next member after a
-/// node-level failure within the same overall time, and then those it had left early.
 pub(crate) async fn dial(
     inner: &Inner,
     runtime: &Runtime,
@@ -211,27 +115,19 @@ pub(crate) async fn dial(
     mut upstream: Option<Upstream<'_>>,
 ) -> Result<Dialed, FailedDial> {
     let outbounds = &runtime.outbounds;
-    let attempt = Attempt {
-        inner,
-        runtime,
-        traffic: outbounds.smart_traffic(&flow.meta, flow.host.as_deref()),
-    };
-    let overall = Instant::now() + DIAL_TIMEOUT;
-    let mut member = outbounds.smart_member(&decision.chain).unwrap_or_default();
-    let mut tried = vec![member.clone()];
-    let mut redial = Redial::default();
-    let mut others = true;
+    let mut dial = outbounds.smart_dial(
+        &decision.chain,
+        &flow.meta,
+        flow.host.as_deref(),
+        DIAL_TIMEOUT,
+        !flow.retry,
+        || proxied(inner),
+    );
     loop {
-        let tap = outbounds.smart_flow(&decision.chain, attempt.traffic);
-        let started = Instant::now();
-        let budget = outbounds.smart_budget(&decision.chain, attempt.traffic);
-        let more = tried.len() < MAX_ATTEMPTS
-            && outbounds.smart_has_more(&decision.chain, &flow.meta, flow.host.as_deref(), &tried);
-        let limit = redial.begin(budget.unwrap_or_default(), more, overall - started);
-        let deadline = limit.map_or(overall, |limit| started + limit);
-        let mut before = None;
+        let mut attempt = dial.attempt(&decision.chain, &flow.meta, flow.host.as_deref());
+        let deadline = attempt.deadline();
         let outcome = async {
-            if tried.len() > 1
+            if attempt.has_moved()
                 && let Some(dns) = &mut upstream
             {
                 dst = match dns.aim(runtime, flow, &decision) {
@@ -239,60 +135,20 @@ pub(crate) async fn dial(
                     None => timeout_at(deadline, dns.lookup.lookup(&flow.meta.dst)).await??,
                 };
             }
-            before = Some(Before::now(inner, outbounds));
+            attempt.begin();
             dial_once(runtime, flow, &mut decision, &dst, deadline).await
         }
         .await;
-        let elapsed = started.elapsed();
+        let (chain, kind) = (&decision.chain, decision.leaf.info().kind);
         let err = match outcome {
             Ok(remote) => {
-                let verdict = redial.connected(elapsed);
-                let usual = (!verdict.local).then_some(elapsed);
-                attempt.settle(verdict, true);
-                return Ok(attempt.connected(remote, decision, tap, usual));
+                let (remote, tap) = attempt.connected(chain, kind, remote);
+                return Ok((remote, decision, tap));
             }
             Err(err) => err,
         };
-
-        let now = Instant::now();
-        let kind = decision.leaf.info().kind;
-        match before {
-            Some(before) if err.kind() == io::ErrorKind::TimedOut && now >= deadline => {
-                let held = Held {
-                    chain: decision.chain.clone(),
-                    kind,
-                    before,
-                };
-                redial.ran_out(member, elapsed, held);
-            }
-            before => {
-                redial.failed();
-                if let Some(before) = before {
-                    let failure = DialFailure {
-                        err: &err,
-                        elapsed,
-                        cut: Cut::No,
-                        corroborated: before.corroborated(inner),
-                    };
-                    attempt.report(&decision.chain, kind, before, &failure);
-                }
-            }
-        }
-        others &= Outbounds::smart_retryable(&err);
-        let next = (now < overall && Outbounds::smart_returnable(&err))
-            .then(|| {
-                let (chain, meta, host) = (&decision.chain, &flow.meta, flow.host.as_deref());
-                (others && tried.len() < MAX_ATTEMPTS && redial.has_time(overall - now))
-                    .then(|| outbounds.smart_retry(chain, meta, host, &tried))
-                    .flatten()
-                    .or_else(|| {
-                        std::iter::from_fn(|| redial.go_back())
-                            .find_map(|left| outbounds.smart_return(chain, meta, host, &left))
-                    })
-            })
-            .flatten();
-        let Some((route, to)) = next else {
-            attempt.settle(redial.gave_up(), false);
+        let host = flow.host.as_deref();
+        let Some((route, to)) = attempt.failed(chain, kind, &flow.meta, host, &err) else {
             return Err(FailedDial::logged(flow, decision, err));
         };
         tracing::debug!(
@@ -302,10 +158,6 @@ pub(crate) async fn dial(
             flow.remote_text(),
         );
         decision.reroute(outbounds, route);
-        if !tried.contains(&to) {
-            tried.push(to.clone());
-        }
-        member = to;
     }
 }
 
@@ -315,12 +167,14 @@ pub(crate) mod tests {
     mod datagram;
     mod refused;
 
+    use std::time::Duration;
+
     use super::*;
     use crate::runtime::Tunnel;
     use crate::sniff::{Dispatcher, DispatcherConfig};
     use crate::table::ConnTable;
     use crate::udp::tests::lifecycle::{GateOutbound, test_runtime_with_profile};
-    use concord_common::{DialCx, NullSink, Outbound, OutboundInfo, PacketSession};
+    use concord_common::{BoxStream, DialCx, NullSink, Outbound, OutboundInfo, PacketSession};
     use concord_group::{DelayTarget, DelayTest, TestUrl};
     use concord_net::LoopbackGuard;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -537,10 +391,11 @@ rules: ['DOMAIN,nested.org,outer', 'DOMAIN,wide.org,wide', 'DOMAIN,three.org,thr
         assert_eq!(budget(&[chain[0].clone(), chain[2].clone()]), None);
     }
 
-    async fn choice_after_a_refused_dial(network_changes: bool) -> String {
+    async fn choice_after_a_refused_dial(network_changes: bool, retry: bool) -> String {
         let (send, mut pending) = mpsc::unbounded_channel();
         let (tunnel, runtime) = smart_tunnel_with(Some(send), ", max-failed-times: 1").await;
         let mut flow = crate::inner::inner_flow(&Address::new("x.org", 443), Network::Tcp, None);
+        flow.retry = retry;
         let live = runtime.live();
         let dial = crate::tcp::dial_traced(tunnel.inner(), &runtime, &mut flow, &live);
         let (result, ()) = tokio::join!(dial, async {
@@ -561,12 +416,17 @@ rules: ['DOMAIN,nested.org,outer', 'DOMAIN,wide.org,wide', 'DOMAIN,three.org,thr
 
     #[tokio::test(start_paused = true)]
     async fn a_refused_dial_ejects_the_member() {
-        assert_eq!(choice_after_a_refused_dial(false).await, "backup");
+        assert_eq!(choice_after_a_refused_dial(false, false).await, "backup");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_dial_refused_after_the_network_changed_is_not_booked() {
-        assert_eq!(choice_after_a_refused_dial(true).await, "DIRECT");
+        assert_eq!(choice_after_a_refused_dial(true, false).await, "DIRECT");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_dial_of_a_retry_is_not_booked() {
+        assert_eq!(choice_after_a_refused_dial(false, true).await, "DIRECT");
     }
 
     async fn choice_after_a_dial_outran_its_budget(network_changes: bool) -> String {

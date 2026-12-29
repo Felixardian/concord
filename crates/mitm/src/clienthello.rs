@@ -122,12 +122,28 @@ impl Peeker {
         Ok(())
     }
 
+    /// Ends once the client has closed its side, or never once it sends more, whose first byte
+    /// is kept in the room [`Self::at`] charged for.
+    pub async fn closed(&mut self) {
+        let mut byte = [0];
+        if matches!(self.stream.read(&mut byte).await, Ok(1)) {
+            self.buf.reserve_exact(1);
+            self.buf.extend(byte);
+            std::future::pending::<()>().await;
+        }
+    }
+
     async fn at(&mut self, offset: usize, length: usize) -> Result<&[u8], HelloError> {
         let end = offset + length;
         if end > MAX_CLIENT_HELLO_LEN {
             return Err(HelloError::NotClientHello);
         }
-        reserve(&mut self.buf, end, &mut self.lease)?;
+        let lease = &mut self.lease;
+        reserve_charged(&mut self.buf, end, MAX_CLIENT_HELLO_LEN, |target| {
+            lease.ensure(target + 1)
+        })
+        .then_some(())
+        .ok_or(HelloError::OverBudget)?;
         self.fill(end).await?;
         self.buf.get(offset..end).ok_or(HelloError::NotClientHello)
     }
@@ -373,6 +389,37 @@ mod tests {
         let result = peek_client_hello(&mut peeker, SERVED).await;
         assert!(matches!(result, Err(HelloError::NotClientHello)));
         assert_eq!(peeker.buf, header);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_byte_after_the_hello_is_kept_within_what_was_charged() {
+        let message = handshake(&hello_body("early.example.test", &["http/1.1"]));
+        let one = record(&message);
+        let two = [
+            record(message.get(..10).unwrap()),
+            record(message.get(10..).unwrap()),
+        ]
+        .concat();
+        for (name, head, sent) in [
+            ("one record", Vec::new(), one.clone()),
+            ("two records", Vec::new(), two),
+            ("read before", one.clone(), Vec::new()),
+            ("partly read before", one[..7].to_vec(), one[7..].to_vec()),
+        ] {
+            let mut wire = [head.clone(), sent.clone()].concat();
+            let (mut far, near) = duplex(1 << 16);
+            far.write_all(&sent).await.unwrap();
+            let mut peeker = Peeker::new(Box::new(near), head, lease());
+            peek_client_hello(&mut peeker, SERVED).await.unwrap();
+            let charged = peeker.lease.accounted();
+            far.write_all(&[7]).await.unwrap();
+            let closed = tokio::time::timeout(std::time::Duration::from_secs(1), peeker.closed());
+            assert!(closed.await.is_err(), "{name}: the client has not closed");
+            wire.push(7);
+            assert_eq!(peeker.buf, wire, "{name}");
+            assert!(peeker.buf.capacity() <= charged, "{name}: grew uncharged");
+            assert_eq!(peeker.lease.accounted(), charged, "{name}");
+        }
     }
 
     #[tokio::test]

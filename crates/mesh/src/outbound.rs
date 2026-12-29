@@ -603,8 +603,8 @@ mod tests {
     use super::*;
     use crate::launch::{Attempt, AttemptExit, ManagedNode};
     use crate::slot::{
-        ApplyResult, ClosingTarget, DirReceipts, ExitReason, GenerationEnv, SlotEvent, StartLease,
-        StartRequest, TeardownEvent, TunnelUpdate,
+        ApplyResult, Close, DirReceipts, ExitReason, GenerationEnv, SlotEvent, StartLease,
+        StartRequest, TunnelUpdate,
     };
     use crate::tailnet::Tailnet;
     use crate::test_node::{Reply, TestNode, TestState};
@@ -1024,7 +1024,7 @@ mod tests {
             .await
             .unwrap();
         stop.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1090,7 +1090,7 @@ mod tests {
         );
         send(&via_exit).await.unwrap();
         stop.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1152,7 +1152,7 @@ mod tests {
             assert_eq!(left(&[public, "10.0.0.5"]), [false; 2], "{exit}");
         }
         stop.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1571,7 +1571,7 @@ mod tests {
         stop1.cancel();
         stop2.cancel();
         stop3.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 
     #[tokio::test]
@@ -1659,7 +1659,7 @@ mod tests {
         assert_eq!(err_sealed.kind(), io::ErrorKind::AddrNotAvailable);
 
         stop_b.cancel();
-        slot_a.finish_close(a_attempt.teardown().revoke());
+        a_attempt.node.revoke();
     }
 
     struct SequenceResolver {
@@ -1998,9 +1998,9 @@ mod tests {
         stop.cancel();
         stop_g.cancel();
         stop_r.cancel();
-        attempt.revoke();
-        attempt_g.revoke();
-        slot_refuse.finish_close(attempt_r.teardown().revoke());
+        attempt.node.revoke();
+        attempt_g.node.revoke();
+        attempt_r.node.revoke();
     }
 
     fn stub_node() -> (ManagedNode, Box<dyn DirectRx>) {
@@ -2097,6 +2097,65 @@ mod tests {
         stop.cancel();
     }
 
+    /// Between the end of a node and the close of its slot, its addresses still belong to the
+    /// mesh, which refuses them. The rules, which may send them out directly, get no say.
+    #[tokio::test]
+    async fn the_addresses_of_an_ended_node_are_refused_until_its_slot_is_closed() {
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
+        let (mut attempt, node_tasks) = Attempt::new(1, &tasks);
+        start_generation(&slot, &mut attempt, 1);
+        publish_generation(&slot, &attempt, &node_tasks, ROUTED);
+        let claims = slot.scoped_claims();
+        let old = ["100.64.0.9", "10.99.0.11"].map(|ip| ip.parse::<IpAddr>().unwrap());
+        let before = slot.view();
+
+        let ended = slot.apply(SlotEvent::Fail {
+            attempt_id: 1,
+            generation: 1,
+            reason: ExitReason::NodeFailed("node ended".into()),
+        });
+        assert!(matches!(ended, ApplyResult::Applied));
+        assert!(Arc::ptr_eq(&before, &slot.view()));
+
+        let env = test_env();
+        let cx = DialCx::new(&env, Initiator::Direct, None);
+        let outbound = TailscaleOutbound {
+            slot: slot.clone(),
+            dialer_proxy: None,
+            platform: test_platform(),
+            info: test_outbound_info(),
+        };
+        let wait = Duration::from_secs(2);
+        for ip in old {
+            assert!(claims.addr(ip).is_some(), "{ip} was left to the rules");
+            let dst = Address::Socket(SocketAddr::new(ip, 443));
+            let tcp = tokio::time::timeout(wait, outbound.connect(&cx, &dst))
+                .await
+                .expect("refused at once")
+                .err()
+                .expect("no stream on an ended node");
+            let udp = tokio::time::timeout(wait, outbound.associate(&cx, &dst))
+                .await
+                .expect("refused at once")
+                .err()
+                .expect("no session on an ended node");
+            for err in [tcp, udp] {
+                assert_eq!(err.to_string(), "node ended");
+            }
+        }
+
+        let frozen = slot.retire();
+        let next = TailnetSlot::new_for_unit(Tailnet::ephemeral());
+        let _ = next.apply(SlotEvent::Adopt(frozen));
+        next.start_for_unit();
+        let claims = next.scoped_claims();
+        for ip in old {
+            assert!(claims.addr(ip).is_some(), "{ip} was not handed over");
+        }
+        attempt.stop.cancel();
+    }
+
     fn start_generation(slot: &TailnetSlot, attempt: &mut Attempt, generation: u64) {
         let result = slot.apply(SlotEvent::Start(StartRequest {
             attempt: attempt.clone(),
@@ -2134,11 +2193,7 @@ mod tests {
     }
 
     fn stop_generation(slot: &TailnetSlot) {
-        let teardown = slot.declare_teardown(TeardownEvent::Admin {
-            target: ClosingTarget::Stopped,
-            reason: None,
-        });
-        slot.finish_close(teardown.revoke());
+        slot.close(Close::Stopped).run();
     }
 
     #[tokio::test]
@@ -2292,7 +2347,7 @@ mod tests {
         });
         slot.probes().once(Point::BeforeHandOut, {
             let attempt = attempt.clone();
-            move || attempt.revoke()
+            move || attempt.node.revoke()
         });
 
         let env = test_env();
@@ -2316,7 +2371,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
 
         stop.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 
     /// While no view names a stack, Gate 3 waits for the next view instead of dialling again.
@@ -2405,7 +2460,7 @@ mod tests {
         );
 
         stop.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 
     #[tokio::test]
@@ -2525,7 +2580,7 @@ mod tests {
         );
 
         stop.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 
     /// A UDP dial that waited out a handover stays refused when the confirmed node no longer
@@ -2612,7 +2667,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
 
         stop.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2826,7 +2881,7 @@ mod tests {
 
         stop1.cancel();
         stop2.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2975,7 +3030,7 @@ mod tests {
 
         stop1.cancel();
         stop2.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 
     #[tokio::test]
@@ -3129,7 +3184,7 @@ mod tests {
         v2.request_stop();
         stop1.cancel();
         stop2.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 
     #[tokio::test]
@@ -3235,7 +3290,7 @@ mod tests {
         drop(stream);
         v1.request_stop();
         stop.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 
     #[tokio::test]
@@ -3406,7 +3461,7 @@ mod tests {
         v2.request_stop();
         stop1.cancel();
         stop2.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 
     #[tokio::test]
@@ -3516,6 +3571,6 @@ mod tests {
         drop(stream);
         v1.request_stop();
         stop.cancel();
-        slot.finish_close(attempt.teardown().revoke());
+        attempt.node.revoke();
     }
 }
