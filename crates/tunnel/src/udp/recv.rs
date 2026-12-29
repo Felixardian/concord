@@ -1,3 +1,6 @@
+use std::task::ready;
+
+use concord_common::waiters::Ticket;
 use concord_common::{Replies, ReplyOut, ReplySource};
 
 use super::*;
@@ -19,32 +22,26 @@ pub(super) fn start_receiving(inner: &Arc<Inner>, session: &Arc<Session>) {
 pub(super) async fn receive_loop(inner: Arc<Inner>, session: Arc<Session>) {
     let tracked = session.registration.tracked().clone();
     let cancel = tracked.record.cancel.clone();
+    let batches = session.inner.recv_batches();
     let mut answered: Answered = None;
-    if session.inner.recv_batches() {
-        receive_batches(&inner, &session, &tracked, &cancel, &mut answered).await;
-    } else {
-        loop {
-            let (packet, from) = tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                received = recv_packet(&*session.inner) => match received {
-                    Ok(received) => received,
-                    Err(err) => {
-                        session.end(ConnEnd::of_error(&err));
-                        break;
-                    }
-                },
-            };
-            let from = arrived(
-                &inner,
-                &session,
-                &tracked,
-                &mut answered,
-                packet.len(),
-                &from,
-            );
+    let mut waiting: Waiting = None;
+    'receiving: loop {
+        let take = |cx: &mut Context<'_>| {
+            if batches {
+                take_batch(cx, &inner, &session, &tracked, &mut answered)
+            } else {
+                take_one(cx, &inner, &session, &tracked, &mut answered, &mut waiting)
+            }
+        };
+        let took = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            took = poll_fn(take) => took,
+        };
+        let Some(backlog) = took else { break };
+        for (packet, from) in backlog {
             if !write_back(&session, &cancel, &packet, &from).await {
-                break;
+                break 'receiving;
             }
         }
     }
@@ -52,33 +49,55 @@ pub(super) async fn receive_loop(inner: Arc<Inner>, session: Arc<Session>) {
     inner.nat.end_session(&session);
 }
 
-/// The batch belongs to the worker thread and cannot be held across an await, so each poll
-/// writes back what one receive took while the reply accepts it, and copies out whatever
-/// follows a reply that is not ready.
-pub(super) async fn receive_batches(
+type Backlog = Vec<(PacketBuf, Address)>;
+
+type Waiting = Option<(Address, Ticket)>;
+
+/// Leaves a borrowed datagram in the session's own buffer while the reply is not ready.
+fn take_one(
+    cx: &mut Context<'_>,
     inner: &Inner,
     session: &Session,
     tracked: &Arc<Tracked>,
-    cancel: &CancellationToken,
     answered: &mut Answered,
-) {
-    loop {
-        let took = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            took = poll_fn(|cx| take_batch(cx, inner, session, tracked, answered)) => took,
-        };
-        let Some(backlog) = took else {
-            return;
-        };
-        for (packet, from) in backlog {
-            if !write_back(session, cancel, &packet, &from).await {
-                return;
-            }
+    waiting: &mut Waiting,
+) -> Poll<Option<Backlog>> {
+    let mut backlog = Backlog::new();
+    let mut open = true;
+    let received = session.inner.poll_lend(cx, &mut |cx, payload, from| {
+        let (to, ticket) = waiting.get_or_insert_with(|| {
+            let to = arrived(inner, session, tracked, answered, payload.len(), &from);
+            (to, Ticket::default())
+        });
+        if session.cancelled() {
+            open = false;
+            return Ok(());
         }
+        let reply = session.reply.load();
+        let polled = match &payload {
+            UdpPayload::Borrowed(data) => reply.poll_write_back(cx, Some(ticket), data, to),
+            UdpPayload::Owned(packet) => {
+                let mut once = Context::from_waker(Waker::noop());
+                reply.poll_write_back(&mut once, None, packet.as_slice(), to)
+            }
+        };
+        match (polled, payload) {
+            (Poll::Ready(result), _) => open = delivered(session, result),
+            (Poll::Pending, UdpPayload::Borrowed(_)) => return Err(from),
+            (Poll::Pending, UdpPayload::Owned(packet)) => backlog.push((packet, to.clone())),
+        }
+        *waiting = None;
+        Ok(())
+    });
+    if let Err(err) = ready!(received) {
+        session.end(ConnEnd::of_error(&err));
+        return Poll::Ready(None);
     }
+    Poll::Ready(open.then_some(backlog))
 }
 
+/// The batch belongs to the worker thread and cannot be held across an await, so whatever
+/// follows a reply that is not ready is copied out.
 /// `None` when the session can no longer receive or its client is gone.
 pub(super) fn take_batch(
     cx: &mut Context<'_>,
@@ -86,7 +105,7 @@ pub(super) fn take_batch(
     session: &Session,
     tracked: &Arc<Tracked>,
     answered: &mut Answered,
-) -> Poll<Option<Vec<(PacketBuf, Address)>>> {
+) -> Poll<Option<Backlog>> {
     if session.cancelled() {
         return Poll::Ready(None);
     }
@@ -100,15 +119,17 @@ pub(super) fn take_batch(
             Poll::Ready(Ok(())) => {}
         }
         let reply = session.reply.load();
-        let mut backlog = Vec::new();
+        let mut backlog = Backlog::new();
         for (payload, from) in batch.iter() {
             let from = arrived(inner, session, tracked, answered, payload.len(), from);
             if session.cancelled() {
                 return Poll::Ready(None);
             }
             if backlog.is_empty() {
-                let mut try_cx = Context::from_waker(std::task::Waker::noop());
-                if let Poll::Ready(result) = reply.poll_write_back(&mut try_cx, payload, &from) {
+                let mut try_cx = Context::from_waker(Waker::noop());
+                if let Poll::Ready(result) =
+                    reply.poll_write_back(&mut try_cx, None, payload, &from)
+                {
                     if !delivered(session, result) {
                         return Poll::Ready(None);
                     }
@@ -166,16 +187,6 @@ pub(super) async fn write_back(
     from: &Address,
 ) -> bool {
     let reply = session.reply.load();
-    if !session.inner.recv_batches()
-        && !session.cancelled()
-        && let Poll::Ready(result) = reply.poll_write_back(
-            &mut Context::from_waker(Waker::noop()),
-            packet.as_slice(),
-            from,
-        )
-    {
-        return delivered(session, result);
-    }
     let write = async { delivered(session, reply.write_back(packet.as_slice(), from).await) };
     until_cancelled(cancel, write).await == Some(true)
 }

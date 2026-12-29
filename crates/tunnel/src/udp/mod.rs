@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::addr::unmap;
-use concord_common::packet::{Datagram, PacketSession, RecvBatch, UdpTarget, is_gone, recv_packet};
+use concord_common::packet::{Datagram, PacketSession, RecvBatch, UdpTarget, is_gone};
 use concord_common::sync::{lock, read, write};
 use concord_common::task::until_cancelled;
 use concord_common::{
@@ -485,6 +485,7 @@ pub(crate) mod tests {
 
     mod alloc;
     mod assoc;
+    mod lend;
     pub(crate) mod lifecycle;
     mod quic_block;
 
@@ -607,6 +608,10 @@ pub(crate) mod tests {
             }
         }
 
+        fn headroom(&self) -> usize {
+            PacketBuf::DEFAULT_HEADROOM
+        }
+
         fn close(&self) {
             self.closed.store(true, Ordering::Relaxed);
         }
@@ -690,6 +695,7 @@ pub(crate) mod tests {
         fn poll_write_back(
             &self,
             cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             payload: &[u8],
             _from: &Address,
         ) -> Poll<io::Result<()>> {
@@ -725,6 +731,7 @@ pub(crate) mod tests {
         fn poll_write_back(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _payload: &[u8],
             _from: &Address,
         ) -> Poll<io::Result<()>> {

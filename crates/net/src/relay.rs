@@ -6,7 +6,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
-use concord_common::{Attached, BoxStream, Stream};
+use concord_common::{Attached, BoxStream, IoSide, Stream};
 use concord_platform::{BATCH_TCP_COPY, SEND_TCP_VECTORED, SplicePipe};
 use tokio::io::Interest;
 use tokio::net::TcpStream;
@@ -129,8 +129,8 @@ enum DirectStep {
     Fallthrough,
 }
 
-fn endpoint<S: Stream + ?Sized>(stream: &mut S) -> Endpoint {
-    if stream.tcp().is_some() {
+fn endpoint<S: Stream + ?Sized>(stream: &mut S, side: IoSide) -> Endpoint {
+    if stream.tcp(side).is_some() {
         debug_assert!(
             stream.direct().is_none(),
             "a stream must not expose both tcp() and direct()"
@@ -155,7 +155,7 @@ fn poll_vectored<W: Stream + ?Sized>(
     writer: &mut W,
     buffers: &[IoSlice<'_>],
 ) -> Poll<io::Result<usize>> {
-    if SEND_TCP_VECTORED && let Some(socket) = writer.tcp() {
+    if SEND_TCP_VECTORED && let Some(socket) = writer.tcp(IoSide::Write) {
         loop {
             ready!(socket.poll_write_ready(cx))?;
             match socket.try_io(Interest::WRITABLE, || {
@@ -408,17 +408,17 @@ impl Half {
         W: Stream + ?Sized,
     {
         debug_assert!(
-            reader.tcp().is_none() || reader.direct().is_none(),
+            reader.tcp(IoSide::Read).is_none() || reader.direct().is_none(),
             "a stream must not expose both tcp() and direct()"
         );
         debug_assert!(
-            writer.tcp().is_none() || writer.direct().is_none(),
+            writer.tcp(IoSide::Write).is_none() || writer.direct().is_none(),
             "a stream must not expose both tcp() and direct()"
         );
-        if let Some(src) = reader.tcp() {
+        if let Some(src) = reader.tcp(IoSide::Read) {
             if SplicePipe::AVAILABLE
                 && !matches!(self.bulk, Bulk::Off)
-                && let Some(dst) = writer.tcp()
+                && let Some(dst) = writer.tcp(IoSide::Write)
             {
                 return match ready!(self.poll_bulk(cx, src, dst, meter))? {
                     Moved::Some => Poll::Ready(Ok(DirectStep::Progress)),
@@ -428,7 +428,7 @@ impl Half {
             }
             if BATCH_TCP_COPY
                 && self.total >= gather::AFTER
-                && let Some(dst) = writer.tcp()
+                && let Some(dst) = writer.tcp(IoSide::Write)
             {
                 return Poll::Ready(Ok(match ready!(self.gather.poll_copy(cx, src, dst))? {
                     Some(moved) => self.record_direct_io(moved, meter),
@@ -439,7 +439,7 @@ impl Half {
                 let moved = ready!(direct.poll_recv_from(cx, src))?;
                 return Poll::Ready(Ok(self.record_direct_io(moved, meter)));
             }
-        } else if let Some(dst) = writer.tcp()
+        } else if let Some(dst) = writer.tcp(IoSide::Write)
             && let Some(direct) = reader.direct()
         {
             let moved = ready!(direct.poll_send_to(cx, dst))?;
@@ -531,13 +531,13 @@ impl Half {
         // keeps one owner, and the first header/payload write remains scalar.
         let can_read_vectored = self.read_was_full
             && !writer.needs_handshake()
-            && endpoint(writer) == Endpoint::Buffered;
+            && endpoint(writer, IoSide::Write) == Endpoint::Buffered;
         debug_assert!(
-            !can_read_vectored || reader.tcp().is_none() || reader.direct().is_none(),
+            !can_read_vectored || reader.tcp(IoSide::Read).is_none() || reader.direct().is_none(),
             "a stream must not expose both tcp() and direct()"
         );
         let socket = if can_read_vectored {
-            reader.tcp()
+            reader.tcp(IoSide::Read)
         } else {
             None
         };
@@ -599,7 +599,10 @@ impl Half {
                 self.buffer = Some(buffer);
             }
             if self.need_flush && self.buffer.is_none() {
-                let path = (endpoint(reader), endpoint(writer));
+                let path = (
+                    endpoint(reader, IoSide::Read),
+                    endpoint(writer, IoSide::Write),
+                );
                 let defer_tcp_flush =
                     !self.queued.is_empty() && path == (Endpoint::Buffered, Endpoint::Tcp);
                 if path.1 != Endpoint::Buffered && !defer_tcp_flush {
@@ -614,7 +617,9 @@ impl Half {
                 }
             }
             if self.buffer.is_some() {
-                if endpoint(reader) == Endpoint::Buffered && endpoint(writer) == Endpoint::Tcp {
+                if endpoint(reader, IoSide::Read) == Endpoint::Buffered
+                    && endpoint(writer, IoSide::Write) == Endpoint::Tcp
+                {
                     return self.poll_queue_tcp(cx, meter);
                 }
                 if let Some(step) = ready!(self.poll_write_buffered(cx, writer, meter))? {
@@ -662,7 +667,8 @@ fn report(handover: &Handover, up: &mut Half, down: &mut Half, meter: &dyn Meter
 }
 
 /// Copies both ways until both sides have closed. When one side reaches EOF its
-/// write half is shut down on the other stream, and the other direction runs until its own EOF.
+/// write half is shut down on the other stream, and the other direction runs until its own EOF,
+/// or ends there when nothing written to `a` can arrive.
 pub async fn relay(
     a: BoxStream,
     b: BoxStream,
@@ -719,7 +725,7 @@ pub async fn relay(
         // the relay yields where tokio does. Only legs that never touch one charge here, as
         // `tokio::io::copy` would: a deferred wake, unlike `wake_by_ref`, does not wake an
         // idle worker.
-        let charges_itself = a.tcp().is_some() || b.tcp().is_some();
+        let charges_itself = a.tcp(IoSide::Read).is_some() || b.tcp(IoSide::Read).is_some();
         loop {
             let budget = if charges_itself {
                 None
@@ -753,7 +759,7 @@ pub async fn relay(
                     Poll::Pending => {}
                 }
             }
-            if up.finished() && down.finished() {
+            if up.finished() && (down.finished() || a.write_closed()) {
                 return Poll::Ready(RelayEnd::Eof);
             }
             if !progressed {

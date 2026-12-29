@@ -98,15 +98,11 @@ async fn masque_initial_path_mtu_drops_large_udp_without_shrinking_the_ip_stack(
     let target = "10.8.0.1:7".parse().unwrap();
     port.send_to(&[42; 1200], target).await.unwrap();
     port.send_to(b"after-large", target).await.unwrap();
-    let mut reply = [0; 1600];
-    let (len, _) = tokio::time::timeout(
-        Duration::from_secs(2),
-        poll_fn(|cx| port.poll_recv_from(cx, &mut reply)),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(&reply[..len], b"after-large");
+    let (_, reply) = tokio::time::timeout(Duration::from_secs(2), poll_fn(|cx| port.poll_recv(cx)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply, b"after-large");
     assert!(tunnel.usable());
 }
 

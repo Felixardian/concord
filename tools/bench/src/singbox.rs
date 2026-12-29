@@ -390,6 +390,7 @@ mod tests {
                     json!({"tls": insecure(), "transport": grpc}),
                 ),
             ),
+            ("vless", json!({"type": "vless", "uuid": id})),
             ("vless-tls", vless.clone()),
             (
                 "vless-grpc-tls",

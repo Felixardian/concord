@@ -394,7 +394,8 @@ mod tests {
             self.udp_arrived.notify_waiters();
             let reply = reply.clone();
             tokio::spawn(async move {
-                let _ = std::future::poll_fn(|cx| reply.poll_write_back(cx, b"pong", &dst)).await;
+                let _ =
+                    std::future::poll_fn(|cx| reply.poll_write_back(cx, None, b"pong", &dst)).await;
             });
         }
     }

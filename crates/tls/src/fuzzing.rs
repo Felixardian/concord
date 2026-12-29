@@ -287,7 +287,7 @@ impl AsyncWrite for Bare {
 }
 
 impl concord_common::Stream for Bare {
-    fn tcp(&self) -> Option<&TcpStream> {
+    fn tcp(&self, _: concord_common::IoSide) -> Option<&TcpStream> {
         Some(&self.0)
     }
 }

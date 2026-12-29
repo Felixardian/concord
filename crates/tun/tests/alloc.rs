@@ -174,7 +174,7 @@ impl FlowSink for EchoSink {
             .fetch_max(Arc::strong_count(reply), Ordering::Relaxed);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let from = concord_common::Address::Socket(flow.dst);
-        let _ = reply.poll_write_back(&mut cx, payload, &from);
+        let _ = reply.poll_write_back(&mut cx, None, payload, &from);
         self.packets.0.fetch_add(1, Ordering::Relaxed);
     }
 }

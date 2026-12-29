@@ -66,6 +66,7 @@ impl UdpReply for UdpReplyHandle {
     fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         payload: &[u8],
         from: &Address,
     ) -> Poll<io::Result<()>> {
@@ -263,7 +264,7 @@ mod tests {
 
     fn write(reply: &dyn UdpReply, payload: &[u8], from: &Address) -> Poll<io::Result<()>> {
         let mut cx = Context::from_waker(Waker::noop());
-        reply.poll_write_back(&mut cx, payload, from)
+        reply.poll_write_back(&mut cx, None, payload, from)
     }
 
     #[test]

@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
+use concord_common::packet::{Take, poll_recv_lent};
+use concord_common::waiters::Ticket;
 use concord_common::{Address, PacketBuf, PacketSession, Tasks};
 use concord_quic::{DatagramHub, QuicStream};
 use rand::RngExt;
@@ -13,6 +15,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::wire::{Defrag, UdpHeader, parse_udp, put_udp_header, udp_header_len};
+use crate::quic::InboxSlot;
 use crate::util::lock;
 
 const QUEUE: usize = 64;
@@ -62,7 +65,7 @@ pub(super) struct Hy1Packets {
     id: u32,
     conn: quinn::Connection,
     hub: Arc<Hub>,
-    incoming: Mutex<mpsc::Receiver<(Address, Vec<u8>)>>,
+    incoming: InboxSlot<mpsc::Receiver<(Address, Vec<u8>)>, Vec<u8>>,
     closed: Arc<AtomicBool>,
     hold: JoinHandle<()>,
     _conn_hold: Arc<dyn Send + Sync>,
@@ -95,7 +98,7 @@ impl Hy1Packets {
             id,
             conn,
             hub,
-            incoming: Mutex::new(incoming),
+            incoming: InboxSlot::new(incoming),
             closed,
             hold,
             _conn_hold: conn_hold,
@@ -166,26 +169,34 @@ impl Hy1Packets {
 impl PacketSession for Hy1Packets {
     fn poll_send_with(
         &self,
-        _cx: &mut Context<'_>,
-        _ticket: Option<&mut concord_common::waiters::Ticket>,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.poll_send_slice(cx, ticket, &mut None, pkt.as_slice(), dst)
+    }
+
+    fn poll_send_slice(
+        &self,
+        _cx: &mut Context<'_>,
+        _ticket: Option<&mut Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         if self.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        Poll::Ready(self.send(pkt.as_slice(), dst))
+        Poll::Ready(self.send(payload, dst))
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        match lock(&self.incoming).poll_recv(cx) {
-            Poll::Ready(Some((from, data))) => {
-                buf.extend_from_slice(&data);
-                Poll::Ready(Ok(from))
-            }
-            Poll::Ready(None) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Poll::Pending => Poll::Pending,
-        }
+        poll_recv_lent(self, cx, buf)
+    }
+
+    fn poll_lend(&self, cx: &mut Context<'_>, take: &mut Take<'_>) -> Poll<io::Result<()>> {
+        self.incoming.poll_lend(cx, mpsc::Receiver::poll_recv, take)
     }
 
     fn close(&self) {

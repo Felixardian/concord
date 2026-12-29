@@ -3079,6 +3079,7 @@ async fn take_batch_close_mid_poll_stops_before_write_back() {
         fn poll_write_back(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _payload: &[u8],
             _from: &Address,
         ) -> Poll<io::Result<()>> {
@@ -3161,6 +3162,7 @@ async fn open_session_isolates_overlapping_nat_sessions_for_same_pair() {
         fn poll_write_back(
             &self,
             _cx: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _payload: &[u8],
             _from: &Address,
         ) -> Poll<io::Result<()>> {
@@ -3860,6 +3862,7 @@ async fn a_writer_error_after_management_close_keeps_the_core_reason() {
         fn poll_write_back(
             &self,
             _: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _: &[u8],
             _: &Address,
         ) -> Poll<io::Result<()>> {
@@ -4070,6 +4073,7 @@ async fn a_wire_is_closed_when_opening_the_reply_unwinds() {
         fn poll_write_back(
             &self,
             _: &mut Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _: &[u8],
             _: &Address,
         ) -> Poll<io::Result<()>> {

@@ -216,6 +216,9 @@ pub(crate) fn build(
 }
 
 #[cfg(test)]
+mod handoff_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

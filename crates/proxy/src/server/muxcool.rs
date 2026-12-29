@@ -589,7 +589,7 @@ mod tests {
             let (reply, data, from) = (reply.clone(), payload.as_slice().to_vec(), flow.dst);
             lock(&self.datagrams).push(data.clone());
             tokio::spawn(async move {
-                let _ = poll_fn(|cx| reply.poll_write_back(cx, &data, &from)).await;
+                let _ = poll_fn(|cx| reply.poll_write_back(cx, None, &data, &from)).await;
             });
         }
     }

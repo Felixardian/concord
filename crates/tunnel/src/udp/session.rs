@@ -289,7 +289,7 @@ pub(super) fn send(
     }
     let waiting = |payload: UdpPayload<'_>| [(Queued::unsent(payload.as_slice()), target)];
     if let Some(payload) = session.overflow.claim(payload, waiting) {
-        start(inner, session, payload.into_packet(), target);
+        start(inner, session, payload, target);
     }
 }
 
@@ -302,29 +302,40 @@ pub(super) fn dispatch(
     target: UdpTarget,
 ) -> bool {
     match session.overflow.claim(queued, |queued| [(queued, target)]) {
-        Some(queued) => start(inner, session, queued.into_packet(), target),
+        Some(queued) => start(
+            inner,
+            session,
+            UdpPayload::Owned(queued.into_packet()),
+            target,
+        ),
         None => true,
     }
 }
 
-/// Polls `packet` once for the holder of the send right, then passes the right on. False once
+/// Polls `payload` once for the holder of the send right, then passes the right on. False once
 /// the session is over.
 fn start(
     inner: &Arc<Inner>,
     session: &Arc<Session>,
-    mut packet: PacketBuf,
+    mut payload: UdpPayload<'_>,
     target: UdpTarget,
 ) -> bool {
     if session.cancelled() {
         session.overflow.clear();
         return false;
     }
-    let bytes = packet.len() as u64;
-    let unsent = match poll_inline(|cx| {
-        session
-            .inner
-            .poll_target_with(cx, None, &mut packet, target)
-    }) {
+    let bytes = payload.len() as u64;
+    let wire = &session.inner;
+    let mut copy = None;
+    let polled = match &mut payload {
+        UdpPayload::Borrowed(payload) => {
+            poll_inline(|cx| wire.poll_target_slice(cx, None, &mut copy, payload, target))
+        }
+        UdpPayload::Owned(packet) => {
+            poll_inline(|cx| wire.poll_target_with(cx, None, packet, target))
+        }
+    };
+    let unsent = match polled {
         Poll::Ready(Ok(())) => {
             session.registration.tracked().uploaded(bytes);
             None
@@ -334,7 +345,10 @@ fn start(
             return false;
         }
         Poll::Ready(Err(_)) => None,
-        Poll::Pending => Some((Queued::Polled(packet), target)),
+        Poll::Pending => {
+            let packet = copy.unwrap_or_else(|| payload.into_packet());
+            Some((Queued::Polled(packet), target))
+        }
     };
     hand_over(inner, session, unsent.into_iter());
     true

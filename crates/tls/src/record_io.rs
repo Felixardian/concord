@@ -3,7 +3,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, TcpRead};
+use concord_common::{BoxRead, BoxStream, BoxWrite, IoSide, Stream, TcpRead};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::error::invalid_data;
@@ -135,7 +135,7 @@ pub(crate) trait Socket {
 
 impl Socket for BoxStream {
     fn socket(&self) -> Option<&tokio::net::TcpStream> {
-        self.tcp()
+        self.tcp(IoSide::Read)
     }
 }
 
@@ -176,7 +176,7 @@ impl RecordIo<BoxStream> {
             state,
             aligned,
         } = self;
-        let (read, write) = if !aligned && inner.tcp().is_some() {
+        let (read, write) = if !aligned && inner.tcp(IoSide::Read).is_some() {
             match inner.into_tcp() {
                 Ok(tcp) => {
                     let (read, write) = tcp.into_halves();

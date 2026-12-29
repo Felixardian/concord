@@ -74,6 +74,9 @@ mod refuse_all;
 #[path = "e2e/own_names.rs"]
 mod own_names;
 
+#[path = "e2e/gone_client.rs"]
+mod gone_client;
+
 const PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Default)]

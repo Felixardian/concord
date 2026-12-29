@@ -7,9 +7,8 @@ use std::time::Duration;
 
 use concord_common::Tasks;
 use concord_common::addr::unmap_socket;
-use concord_common::packet::SendFuture;
 use concord_common::serve::{DatagramSeal, DatagramService, HeldUdp};
-use concord_common::waiters::{Ticket, Waiters, send_future};
+use concord_common::waiters::{Ticket, Waiters};
 use concord_common::{Address, InboundInfo, InboundKind, PacketBuf, UdpFlow, UdpPayload, UdpReply};
 use concord_platform::{is_lost_datagram, next_backoff};
 use tokio::net::UdpSocket;
@@ -99,32 +98,18 @@ struct RawReply {
     client: SocketAddr,
 }
 
-impl RawReply {
-    fn poll_with(
+impl UdpReply for RawReply {
+    fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
         payload: &[u8],
+        _from: &Address,
     ) -> Poll<io::Result<()>> {
         let Some(out) = self.out.upgrade() else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
         out.poll_send(cx, ticket, payload, self.client)
-    }
-}
-
-impl UdpReply for RawReply {
-    fn poll_write_back(
-        &self,
-        cx: &mut Context<'_>,
-        payload: &[u8],
-        _from: &Address,
-    ) -> Poll<io::Result<()>> {
-        self.poll_with(cx, None, payload)
-    }
-
-    fn write_back<'a>(&'a self, payload: &'a [u8], _from: &'a Address) -> SendFuture<'a> {
-        send_future(move |cx, ticket| self.poll_with(cx, ticket, payload))
     }
 }
 
@@ -134,8 +119,8 @@ struct SealedReply {
     seal: Arc<dyn DatagramSeal>,
 }
 
-impl SealedReply {
-    fn poll_with(
+impl UdpReply for SealedReply {
+    fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
@@ -149,21 +134,6 @@ impl SealedReply {
             Ok(packet) => out.poll_send(cx, ticket, packet.as_slice(), self.client),
             Err(err) => Poll::Ready(Err(err)),
         }
-    }
-}
-
-impl UdpReply for SealedReply {
-    fn poll_write_back(
-        &self,
-        cx: &mut Context<'_>,
-        payload: &[u8],
-        from: &Address,
-    ) -> Poll<io::Result<()>> {
-        self.poll_with(cx, None, payload, from)
-    }
-
-    fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
-        send_future(move |cx, ticket| self.poll_with(cx, ticket, payload, from))
     }
 }
 

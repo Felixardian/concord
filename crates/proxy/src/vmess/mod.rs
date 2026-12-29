@@ -400,7 +400,7 @@ mod tests {
 
     impl concord_common::Stream for WriteGate {
         concord_common::stream_policy!(own: into_split;
-            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
 
         fn into_split(self: Box<Self>) -> (concord_common::BoxRead, concord_common::BoxWrite) {
             (Box::new(PendingRead), self)

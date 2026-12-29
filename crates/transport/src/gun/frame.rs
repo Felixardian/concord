@@ -196,6 +196,7 @@ impl<S: Stream> GunStream<S> {
 
 impl<S: Stream> Stream for GunStream<S> {
     concord_common::stream_policy!(io;
+        forward: write_closed;
         own: into_split, write_requirements, poll_write_buffer;
         default: read_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
 

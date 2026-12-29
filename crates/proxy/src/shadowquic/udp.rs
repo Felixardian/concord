@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
+use concord_common::packet::{Take, poll_recv_lent};
 use concord_common::waiters::Ticket;
 use concord_common::{Address, PacketBuf, PacketSession, Stream, Tasks};
 use concord_quic::{DatagramHub, QuicStream};
@@ -13,7 +14,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc};
 
 use super::wire::{control_entry, datagram, read_control_entry, split_datagram, stream_packet};
-use crate::quic::poll_enqueue;
+use crate::quic::{InboxSlot, poll_enqueue};
 use crate::util::lock;
 
 const MAX_PENDING_PER_ID: usize = 32;
@@ -174,7 +175,7 @@ pub(crate) struct ShadowPackets {
     conn: quinn::Connection,
     shared: Arc<Shared>,
     inbox: WeakInbox,
-    incoming: Mutex<mpsc::Receiver<Packet>>,
+    incoming: InboxSlot<mpsc::Receiver<Packet>, Vec<u8>>,
     sends: Mutex<HashMap<Address, u16>>,
     recv_ids: Arc<Mutex<HashSet<u16>>>,
     jobs: mpsc::Sender<Job>,
@@ -246,7 +247,7 @@ impl ShadowPackets {
             conn,
             shared,
             inbox: weak_inbox,
-            incoming: Mutex::new(incoming),
+            incoming: InboxSlot::new(incoming),
             sends: Mutex::new(HashMap::new()),
             recv_ids,
             jobs,
@@ -371,14 +372,11 @@ impl PacketSession for ShadowPackets {
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        match lock(&self.incoming).poll_recv(cx) {
-            Poll::Ready(Some((from, data))) => {
-                buf.extend_from_slice(&data);
-                Poll::Ready(Ok(from))
-            }
-            Poll::Ready(None) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Poll::Pending => Poll::Pending,
-        }
+        poll_recv_lent(self, cx, buf)
+    }
+
+    fn poll_lend(&self, cx: &mut Context<'_>, take: &mut Take<'_>) -> Poll<io::Result<()>> {
+        self.incoming.poll_lend(cx, mpsc::Receiver::poll_recv, take)
     }
 
     fn close(&self) {

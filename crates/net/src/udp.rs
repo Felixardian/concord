@@ -283,19 +283,28 @@ impl PacketSession for DirectPacketSession {
     fn poll_send_with(
         &self,
         cx: &mut Context<'_>,
-        _ticket: Option<&mut concord_common::waiters::Ticket>,
+        ticket: Option<&mut concord_common::waiters::Ticket>,
         pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.poll_send_slice(cx, ticket, &mut None, pkt.as_slice(), dst)
+    }
+
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         if self.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
         }
         match dst {
-            Address::Socket(addr) => self.poll_send_to(cx, pkt.as_slice(), *addr),
+            Address::Socket(addr) => self.poll_send_to(cx, payload, *addr),
             Address::Domain(host, port) => match self.poll_name(cx, host) {
-                Poll::Ready(Ok(ip)) => {
-                    self.poll_send_to(cx, pkt.as_slice(), SocketAddr::new(ip, *port))
-                }
+                Poll::Ready(Ok(ip)) => self.poll_send_to(cx, payload, SocketAddr::new(ip, *port)),
                 Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
                 Poll::Pending => Poll::Pending,
             },

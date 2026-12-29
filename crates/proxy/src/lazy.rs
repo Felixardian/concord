@@ -8,10 +8,11 @@ use concord_common::stream_buffer::{
     BufferRequirements, ReadBufferOptions, StreamBuffer, poll_write_buffer,
 };
 use concord_common::sync::lock;
-use concord_common::{BoxRead, BoxWrite, Stream};
+use concord_common::{BoxRead, BoxStream, BoxWrite, IoSide, OwnedTcp, Stream};
 use concord_transport::Outgoing;
 use futures_util::task::AtomicWaker;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 
 /// Holds the protocol header back until the first write and sends both in one
 /// `write`. A zero-length write sends the header alone.
@@ -32,6 +33,10 @@ impl<S> HeadFirst<S> {
 
     pub(crate) fn get_mut(&mut self) -> &mut S {
         &mut self.inner
+    }
+
+    fn head_sent(&self) -> bool {
+        self.head.is_none() && self.out.is_empty() && self.out.is_active()
     }
 }
 
@@ -85,9 +90,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HeadFirst<S> {
 
 impl<S: Stream> Stream for HeadFirst<S> {
     concord_common::stream_policy!(inner;
-        forward: read_requirements, poll_read_buffer, peer_addr;
-        own: into_split, write_requirements, poll_write_buffer;
-        default: tcp, needs_handshake, direct, into_tcp);
+        forward: read_requirements, poll_read_buffer, peer_addr, write_closed;
+        own: into_split, write_requirements, poll_write_buffer, tcp, into_tcp;
+        default: needs_handshake, direct);
+
+    fn tcp(&self, side: IoSide) -> Option<&TcpStream> {
+        let open = side == IoSide::Read || self.head_sent();
+        open.then(|| self.inner.tcp(side)).flatten()
+    }
+
+    fn into_tcp(self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
+        if self.head_sent() {
+            return Box::new(self.inner).into_tcp();
+        }
+        Err(self)
+    }
 
     fn write_requirements(&self) -> BufferRequirements {
         BufferRequirements {
@@ -102,7 +119,7 @@ impl<S: Stream> Stream for HeadFirst<S> {
         cx: &mut Context<'_>,
         buffer: &mut StreamBuffer,
     ) -> Poll<io::Result<usize>> {
-        if self.head.is_none() && self.out.is_empty() && self.out.is_active() {
+        if self.head_sent() {
             self.inner.poll_write_buffer(cx, buffer)
         } else {
             poll_write_buffer(self, cx, buffer)
@@ -402,9 +419,22 @@ impl AsyncWrite for KickWrite {
 
 impl<S: Stream> Stream for Kick<S> {
     concord_common::stream_policy!(inner;
-        forward: read_requirements, write_requirements, peer_addr;
-        own: into_split, poll_read_buffer, poll_write_buffer, needs_handshake;
-        default: tcp, direct, into_tcp);
+        forward: read_requirements, write_requirements, peer_addr, write_closed;
+        own: into_split, poll_read_buffer, poll_write_buffer, needs_handshake, tcp, into_tcp;
+        default: direct);
+
+    /// A read past an unsent header would wait for a server that waits for the header.
+    fn tcp(&self, side: IoSide) -> Option<&TcpStream> {
+        let open = self.state == KickState::Done;
+        open.then(|| self.inner.tcp(side)).flatten()
+    }
+
+    fn into_tcp(self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
+        if self.state == KickState::Done {
+            return Box::new(self.inner).into_tcp();
+        }
+        Err(self)
+    }
 
     fn poll_read_buffer(
         &mut self,
@@ -681,6 +711,18 @@ mod tests {
         let mut seen = Vec::new();
         far.read_to_end(&mut seen).await.unwrap();
         assert_eq!(seen, b"HEADpayload-more");
+    }
+
+    /// With no reply head in front of the payload, only `Kick` knows that a read must send the header.
+    #[tokio::test]
+    async fn a_read_cannot_pass_a_header_that_was_not_sent() {
+        let (near, _far) = concord_test_support::tcp_pair().await;
+        let mut stream = Kick::new(HeadFirst::new(near, b"HEAD".to_vec()));
+        assert!(stream.tcp(IoSide::Read).is_none());
+        stream.write_all(b"data").await.unwrap();
+        stream.flush().await.unwrap();
+        assert!(stream.tcp(IoSide::Read).is_some());
+        assert!(stream.tcp(IoSide::Write).is_some());
     }
 
     #[tokio::test]
@@ -1027,7 +1069,7 @@ mod tests {
             concord_common::stream_policy!(
                 default: read_requirements, write_requirements, poll_read_buffer,
                     poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp,
-                    into_split
+                    into_split, write_closed
             );
         }
 

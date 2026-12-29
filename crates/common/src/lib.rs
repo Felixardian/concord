@@ -136,7 +136,7 @@ pub use packet::{
 };
 #[cfg(feature = "io")]
 pub use stream::{
-    Attached, BoxRead, BoxStream, BoxWrite, DirectIo, PeekedStream, RawSocket, Stream,
+    Attached, BoxRead, BoxStream, BoxWrite, DirectIo, IoSide, PeekedStream, RawSocket, Stream,
     split_with_lock,
 };
 #[cfg(feature = "io")]

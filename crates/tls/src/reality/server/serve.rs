@@ -618,7 +618,7 @@ mod tests {
             concord_common::stream_policy!(
                 default: read_requirements, write_requirements, poll_read_buffer,
                     poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp,
-                    into_split
+                    into_split, write_closed
             );
         }
 

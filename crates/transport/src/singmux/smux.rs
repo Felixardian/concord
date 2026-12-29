@@ -632,7 +632,7 @@ impl AsyncWrite for SmuxStream {
 
 impl Stream for SmuxStream {
     concord_common::stream_policy!(own: into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let SmuxStream { write, read } = *self;
@@ -1254,7 +1254,7 @@ mod tests {
             }
         }
         impl Stream for FailDropWrite {
-            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
+            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split, write_closed);
         }
 
         // Case 1: synchronous SmuxWrite::drop hits ConnectionReset directly in poll_send.
@@ -2396,7 +2396,7 @@ mod tests {
             }
         }
         impl Stream for Refusing {
-            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
+            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split, write_closed);
         }
 
         let (near, far) = duplex(64);
@@ -2601,7 +2601,7 @@ mod tests {
 
     impl Stream for Stalling {
         concord_common::stream_policy!(own: into_split;
-            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
 
         fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
             let Stalling {

@@ -648,7 +648,7 @@ impl tokio::io::AsyncWrite for Rejecting {
 }
 
 impl concord_common::Stream for Rejecting {
-    concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
+    concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split, write_closed);
 }
 
 fn assert_rejected(err: &std::io::Error) {

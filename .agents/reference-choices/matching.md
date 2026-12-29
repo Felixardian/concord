@@ -530,6 +530,15 @@ Concord already takes these from the references; keep them unless the reference 
   authenticated owner, as `sing-shadowsocks2/internal/shadowio/reader.go::readBuffer` and `WaitReadBuffer` do. Protocol
   implementations retain their framing and authentication state; scalar AsyncRead remains the default capability
   fallback.
+- [language-neutral] **A finished protocol header** no longer stands between the relay and the socket, each direction on
+  its own. sing-vmess `a0c58542bd9d` lets the reader of a VLESS client go once the reply was read and its writer once
+  the request was written (`vless/client.go:160-166`), and the writer of a VLESS server once its reply was
+  (`vless/service.go:149-155`); sing-box `v1.15.0-alpha.13` lets both of a Trojan client go with the request
+  (`transport/trojan/protocol.go:86-92`), and mihomo `3c0d10a5` the writer of a group's first-write callback with that
+  write (`common/callback/callback.go:15-45`). Here `HeadFirst`, `Kick`, `HeadRead` and `FirstWrite` answer
+  `Stream::tcp` for the side they are asked about. A short write can leave part of the header behind, so the write side
+  also waits for that. `vless::handoff_tests`, `lazy::tests::a_read_cannot_pass_a_header_that_was_not_sent` and
+  `first_write::tests::the_socket_takes_writes_only_once_the_first_was_reported` hold it.
 - [runtime-bound] **Vectored TCP signal handling** on Linux/Android uses socket2's
   `send_vectored_with_flags(MSG_NOSIGNAL)`. Rust 1.100's scalar TCP write supplies the same flag
   (`library/std/src/sys/net/connection/socket/mod.rs:446`); its vectored path delegates to `writev` through

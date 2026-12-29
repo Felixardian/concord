@@ -569,6 +569,12 @@ impl H2Body {
         self
     }
 
+    /// For a stream whose peer is gone: it still reads to its end, and writes fail.
+    pub(crate) fn read_only(mut self) -> Self {
+        self.writer.half = WriteHalf::Ended;
+        self
+    }
+
     /// Keeps `value` until both halves are gone.
     pub fn holding(mut self, value: impl Send + 'static) -> Self {
         self.held.push(Box::new(value));
@@ -605,7 +611,7 @@ impl AsyncWrite for H2Body {
 }
 
 impl Stream for H2Body {
-    concord_common::stream_policy!(own: into_split, poll_write_buffer;
+    concord_common::stream_policy!(own: into_split, poll_write_buffer, write_closed;
         default: read_requirements, write_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
 
     fn poll_write_buffer(
@@ -614,6 +620,10 @@ impl Stream for H2Body {
         buffer: &mut StreamBuffer,
     ) -> Poll<io::Result<usize>> {
         self.writer.poll_owned_data(cx, buffer)
+    }
+
+    fn write_closed(&self) -> bool {
+        matches!(self.writer.half, WriteHalf::Ended)
     }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {

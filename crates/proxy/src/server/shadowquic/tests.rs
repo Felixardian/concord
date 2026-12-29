@@ -262,7 +262,7 @@ async fn close_fallback_via_send_error(
     raw.fail_send_for(peer);
     let reply = handler.reply_for(peer).expect("reply sink registered");
     let real_up = Address::Socket(SocketAddr::from((UPSTREAM_IP, UPSTREAM_PORT)));
-    let _ = std::future::poll_fn(|cx| reply.poll_write_back(cx, b"CLOSE", &real_up)).await;
+    let _ = std::future::poll_fn(|cx| reply.poll_write_back(cx, None, b"CLOSE", &real_up)).await;
     for _ in 0..64 {
         tokio::task::yield_now().await;
     }
@@ -704,7 +704,7 @@ async fn every_flow_answers_from_the_address_its_stranger_reached() {
             tokio::task::yield_now().await;
         }
         let reply = handler.reply_for(from).unwrap();
-        std::future::poll_fn(|cx| reply.poll_write_back(cx, b"REPLY", &upstream))
+        std::future::poll_fn(|cx| reply.poll_write_back(cx, None, b"REPLY", &upstream))
             .await
             .unwrap();
         for _ in 0..32 {
@@ -757,7 +757,7 @@ async fn only_replies_from_the_upstream_reach_the_client() {
     let third_party = SocketAddr::from((Ipv4Addr::new(10, 31, 0, 2), UPSTREAM_PORT));
     for (from, data) in [(third_party, b"SPOOF"), (upstream, b"REPLY")] {
         let from = Address::Socket(from);
-        std::future::poll_fn(|cx| reply.poll_write_back(cx, data, &from))
+        std::future::poll_fn(|cx| reply.poll_write_back(cx, None, data, &from))
             .await
             .unwrap();
     }

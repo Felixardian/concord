@@ -15,7 +15,7 @@ use concord_common::PacketSessionExt as _;
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps,
-    NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts,
+    NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts, UdpPayload,
 };
 use concord_net::Sockets;
 use concord_platform::NativePlatform;
@@ -740,6 +740,30 @@ pub(crate) async fn gun_window4_client(
     assert_eq!(ack, [0xAA]);
     drop(warmup);
     gun
+}
+
+/// `session` must lend the same buffer again to a client that refuses it at first.
+pub(crate) async fn recv_in_place(session: &dyn PacketSession) -> (Vec<u8>, Address) {
+    let mut lent = Vec::new();
+    std::future::poll_fn(|cx| {
+        session.poll_lend(cx, &mut |cx, payload, from| {
+            let UdpPayload::Borrowed(data) = payload else {
+                panic!("the session copied a datagram out of its buffer");
+            };
+            lent.push((data.as_ptr().addr(), data.to_vec(), from.clone()));
+            if lent.len() == 1 {
+                cx.waker().wake_by_ref();
+                return Err(from);
+            }
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(lent.len(), 2);
+    assert_eq!(lent[0], lent[1], "another datagram, or a copy");
+    let (_, data, from) = lent.remove(0);
+    (data, from)
 }
 
 /// Fills `session` until it takes no more, then drops a send that waits and checks that

@@ -66,6 +66,8 @@ pub struct StackConfig {
 struct UdpSlot {
     queue: VecDeque<(SocketAddr, Vec<u8>)>,
     queued_bytes: usize,
+    /// Lent and not taken, so the next to be received; no longer in `queued_bytes`.
+    refused: Option<(SocketAddr, Vec<u8>)>,
     waker: Option<Waker>,
 }
 
@@ -721,7 +723,7 @@ impl Stream for TcpConn {
     concord_common::stream_policy!(stream;
         forward: direct;
         default: into_split, read_requirements, write_requirements, poll_read_buffer, poll_write_buffer,
-            tcp, peer_addr, needs_handshake, into_tcp);
+            tcp, peer_addr, needs_handshake, into_tcp, write_closed);
 }
 
 pub struct UdpPort {
@@ -756,29 +758,24 @@ impl UdpPort {
         self.stack.poll_send_udp(cx, ticket, data, src, dst)
     }
 
-    pub(crate) fn poll_recv_from(
+    pub(crate) fn poll_recv(
         &self,
         cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<(usize, SocketAddr)>> {
+    ) -> Poll<io::Result<(SocketAddr, Vec<u8>)>> {
         let mut inner = lock(&self.stack.inner);
         inner.live()?;
         let Some(slot) = inner.udp.get_mut(&self.port) else {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
         };
+        if let Some(refused) = slot.refused.take() {
+            return Poll::Ready(Ok(refused));
+        }
         let Some((from, data)) = slot.queue.pop_front() else {
             slot.waker = Some(cx.waker().clone());
             return Poll::Pending;
         };
         slot.queued_bytes -= datagram_cost(&data);
-        let Some(dst) = buf.get_mut(..data.len()) else {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "datagram larger than the buffer",
-            )));
-        };
-        dst.copy_from_slice(&data);
-        Poll::Ready(Ok((data.len(), from)))
+        Poll::Ready(Ok((from, data)))
     }
 }
 

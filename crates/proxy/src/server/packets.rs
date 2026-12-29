@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use concord_common::packet::{Take, poll_recv_lent};
 use concord_common::serve::InboundCx;
-use concord_common::waiters::{Ticket, send_future};
+use concord_common::waiters::Ticket;
 use concord_common::{
-    Address, BoxStream, InboundInfo, PacketBuf, PacketSession, SendFuture, UdpFlow, UdpPayload,
-    UdpReply, open_udp_assoc,
+    Address, BoxStream, InboundInfo, PacketBuf, PacketSession, UdpFlow, UdpPayload, UdpReply,
+    open_udp_assoc,
 };
 use concord_quic::Inbox;
 use tokio::time::Sleep;
@@ -99,13 +100,15 @@ impl<S: UdpSender> PacketSession for IdleSession<S> {
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        match self.inbox.poll_recv(cx, buf) {
-            Poll::Ready(Ok(from)) => {
+        poll_recv_lent(self, cx, buf)
+    }
+
+    fn poll_lend(&self, cx: &mut Context<'_>, take: &mut Take<'_>) -> Poll<io::Result<()>> {
+        if let Poll::Ready(received) = self.inbox.poll_lend(cx, Inbox::poll_recv, take) {
+            if received.is_ok() {
                 self.idle.touch();
-                return Poll::Ready(Ok(from));
             }
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            Poll::Pending => {}
+            return Poll::Ready(received);
         }
         ready!(lock(&self.idle.0).as_mut().poll(cx));
         self.close();
@@ -149,12 +152,7 @@ pub(super) async fn serve_session(
     let conn = concord_common::next_conn();
     // Dropped, not closed: what the client sent before it ended its stream still goes out.
     let assoc = open_udp_assoc(cx.handler.clone());
-    loop {
-        let mut packet = PacketBuf::take();
-        let dst = match poll_fn(|poll| session.poll_recv(poll, &mut packet)).await {
-            Ok(dst) => dst,
-            Err(_) => break,
-        };
+    let mut hand_on = |_: &mut Context<'_>, payload: UdpPayload<'_>, dst| {
         let flow = UdpFlow {
             inbound: &inbound,
             src,
@@ -162,8 +160,13 @@ pub(super) async fn serve_session(
             dst,
             dscp: 0,
         };
-        assoc.handle(flow, UdpPayload::Owned(packet), &reply);
-    }
+        assoc.handle(flow, payload, &reply);
+        Ok(())
+    };
+    while poll_fn(|poll| session.poll_lend(poll, &mut hand_on))
+        .await
+        .is_ok()
+    {}
     session.close();
 }
 
@@ -175,19 +178,12 @@ impl UdpReply for SessionReply {
     fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         payload: &[u8],
         from: &Address,
     ) -> Poll<io::Result<()>> {
         self.session
-            .poll_send_slice(cx, None, &mut None, payload, from)
-    }
-
-    fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
-        let mut copy = None;
-        send_future(move |cx, ticket| {
-            self.session
-                .poll_send_slice(cx, ticket, &mut copy, payload, from)
-        })
+            .poll_send_slice(cx, ticket, &mut None, payload, from)
     }
 }
 
@@ -261,7 +257,8 @@ mod tests {
     }
 
     impl UdpAssoc for Assoc {
-        fn handle(&self, flow: UdpFlow<'_>, _: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {
+        fn handle(&self, flow: UdpFlow<'_>, data: UdpPayload<'_>, _: &Arc<dyn UdpReply>) {
+            assert!(matches!(data, UdpPayload::Borrowed(_)), "copied");
             self.1.store(flow.conn, Ordering::SeqCst);
             lock(&self.0.handled).push(flow.conn);
         }
@@ -379,6 +376,26 @@ mod tests {
             Poll::Pending => Poll::Ready(None),
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn a_quic_datagram_is_lent_from_where_it_arrived() {
+        let sessions = Sessions::<Address>::default();
+        let (_, inbox) = sessions.register(|_| Some(1)).unwrap();
+        let session = IdleSession::new(inbox, MockSender::succeeding);
+        for (packet, data) in [(1, &b"one"[..]), (2, b"two")] {
+            let part = Fragment {
+                packet,
+                index: 0,
+                total: 1,
+                addr: Some(Address::new("1.1.1.1", 53)),
+                data: Bytes::from_static(data),
+            };
+            sessions.deliver(1, part, Some);
+        }
+        for data in [b"one", b"two"] {
+            assert_eq!(crate::testing::recv_in_place(&session).await.0, data);
+        }
     }
 
     #[tokio::test(start_paused = true)]

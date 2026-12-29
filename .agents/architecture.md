@@ -82,8 +82,11 @@ The control crates take what they need below `api` from the crate that owns it: 
    can batch eight owned reads without copying their payloads, draining on source Pending, EOF or error. Two bare
    TCP sockets use `splice` from the first byte on Linux, and on Windows move batches of up to 512 KiB once a
    direction has carried 512,000 bytes (`net/src/relay/gather.rs`); a netstack connection to a direct socket is attached so the
-   stack moves bytes itself with no relay task. After one side's EOF the relay shuts the other's write side and runs
-   until the open direction ends on its own, with no timer.
+   stack moves bytes itself with no relay task. A layer that only puts a header in front (`HeadFirst`, `Kick`, a
+   `HeadRead` over `ReplyHead`) gives up the socket under it through `Stream::tcp`, each direction once its own header
+   is done, so plain VLESS over TCP then moves like a direct connection. After one side's EOF the relay shuts the
+   other's write side and runs until the open direction ends on its own, with no timer. A first stream that reports
+   `Stream::write_closed` (an HTTP/2 request whose client left before the answer) leaves no open direction to wait for.
 
 A config apply builds a new `tunnel::Runtime` and swaps it in. A TCP flow routes, dials and retries with its original
 runtime. After setting up the smart group tap, if any, the flow releases the runtime before relaying. DNS
@@ -111,9 +114,16 @@ The TUN driver hands each receive round to the tunnel as one batch (`udp/batch.r
 for sessions that send in batches are copied into a per-thread buffer, chained per session, and each session's run is
 sent when the round ends. The round also keeps its last flow, so a run of datagrams to one flow skips the flow table,
 as sing-tun's `packetFlows` does; a flow this thread removes is forgotten at once, and another thread's removal
-reaches the round at the next round. Outside a round, sending tries `poll_send_with` inline and falls back to a bounded
-per-session queue. Each session has one receive task, unless its reply writer adopts it (`UdpReply::adopt`): the TUN
-driver then polls the session's replies in its own rounds, and a task only waits for the session to be closed.
+reaches the round at the next round. Outside a round, sending tries the borrowed datagram inline and copies it into a
+bounded per-session queue when the session is not ready. Each session has one receive task, which writes a reply back
+from the session's own buffer (`PacketSession::poll_lend`) and leaves it there while the client is not ready, unless
+its reply writer adopts it (`UdpReply::adopt`): the TUN driver then polls the session's replies in its own rounds, and
+a task only waits for the session to be closed.
+
+`poll_lend` hands its callback one datagram. A borrowed one the callback refuses stays with the session, which returns
+`Pending` and lends it again on the next call; the callback arranges that wake, and may close the session but not
+receive from it. `poll_target_slice` admits by `exit` alone, so a session whose admission checks more overrides it along
+with `poll_target_with`.
 
 UDP inbound loops charge tokio's cooperative budget per receive (`consume_budget`), because a socket that reports
 spurious readiness (Windows AFD) would otherwise hold a worker indefinitely.

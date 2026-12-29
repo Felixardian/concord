@@ -5,9 +5,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use concord_common::addr::{unmap, unmap_socket};
-use concord_common::packet::SendFuture;
 use concord_common::sync::lock;
-use concord_common::waiters::{Ticket, Waiters, send_future};
+use concord_common::waiters::{Ticket, Waiters};
 use concord_common::{
     Address, InboundInfo, InboundKind, PacketBuf, UdpAssoc, UdpFlow, UdpPayload, UdpReply,
     next_conn, open_udp_assoc,
@@ -179,21 +178,6 @@ struct SocksUdpReply {
 
 impl UdpReply for SocksUdpReply {
     fn poll_write_back(
-        &self,
-        cx: &mut Context<'_>,
-        payload: &[u8],
-        from: &Address,
-    ) -> Poll<io::Result<()>> {
-        self.poll_with(cx, None, payload, from)
-    }
-
-    fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
-        send_future(move |cx, ticket| self.poll_with(cx, ticket, payload, from))
-    }
-}
-
-impl SocksUdpReply {
-    fn poll_with(
         &self,
         cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
@@ -592,7 +576,7 @@ mod tests {
 
     async fn write_reply(reply: &dyn UdpReply) -> io::Result<()> {
         let from = reply_source();
-        poll_fn(|cx| reply.poll_write_back(cx, b"reply", &from)).await
+        poll_fn(|cx| reply.poll_write_back(cx, None, b"reply", &from)).await
     }
 
     async fn receive_packet(socket: &UdpSocket) -> (PacketBuf, SocketAddr) {
@@ -718,7 +702,7 @@ mod tests {
             fn close(&self) {
                 let reply = lock(&self.capture.reply).clone().unwrap();
                 assert!(matches!(
-                    reply.poll_write_back(&mut Context::from_waker(Waker::noop()), b"late", &reply_source()),
+                    reply.poll_write_back(&mut Context::from_waker(Waker::noop()), None, b"late", &reply_source()),
                     Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe
                 ));
                 self.closed.store(true, Ordering::SeqCst);
@@ -756,7 +740,12 @@ mod tests {
             let waker = Waker::from(sender.clone());
             assert!(
                 reply
-                    .poll_write_back(&mut Context::from_waker(&waker), b"park", &reply_source())
+                    .poll_write_back(
+                        &mut Context::from_waker(&waker),
+                        None,
+                        b"park",
+                        &reply_source()
+                    )
                     .is_pending()
             );
         }
@@ -855,7 +844,7 @@ mod tests {
         let from = reply_source();
         let sent = timeout(
             TEST_TIMEOUT,
-            poll_fn(|cx| reply.poll_write_back(cx, &payload, &from)),
+            poll_fn(|cx| reply.poll_write_back(cx, None, &payload, &from)),
         )
         .await
         .unwrap();

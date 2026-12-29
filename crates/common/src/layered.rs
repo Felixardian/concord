@@ -3,9 +3,10 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 
 use crate::stream_buffer::{self, BufferRequirements, StreamBuffer};
-use crate::{BoxRead, BoxWrite, Stream};
+use crate::{BoxRead, BoxStream, BoxWrite, IoSide, OwnedTcp, Stream};
 
 /// What a layer keeps for reading from the stream under it.
 pub trait ReadLayer: Send + Unpin + 'static {
@@ -15,6 +16,12 @@ pub trait ReadLayer: Send + Unpin + 'static {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>>;
+
+    /// True once this layer holds nothing back and every later read is the stream's own, so a
+    /// caller may read past it.
+    fn finished(&self) -> bool {
+        false
+    }
 }
 
 /// What a layer keeps for writing to the stream under it.
@@ -191,7 +198,7 @@ impl<S: Stream, R: ReadLayer, W: WriteLayer> AsyncWrite for Layered<S, R, W> {
 
 impl<S: Stream, R: ReadLayer, W: WriteLayer> Stream for Layered<S, R, W> {
     crate::stream_policy!(io;
-        forward: peer_addr;
+        forward: peer_addr, write_closed;
         own: into_split, write_requirements, poll_write_buffer;
         default: read_requirements, poll_read_buffer, tcp, needs_handshake, direct, into_tcp);
 
@@ -359,9 +366,21 @@ impl<S: AsyncWrite + Unpin, R: Unpin> AsyncWrite for HeadRead<S, R> {
 
 impl<S: Stream, R: ReadLayer> Stream for HeadRead<S, R> {
     crate::stream_policy!(io;
-        forward: write_requirements, poll_write_buffer, peer_addr;
-        default: read_requirements, poll_read_buffer, tcp, needs_handshake, direct, into_tcp;
-        own: into_split);
+        forward: write_requirements, poll_write_buffer, peer_addr, write_closed;
+        default: read_requirements, poll_read_buffer, needs_handshake, direct;
+        own: tcp, into_tcp, into_split);
+
+    fn tcp(&self, side: IoSide) -> Option<&TcpStream> {
+        let open = side == IoSide::Write || self.read.finished();
+        open.then(|| self.io.tcp(side)).flatten()
+    }
+
+    fn into_tcp(self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
+        if self.read.finished() {
+            return Box::new(self.io).into_tcp();
+        }
+        Err(self)
+    }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
         let HeadRead { io, read } = *self;

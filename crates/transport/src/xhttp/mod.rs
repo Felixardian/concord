@@ -493,7 +493,7 @@ impl AsyncWrite for XhttpConn {
 
 impl Stream for XhttpConn {
     concord_common::stream_policy!(own: into_split, poll_write_buffer;
-        default: read_requirements, write_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+        default: read_requirements, write_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
 
     fn poll_write_buffer(
         &mut self,

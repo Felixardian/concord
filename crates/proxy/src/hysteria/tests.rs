@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, recv_packet, send_packet};
+use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, send_packet};
 use concord_config::proxy::ProxyKind;
 use concord_config::{Capabilities, ProxyParse, parse_proxy};
 use concord_quic::{ObfsSpec, wrap_socket};
@@ -25,7 +25,9 @@ use tokio::sync::Notify;
 
 use super::wire::{Defrag, UdpHeader, parse_udp, put_udp_header, udp_header_len};
 use crate::ctx::BuildCtx;
-use crate::testing::{HeldLookup, echo_once, lets_go_when_idle, quic_server, test_env};
+use crate::testing::{
+    HeldLookup, echo_once, lets_go_when_idle, quic_server, recv_in_place, test_env,
+};
 
 #[derive(Clone)]
 struct Behavior {
@@ -287,11 +289,10 @@ async fn echo_udp(outbound: &dyn Outbound, target: SocketAddr) {
         send_packet(&*session, &mut packet, &dst(target))
             .await
             .unwrap();
-        let (got, from) = tokio::time::timeout(Duration::from_secs(10), recv_packet(&*session))
+        let (got, from) = tokio::time::timeout(Duration::from_secs(10), recv_in_place(&*session))
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(got.as_slice(), data, "{size} bytes");
+        assert_eq!(got, data, "{size} bytes");
         assert_eq!(from, dst(target));
     }
 }

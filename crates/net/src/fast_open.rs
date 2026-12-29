@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use concord_common::{BoxRead, BoxStream, BoxWrite, OwnedTcp, Stream, stream_policy};
+use concord_common::{BoxRead, BoxStream, BoxWrite, IoSide, OwnedTcp, Stream, stream_policy};
 use concord_platform::preconnect;
 use socket2::{SockRef, Socket};
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
@@ -220,9 +220,9 @@ impl Stream for FastOpenStream {
     stream_policy!(stream;
         forward: read_requirements, write_requirements, poll_read_buffer;
         own: tcp, into_tcp, peer_addr, needs_handshake, into_split;
-        default: poll_write_buffer, direct);
+        default: poll_write_buffer, direct, write_closed);
 
-    fn tcp(&self) -> Option<&TcpStream> {
+    fn tcp(&self, _: IoSide) -> Option<&TcpStream> {
         self.is_open().then_some(&self.stream)
     }
 
@@ -432,7 +432,7 @@ mod tests {
         assert!(stream.needs_handshake());
         within(stream.write_all(b"first")).await.unwrap();
         assert!(!stream.needs_handshake());
-        assert!(stream.tcp().is_none());
+        assert!(stream.tcp(IoSide::Write).is_none());
         let second = timeout(Duration::from_millis(300), stream.write_all(b"second"));
         assert!(
             second.await.is_err(),
@@ -460,7 +460,7 @@ mod tests {
             stream.write_all(b"first").await.unwrap();
             stream.write_all(b"second").await.unwrap();
             stream.shutdown().await.unwrap();
-            assert!(stream.tcp().is_some());
+            assert!(stream.tcp(IoSide::Write).is_some());
             assert_eq!(server.await.unwrap(), b"firstsecond");
         })
         .await;
@@ -499,7 +499,7 @@ mod tests {
             stream.write_all(b"request").await.unwrap();
             let mut reply = [0; 5];
             stream.read_exact(&mut reply).await.unwrap();
-            assert!(stream.tcp().is_some());
+            assert!(stream.tcp(IoSide::Write).is_some());
             assert!(Box::new(stream).into_tcp().is_ok());
         })
         .await;

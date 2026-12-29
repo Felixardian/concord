@@ -2886,6 +2886,7 @@ async fn dropping_tunnel_assoc_handle_without_close_tears_down_session_and_count
         fn poll_write_back(
             &self,
             _cx: &mut std::task::Context<'_>,
+            _ticket: Option<&mut concord_common::waiters::Ticket>,
             _payload: &[u8],
             _from: &Address,
         ) -> std::task::Poll<std::io::Result<()>> {

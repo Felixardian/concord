@@ -120,6 +120,29 @@ impl<E: Encode, D: Decode> SnellPackets<E, D> {
         }
     }
 
+    fn seal(
+        &self,
+        writer: &mut SnellWriter<E>,
+        frames: &mut Vec<u8>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> io::Result<()> {
+        let head = &mut writer.head;
+        head.clear();
+        match self.role {
+            #[cfg(feature = "server")]
+            Role::Server => put_udp_source(head, dst)?,
+            Role::Client => {
+                put_destination(head, dst)?;
+                if head.len() + pkt.len() > MAX_CHUNK {
+                    return Err(invalid_data("snell UDP payload too large"));
+                }
+            }
+        }
+        pkt.prepend(head.len()).copy_from_slice(head);
+        writer.sealer.seal_chunk(frames, pkt.as_slice())
+    }
+
     /// Reads the server's reply to the UDP request; v4 servers answer before any packet flows.
     pub(crate) async fn read_reply(&self) -> io::Result<()> {
         std::future::poll_fn(|cx| {
@@ -264,20 +287,20 @@ impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         self.outbox.poll_enqueue(cx, ticket, |writer, frames| {
-            let head = &mut writer.head;
-            head.clear();
-            match self.role {
-                #[cfg(feature = "server")]
-                Role::Server => put_udp_source(head, dst)?,
-                Role::Client => {
-                    put_destination(head, dst)?;
-                    if head.len() + pkt.len() > MAX_CHUNK {
-                        return Err(invalid_data("snell UDP payload too large"));
-                    }
-                }
-            }
-            pkt.prepend(head.len()).copy_from_slice(head);
-            writer.sealer.seal_chunk(frames, pkt.as_slice())
+            self.seal(writer, frames, pkt, dst)
+        })
+    }
+
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.outbox.poll_enqueue(cx, ticket, |writer, frames| {
+            self.seal(writer, frames, &mut PacketBuf::from_slice(payload), dst)
         })
     }
 
@@ -428,7 +451,7 @@ mod tests {
 
     impl Stream for WriteGate {
         concord_common::stream_policy!(own: into_split;
-            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+            default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
 
         fn into_split(self: Box<Self>) -> (concord_common::BoxRead, concord_common::BoxWrite) {
             (Box::new(PendingRead), self)

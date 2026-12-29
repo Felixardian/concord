@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
+use concord_common::packet::{Take, poll_recv_lent};
 use concord_common::waiters::Ticket;
 use concord_common::{Address, PacketBuf, PacketSession, Tasks};
 use tokio::sync::mpsc;
@@ -293,14 +294,30 @@ impl PacketSession for TuicPackets {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
+        self.poll_send_slice(cx, ticket, &mut None, pkt.as_slice(), dst)
+    }
+
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
         if self.incoming.is_closed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        self.sender.poll_send_with(cx, ticket, pkt.as_slice(), dst)
+        self.sender.poll_send_with(cx, ticket, payload, dst)
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        self.incoming.poll_recv(cx, buf)
+        poll_recv_lent(self, cx, buf)
+    }
+
+    fn poll_lend(&self, cx: &mut Context<'_>, take: &mut Take<'_>) -> Poll<io::Result<()>> {
+        self.incoming
+            .poll_lend(cx, concord_quic::Inbox::poll_recv, take)
     }
 
     fn close(&self) {
@@ -487,6 +504,32 @@ mod tests {
             data,
         };
         wire::packet(Version::V5, &whole).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_datagram_is_lent_from_where_it_arrived() {
+        let (client, _server, client_ep, _server_ep) = test_quic_pair(|_| {}).await;
+        let quic = concord_quic::QuicConn::new(client, client_ep, crate::testing::test_tasks());
+        let sessions = concord_quic::Sessions::<Address>::default();
+        let (id, inbox) = sessions.register(|_| Some(1)).unwrap();
+        let (queue, _jobs) = mpsc::channel(1);
+        let packets = TuicPackets {
+            sender: on_queue(queue),
+            _live: Arc::new(Live::from_quic(quic)),
+            incoming: InboxSlot::new(inbox),
+            _count: super::super::conn::Pool::new(true, 1).pick(),
+        };
+        let part = concord_quic::Fragment {
+            packet: 0,
+            index: 0,
+            total: 1,
+            addr: Some(Address::new("1.1.1.1", 53)),
+            data: Bytes::from_static(b"reply"),
+        };
+        sessions.deliver(id, part, Some);
+        let (data, from) = crate::testing::recv_in_place(&packets).await;
+        assert_eq!(data, b"reply");
+        assert_eq!(from, Address::new("1.1.1.1", 53));
     }
 
     #[derive(Default)]

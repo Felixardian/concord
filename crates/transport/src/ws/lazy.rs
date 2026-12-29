@@ -383,7 +383,7 @@ impl AsyncWrite for LazyWrite {
 
 impl Stream for LazyWs {
     concord_common::stream_policy!(own: into_split, write_requirements, poll_write_buffer;
-        default: read_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+        default: read_requirements, poll_read_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
 
     fn write_requirements(&self) -> BufferRequirements {
         match &self.state {

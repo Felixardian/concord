@@ -674,7 +674,7 @@ async fn udp_round_trip(client: &str, server: &str, batched: bool) {
     drop(packet);
 
     let from = Address::Socket(server);
-    poll_fn(|cx| reply.poll_write_back(cx, b"pong", &from))
+    poll_fn(|cx| reply.poll_write_back(cx, None, b"pong", &from))
         .await
         .unwrap();
     let raw = timeout(Duration::from_secs(2), h.net.take_vec())
@@ -731,7 +731,7 @@ async fn replies_waiting_on_a_full_device_neither_spin_nor_all_wake_for_one_slot
     let mut accepted = 0;
     for _ in 0..2 {
         while reply
-            .poll_write_back(&mut Context::from_waker(&filler), b"pong", &from)
+            .poll_write_back(&mut Context::from_waker(&filler), None, b"pong", &from)
             .is_ready()
         {
             accepted += 1;
@@ -746,7 +746,7 @@ async fn replies_waiting_on_a_full_device_neither_spin_nor_all_wake_for_one_slot
         let waker = Waker::from(Arc::clone(task));
         assert!(
             reply
-                .poll_write_back(&mut Context::from_waker(&waker), b"pong", &from)
+                .poll_write_back(&mut Context::from_waker(&waker), None, b"pong", &from)
                 .is_pending()
         );
     }

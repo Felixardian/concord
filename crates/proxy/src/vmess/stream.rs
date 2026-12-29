@@ -718,7 +718,7 @@ impl AsyncWrite for WriteHalf {
 
 impl<S: Stream> Stream for VmessStream<S> {
     concord_common::stream_policy!(io;
-        forward: peer_addr;
+        forward: peer_addr, write_closed;
         own: into_split, write_requirements, poll_write_buffer;
         default: read_requirements, poll_read_buffer, tcp, needs_handshake, direct,
             into_tcp);
@@ -1158,7 +1158,7 @@ pub(super) mod tests {
         concord_common::stream_policy!(
             own: write_requirements, poll_write_buffer;
             default: into_split, read_requirements, poll_read_buffer, tcp, peer_addr,
-                needs_handshake, direct, into_tcp);
+                needs_handshake, direct, into_tcp, write_closed);
 
         fn write_requirements(&self) -> BufferRequirements {
             self.requirements

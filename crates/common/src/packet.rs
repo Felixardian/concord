@@ -4,7 +4,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 /// Boxed future returned by async send / write-back overrides.
 pub type SendFuture<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
@@ -238,6 +238,9 @@ impl<T> From<T> for UdpTarget<T> {
     }
 }
 
+pub type Take<'a> =
+    dyn FnMut(&mut Context<'_>, UdpPayload<'_>, Address) -> Result<(), Address> + 'a;
+
 /// Synchronous poll methods produce no future, so a session costs nothing per packet.
 pub trait PacketSession: Send + Sync {
     /// One attempt to send `pkt`. A call that returns `Ready` may rewrite `pkt` in place and
@@ -292,7 +295,31 @@ pub trait PacketSession: Send + Sync {
         self.poll_send_with(cx, ticket, pkt, dst)
     }
 
+    fn poll_target_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        target: UdpTarget,
+    ) -> Poll<io::Result<()>> {
+        if target.exit {
+            return self.poll_send_slice(cx, ticket, copy, payload, &Address::Socket(target.addr));
+        }
+        let pkt = copy.get_or_insert_with(|| PacketBuf::from_slice(payload));
+        self.poll_target_with(cx, ticket, pkt, target)
+    }
+
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>>;
+
+    /// A borrowed datagram `take` refuses stays here to be lent again; `take` arranges the wake.
+    fn poll_lend(&self, cx: &mut Context<'_>, take: &mut Take<'_>) -> Poll<io::Result<()>> {
+        let mut buf = PacketBuf::take();
+        let from = ready!(self.poll_recv(cx, &mut buf))?;
+        let taken = take(cx, UdpPayload::Owned(buf), from);
+        debug_assert!(taken.is_ok(), "an owned datagram was refused");
+        Poll::Ready(Ok(()))
+    }
 
     fn headroom(&self) -> usize {
         0
@@ -558,6 +585,20 @@ pub async fn send_packet(
         return result;
     }
     session.send(pkt, dst).await
+}
+
+pub fn poll_recv_lent(
+    session: &impl PacketSession,
+    cx: &mut Context<'_>,
+    buf: &mut PacketBuf,
+) -> Poll<io::Result<Address>> {
+    let mut source = None;
+    ready!(session.poll_lend(cx, &mut |_, payload, from| {
+        buf.extend_from_slice(payload.as_slice());
+        source = Some(from);
+        Ok(())
+    }))?;
+    Poll::Ready(source.ok_or_else(|| io::Error::other("the session lent no datagram")))
 }
 
 /// The buffer is taken only for each poll, so an idle session holds none.

@@ -585,9 +585,11 @@ pub(crate) fn answer(
     response: http::Response<()>,
     body: h2::RecvStream,
 ) -> Option<H2Body> {
-    let send = respond.send_response(response, false).ok();
-    let send = send.or_else(|| respond.unanswerable())?;
-    Some(H2Body::new(send, Incoming::Body(body)))
+    if let Ok(send) = respond.send_response(response, false) {
+        return Some(H2Body::new(send, Incoming::Body(body)));
+    }
+    let send = respond.unanswerable()?;
+    Some(H2Body::new(send, Incoming::Body(body)).read_only())
 }
 
 /// Accepts the streams of an HTTP/2 server connection until it fails, a write stalls, or no
@@ -1228,7 +1230,7 @@ mod tests {
             }
         }
         impl concord_common::Stream for VectoredStallStream {
-            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split);
+            concord_common::stream_policy!(default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, into_split, write_closed);
         }
 
         let mut ok_stream = WriteTimeoutStream::new(

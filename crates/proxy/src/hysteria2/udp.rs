@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
+use concord_common::packet::{Take, poll_recv_lent};
+use concord_common::waiters::Ticket;
 use concord_common::{Address, PacketBuf, PacketSession};
 use concord_quic::{DatagramHub, Inbox, Sessions};
 
@@ -158,19 +160,34 @@ fn send_error(err: quinn::SendDatagramError) -> io::Error {
 impl PacketSession for Hy2Packets {
     fn poll_send_with(
         &self,
-        _cx: &mut Context<'_>,
-        _ticket: Option<&mut concord_common::waiters::Ticket>,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.poll_send_slice(cx, ticket, &mut None, pkt.as_slice(), dst)
+    }
+
+    fn poll_send_slice(
+        &self,
+        _cx: &mut Context<'_>,
+        _ticket: Option<&mut Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         if self.incoming.is_closed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        Poll::Ready(self.sender.send(pkt.as_slice(), dst))
+        Poll::Ready(self.sender.send(payload, dst))
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        self.incoming.poll_recv(cx, buf)
+        poll_recv_lent(self, cx, buf)
+    }
+
+    fn poll_lend(&self, cx: &mut Context<'_>, take: &mut Take<'_>) -> Poll<io::Result<()>> {
+        self.incoming.poll_lend(cx, Inbox::poll_recv, take)
     }
 
     fn close(&self) {
@@ -181,5 +198,34 @@ impl PacketSession for Hy2Packets {
 impl Drop for Hy2Packets {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unit tests")]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_datagram_is_lent_from_where_it_arrived() {
+        let (client, ..) = crate::tuic::udp::test_quic_pair(|_| {}).await;
+        let hub = Hub::default();
+        let packets = Hy2Packets::new(client, &hub, 1200, Arc::new(())).unwrap();
+        let mut message = Vec::new();
+        put_udp_header(
+            &mut message,
+            &UdpHeader {
+                session: packets.sender.id,
+                packet: 0,
+                fragment: 0,
+                fragments: 1,
+                addr: "1.1.1.1:53",
+            },
+        );
+        message.extend_from_slice(b"reply");
+        hub.dispatch(&message.into());
+        let (data, from) = crate::testing::recv_in_place(&packets).await;
+        assert_eq!(data, b"reply");
+        assert_eq!(from, Address::parse("1.1.1.1:53").unwrap());
     }
 }

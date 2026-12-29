@@ -92,6 +92,7 @@ impl UdpReply for InnerUdpReply {
     fn poll_write_back(
         &self,
         _cx: &mut Context<'_>,
+        _ticket: Option<&mut concord_common::waiters::Ticket>,
         payload: &[u8],
         from: &Address,
     ) -> Poll<io::Result<()>> {

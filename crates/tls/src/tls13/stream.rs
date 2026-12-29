@@ -88,5 +88,5 @@ impl AsyncWrite for Tls13Stream {
 
 impl Stream for Tls13Stream {
     concord_common::stream_policy!(inner; forward: into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
+        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp, write_closed);
 }

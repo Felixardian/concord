@@ -193,10 +193,9 @@ async fn a_udp_receive_parked_when_the_stack_stops_fails() {
     let wired = unwired();
     let port = wired.stack.bind_udp().unwrap();
     let cx = &mut Context::from_waker(Waker::noop());
-    let mut buf = [0; 16];
-    assert!(port.poll_recv_from(cx, &mut buf).is_pending());
+    assert!(port.poll_recv(cx).is_pending());
     stop(&wired.driver).await;
-    let Poll::Ready(Err(err)) = port.poll_recv_from(cx, &mut buf) else {
+    let Poll::Ready(Err(err)) = port.poll_recv(cx) else {
         panic!("the receive waits on a stopped stack");
     };
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
@@ -215,7 +214,7 @@ async fn a_stopped_stack_delivers_no_queued_datagram() {
     }
     stop(&wired.driver).await;
     let cx = &mut Context::from_waker(Waker::noop());
-    let Poll::Ready(Err(err)) = port.poll_recv_from(cx, &mut [0; 16]) else {
+    let Poll::Ready(Err(err)) = port.poll_recv(cx) else {
         panic!("a stopped stack delivered a datagram");
     };
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);

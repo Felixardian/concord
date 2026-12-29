@@ -3,8 +3,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use concord_common::stream_buffer::StreamBuffer;
-use concord_common::{BoxRead, BoxWrite, Stream};
+use concord_common::{BoxRead, BoxStream, BoxWrite, IoSide, OwnedTcp, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 
 type Report = Box<dyn FnOnce(Result<(), &io::Error>) + Send>;
 
@@ -76,10 +77,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FirstWrite<S> {
 
 impl<S: Stream> Stream for FirstWrite<S> {
     concord_common::stream_policy!(inner;
-        forward: read_requirements, write_requirements, poll_read_buffer, tcp, peer_addr,
-            needs_handshake, direct;
-        own: into_split, poll_write_buffer;
-        default: into_tcp);
+        forward: read_requirements, write_requirements, poll_read_buffer, peer_addr,
+            needs_handshake, direct, write_closed;
+        own: into_split, poll_write_buffer, tcp, into_tcp);
+
+    /// A write past this stream would go unreported.
+    fn tcp(&self, side: IoSide) -> Option<&TcpStream> {
+        let open = side == IoSide::Read || self.report.is_none();
+        open.then(|| self.inner.tcp(side)).flatten()
+    }
+
+    fn into_tcp(self: Box<Self>) -> Result<OwnedTcp, BoxStream> {
+        if self.report.is_none() {
+            return Box::new(self.inner).into_tcp();
+        }
+        Err(self)
+    }
 
     fn poll_write_buffer(
         &mut self,
@@ -128,6 +141,23 @@ mod tests {
         stream.write_all(b"one").await.unwrap();
         stream.write_all(b"two").await.unwrap();
         assert_eq!(*lock(&seen), [true]);
+    }
+
+    #[tokio::test]
+    async fn the_socket_takes_writes_only_once_the_first_was_reported() {
+        let (near, _far) = concord_test_support::tcp_pair().await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let mut stream = FirstWrite::new(
+            near,
+            Box::new(move |result| lock(&sink).push(result.is_ok())),
+        );
+        assert!(stream.tcp(IoSide::Read).is_some());
+        assert!(stream.tcp(IoSide::Write).is_none());
+        stream.write_all(b"one").await.unwrap();
+        assert_eq!(*lock(&seen), [true]);
+        assert!(stream.tcp(IoSide::Write).is_some());
+        assert!(Box::new(stream).into_tcp().is_ok());
     }
 
     /// Hands out one held read owner and answers owned writes from a script, recording each

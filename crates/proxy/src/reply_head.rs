@@ -49,6 +49,10 @@ fn poll_some<R: AsyncRead + Unpin + ?Sized>(
 }
 
 impl<const N: usize> ReadLayer for ReplyHead<N> {
+    fn finished(&self) -> bool {
+        matches!(self, ReplyHead::Done)
+    }
+
     fn poll_read<R: AsyncRead + Unpin + ?Sized>(
         &mut self,
         inner: &mut R,

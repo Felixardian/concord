@@ -87,10 +87,9 @@ async fn over_udp(
 ) -> io::Result<Answer> {
     let port = stack.bind_udp()?;
     port.send_to(wire, server).await?;
-    let mut buf = vec![0u8; 4096];
     loop {
-        let (n, _from) = poll_fn(|cx| port.poll_recv_from(cx, &mut buf)).await?;
-        if let Some(answer) = buf.get(..n).and_then(|reply| parse(reply, id)) {
+        let (_from, reply) = poll_fn(|cx| port.poll_recv(cx)).await?;
+        if let Some(answer) = parse(&reply, id) {
             return Ok(answer);
         }
     }

@@ -88,7 +88,7 @@ impl FlowHandler for EchoHandler {
         let data = payload.as_slice().to_vec();
         let reply = reply.clone();
         tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| reply.poll_write_back(cx, &data, &from)).await;
+            let _ = std::future::poll_fn(|cx| reply.poll_write_back(cx, None, &data, &from)).await;
         });
     }
 }

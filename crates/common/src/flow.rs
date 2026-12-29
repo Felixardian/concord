@@ -1,4 +1,3 @@
-use std::future::poll_fn;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -10,6 +9,7 @@ use crate::addr::Address;
 use crate::meta::{FlowMeta, UdpFlow};
 use crate::packet::{SendFuture, UdpPayload};
 use crate::stream::BoxStream;
+use crate::waiters::{Ticket, send_future};
 
 pub trait FlowHandler: Send + Sync + 'static {
     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream);
@@ -113,16 +113,18 @@ pub trait Answer: Send + 'static {
 }
 
 pub trait UdpReply: Send + Sync + 'static {
-    /// `from` is the address the application sent to, restored from fake-ip.
+    /// `from` is the address the application sent to, restored from fake-ip. `ticket` is as in
+    /// [`PacketSession::poll_send_with`](crate::PacketSession::poll_send_with).
     fn poll_write_back(
         &self,
         cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
         payload: &[u8],
         from: &Address,
     ) -> Poll<io::Result<()>>;
 
     fn write_back<'a>(&'a self, payload: &'a [u8], from: &'a Address) -> SendFuture<'a> {
-        Box::pin(poll_fn(move |cx| self.poll_write_back(cx, payload, from)))
+        send_future(move |cx, ticket| self.poll_write_back(cx, ticket, payload, from))
     }
 
     /// The session behind this reply has ended, so what it holds for the client can go.

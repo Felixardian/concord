@@ -1,13 +1,17 @@
 use std::future::poll_fn;
 use std::io;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 
+use concord_common::packet::{Take, poll_recv_lent};
 use concord_common::stream_buffer::StreamBuffer;
 use concord_common::waiters::{Ticket, Waiters};
-use concord_common::{Address, BoxRead, BoxStream, BoxWrite, PacketBuf, PacketSession, Tasks};
+use concord_common::{
+    Address, BoxRead, BoxStream, BoxWrite, PacketBuf, PacketSession, Tasks, UdpPayload,
+};
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
 use super::{Decoded, Decoder, Encoder};
@@ -117,10 +121,12 @@ struct Reader<D> {
     buf: StreamBuffer,
     start: usize,
     end: usize,
+    /// Where in `buf`, before `start`, the datagram to lend next is, and its source.
+    lent: Option<(Range<usize>, Address)>,
 }
 
 /// Datagrams over a byte stream (trojan, VLESS, VMess, UDP-over-TCP). A packet is
-/// copied out of the session's read buffer once.
+/// lent from the session's read buffer.
 ///
 /// A send only queues its frame and wakes the session's writer task. Woken from a
 /// runtime worker, the writer waits in that worker's LIFO slot until the sending task
@@ -158,6 +164,7 @@ impl<E: Encoder, D: Decoder> StreamSession<E, D> {
                 buf: StreamBuffer::default(),
                 start: 0,
                 end: 0,
+                lent: None,
             }),
             remote,
             closed: AtomicBool::new(false),
@@ -240,12 +247,24 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, out: &mut PacketBuf) -> Poll<io::Result<Address>> {
+        poll_recv_lent(self, cx, out)
+    }
+
+    fn poll_lend(&self, cx: &mut Context<'_>, take: &mut Take<'_>) -> Poll<io::Result<()>> {
         if self.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(closed_error()));
         }
         let mut guard = lock(&self.reader);
         let reader = &mut *guard;
         loop {
+            if let Some((at, from)) = reader.lent.take() {
+                let data = reader.buf.as_slice().get(at.clone()).unwrap_or_default();
+                let Err(from) = take(cx, UdpPayload::Borrowed(data), from) else {
+                    return Poll::Ready(Ok(()));
+                };
+                reader.lent = Some((at, from));
+                return Poll::Pending;
+            }
             if reader.end > reader.start {
                 let input = reader
                     .buf
@@ -263,11 +282,11 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
                         payload,
                         consumed,
                     } => {
-                        if let Some(data) = input.get(payload) {
-                            out.extend_from_slice(data);
-                        }
+                        let at = reader.start + payload.start..reader.start + payload.end;
+                        let from = addr.unwrap_or_else(|| self.remote.clone());
+                        reader.lent = Some((at, from));
                         reader.start += consumed;
-                        return Poll::Ready(Ok(addr.unwrap_or_else(|| self.remote.clone())));
+                        continue;
                     }
                 }
             }
@@ -433,6 +452,54 @@ pub(super) mod tests {
         assert_eq!(from, remote());
         let (second, _) = recv_packet(&session).await.unwrap();
         assert_eq!(second.as_slice(), b"ok");
+    }
+
+    #[tokio::test]
+    async fn only_whole_datagrams_are_lent_and_each_from_the_read_buffer() {
+        let (near, mut far) = duplex(64 * 1024);
+        let session = StreamSession::new(
+            Box::new(near),
+            LenPrefix,
+            LenPrefix,
+            remote(),
+            &crate::testing::test_tasks(),
+        );
+        let nothing = &mut |_: &mut Context<'_>, _: UdpPayload<'_>, _: Address| {
+            panic!("lent what is not a datagram");
+        };
+        far.write_all(b"\0\x03one\0\x03two\0\x05ha").await.unwrap();
+        for data in [b"one", b"two"] {
+            let (got, from) = crate::testing::recv_in_place(&session).await;
+            assert_eq!((got.as_slice(), from), (&data[..], remote()));
+        }
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert!(session.poll_lend(cx, nothing).is_pending());
+        far.write_all(b"lf!").await.unwrap();
+        let (got, _) = crate::testing::recv_in_place(&session).await;
+        assert_eq!(got, b"half!");
+
+        far.write_all(b"\0\x05ha").await.unwrap();
+        drop(far);
+        let ended = poll_fn(|cx| session.poll_lend(cx, nothing)).await;
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn a_datagram_that_fails_its_check_is_not_lent() {
+        struct Forged;
+        impl Decoder for Forged {
+            fn decode(&mut self, _input: &mut [u8]) -> io::Result<Decoded> {
+                Err(io::ErrorKind::InvalidData.into())
+            }
+        }
+
+        let (near, mut far) = duplex(64);
+        let tasks = crate::testing::test_tasks();
+        let session = StreamSession::new(Box::new(near), LenPrefix, Forged, remote(), &tasks);
+        far.write_all(b"\0\x03bad").await.unwrap();
+        let failed =
+            poll_fn(|cx| session.poll_lend(cx, &mut |_, _, _| panic!("lent a forged datagram")));
+        assert_eq!(failed.await.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]

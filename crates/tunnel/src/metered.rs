@@ -86,7 +86,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
 
 impl Stream for Metered<BoxStream> {
     concord_common::stream_policy!(inner;
-        forward: read_requirements, write_requirements, peer_addr;
+        forward: read_requirements, write_requirements, peer_addr, write_closed;
         own: into_split, poll_read_buffer, poll_write_buffer;
         default: tcp, needs_handshake, direct, into_tcp);
 

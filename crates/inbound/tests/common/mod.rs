@@ -124,7 +124,7 @@ impl FlowHandler for Fake {
         let reply = reply.clone();
         let from = meta.dst;
         tokio::spawn(async move {
-            let _ = poll_fn(|cx| reply.poll_write_back(cx, &payload, &from)).await;
+            let _ = poll_fn(|cx| reply.poll_write_back(cx, None, &payload, &from)).await;
         });
     }
 }

@@ -163,7 +163,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for CryptoIo<S> {
 
 impl<S: Stream> Stream for CryptoIo<S> {
     concord_common::stream_policy!(
-        own: into_split, write_requirements, peer_addr;
+        own: into_split, write_requirements, peer_addr, write_closed;
         default: read_requirements, poll_read_buffer, poll_write_buffer, tcp,
             needs_handshake, direct, into_tcp);
 
@@ -174,6 +174,10 @@ impl<S: Stream> Stream for CryptoIo<S> {
 
     fn peer_addr(&self) -> Option<SocketAddr> {
         self.inner.get_ref().peer_addr()
+    }
+
+    fn write_closed(&self) -> bool {
+        self.inner.get_ref().write_closed()
     }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
@@ -464,7 +468,7 @@ impl<I: SealedStream> AsyncWrite for Framed<I> {
 impl<I: SealedStream> Stream for Framed<I> {
     concord_common::stream_policy!(
         own: into_split, write_requirements, poll_write_buffer, peer_addr;
-        default: read_requirements, poll_read_buffer, tcp, needs_handshake, direct, into_tcp);
+        default: read_requirements, poll_read_buffer, tcp, needs_handshake, direct, into_tcp, write_closed);
 
     fn write_requirements(&self) -> BufferRequirements {
         self.requirements

@@ -216,18 +216,31 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
         if self.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
+        let front = self.codec.headroom().min(PacketBuf::DEFAULT_HEADROOM);
+        if let Carrier::Socket(socket, _) = &self.carrier
+            && let Some(unframe) = self.codec.unframe()
+            && pkt.headroom() >= front
+        {
+            return self.poll_send_in_place(cx, socket, unframe, pkt, dst);
+        }
+        self.poll_send_slice(cx, ticket, &mut None, pkt.as_slice(), dst)
+    }
+
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         match &self.carrier {
-            Carrier::Socket(socket, _) => {
-                let front = self.codec.headroom().min(PacketBuf::DEFAULT_HEADROOM);
-                match self.codec.unframe() {
-                    Some(unframe) if pkt.headroom() >= front => {
-                        self.poll_send_in_place(cx, socket, unframe, pkt, dst)
-                    }
-                    _ => self.poll_send_copied(cx, socket, pkt.as_slice(), dst),
-                }
-            }
+            Carrier::Socket(socket, _) => self.poll_send_copied(cx, socket, payload, dst),
             Carrier::Session(session) => {
-                let mut wire = self.frame(pkt.as_slice(), dst, session.headroom())?;
+                let mut wire = self.frame(payload, dst, session.headroom())?;
                 session.poll_send_with(cx, ticket, &mut wire, &self.relay_addr)
             }
         }

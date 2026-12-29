@@ -338,11 +338,13 @@ async fn exchange(session: &dyn concord_common::PacketSession, to: SocketAddr, s
     send_packet(session, &mut packet, &address(to))
         .await
         .unwrap();
-    let (got, from) = tokio::time::timeout(Duration::from_secs(10), recv_packet(session))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(got.as_slice(), data);
+    let (got, from) = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::testing::recv_in_place(session),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, data);
     assert_eq!(from, address(to));
 }
 

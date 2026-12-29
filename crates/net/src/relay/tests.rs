@@ -718,6 +718,48 @@ async fn a_stack_takes_the_socket_after_the_peeked_head_was_replayed() {
     assert_eq!(meter.up.load(Ordering::Relaxed), sent);
 }
 
+/// Drops the byte a peer sends ahead of the payload.
+struct SkipOne(bool);
+
+impl concord_common::layered::ReadLayer for SkipOne {
+    fn finished(&self) -> bool {
+        self.0
+    }
+
+    fn poll_read<R: AsyncRead + Unpin + ?Sized>(
+        &mut self,
+        io: &mut R,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.0 {
+            let mut byte = [0];
+            ready!(Pin::new(&mut *io).poll_read(cx, &mut ReadBuf::new(&mut byte)))?;
+            self.0 = true;
+        }
+        Pin::new(io).poll_read(cx, buf)
+    }
+}
+
+#[tokio::test]
+async fn a_stack_waits_for_a_socket_whose_reply_head_is_unread() {
+    let (near, mut far) = crate::test_support::loopback_pair().await;
+    let stack = Attaching {
+        outgoing: Vec::new(),
+        session: std::sync::Arc::default(),
+        on_attach: None,
+    };
+    let mut a: Option<BoxStream> = Some(Box::new(stack));
+    let head = concord_common::layered::HeadRead::new(near, SkipOne(false));
+    let mut b: Option<BoxStream> = Some(Box::new(head));
+    assert!(matches!(attach(&mut a, &mut b), Attach::NotNow));
+    far.write_all(b"!data").await.unwrap();
+    let mut got = [0; 4];
+    b.as_mut().unwrap().read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"data");
+    assert!(matches!(attach(&mut a, &mut b), Attach::Taken(_, true)));
+}
+
 #[tokio::test]
 async fn cancelling_a_relay_drops_the_attached_connection() {
     let (near, _far) = crate::test_support::loopback_pair().await;
@@ -829,7 +871,7 @@ async fn an_owned_refusal_restores_the_original_guarded_socket() {
     assert!(guard.check_flow(local, Some(peer)).is_err());
     let socket = b.as_mut().unwrap();
     assert_eq!(socket.peer_addr(), Some(peer));
-    assert!(socket.tcp().is_some());
+    assert!(socket.tcp(IoSide::Read).is_some());
     socket.write_all(b"request").await.unwrap();
     socket.shutdown().await.unwrap();
     let mut request = Vec::new();
@@ -1870,7 +1912,7 @@ async fn peeked_stream_reclassifies_within_one_half_poll_for_direct_and_tcp() {
         half.queued.is_empty(),
         "once the peeked head drains, the same Half::poll must reclassify as Tcp->Tcp instead of batch-queueing"
     );
-    assert!(reader.tcp().is_some());
+    assert!(reader.tcp(IoSide::Read).is_some());
 
     let tcp_tail = b"tcp-body-after-peek".to_vec();
     let send = async {

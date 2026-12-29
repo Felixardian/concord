@@ -100,7 +100,7 @@ impl<T> Drop for UntilClosed<T> {
 
 impl Stream for UntilClosed<BoxStream> {
     crate::stream_policy!(0;
-        forward: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct;
+        forward: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, write_closed;
         own: into_split;
         default: into_tcp);
 
@@ -315,7 +315,7 @@ mod tests {
     impl Stream for Owning {
         crate::stream_policy!(
             own: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, peer_addr, needs_handshake;
-            default: tcp, direct, into_split, into_tcp);
+            default: tcp, direct, into_split, into_tcp, write_closed);
 
         fn read_requirements(&self) -> BufferRequirements {
             ROOM
@@ -385,7 +385,7 @@ mod tests {
 
         let (tcp, _far) = concord_test_support::tcp_pair().await;
         let near = until_closed(Box::new(tcp), &tasks, Some(resets.ticket()));
-        assert!(near.tcp().is_some());
+        assert!(near.tcp(crate::IoSide::Read).is_some());
     }
 
     /// The answer comes before the close and stays unread, or comes after it.

@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
 use concord_common::error::context;
-use concord_common::packet::{UdpIp, UdpTarget};
+use concord_common::packet::{Take, UdpIp, UdpTarget, poll_recv_lent};
 use concord_common::sync::lock;
 use concord_common::waiters::Ticket;
-use concord_common::{Address, PacketBuf, PacketSession};
+use concord_common::{Address, PacketBuf, PacketSession, UdpPayload};
 
 use super::UdpPort;
 
@@ -118,15 +118,14 @@ impl<T: SessionTunnel<R>, R: Copy + Send + Into<UdpIp>> StackSession<T, R> {
         &self,
         cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
-        pkt: &PacketBuf,
+        payload: &[u8],
         target: UdpTarget,
     ) -> Poll<io::Result<()>> {
         if self.broken() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         self.tunnel.admit_udp(target)?;
-        self.port
-            .poll_send_with(cx, ticket, pkt.as_slice(), target.addr)
+        self.port.poll_send_with(cx, ticket, payload, target.addr)
     }
 }
 
@@ -139,7 +138,7 @@ impl<T: SessionTunnel<R>, R: Copy + Send + Into<UdpIp>> PacketSession for StackS
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         let target = ready!(self.poll_aim(cx, dst))?;
-        self.poll_with(cx, ticket, pkt, target)
+        self.poll_with(cx, ticket, pkt.as_slice(), target)
     }
 
     fn admit_udp(&self, target: UdpTarget) -> io::Result<UdpTarget> {
@@ -153,16 +152,36 @@ impl<T: SessionTunnel<R>, R: Copy + Send + Into<UdpIp>> PacketSession for StackS
         pkt: &mut PacketBuf,
         target: UdpTarget,
     ) -> Poll<io::Result<()>> {
-        self.poll_with(cx, ticket, pkt, target)
+        self.poll_with(cx, ticket, pkt.as_slice(), target)
+    }
+
+    fn poll_target_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        target: UdpTarget,
+    ) -> Poll<io::Result<()>> {
+        self.poll_with(cx, ticket, payload, target)
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
+        poll_recv_lent(self, cx, buf)
+    }
+
+    fn poll_lend(&self, cx: &mut Context<'_>, take: &mut Take<'_>) -> Poll<io::Result<()>> {
         if self.broken() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let (n, from) = ready!(self.port.poll_recv_from(cx, buf.spare_mut()))?;
-        buf.advance(n);
-        Poll::Ready(Ok(Address::from(from)))
+        let (from, data) = ready!(self.port.poll_recv(cx))?;
+        if take(cx, UdpPayload::Borrowed(&data), Address::from(from)).is_err() {
+            if let Some(slot) = lock(&self.port.stack.inner).udp.get_mut(&self.port.port) {
+                slot.refused = Some((from, data));
+            }
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn close(&self) {
@@ -380,6 +399,80 @@ mod tests {
         assert_eq!(data, b"ping");
         assert_eq!(from, Address::Socket(echo()));
         assert_eq!(probe.lookups.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_datagram_the_client_is_not_ready_for_takes_no_room_from_the_next() {
+        let stack = looped();
+        let session = session(&stack, &Arc::default());
+        let dst = Address::Socket(echo());
+        send(&session, b"first", &dst).await.unwrap();
+        let limit = Duration::from_secs(5);
+        let refused = poll_fn(|cx| {
+            let mut refused = None;
+            let polled = session.poll_lend(cx, &mut |_, payload, from| {
+                refused = Some(payload.as_slice().as_ptr().addr());
+                Err(from)
+            });
+            assert!(polled.is_pending());
+            refused.map_or(Poll::Pending, Poll::Ready)
+        });
+        let refused = timeout(limit, refused).await.unwrap();
+
+        // One byte short of full, so any datagram counted on top would shut the next one out.
+        if let Some(slot) = lock(&stack.inner).udp.get_mut(&session.port.port) {
+            slot.queued_bytes += super::super::UDP_RECEIVE_CAPACITY - 1;
+        }
+        send(&session, b"next", &dst).await.unwrap();
+        // Datagrams arrive in order, so once this one is back the stack has dealt with `next`.
+        let other = self::session(&stack, &Arc::default());
+        send(&other, b"after", &dst).await.unwrap();
+        timeout(limit, recv(&other)).await.unwrap().unwrap();
+        let mut lent = Vec::new();
+        let received = poll_fn(|cx| {
+            session.poll_lend(cx, &mut |_, payload, _| {
+                let data = payload.as_slice();
+                lent.push((data.as_ptr().addr(), data.to_vec()));
+                Ok(())
+            })
+        });
+        timeout(limit, received).await.unwrap().unwrap();
+        assert_eq!(lent, [(refused, b"first".to_vec())]);
+        let next = timeout(limit, crate::testing::recv_in_place(&session)).await;
+        assert_eq!(next.expect("the next datagram was dropped").0, b"next");
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_datagram_goes_nowhere_the_tunnel_does_not_admit() {
+        struct Fenced;
+        impl SessionTunnel for Fenced {
+            fn resolve(
+                &self,
+                _host: String,
+            ) -> impl Future<Output = io::Result<IpAddr>> + Send + 'static {
+                std::future::ready(Ok(IpAddr::V4(ADDR)))
+            }
+
+            fn usable(&self) -> bool {
+                true
+            }
+
+            fn admit_udp(&self, _target: UdpTarget) -> io::Result<UdpTarget> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+
+        let wired = undriven();
+        let session = StackSession::new(wired.stack.bind_udp().unwrap(), Fenced);
+        for exit in [false, true] {
+            let target = UdpTarget { addr: echo(), exit };
+            let cx = &mut Context::from_waker(Waker::noop());
+            let sent = session.poll_target_slice(cx, None, &mut None, b"data", target);
+            let Poll::Ready(Err(err)) = sent else {
+                panic!("the datagram went out");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 
     struct Rejected;

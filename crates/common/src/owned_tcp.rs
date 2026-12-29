@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedReadHalf;
 
-use crate::{BoxRead, BoxStream, BoxWrite, Stream};
+use crate::{BoxRead, BoxStream, BoxWrite, IoSide, Stream};
 
 /// Keeps a socket's lifetime ticket with every owner of the socket.
 pub struct OwnedTcp {
@@ -107,9 +107,9 @@ impl Stream for OwnedTcp {
     crate::stream_policy!(stream;
         forward: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, peer_addr;
         own: tcp, into_tcp, into_split;
-        default: needs_handshake, direct);
+        default: needs_handshake, direct, write_closed);
 
-    fn tcp(&self) -> Option<&TcpStream> {
+    fn tcp(&self, _: IoSide) -> Option<&TcpStream> {
         Some(&self.stream)
     }
 

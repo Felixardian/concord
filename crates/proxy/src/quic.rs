@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use concord_common::packet::Take;
 use concord_common::session_slot::SessionSlot;
 use concord_common::waiters::Ticket;
 use concord_common::{
-    Address, ConnStep, DialCx, Initiator, PacketBuf, SockOpts, SocketFactory, Tasks,
+    Address, ConnStep, DialCx, Initiator, SockOpts, SocketFactory, Tasks, UdpPayload,
 };
 use quinn::congestion::ControllerFactory;
 use quinn::crypto::rustls::QuicClientConfig;
@@ -68,37 +69,45 @@ pub(crate) fn poll_enqueue<T: Send + 'static>(
 }
 
 /// Single-owner open/closed state around a QUIC session [`Inbox`].
-pub(crate) struct InboxSlot(Mutex<Option<Inbox>>);
+pub(crate) struct InboxSlot<Q = Inbox, D = bytes::Bytes>(Mutex<Option<Slot<Q, D>>>);
 
-impl InboxSlot {
-    pub(crate) fn new(inbox: Inbox) -> Self {
-        InboxSlot(Mutex::new(Some(inbox)))
+struct Slot<Q, D> {
+    inbox: Q,
+    refused: Option<(Address, D)>,
+}
+
+impl<Q, D: AsRef<[u8]>> InboxSlot<Q, D> {
+    pub(crate) fn new(inbox: Q) -> Self {
+        let refused = None;
+        InboxSlot(Mutex::new(Some(Slot { inbox, refused })))
     }
 
     pub(crate) fn is_closed(&self) -> bool {
         lock(&self.0).is_none()
     }
 
-    pub(crate) fn poll_recv(
+    /// `take` runs outside the lock, so it may close the slot.
+    pub(crate) fn poll_lend(
         &self,
         cx: &mut Context<'_>,
-        buf: &mut PacketBuf,
-    ) -> Poll<io::Result<Address>> {
-        let poll = {
-            let mut guard = lock(&self.0);
-            match guard.as_mut() {
-                Some(inbox) => inbox.poll_recv(cx),
-                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            }
+        next: impl FnOnce(&mut Q, &mut Context<'_>) -> Poll<Option<(Address, D)>>,
+        take: &mut Take<'_>,
+    ) -> Poll<io::Result<()>> {
+        let received = match lock(&self.0).as_mut() {
+            Some(slot) => match slot.refused.take() {
+                Some(refused) => Some(refused),
+                None => ready!(next(&mut slot.inbox, cx)),
+            },
+            None => None,
         };
-        match poll {
-            Poll::Ready(Some((from, data))) => {
-                buf.extend_from_slice(&data);
-                Poll::Ready(Ok(from))
-            }
-            Poll::Ready(None) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Poll::Pending => Poll::Pending,
+        let (from, data) = received.ok_or(io::ErrorKind::BrokenPipe)?;
+        let Err(from) = take(cx, UdpPayload::Borrowed(data.as_ref()), from) else {
+            return Poll::Ready(Ok(()));
+        };
+        if let Some(slot) = lock(&self.0).as_mut() {
+            slot.refused = Some((from, data));
         }
+        Poll::Pending
     }
 
     /// Drops the [`Inbox`] outside the lock, which releases its session; `true` on the first call.

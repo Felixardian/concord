@@ -1,6 +1,6 @@
 use std::io;
 
-use concord_common::{Attached, BoxStream, Stream};
+use concord_common::{Attached, BoxStream, IoSide};
 
 pub(super) enum Attach {
     Taken(Box<dyn Attached>, bool),
@@ -11,9 +11,9 @@ pub(super) enum Attach {
 /// Hands the bare socket on one side to the user-space stack on the other; the flag says
 /// whether the stack is `a`.
 pub(super) fn attach(a: &mut Option<BoxStream>, b: &mut Option<BoxStream>) -> Attach {
-    let (stack, original, stack_first) = if b.as_deref().and_then(Stream::tcp).is_some() {
+    let (stack, original, stack_first) = if bare(b) {
         (a, b, true)
-    } else if a.as_deref().and_then(Stream::tcp).is_some() {
+    } else if bare(a) {
         (b, a, false)
     } else {
         return Attach::NotNow;
@@ -48,6 +48,12 @@ pub(super) fn attach(a: &mut Option<BoxStream>, b: &mut Option<BoxStream>) -> At
     }
     *original = Some(Box::new(socket));
     Attach::Never
+}
+
+fn bare(stream: &Option<BoxStream>) -> bool {
+    let both = [IoSide::Read, IoSide::Write];
+    let stream = stream.as_deref();
+    stream.is_some_and(|stream| both.iter().all(|side| stream.tcp(*side).is_some()))
 }
 
 fn duplicate(socket: &tokio::net::TcpStream) -> io::Result<tokio::net::TcpStream> {
