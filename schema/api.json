@@ -479,6 +479,17 @@
       }
     },
     {
+      "name": "network.closeIdle",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
       "name": "dns.clearCache",
       "kind": "unary",
       "exec": "serial",

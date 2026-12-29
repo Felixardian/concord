@@ -65,7 +65,8 @@ functions above, those of its `listen` feature (In Another Process Of The App) a
 | `concord_memory_pressure(level)` | Pass on the extension's memory pressure source, as `core.setPressure` takes it: 0 none, 2 warning, 3 critical |
 
 There is no `protect` callback: an extension's own sockets never enter its tunnel. The system resolver is the tunnel's
-while it is up, so the host sends the network's DNS servers with `network.update`. Lines that cannot reach a session's
+while it is up, so the host sends the network's DNS servers with `network.update`. As the device goes to sleep the host
+calls `network.closeIdle`, which closes the proxy connections nothing uses. Lines that cannot reach a session's
 `log.watch` go to unified logging.
 
 MITM and scripts run in the extension under the limits of the iOS host profile (`docs/usage.md`, MITM In An iOS Packet

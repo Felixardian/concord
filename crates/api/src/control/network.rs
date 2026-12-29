@@ -108,6 +108,11 @@ impl Control {
         Ok(Empty {})
     }
 
+    pub(super) async fn network_close_idle(&self, _params: Empty) -> Result<Empty, ApiError> {
+        self.engine.close_idle();
+        Ok(Empty {})
+    }
+
     pub(super) async fn dns_clear_cache(&self, _params: Empty) -> Result<Empty, ApiError> {
         self.engine.clear_dns_cache();
         Ok(Empty {})

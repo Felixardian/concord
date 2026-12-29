@@ -140,7 +140,9 @@ impl IdleConnections for Tuic {
     }
 
     fn hold(&self) -> Option<Arc<dyn Any + Send + Sync>> {
-        Some(Arc::new([self.tcp.held(), self.udp.held()]))
+        let held = [self.tcp.held(), self.udp.held()];
+        let open = held.iter().any(|conns| !conns.is_empty());
+        open.then(|| Arc::new(held) as _)
     }
 }
 

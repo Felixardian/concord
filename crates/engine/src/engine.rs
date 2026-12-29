@@ -600,6 +600,13 @@ impl Engine {
         }
     }
 
+    /// For a device about to sleep, whose radio their keepalives would wake.
+    pub fn close_idle(&self) {
+        if let Some(outbounds) = self.outbounds() {
+            outbounds.close_idle();
+        }
+    }
+
     /// `handleResetNetwork`: connections over a network the device has left would
     /// hang until TCP gives up on them, the probes among them, so the epoch moves.
     pub fn reset_network(&self) {

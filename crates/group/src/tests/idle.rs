@@ -195,6 +195,62 @@ proxy-groups:
     assert!(kept(&rig, &all).await.is_empty());
 }
 
+async fn stream_to(rig: &Rig, name: &str) -> BoxStream {
+    let Some(crate::Node::Leaf(leaf)) = rig.out.node(name) else {
+        panic!("{name} is no node");
+    };
+    let env = rig.out.env();
+    let cx = DialCx::new(&env, Initiator::Other, None);
+    let stream = leaf.outbound().connect(&cx, &Address::new("x", 80)).await;
+    stream.unwrap()
+}
+
+async fn ends(stream: BoxStream) {
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+const TWO: &str = "proxies:\n  - {name: a, type: direct}\n  - {name: b, type: direct}\n";
+
+#[tokio::test(start_paused = true)]
+async fn closing_the_idle_spares_what_is_in_use_and_keeps_no_other_node() {
+    let (rig, server) = rig(TWO, 100, false);
+    rig.out.refer_to(["a"]);
+    assert_eq!(kept(&rig, &["a"]).await, ["a"]);
+    rig.out.close_idle();
+    assert!(!is_open(&rig, "a"), "nothing used it");
+
+    let (used, other) = (stream_to(&rig, "a").await, stream_to(&rig, "b").await);
+    assert_eq!(server.dials.load(Ordering::SeqCst), 3);
+    rig.out.close_idle();
+    assert!(is_open(&rig, "a"), "closed under a stream");
+    ends(used).await;
+    assert!(is_open(&rig, "a"), "no longer kept");
+    ends(other).await;
+    assert!(!is_open(&rig, "b"), "a node nothing refers to is kept");
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_the_idle_while_the_pick_moves_keeps_only_the_last_pick() {
+    let (rig, _) = rig(TWO, 100, false);
+    let streams = [stream_to(&rig, "a").await, stream_to(&rig, "b").await];
+    let out = &rig.out;
+    std::thread::scope(|threads| {
+        threads.spawn(|| (0..2000).for_each(|_| out.close_idle()));
+        threads.spawn(|| {
+            for _ in 0..1000 {
+                out.refer_to(["a"]);
+                out.refer_to(["b"]);
+            }
+        });
+    });
+    for stream in streams {
+        ends(stream).await;
+    }
+    assert!(!is_open(&rig, "a"));
+    assert!(is_open(&rig, "b"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_pick_that_moves_to_a_node_of_the_same_name_moves_the_route() {
     let rig = Rig::new(&format!(

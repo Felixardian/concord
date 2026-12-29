@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use concord_common::packet::{PacketBuf, recv_packet, send_packet};
 use concord_common::{
     Address, BoxStream, CoreEvent, CoreOptions, DialCx, DialEnv, EventSink, HostResolver,
     Initiator, IpVersion, LookupIps, NodeDialer, Outbound, PacketSession, SockOpts,
@@ -22,7 +23,7 @@ use concord_engine::{Engine, EngineConfig, SetupRequest};
 use concord_net::Sockets;
 use concord_platform::NativePlatform;
 use concord_proxy::{BuildCtx, build_outbound};
-use concord_test_support::{eventually, port_to_bind_later, tcp_echo};
+use concord_test_support::{eventually, port_to_bind_later, tcp_echo, udp_echo};
 use concord_tls::TrustStore;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -156,6 +157,10 @@ async fn serve(home: &std::path::Path, listener: &str) -> (Arc<Engine>, u16) {
     let config = format!(
         "mixed-port: {mixed}\nlisteners:\n  - {{name: in, listen: 127.0.0.1, port: {port}, {listener}}}\nrules:\n  - MATCH,DIRECT\n"
     );
+    (run(home, &config).await, port)
+}
+
+async fn run(home: &std::path::Path, config: &str) -> Arc<Engine> {
     std::fs::write(home.join("config.yaml"), config).unwrap();
     let engine = Engine::new(EngineConfig {
         sink: Arc::new(Quiet),
@@ -173,13 +178,15 @@ async fn serve(home: &std::path::Path, listener: &str) -> (Arc<Engine>, u16) {
     };
     engine.host_setup(request).await.unwrap();
     engine.start_listeners().await;
-    (engine, port)
+    engine
 }
 
-async fn lets_go(listener: &str, mut node: Value) {
-    let home = tempfile::tempdir().unwrap();
-    let (_engine, port) = serve(home.path(), listener).await;
-    let front = Front::default();
+async fn build(
+    home: &std::path::Path,
+    front: &Front,
+    port: u16,
+    mut node: Value,
+) -> Arc<dyn Outbound> {
     node["name"] = "node".into();
     node["server"] = "127.0.0.1".into();
     node["port"] = front.before(port).await.into();
@@ -188,14 +195,14 @@ async fn lets_go(listener: &str, mut node: Value) {
     else {
         panic!("{node} was skipped")
     };
-    let pem = std::fs::read(home.path().join("server.crt")).unwrap();
+    let pem = std::fs::read(home.join("server.crt")).unwrap();
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
-    let node = build_outbound(
-        &def,
-        &BuildCtx::new(TrustStore::new(&pem, Vec::new()), tasks),
-    );
-    let node = node.unwrap();
-    let env = DialEnv {
+    let ctx = BuildCtx::new(TrustStore::new(&pem, Vec::new()), tasks);
+    build_outbound(&def, &ctx).unwrap()
+}
+
+fn dial_env() -> DialEnv {
+    DialEnv {
         sockets: Arc::new(Sockets::new(Arc::new(NativePlatform::new()))),
         resolver: Arc::new(Loopback),
         nodes: Arc::new(Loopback),
@@ -204,7 +211,15 @@ async fn lets_go(listener: &str, mut node: Value) {
         tcp_concurrent: false,
         ipv6: true,
         mesh: None,
-    };
+    }
+}
+
+async fn lets_go(listener: &str, node: Value) {
+    let home = tempfile::tempdir().unwrap();
+    let (_engine, port) = serve(home.path(), listener).await;
+    let front = Front::default();
+    let node = build(home.path(), &front, port, node).await;
+    let env = dial_env();
     let target = tcp_echo().await;
     let idle = node.idle().expect("the node keeps connections");
 
@@ -340,4 +355,89 @@ async fn mieru_lets_go_when_idle() {
         json!({"type": "mieru", "transport": "TCP", "username": "alice", "password": "secret"}),
     )
     .await;
+}
+
+fn smux_node() -> (String, Value) {
+    (
+        tls_listener("type: trojan, users: [{password: pw}]"),
+        trojan(json!({"smux": {"enabled": true, "protocol": "smux"}})),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_the_idle_spares_a_udp_session() {
+    let home = tempfile::tempdir().unwrap();
+    let (listener, node) = smux_node();
+    let (_engine, port) = serve(home.path(), &listener).await;
+    let front = Front::default();
+    let node = build(home.path(), &front, port, node).await;
+    let (env, target) = (dial_env(), Address::Socket(udp_echo().await));
+    let cx = DialCx::new(&env, Initiator::Other, None);
+    let idle = node.idle().unwrap();
+    let close_idle = || {
+        idle.keep(false);
+        idle.keep(true);
+    };
+    let session = node.associate(&cx, &target).await.unwrap();
+    for when in ["before", "after"] {
+        let mut ping = PacketBuf::from_slice(b"ping");
+        send_packet(&*session, &mut ping, &target).await.unwrap();
+        let back = tokio::time::timeout(Duration::from_secs(5), recv_packet(&*session)).await;
+        let (back, _) = back.unwrap_or_else(|_| panic!("no echo {when}")).unwrap();
+        assert_eq!(back.as_slice(), b"ping");
+        close_idle();
+        front.stays("a UDP session is open").await;
+    }
+    drop(session);
+    front.stays("the session ended").await;
+    close_idle();
+    front.closed("nothing uses it").await;
+}
+
+async fn through(mixed: u16, target: SocketAddr) -> BoxStream {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, mixed))
+        .await
+        .unwrap();
+    let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    while !reply.ends_with(b"\r\n\r\n") {
+        reply.push(stream.read_u8().await.unwrap());
+    }
+    assert!(reply.starts_with(b"HTTP/1.1 200"));
+    Box::new(stream)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sleep_closes_the_picked_node_only_while_idle() {
+    let homes = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let (listener, mut node) = smux_node();
+    let (_server, port) = serve(homes[0].path(), &listener).await;
+    let front = Front::default();
+    let mixed = port_to_bind_later();
+    node["name"] = "node".into();
+    node["server"] = "127.0.0.1".into();
+    node["port"] = front.before(port).await.into();
+    let config = format!(
+        "mixed-port: {mixed}\nproxies:\n  - {node}\nproxy-groups:\n  - {{name: pick, type: select, proxies: [node]}}\nrules:\n  - MATCH,pick\n"
+    );
+    let client = run(homes[1].path(), &config).await;
+    let target = tcp_echo().await;
+
+    for round in 1..=2 {
+        let mut stream = through(mixed, target).await;
+        echo(&mut stream).await;
+        assert_eq!(front.dials.load(Ordering::SeqCst), round, "round {round}");
+        client.close_idle();
+        front.stays("a stream is open").await;
+        echo(&mut stream).await;
+        drop(stream);
+        front.stays("the pick keeps what it used").await;
+        // The relay may still be ending.
+        let closed = eventually(|| {
+            client.close_idle();
+            front.open() == 0
+        });
+        assert!(closed.await, "round {round}: open though idle");
+    }
 }

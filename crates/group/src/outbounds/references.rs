@@ -30,6 +30,17 @@ impl Outbounds {
         *referenced = next;
     }
 
+    /// Closes the connections nothing uses now, which `refer_to` leaves open.
+    pub fn close_idle(&self) {
+        let referenced = lock(&self.referenced);
+        for leaf in referenced.values() {
+            keep(leaf, false);
+            keep(leaf, true);
+        }
+        let nodes = referenced.len();
+        tracing::debug!("[Idle] closed the connections nothing used, if any, of {nodes} nodes");
+    }
+
     fn reached<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Referenced {
         let flow = dummy_flow(Address::new("", 0), Network::Tcp);
         let mut groups = HashSet::new();
