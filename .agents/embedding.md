@@ -40,6 +40,9 @@ glue, its class names and attaching core threads to the JVM are the host's. `bin
 Callbacks may run on any core thread; a `release` callback runs once the core lets go of its context. The doc comments
 on the exported functions are the contract.
 
+A host with a `mesh.tailscale` node, here and on HarmonyOS, names the default network's interface in `network.update`
+(`defaultInterface`): the node opens its UDP sockets again at a network change only when it knows that interface.
+
 ## In-Process (HarmonyOS)
 
 `bins/ohos` builds the same kind of library for a VPN extension's process; the NAPI glue is the host's. Cargo names the

@@ -418,8 +418,8 @@ dto! {
         /// The default network changed: connections over the old one are closed.
         #[serde(default)]
         pub interface_changed: bool,
-        /// The name of the default network's interface, empty when there is none. Only a HarmonyOS
-        /// host gives it: Tailscale cannot look it up there.
+        /// The name of the default network's interface, empty when there is none. Only an Android or
+        /// HarmonyOS host gives it: Tailscale cannot look it up there.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub default_interface: Option<String>,
     }

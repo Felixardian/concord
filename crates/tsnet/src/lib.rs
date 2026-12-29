@@ -186,7 +186,7 @@ pub fn release_memory() {
     }
 }
 
-/// Process-wide, and kept for a library loaded later; only HarmonyOS's takes it.
+/// Process-wide, and kept for a library loaded later; only Android's and HarmonyOS's take it.
 pub fn set_default_interface(name: &str) {
     let mut held = lock(&DEFAULT_INTERFACE);
     name.clone_into(&mut held);

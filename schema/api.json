@@ -4656,7 +4656,7 @@
             "string",
             "null"
           ],
-          "description": "The name of the default network's interface, empty when there is none. Only a HarmonyOS\nhost gives it: Tailscale cannot look it up there."
+          "description": "The name of the default network's interface, empty when there is none. Only an Android or\nHarmonyOS host gives it: Tailscale cannot look it up there."
         }
       }
     },

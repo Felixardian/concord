@@ -1,4 +1,4 @@
-//go:build !ohos
+//go:build !android && !ohos
 
 package main
 

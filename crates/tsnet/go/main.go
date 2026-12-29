@@ -262,6 +262,12 @@ func (b serverBackend) linkChanged() {
 	if monitor, ok := sys.NetMon.GetOK(); ok {
 		monitor.InjectEvent()
 	}
+	// The monitor of a host that names the default route rebinds by itself if the change calls for
+	// it. A second rebind has the first one's ping of the old relay connection, once that fails,
+	// close the new one.
+	if defaultRoute != nil {
+		return
+	}
 	if conn, ok := sys.MagicSock.GetOK(); ok {
 		conn.Rebind()
 		conn.ReSTUN("concord-link-change")
@@ -745,9 +751,10 @@ func askResolver(ctx context.Context, queryFn queryFunc, raw []byte) ([]byte, er
 }
 
 // cts_link_changed tells a node that the device's network changed under it, as the official
-// Android client tells netmon: it rechecks the links, and magicsock opens its UDP sockets again
-// (through `prepare_socket`, so they follow the new network) and finds its paths anew. A call
-// before Start finishes is remembered and delivered once it succeeds.
+// Android client tells netmon: it rechecks the links, and magicsock finds its paths anew and opens
+// its UDP sockets again (through `prepare_socket`, so they follow the new network), on a host that
+// names the default route only if netmon finds a change that calls for it. A call before Start
+// finishes is remembered and delivered once it succeeds.
 //
 //export cts_link_changed
 func cts_link_changed(h C.int64_t) {
