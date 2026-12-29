@@ -1,18 +1,20 @@
 //! Starts what serves `listeners:`: one mihomo for every core, or under `--server` each arm's own Concord or mihomo.
 
 use std::io;
+use std::net::IpAddr;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 
 use super::Rig;
+use crate::cases::{self, Case};
 use crate::core::{CoreSpec, Kind, Running};
-use crate::isolate::{self, Role};
+use crate::isolate::{self, Placement, Role};
 use crate::load::{self, Ctx, MIB, Metrics, Workload};
 use crate::plan::Plan;
 use crate::probe;
+use crate::procs::Proc;
 
 /// One arm per server, each with a copy of the one client, for the cores given to `--core`.
 pub fn arms(
@@ -61,10 +63,8 @@ impl Rig {
     }
 
     /// Runs `server/config.yaml` from the directory that holds its certificates: Concord reads no file outside its home.
-    pub(super) fn spawn_server(&self, kind: Kind, binary: &Path, log: &str) -> io::Result<Child> {
-        let log = std::fs::File::create(self.dir.join(format!("logs/{log}.log")))?;
-        let placement = self.placement(Role::Server);
-        let mut command = isolate::command(binary, &placement);
+    fn listener_server(&self, kind: Kind, binary: &Path, placement: &Placement) -> Command {
+        let mut command = isolate::command(binary, placement);
         if kind == Kind::Concord {
             command.arg("run");
         }
@@ -74,12 +74,92 @@ impl Rig {
             .arg(&home)
             .arg("-f")
             .arg(home.join("config.yaml"))
-            .env("DISABLE_LOOPBACK_DETECTOR", "true")
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        isolate::spawn(&mut command, &placement)
-            .map_err(|e| io::Error::other(format!("spawn {kind:?} server: {e}")))
+            .env("DISABLE_LOOPBACK_DETECTOR", "true");
+        command
+    }
+
+    /// Everything that serves `built` for the whole run, which leaves out the arms' own servers of `--server`.
+    pub(super) async fn start_servers(
+        &self,
+        built: &mut [Case],
+        ip: IpAddr,
+    ) -> io::Result<Vec<Proc>> {
+        let far = self.placement(Role::Server);
+        let served = |by: fn(&Case) -> bool| -> Vec<&'static str> {
+            built.iter().filter(|c| by(c)).map(Case::name).collect()
+        };
+        let home = self.dir.join("server");
+        let log = |name: &str| self.dir.join(format!("logs/{name}.log"));
+        let mut servers = Vec::new();
+
+        let by_mihomo = served(|c| c.listener.is_some());
+        if !by_mihomo.is_empty() {
+            std::fs::write(home.join("config.yaml"), cases::server_config(built))?;
+        }
+        if !by_mihomo.is_empty() && !self.compares_servers() {
+            let mut command = self.listener_server(Kind::Mihomo, &self.mihomo, &far);
+            let log = log("server");
+            servers.push(Proc::start(
+                "mihomo server",
+                by_mihomo,
+                &mut command,
+                log,
+                &far,
+            )?);
+        }
+        let by_singbox = served(|c| c.singbox_listener.is_some());
+        if !by_singbox.is_empty() {
+            let binary = self
+                .sing_box
+                .as_ref()
+                .ok_or_else(|| io::Error::other("a case served by sing-box needs --sing-box"))?;
+            let config = home.join("singbox.json");
+            let text = cases::singbox::config(built, ip).map_err(io::Error::other)?;
+            std::fs::write(&config, text.to_string())?;
+            let mut command = isolate::command(binary, &far);
+            command.args(["run", "-c"]).arg(config);
+            let log = log("singbox");
+            servers.push(Proc::start(
+                "sing-box server",
+                by_singbox,
+                &mut command,
+                log,
+                &far,
+            )?);
+        }
+        let by_xray = served(|c| c.xray_listener.is_some());
+        if !by_xray.is_empty() {
+            let binary = std::env::var_os("CONCORD_XRAY")
+                .ok_or_else(|| io::Error::other("xhttp HTTP/3 needs CONCORD_XRAY"))?;
+            let config = home.join("xray.json");
+            std::fs::write(&config, cases::xray_config(built).to_string())?;
+            let mut command = isolate::command(Path::new(&binary), &far);
+            command.args(["run", "-config"]).arg(config);
+            let log = log("xray");
+            servers.push(Proc::start(
+                "Xray server",
+                by_xray,
+                &mut command,
+                log,
+                &far,
+            )?);
+        }
+        if let Some(case) = built.iter().find(|c| c.name() == "masque-l4") {
+            let address = case.proxy.as_ref().and_then(|proxy| {
+                let (host, port) = (proxy["server"].as_str()?, proxy["port"].as_u64()?);
+                Some(format!("{host}:{port}"))
+            });
+            let address = address.ok_or_else(|| io::Error::other("MASQUE case has no address"))?;
+            let mut command = isolate::command(&std::env::current_exe()?, &far);
+            command.args(["masque-server", "--listen", &address]);
+            let (name, log) = (vec![case.name()], log("masque"));
+            servers.push(Proc::start("MASQUE peer", name, &mut command, log, &far)?);
+        }
+        servers.extend(crate::gost::start(built, &self.dir, &far)?);
+        let openvpn = self.openvpn.as_deref();
+        servers.extend(crate::openvpn::start(built, ip, openvpn, &self.dir, &far).await?);
+        servers.extend(crate::peers::start(built, ip, &self.peers, &self.dir, &far).await?);
+        Ok(servers)
     }
 
     /// The arm's own server, for the arms of `--server`.
@@ -92,9 +172,12 @@ impl Rig {
         let Some(server) = &arm.server else {
             return Ok(None);
         };
-        let name = format!("server-{}-{case}-{tag}", server.name);
-        self.spawn_server(server.kind, &server.binary, &name)
+        let log = format!("logs/server-{}-{case}-{tag}.log", server.name);
+        let far = self.placement(Role::Server);
+        let mut command = self.listener_server(server.kind, &server.binary, &far);
+        isolate::spawn_logged(&mut command, &self.dir.join(log), &far)
             .map(Some)
+            .map_err(|e| io::Error::other(format!("spawn {:?} server: {e}", server.kind)))
     }
 
     /// As `load::run`, with the server's peak memory for the arms of `--server`.
@@ -104,7 +187,7 @@ impl Rig {
         };
         let sampler = probe::Sampler::start(server, Duration::from_millis(50));
         let outcome = load::run(workload, ctx).await;
-        let peak = probe::peak(&sampler.finish()).footprint as f64 / MIB;
+        let peak = sampler.finish().footprint as f64 / MIB;
         outcome.map(|mut metrics| {
             metrics.insert("server_peak_mib".into(), peak);
             metrics

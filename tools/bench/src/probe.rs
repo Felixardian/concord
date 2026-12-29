@@ -2,31 +2,55 @@
 //! Fields a platform cannot give stay `None`, so a report never shows a zero it
 //! did not measure.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use crate::perf;
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default)]
 pub struct Usage {
     pub user_ns: u64,
     pub sys_ns: u64,
     pub instructions: Option<u64>,
     pub cycles: Option<u64>,
-    /// Time threads were runnable but waited for a CPU: the contention signal.
-    pub wait_ns: Option<u64>,
-    pub context_switches: Option<u64>,
+    /// By thread id where the platform counts by thread, else one entry for the process.
+    pub threads: BTreeMap<u64, Scheduled>,
     pub syscalls: Option<u64>,
     pub io: Option<IoCounts>,
     pub mem: Memory,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scheduled {
+    /// Time spent runnable but waiting for a CPU: the contention signal.
+    pub wait_ns: u64,
+    pub context_switches: u64,
+}
+
+/// Each thread against its own start, so one that ended inside the window takes nothing off the others' counts.
+fn scheduled(
+    before: &BTreeMap<u64, Scheduled>,
+    after: &BTreeMap<u64, Scheduled>,
+) -> Option<Scheduled> {
+    (!after.is_empty()).then(|| {
+        after.iter().fold(Scheduled::default(), |sum, (id, now)| {
+            let start = before.get(id).copied().unwrap_or_default();
+            Scheduled {
+                wait_ns: sum.wait_ns + now.wait_ns.saturating_sub(start.wait_ns),
+                context_switches: sum.context_switches
+                    + now.context_switches.saturating_sub(start.context_switches),
+            }
+        })
+    })
+}
+
 /// `/proc/<pid>/io` on Linux: calls and bytes of the read and write families that pass through the VFS
 /// (`read`, `readv`, `write`, `writev`, `sendfile`, ...). `recv*`, `send*` and `splice` on a socket do
 /// not count, so compare only cores that use the same calls.
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct IoCounts {
     pub read_calls: u64,
     pub write_calls: u64,
@@ -45,7 +69,7 @@ impl IoCounts {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Memory {
     /// Memory charged to the process: phys_footprint on Apple, PSS on Linux.
     pub footprint: u64,
@@ -55,13 +79,24 @@ pub struct Memory {
     pub threads: u64,
 }
 
+impl Memory {
+    fn max(self, other: Memory) -> Memory {
+        Memory {
+            footprint: self.footprint.max(other.footprint),
+            rss: self.rss.max(other.rss),
+            peak: self.peak.max(other.peak),
+            threads: self.threads.max(other.threads),
+        }
+    }
+}
+
 impl Usage {
     pub fn cpu_ns(&self) -> u64 {
         self.user_ns + self.sys_ns
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Delta {
     pub wall_ns: u64,
     pub user_ns: u64,
@@ -72,7 +107,6 @@ pub struct Delta {
     pub context_switches: Option<u64>,
     pub syscalls: Option<u64>,
     pub io: Option<IoCounts>,
-    #[serde(skip)]
     pub syscall_counts: Option<crate::syscalls::Counts>,
 }
 
@@ -95,14 +129,18 @@ pub struct Window {
     started: Instant,
     before: Usage,
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    counters: Option<linux::perf::Counters>,
+    counters: Option<perf::Counters>,
     syscalls: Option<crate::syscalls::Counters>,
 }
 
 impl Window {
     pub fn open(pid: u32) -> Window {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let counters = linux::perf::Counters::open(pid);
+        let counters = perf::Counters::open(
+            pid,
+            perf::TYPE_HARDWARE,
+            &[perf::HW_INSTRUCTIONS, perf::HW_CPU_CYCLES],
+        );
         Window {
             pid,
             started: Instant::now(),
@@ -127,20 +165,23 @@ impl Window {
     pub fn close(self) -> Delta {
         let after = usage(self.pid).unwrap_or_default();
         let wall_ns = self.started.elapsed().as_nanos() as u64;
+        let scheduled = scheduled(&self.before.threads, &after.threads);
         let mut delta = Delta {
             wall_ns,
             user_ns: after.user_ns.saturating_sub(self.before.user_ns),
             sys_ns: after.sys_ns.saturating_sub(self.before.sys_ns),
             instructions: sub(after.instructions, self.before.instructions),
             cycles: sub(after.cycles, self.before.cycles),
-            wait_ns: sub(after.wait_ns, self.before.wait_ns),
-            context_switches: sub(after.context_switches, self.before.context_switches),
+            wait_ns: scheduled.map(|s| s.wait_ns),
+            context_switches: scheduled.map(|s| s.context_switches),
             syscalls: sub(after.syscalls, self.before.syscalls),
             io: after.io.zip(self.before.io).map(|(a, b)| a.since(b)),
             syscall_counts: None,
         };
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let Some((instructions, cycles)) = self.counters.and_then(|c| c.read()) {
+        if let Some(counters) = self.counters
+            && let [instructions, cycles @ 1..] = counters.read()[..]
+        {
             delta.instructions = Some(instructions);
             delta.cycles = Some(cycles);
         }
@@ -153,42 +194,39 @@ impl Window {
     }
 }
 
+/// Reads a process's memory on a thread of its own until finished or dropped.
 pub struct Sampler {
-    stop: Arc<AtomicBool>,
-    handle: JoinHandle<Vec<(u64, Memory)>>,
+    stop: Sender<()>,
+    handle: JoinHandle<Memory>,
 }
 
 impl Sampler {
     pub fn start(pid: u32, every: Duration) -> Sampler {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
+        Sampler::reading(move || memory(pid, false), every)
+    }
+
+    fn reading(
+        mut read: impl FnMut() -> Option<Memory> + Send + 'static,
+        every: Duration,
+    ) -> Sampler {
+        let (stop, stopped) = channel();
         let handle = std::thread::spawn(move || {
-            let started = Instant::now();
-            let mut points = Vec::new();
-            while !flag.load(Ordering::Relaxed) {
-                if let Some(mem) = memory(pid, false) {
-                    points.push((started.elapsed().as_millis() as u64, mem));
+            let mut peak = Memory::default();
+            loop {
+                peak = read().map_or(peak, |now| peak.max(now));
+                if stopped.recv_timeout(every) != Err(RecvTimeoutError::Timeout) {
+                    return peak;
                 }
-                std::thread::sleep(every);
             }
-            points
         });
         Sampler { stop, handle }
     }
 
-    pub fn finish(self) -> Vec<(u64, Memory)> {
-        self.stop.store(true, Ordering::Relaxed);
+    /// The highest value each field reached.
+    pub fn finish(self) -> Memory {
+        drop(self.stop);
         self.handle.join().unwrap_or_default()
     }
-}
-
-pub fn peak(points: &[(u64, Memory)]) -> Memory {
-    points.iter().fold(Memory::default(), |acc, (_, m)| Memory {
-        footprint: acc.footprint.max(m.footprint),
-        rss: acc.rss.max(m.rss),
-        peak: acc.peak.max(m.peak),
-        threads: acc.threads.max(m.threads),
-    })
 }
 
 pub const FOOTPRINT_KIND: &str = if cfg!(target_os = "macos") {
@@ -219,6 +257,8 @@ use macos as imp;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use linux as imp;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use linux::tasks;
 
 #[cfg(windows)]
 use windows as imp;
@@ -257,7 +297,7 @@ mod imp {
 mod macos {
     use std::sync::OnceLock;
 
-    use super::{Memory, Usage};
+    use super::{Memory, Scheduled, Usage};
 
     fn timebase() -> (u64, u64) {
         static BASE: OnceLock<(u64, u64)> = OnceLock::new();
@@ -312,8 +352,16 @@ mod macos {
             sys_ns: ns(info.ri_system_time),
             instructions: Some(info.ri_instructions).filter(|v| *v > 0),
             cycles: Some(info.ri_cycles).filter(|v| *v > 0),
-            wait_ns: Some(ns(info.ri_runnable_time)),
-            context_switches: task.map(|t| t.pti_csw as u64),
+            threads: task
+                .map(|t| {
+                    let whole = Scheduled {
+                        wait_ns: ns(info.ri_runnable_time),
+                        context_switches: t.pti_csw as u64,
+                    };
+                    (0, whole)
+                })
+                .into_iter()
+                .collect(),
             syscalls: task.map(|t| t.pti_syscalls_unix as u64 + t.pti_syscalls_mach as u64),
             io: None,
             mem: Memory {
@@ -346,10 +394,10 @@ mod macos {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(
     unsafe_code,
-    reason = "the process CPU clock and perf_event_open have no safe wrapper; every pointer passed is a live local"
+    reason = "the process CPU clock has no safe wrapper; every pointer passed is a live local"
 )]
 mod linux {
-    use super::{Memory, Usage};
+    use super::{Memory, Scheduled, Usage};
 
     fn process_cpu_ns(pid: u32) -> Option<u64> {
         let mut clock: libc::clockid_t = 0;
@@ -382,10 +430,10 @@ mod linux {
         )
     }
 
-    fn tasks(pid: u32) -> Vec<String> {
+    pub fn tasks(pid: u32) -> Vec<u64> {
         std::fs::read_dir(format!("/proc/{pid}/task"))
             .map(|dir| {
-                dir.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
                     .collect()
             })
             .unwrap_or_default()
@@ -413,38 +461,38 @@ mod linux {
         } else {
             (u128::from(total) * u128::from(utime) / u128::from(utime + stime)) as u64
         };
-        let mut wait = 0u64;
-        let mut switches = 0u64;
-        for tid in tasks(pid) {
-            if let Ok(schedstat) =
-                std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/schedstat"))
-            {
-                wait += schedstat
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0);
-            }
-            if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/status")) {
-                for key in ["voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:"] {
-                    switches += status
-                        .lines()
-                        .find_map(|l| l.strip_prefix(key))
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                        .unwrap_or(0);
-                }
-            }
-        }
         Some(Usage {
             user_ns,
             sys_ns: total - user_ns,
             instructions: None,
             cycles: None,
-            wait_ns: Some(wait),
-            context_switches: Some(switches),
+            threads: tasks(pid)
+                .into_iter()
+                .filter_map(|tid| Some((tid, scheduled(pid, tid)?)))
+                .collect(),
             syscalls: None,
             io: io(pid),
             mem: memory(pid, false)?,
+        })
+    }
+
+    fn scheduled(pid: u32, tid: u64) -> Option<Scheduled> {
+        let task = format!("/proc/{pid}/task/{tid}");
+        let status = std::fs::read_to_string(format!("{task}/status")).ok()?;
+        let switches = |key: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        Some(Scheduled {
+            wait_ns: std::fs::read_to_string(format!("{task}/schedstat"))
+                .ok()
+                .and_then(|text| text.split_whitespace().nth(1)?.parse().ok())
+                .unwrap_or(0),
+            context_switches: switches("voluntary_ctxt_switches:")
+                + switches("nonvoluntary_ctxt_switches:"),
         })
     }
 
@@ -490,107 +538,6 @@ mod linux {
     pub fn open_fds(pid: u32) -> Option<u64> {
         Some(std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.count() as u64)
     }
-
-    pub mod perf {
-        //! Counts only threads alive when a window opens; the core's workers are
-        //! all up before the first window.
-
-        use std::os::fd::{FromRawFd, OwnedFd};
-
-        const PERF_TYPE_HARDWARE: u32 = 0;
-        const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
-        const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
-        const EXCLUDE_KERNEL: u64 = 1 << 5;
-        const EXCLUDE_HV: u64 = 1 << 6;
-        const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 8;
-
-        #[repr(C)]
-        struct Attr {
-            kind: u32,
-            size: u32,
-            config: u64,
-            sample_period: u64,
-            sample_type: u64,
-            read_format: u64,
-            flags: u64,
-            wakeup_events: u32,
-            bp_type: u32,
-            bp_addr: u64,
-        }
-
-        pub struct Counters {
-            fds: Vec<(OwnedFd, OwnedFd)>,
-        }
-
-        fn open(tid: i32, config: u64, flags: u64) -> Option<OwnedFd> {
-            let attr = Attr {
-                kind: PERF_TYPE_HARDWARE,
-                size: std::mem::size_of::<Attr>() as u32,
-                config,
-                sample_period: 0,
-                sample_type: 0,
-                read_format: 0,
-                flags,
-                wakeup_events: 0,
-                bp_type: 0,
-                bp_addr: 0,
-            };
-            let fd = unsafe {
-                libc::syscall(
-                    libc::SYS_perf_event_open,
-                    &raw const attr,
-                    tid,
-                    -1i32,
-                    -1i32,
-                    PERF_FLAG_FD_CLOEXEC,
-                )
-            };
-            (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
-        }
-
-        fn read(fd: OwnedFd) -> u64 {
-            use std::io::Read;
-            let mut bytes = [0u8; 8];
-            match std::fs::File::from(fd).read_exact(&mut bytes) {
-                Ok(()) => u64::from_ne_bytes(bytes),
-                Err(_) => 0,
-            }
-        }
-
-        impl Counters {
-            /// Falls back to user time alone when `perf_event_paranoid` forbids kernel counting.
-            pub fn open(pid: u32) -> Option<Counters> {
-                let tids: Vec<i32> = super::tasks(pid)
-                    .iter()
-                    .filter_map(|t| t.parse().ok())
-                    .collect();
-                for flags in [EXCLUDE_HV, EXCLUDE_HV | EXCLUDE_KERNEL] {
-                    let fds: Option<Vec<_>> = tids
-                        .iter()
-                        .map(|&tid| {
-                            Some((
-                                open(tid, PERF_COUNT_HW_INSTRUCTIONS, flags)?,
-                                open(tid, PERF_COUNT_HW_CPU_CYCLES, flags)?,
-                            ))
-                        })
-                        .collect();
-                    if let Some(fds) = fds.filter(|f| !f.is_empty()) {
-                        return Some(Counters { fds });
-                    }
-                }
-                None
-            }
-
-            pub fn read(self) -> Option<(u64, u64)> {
-                let mut totals = (0, 0);
-                for (instructions, cycles) in self.fds {
-                    totals.0 += read(instructions);
-                    totals.1 += read(cycles);
-                }
-                (totals.1 > 0).then_some(totals)
-            }
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -611,7 +558,7 @@ mod windows {
     };
     use windows_sys::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 
-    use super::{Memory, Usage};
+    use super::{BTreeMap, Memory, Usage};
 
     struct Process(HANDLE);
 
@@ -652,8 +599,7 @@ mod windows {
             sys_ns: hundred_ns(kernel),
             instructions: None,
             cycles,
-            wait_ns: None,
-            context_switches: None,
+            threads: BTreeMap::new(),
             syscalls: None,
             io: None,
             mem: counters(&process, false).unwrap_or_default(),

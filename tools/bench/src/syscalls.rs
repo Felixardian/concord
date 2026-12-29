@@ -65,16 +65,11 @@ impl Counts {
 pub use imp::Counters;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-#[allow(
-    unsafe_code,
-    reason = "perf_event_open has no safe wrapper; every pointer passed is a live local"
-)]
 mod imp {
-    use std::os::fd::{FromRawFd, OwnedFd};
-
     use std::sync::OnceLock;
 
     use super::{Counts, NAMES};
+    use crate::perf;
 
     pub(super) struct Ids {
         total: Option<u64>,
@@ -91,25 +86,6 @@ mod imp {
             }
             Some(_) => Ok(()),
         }
-    }
-
-    const PERF_TYPE_TRACEPOINT: u32 = 2;
-    const EXCLUDE_KERNEL: u64 = 1 << 5;
-    const EXCLUDE_HV: u64 = 1 << 6;
-    const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 8;
-
-    #[repr(C)]
-    struct Attr {
-        kind: u32,
-        size: u32,
-        config: u64,
-        sample_period: u64,
-        sample_type: u64,
-        read_format: u64,
-        flags: u64,
-        wakeup_events: u32,
-        bp_type: u32,
-        bp_addr: u64,
     }
 
     pub(super) fn ids() -> Option<&'static Ids> {
@@ -140,80 +116,29 @@ mod imp {
         .as_ref()
     }
 
-    fn open(tid: i32, config: u64, flags: u64) -> Option<OwnedFd> {
-        let attr = Attr {
-            kind: PERF_TYPE_TRACEPOINT,
-            size: std::mem::size_of::<Attr>() as u32,
-            config,
-            sample_period: 0,
-            sample_type: 0,
-            read_format: 0,
-            flags,
-            wakeup_events: 0,
-            bp_type: 0,
-            bp_addr: 0,
-        };
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_perf_event_open,
-                &raw const attr,
-                tid,
-                -1i32,
-                -1i32,
-                PERF_FLAG_FD_CLOEXEC,
-            )
-        };
-        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
-    }
-
-    fn read(fd: OwnedFd) -> u64 {
-        use std::io::Read;
-        let mut bytes = [0u8; 8];
-        match std::fs::File::from(fd).read_exact(&mut bytes) {
-            Ok(()) => u64::from_ne_bytes(bytes),
-            Err(_) => 0,
-        }
-    }
-
     pub struct Counters {
-        total: Vec<OwnedFd>,
-        by_name: Vec<(&'static str, Vec<OwnedFd>)>,
+        names: Vec<&'static str>,
+        events: perf::Counters,
     }
 
     impl Counters {
         pub fn open(pid: u32) -> Option<Counters> {
             let ids = ids()?;
-            let tids: Vec<i32> = std::fs::read_dir(format!("/proc/{pid}/task"))
-                .ok()?
-                .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-                .collect();
-            for flags in [EXCLUDE_HV, EXCLUDE_HV | EXCLUDE_KERNEL] {
-                let each = |id: u64| -> Option<Vec<OwnedFd>> {
-                    tids.iter().map(|&tid| open(tid, id, flags)).collect()
-                };
-                let Some(total) = ids.total.and_then(each) else {
-                    continue;
-                };
-                let by_name: Option<Vec<_>> = ids
-                    .by_name
-                    .iter()
-                    .map(|&(name, id)| Some((name, each(id)?)))
-                    .collect();
-                if let Some(by_name) = by_name {
-                    return Some(Counters { total, by_name });
-                }
-            }
-            None
+            let (names, by_name): (Vec<_>, Vec<_>) = ids.by_name.iter().copied().unzip();
+            let configs = [vec![ids.total?], by_name].concat();
+            let events = perf::Counters::open(pid, perf::TYPE_TRACEPOINT, &configs)?;
+            Some(Counters { names, events })
         }
 
         pub fn read(self) -> Counts {
+            let mut totals = self.events.read().into_iter();
             let mut counts = Counts {
-                total: self.total.into_iter().map(read).sum(),
+                total: totals.next().unwrap_or_default(),
                 ..Counts::default()
             };
-            for (name, fds) in self.by_name {
-                if let Some(i) = NAMES.iter().position(|n| *n == name) {
-                    counts.by_name[i] = fds.into_iter().map(read).sum();
+            for (name, total) in self.names.iter().zip(totals) {
+                if let Some(i) = NAMES.iter().position(|n| n == name) {
+                    counts.by_name[i] = total;
                 }
             }
             counts

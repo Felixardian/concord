@@ -80,9 +80,8 @@ fn flows<'a>(
     })
 }
 
-fn median(mut values: Vec<f64>) -> Option<f64> {
-    values.sort_by(f64::total_cmp);
-    (!values.is_empty()).then(|| crate::stats::quantile(&values, 0.5))
+fn median(values: Vec<f64>) -> Option<f64> {
+    (!values.is_empty()).then(|| crate::stats::median_of(&values))
 }
 
 /// Receive autotuning of the core's far-leg flows as the window closes, the median over the flows.

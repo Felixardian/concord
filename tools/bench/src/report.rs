@@ -1,7 +1,7 @@
 //! Results on disk (JSON with every trial, so later tools can recompute) and the
 //! Markdown and terminal views of them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::load::{Metrics, Workload};
 use crate::reference::Reference;
-use crate::stats::{self, Verdict};
+use crate::stats::{self, Comparison, Verdict};
 
 pub const SCHEMA: u32 = 1;
 
@@ -405,16 +405,25 @@ fn row(results: &Results, case: &str, workload: &str, metric: &str) -> Option<St
 
 fn ratio_text(subject: &[f64], reference: &[f64], higher: bool, seed: u64, judged: bool) -> String {
     let c = stats::compare(subject, reference, higher, seed);
-    if !c.ratio.is_finite() {
-        return "–".into();
-    }
-    let pct = (c.ratio - 1.0) * 100.0;
     let marker = if judged { mark(c.verdict) } else { "" };
-    format!(
-        "{marker}{pct:+.1}% [{:+.0},{:+.0}]",
-        (c.ci[0] - 1.0) * 100.0,
-        (c.ci[1] - 1.0) * 100.0
-    )
+    format!("{marker}{} {}", change(&c), interval(&c))
+}
+
+fn change(c: &Comparison) -> String {
+    if c.from_zero {
+        format!("{:+.3}", c.change)
+    } else {
+        format!("{:+.1}%", c.change * 100.0)
+    }
+}
+
+fn interval(c: &Comparison) -> String {
+    let [low, high] = c.ci;
+    if c.from_zero {
+        format!("[{low:+.3},{high:+.3}]")
+    } else {
+        format!("[{:+.0},{:+.0}]", low * 100.0, high * 100.0)
+    }
 }
 
 /// Far-leg segment state of one trial. Over loopback a client that reads faster than the server writes leaves the
@@ -450,9 +459,8 @@ fn far_states(results: &Results) -> String {
         }
         for (state, trials) in groups {
             let median = |key: &str| {
-                let mut v: Vec<f64> = trials.iter().filter_map(|t| t.get(key).copied()).collect();
-                v.sort_by(f64::total_cmp);
-                stats::quantile(&v, 0.5)
+                let values: Vec<f64> = trials.iter().filter_map(|t| t.get(key).copied()).collect();
+                stats::median_of(&values)
             };
             let _ = writeln!(
                 out,
@@ -489,7 +497,7 @@ pub fn markdown(results: &Results) -> String {
     let _ = writeln!(
         out,
         "Each cell is the median over rounds with the half-width of its 95% bootstrap interval. \
-         Comparison columns are `{subject}` relative to that core with the 95% interval of the ratio; \
+         Comparison columns are `{subject}` relative to that core with the 95% interval of the difference; \
          ▲ better, ▼ worse, ≈ no significant difference (Mann-Whitney p ≥ 0.05, interval spans 0, \
          or under {:.0}%).\n",
         stats::NOISE_FLOOR * 100.0
@@ -630,21 +638,21 @@ pub fn terminal(results: &Results) -> String {
                 let base = results.samples(&case, name, subject, metric);
                 for other in order.iter().skip(1) {
                     let reference = results.samples(&case, name, other, metric);
-                    let c = stats::compare(
-                        &base,
-                        &reference,
-                        better == Better::Higher,
-                        seed(&[&case, name, metric, other]),
-                    );
-                    let cell = if c.ratio.is_finite() {
+                    let cell = if base.is_empty() || reference.is_empty() {
+                        "–".to_string()
+                    } else {
+                        let c = stats::compare(
+                            &base,
+                            &reference,
+                            better == Better::Higher,
+                            seed(&[&case, name, metric, other]),
+                        );
                         let marker = if better == Better::Neither {
                             " "
                         } else {
                             mark(c.verdict)
                         };
-                        format!("{marker}{:+.1}%", (c.ratio - 1.0) * 100.0)
-                    } else {
-                        "–".to_string()
+                        format!("{marker}{}", change(&c))
                     };
                     let cell = results.marked(&case, name, other, cell);
                     let _ = write!(out, " {cell:>18}");
@@ -664,27 +672,38 @@ pub fn terminal(results: &Results) -> String {
     out
 }
 
-/// `new` against `base`, matching cells by case, workload and the chosen core
-/// names. Returns the report and whether a headline metric regressed beyond
-/// `threshold` with significance.
+/// `new` against `base`, matching cells by case, workload and the chosen core names. Returns the
+/// report and what fails it: a headline metric that regressed beyond `threshold` with
+/// significance, or a cell that only one run, or neither, completed a trial of.
 pub fn compare(
     base: &Results,
     new: &Results,
     base_core: &str,
     new_core: &str,
     threshold: f64,
-) -> (String, bool) {
+) -> (String, Vec<String>) {
     let mut out = String::new();
-    let mut regressed = false;
+    let mut failures = Vec::new();
     let _ = writeln!(
         out,
         "| case | workload | metric | base `{base_core}` | new `{new_core}` | change | p | |\n|---|---|---|---:|---:|---:|---:|---|"
     );
-    let mut keys: BTreeMap<(String, String), ()> = BTreeMap::new();
-    for c in new.cells.iter().filter(|c| c.core == new_core) {
-        keys.insert((c.case.clone(), c.workload.clone()), ());
-    }
-    for (case, workload) in keys.keys() {
+    let measured = |results: &Results, core: &str| -> BTreeMap<(String, String), bool> {
+        let cells = results.cells.iter().filter(|c| c.core == core);
+        cells
+            .map(|c| ((c.case.clone(), c.workload.clone()), !c.trials.is_empty()))
+            .collect()
+    };
+    let (in_base, in_new) = (measured(base, base_core), measured(new, new_core));
+    let keys: BTreeSet<_> = in_base.keys().chain(in_new.keys()).collect();
+    for key @ (case, workload) in keys {
+        for (run, cells) in [("base", &in_base), ("new", &in_new)] {
+            if cells.get(key) != Some(&true) {
+                failures.push(format!(
+                    "{case} {workload}: the {run} run completed no trial"
+                ));
+            }
+        }
         for metric in primary(workload) {
             let a = base.samples(case, workload, base_core, metric);
             let b = new.samples(case, workload, new_core, metric);
@@ -698,20 +717,22 @@ pub fn compare(
                 better == Better::Higher,
                 seed(&[case, workload, metric]),
             );
-            let median = |v: &[f64]| stats::summarize(v, 1).map_or(f64::NAN, |s| s.median);
-            let change = c.ratio - 1.0;
             let bad = better != Better::Neither
                 && c.verdict == Verdict::Worse
-                && change.abs() > threshold;
-            regressed |= bad;
+                && (c.from_zero || c.change.abs() > threshold);
+            if bad {
+                failures.push(format!(
+                    "{case} {workload}: {metric} regressed beyond {:.0}% with significance",
+                    threshold * 100.0
+                ));
+            }
             let _ = writeln!(
                 out,
-                "| {case} | {workload} | {metric} | {} | {} | {:+.1}% [{:+.0},{:+.0}] | {:.3} | {}{} |",
-                number(median(&a)),
-                number(median(&b)),
-                change * 100.0,
-                (c.ci[0] - 1.0) * 100.0,
-                (c.ci[1] - 1.0) * 100.0,
+                "| {case} | {workload} | {metric} | {} | {} | {} {} | {:.3} | {}{} |",
+                number(stats::median_of(&a)),
+                number(stats::median_of(&b)),
+                change(&c),
+                interval(&c),
                 c.p,
                 if better == Better::Neither {
                     ""
@@ -722,7 +743,7 @@ pub fn compare(
             );
         }
     }
-    (out, regressed)
+    (out, failures)
 }
 
 #[cfg(test)]

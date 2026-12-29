@@ -1,7 +1,6 @@
 //! Which arm a case is judged against: sing-box's client where it has the feature, mihomo's where it has not.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -91,7 +90,7 @@ pub fn of(
     }
     if plan.workloads.iter().any(|workload| workload.per_case()) {
         for spec in &plan.cases {
-            let case = cases::build(*spec, "127.0.0.1", 0, 0, Path::new("certs"));
+            let case = cases::outline(*spec);
             references.insert(spec.name.into(), Reference::choose(&case, cores));
         }
     }
@@ -160,7 +159,7 @@ mod tests {
         let references = of(&plan, &all, &[]).unwrap();
         assert_eq!(references["large"].core.as_deref(), Some("Mihomo"));
         assert_eq!(references.len(), 1);
-        let direct = cases::build(plan.cases[0], "127.0.0.1", 0, 0, Path::new("certs"));
+        let direct = cases::outline(plan.cases[0]);
         assert_eq!(arms(&all, &direct, Some(Workload::Large)), [0, 2]);
         assert_eq!(arms(&all, &direct, None), [0, 1, 2, 3]);
         assert!(of(&plan, &cores(&[Kind::Singbox]), &[]).is_err());
@@ -170,7 +169,7 @@ mod tests {
     fn a_sing_box_arm_sits_out_what_it_cannot_run_and_wireguard_runs_one_core_at_a_time() {
         let case = |name| {
             let spec = cases::find(name).unwrap();
-            cases::build(spec, "127.0.0.1", 0, 0, Path::new("certs"))
+            cases::outline(spec)
         };
         let given = cores(&[Kind::Concord, Kind::Singbox, Kind::Mihomo]);
         assert_eq!(arms(&given, &case("vless-jls"), None), [0, 2]);

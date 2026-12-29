@@ -309,13 +309,6 @@ impl Case {
         self.spec.name
     }
 
-    pub fn has_peer_server(&self) -> bool {
-        self.gost.is_some()
-            || self.openvpn.is_some()
-            || self.tailscale
-            || crate::peers::easytier_transport(self.name()).is_some()
-    }
-
     pub fn rule_target(&self) -> &str {
         if self.proxy.is_some() {
             self.spec.name
@@ -326,24 +319,16 @@ impl Case {
 }
 
 pub fn needs_mihomo(spec: Spec) -> bool {
-    !matches!(
-        spec.name,
-        "direct"
-            | "rematch"
-            | "masque-l4"
-            | "openvpn"
-            | "openvpn-tcp"
-            | "tailscale"
-            | "easytier"
-            | "easytier-udp"
-    ) && !(needs_singbox(spec) || is_mitm(spec))
+    outline(spec).listener.is_some()
 }
 
 pub fn needs_singbox(spec: Spec) -> bool {
-    matches!(
-        spec.name,
-        "hysteria-brutal" | "naive" | "naive-quic" | "vless-h2-tls" | "wireguard"
-    )
+    outline(spec).singbox_listener.is_some()
+}
+
+/// The case as built for no run in particular, to ask what it is made of.
+pub fn outline(spec: Spec) -> Case {
+    build(spec, "127.0.0.1", 0, 0, Path::new("certs"))
 }
 
 /// The case needs a second listener: the TLS server its handshake is relayed to.

@@ -22,10 +22,30 @@ pub fn encode_report(elapsed_ns: u64, total: u64) -> [u8; REPORT_BYTES] {
     out
 }
 
-pub fn decode_report(raw: [u8; REPORT_BYTES]) -> (u64, u64) {
+/// An upload as of one of the origin's reports, on the origin's clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Received {
+    pub at: Duration,
+    pub total: u64,
+}
+
+pub fn decode_report(raw: [u8; REPORT_BYTES]) -> Received {
     let elapsed_ns = u64::from_le_bytes(raw[..8].try_into().unwrap_or_default());
-    let total = u64::from_le_bytes(raw[8..].try_into().unwrap_or_default());
-    (elapsed_ns, total)
+    Received {
+        at: Duration::from_nanos(elapsed_ns),
+        total: u64::from_le_bytes(raw[8..].try_into().unwrap_or_default()),
+    }
+}
+
+/// Reports arrive up to `REPORT_EVERY` after what they count, so the rate comes from the two reports'
+/// own times and is carried over the client's window.
+pub fn uploaded(start: Received, end: Received, window: Duration) -> u64 {
+    let span = end.at.saturating_sub(start.at);
+    if span.is_zero() {
+        return 0;
+    }
+    let bytes = end.total.saturating_sub(start.total) as f64;
+    (bytes * window.as_secs_f64() / span.as_secs_f64()).round() as u64
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]

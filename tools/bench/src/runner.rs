@@ -20,6 +20,7 @@ use crate::load::{self, Ctx, Metrics, Pids, Workload};
 use crate::mitm::{self, Authority, Clients};
 use crate::origin::Ports;
 use crate::plan::Plan;
+use crate::procs::{self, Proc};
 use crate::reference;
 use crate::report::{Cell, Results};
 use crate::socks::Entry;
@@ -58,13 +59,8 @@ struct Far {
     ports: Ports,
     authority: Option<Authority>,
     clients: Option<Clients>,
+    servers: Vec<Proc>,
     origin: Child,
-    server: Option<Child>,
-    singbox: Option<Child>,
-    xray: Option<Child>,
-    gost: Vec<(String, Child)>,
-    masque: Option<Child>,
-    openvpn: Vec<(String, Child)>,
     cases: Vec<Case>,
     /// Cases whose listener the server refused, with its reason.
     refused: Vec<(String, String)>,
@@ -85,34 +81,6 @@ fn refused_listeners(dir: &Path, built: &[Case]) -> Vec<(String, String)> {
 }
 
 impl Rig {
-    fn start_masque_peer(&self, built: &[Case]) -> Result<Option<Child>, String> {
-        let child = if let Some(case) = built.iter().find(|case| case.name() == "masque-l4") {
-            let proxy = case.proxy.as_ref().ok_or("MASQUE case has no proxy")?;
-            let host = proxy["server"].as_str().ok_or("MASQUE server is missing")?;
-            let port = proxy["port"].as_u64().ok_or("MASQUE port is missing")?;
-            let placement = self.placement(Role::Server);
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let log = std::fs::File::create(self.dir.join("logs/masque.log"))
-                .map_err(|e| e.to_string())?;
-            let mut command = isolate::command(&exe, &placement);
-            let ip: IpAddr = host.parse().map_err(|e| format!("MASQUE server IP: {e}"))?;
-            let port = u16::try_from(port).map_err(|e| e.to_string())?;
-            let address = std::net::SocketAddr::new(ip, port);
-            command
-                .args(["masque-server", "--listen", &address.to_string()])
-                .stdin(Stdio::null())
-                .stdout(log.try_clone().map_err(|e| e.to_string())?)
-                .stderr(log);
-            Some(
-                isolate::spawn(&mut command, &placement)
-                    .map_err(|e| format!("spawn MASQUE peer: {e}"))?,
-            )
-        } else {
-            None
-        };
-        Ok(child)
-    }
-
     fn placement(&self, role: Role) -> Placement {
         Placement {
             cpus: self
@@ -168,73 +136,8 @@ impl Rig {
         {
             return Err(format!("--server: {} has no listener", case.name()));
         }
-        let server = if built.iter().any(|c| c.listener.is_some()) {
-            let home = self.dir.join("server");
-            let config = home.join("config.yaml");
-            std::fs::write(&config, cases::server_config(&built)).map_err(|e| e.to_string())?;
-            (!self.compares_servers())
-                .then(|| self.spawn_server(Kind::Mihomo, &self.mihomo, "server"))
-                .transpose()
-                .map_err(|e| e.to_string())?
-        } else {
-            None
-        };
-        let singbox = if built.iter().any(|c| c.singbox_listener.is_some()) {
-            let binary = self
-                .sing_box
-                .as_ref()
-                .ok_or("a case served by sing-box needs --sing-box")?;
-            let config = self.dir.join("server/singbox.json");
-            std::fs::write(&config, cases::singbox::config(&built, ip)?.to_string())
-                .map_err(|e| e.to_string())?;
-            let log = std::fs::File::create(self.dir.join("logs/singbox.log"))
-                .map_err(|e| e.to_string())?;
-            let placement = self.placement(Role::Server);
-            let mut command = isolate::command(binary, &placement);
-            command
-                .args(["run", "-c"])
-                .arg(config)
-                .stdin(Stdio::null())
-                .stdout(log.try_clone().map_err(|e| e.to_string())?)
-                .stderr(log);
-            Some(
-                isolate::spawn(&mut command, &placement)
-                    .map_err(|e| format!("spawn sing-box server: {e}"))?,
-            )
-        } else {
-            None
-        };
-        let xray = if built.iter().any(|case| case.xray_listener.is_some()) {
-            let binary =
-                std::env::var_os("CONCORD_XRAY").ok_or("xhttp HTTP/3 needs CONCORD_XRAY")?;
-            let config = self.dir.join("server/xray.json");
-            std::fs::write(&config, cases::xray_config(&built).to_string())
-                .map_err(|err| err.to_string())?;
-            let log = std::fs::File::create(self.dir.join("logs/xray.log"))
-                .map_err(|err| err.to_string())?;
-            let placement = self.placement(Role::Server);
-            let mut command = isolate::command(Path::new(&binary), &placement);
-            command
-                .args(["run", "-config"])
-                .arg(config)
-                .stdin(Stdio::null())
-                .stdout(log.try_clone().map_err(|err| err.to_string())?)
-                .stderr(log);
-            Some(
-                isolate::spawn(&mut command, &placement)
-                    .map_err(|err| format!("spawn Xray server: {err}"))?,
-            )
-        } else {
-            None
-        };
-        let gost = crate::gost::start(&built, &self.dir, &self.placement(Role::Server))?;
-        let masque = self.start_masque_peer(&built)?;
-        let server_side = self.placement(Role::Server);
-        let openvpn =
-            crate::openvpn::start(&built, ip, self.openvpn.as_deref(), &self.dir, &server_side);
-        let mut openvpn = openvpn.await.map_err(|error| error.to_string())?;
-        let peers = crate::peers::start(&mut built, ip, &self.peers, &self.dir, &server_side);
-        openvpn.extend(peers.await.map_err(|error| error.to_string())?);
+        let servers = self.start_servers(&mut built, ip).await;
+        let servers = servers.map_err(|e| e.to_string())?;
         tokio::time::sleep(Duration::from_millis(800)).await;
         let refused = refused_listeners(&self.dir, &built);
         Ok(Far {
@@ -242,13 +145,8 @@ impl Rig {
             ports,
             authority,
             clients,
+            servers,
             origin,
-            server,
-            singbox,
-            xray,
-            gost,
-            masque,
-            openvpn,
             cases: built,
             refused,
         })
@@ -411,23 +309,15 @@ impl Rig {
                 .collect();
             let apart = tun.is_some() || self.compares_servers();
             let groups = reference::groups(arms, case, apart);
-            let per_process = if self.plan.fresh_cores {
-                1
-            } else {
-                self.plan.rounds.max(1)
-            };
-            for start in (0..self.plan.rounds).step_by(per_process) {
-                let turn = if self.compares_servers() { start } else { 0 };
-                for group in rotation(groups.len(), turn) {
-                    let phase = Phase {
-                        case,
-                        cores: &groups[group],
-                        workloads: &shared,
-                        rounds: start..(start + per_process).min(self.plan.rounds),
-                    };
-                    self.shared_phase(&far, phase, tun.as_ref(), results, out)
-                        .await;
-                }
+            for (rounds, group) in turns(groups.len(), self.plan.rounds, self.plan.fresh_cores) {
+                let phase = Phase {
+                    case,
+                    cores: &groups[group],
+                    workloads: &shared,
+                    rounds,
+                };
+                self.shared_phase(&far, phase, tun.as_ref(), results, out)
+                    .await;
             }
             for workload in fresh {
                 self.fresh_phase(&far, case, workload, tun.as_ref(), results, out)
@@ -437,23 +327,10 @@ impl Rig {
             check_far(&mut far)?;
         }
         if self.plan.workloads.contains(&Workload::Large) {
-            let direct = cases::build(
-                cases::find("direct").ok_or("direct case")?,
-                "127.0.0.1",
-                0,
-                0,
-                &self.dir,
-            );
+            let direct = cases::outline(cases::find("direct").ok_or("direct case")?);
             self.fresh_phase(&far, &direct, Workload::Large, None, results, out)
                 .await;
         }
-        drop(far.server.take());
-        drop(far.singbox.take());
-        drop(far.xray.take());
-        drop(std::mem::take(&mut far.gost));
-        drop(far.masque.take());
-        drop(std::mem::take(&mut far.openvpn));
-        drop(far.origin);
         Ok(())
     }
 
@@ -476,24 +353,9 @@ impl Rig {
     fn ctx(&self, far: &Far, case: &Case, running: &Running) -> Ctx {
         let pids = Pids {
             core: running.pid,
-            server: if let Some(server) = &running.server {
-                server.id()
-            } else if case.xray_listener.is_some() {
-                far.xray.as_ref().and_then(Child::id)
-            } else if case.has_peer_server() {
-                far.gost
-                    .iter()
-                    .chain(&far.openvpn)
-                    .find(|(name, _)| name == case.name())
-                    .and_then(|(_, child)| child.id())
-            } else if case.name() == "masque-l4" {
-                far.masque.as_ref().and_then(Child::id)
-            } else if case.singbox_listener.is_some() {
-                far.singbox.as_ref().and_then(Child::id)
-            } else if case.listener.is_some() {
-                far.server.as_ref().and_then(Child::id)
-            } else {
-                None
+            server: match &running.server {
+                Some(server) => server.id(),
+                None => procs::pid_for(&far.servers, case.name()),
             },
             origin: far.origin.id(),
         };
@@ -787,52 +649,25 @@ fn record(
     }
 }
 
+/// The rounds each group's cores stay up for, in running order: all, or with `fresh` one, each going first in turn.
+fn turns(groups: usize, rounds: usize, fresh: bool) -> impl Iterator<Item = (Range<usize>, usize)> {
+    let each = if fresh { 1 } else { rounds.max(1) };
+    (0..rounds).step_by(each).flat_map(move |start| {
+        rotation(groups, start).map(move |group| (start..start + each, group))
+    })
+}
+
 /// Round `r` starts at a different core each time: ABC, BCA, CAB.
 fn rotation(n: usize, round: usize) -> impl Iterator<Item = usize> {
     (0..n).map(move |i| (i + round) % n.max(1))
 }
 
 fn check_far(far: &mut Far) -> Result<(), String> {
-    for (name, child) in &mut far.gost {
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!(
-                "the gost server for {name} exited: {status}; see logs/{name}-gost.log"
-            ));
-        }
+    if let Some(exited) = far.servers.iter_mut().find_map(Proc::exited) {
+        return Err(exited);
     }
     if let Ok(Some(status)) = far.origin.try_wait() {
         return Err(format!("the origin exited: {status}"));
-    }
-    if let Some(server) = far.xray.as_mut()
-        && let Some(status) = server.try_wait().map_err(|err| err.to_string())?
-    {
-        return Err(format!(
-            "the Xray server exited: {status}; see logs/xray.log"
-        ));
-    }
-    if let Some(exited) = crate::openvpn::exited(&mut far.openvpn) {
-        return Err(exited);
-    }
-    if let Some(server) = far.masque.as_mut()
-        && let Ok(Some(status)) = server.try_wait()
-    {
-        return Err(format!(
-            "the MASQUE peer exited: {status}; see logs/masque.log"
-        ));
-    }
-    if let Some(server) = far.singbox.as_mut()
-        && let Ok(Some(status)) = server.try_wait()
-    {
-        return Err(format!(
-            "the sing-box server exited: {status}; see logs/singbox.log"
-        ));
-    }
-    if let Some(server) = far.server.as_mut()
-        && let Ok(Some(status)) = server.try_wait()
-    {
-        return Err(format!(
-            "the mihomo server exited: {status}; see logs/server.log"
-        ));
     }
     Ok(())
 }

@@ -75,8 +75,7 @@ pub fn gap(case: &Case) -> Option<Gap> {
 
 /// What `list` adds to a case that has no sing-box client.
 pub fn remark(spec: Spec) -> String {
-    let case = cases::build(spec, "127.0.0.1", 0, 0, Path::new("certs"));
-    match gap(&case).filter(|_| !cases::is_mitm(spec)) {
+    match gap(&cases::outline(spec)).filter(|_| !cases::is_mitm(spec)) {
         Some(gap) => format!(" [no sing-box client: {gap}]"),
         None => String::new(),
     }

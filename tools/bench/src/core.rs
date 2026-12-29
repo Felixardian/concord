@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 
 use crate::RunArgs;
 use crate::control::{self, Control, Endpoint};
@@ -263,7 +263,12 @@ impl Running {
         // Concord writes its effective config to `<home>/config.yaml`.
         let profile = launch.home.join("profile.yaml");
         std::fs::write(&profile, profile_of(&launch)).map_err(|e| e.to_string())?;
-        let log = std::fs::File::create(&launch.log).map_err(|e| e.to_string())?;
+        let command = || isolate::command(&launch.spec.binary, &launch.placement);
+        let logged = |command: &mut Command| {
+            isolate::spawn_logged(command, &launch.log, &launch.placement)
+                .map(|child| (child, None))
+                .map_err(|e| format!("spawn {}: {e}", launch.spec.binary.display()))
+        };
         let started = Instant::now();
         let mut setup = None;
         let (child, control) = match launch.spec.kind {
@@ -274,59 +279,26 @@ impl Running {
                 let config = ssrust_profile(launch.proxy.as_ref(), launch.mixed)?;
                 let path = launch.home.join("sslocal.json");
                 std::fs::write(&path, config.to_string()).map_err(|e| e.to_string())?;
-                let mut command = isolate::command(&launch.spec.binary, &launch.placement);
-                command
-                    .arg("-c")
-                    .arg(path)
-                    .stdin(Stdio::null())
-                    .stdout(log.try_clone().map_err(|e| e.to_string())?)
-                    .stderr(log);
-                (
-                    isolate::spawn(&mut command, &launch.placement)
-                        .map_err(|e| format!("spawn sslocal: {e}"))?,
-                    None,
-                )
+                logged(command().arg("-c").arg(path))?
             }
             Kind::Singbox => {
                 let config = singbox::profile(&launch).map_err(|gap| gap.to_string())?;
                 let path = launch.home.join("sing-box.json");
                 std::fs::write(&path, config.to_string()).map_err(|e| e.to_string())?;
-                let mut command = isolate::command(&launch.spec.binary, &launch.placement);
-                command
-                    .args(["run", "-c"])
-                    .arg(path)
-                    .arg("-D")
-                    .arg(&launch.home)
-                    .stdin(Stdio::null())
-                    .stdout(log.try_clone().map_err(|e| e.to_string())?)
-                    .stderr(log);
-                (
-                    isolate::spawn(&mut command, &launch.placement)
-                        .map_err(|e| format!("spawn sing-box: {e}"))?,
-                    None,
-                )
+                let mut command = command();
+                command.args(["run", "-c"]).arg(path);
+                logged(command.arg("-D").arg(&launch.home))?
             }
             Kind::Mihomo => {
-                let mut command = isolate::command(&launch.spec.binary, &launch.placement);
-                command
-                    .arg("-d")
-                    .arg(&launch.home)
-                    .arg("-f")
-                    .arg(&profile)
-                    .env("DISABLE_LOOPBACK_DETECTOR", "true")
-                    .stdin(Stdio::null())
-                    .stdout(log.try_clone().map_err(|e| e.to_string())?)
-                    .stderr(log);
-                (
-                    isolate::spawn(&mut command, &launch.placement)
-                        .map_err(|e| format!("spawn mihomo: {e}"))?,
-                    None,
-                )
+                let mut command = command();
+                command.arg("-d").arg(&launch.home).arg("-f").arg(&profile);
+                logged(command.env("DISABLE_LOOPBACK_DETECTOR", "true"))?
             }
             Kind::Concord => {
                 let endpoint = Endpoint::bind()?;
                 let text = control::token();
-                let mut command = isolate::command(&launch.spec.binary, &launch.placement);
+                let log = std::fs::File::create(&launch.log).map_err(|e| e.to_string())?;
+                let mut command = command();
                 // Without it an embedded core keeps its error log, such as a listener that failed
                 // to bind, on the control connection, and a startup error has nothing to quote.
                 command

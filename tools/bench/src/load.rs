@@ -242,7 +242,7 @@ impl Windows {
         let server = self.server.map(Window::close);
         let origin = self.origin.map(Window::close);
         let client = self.client.close();
-        let mut peak = probe::peak(&self.sampler.finish());
+        let mut peak = self.sampler.finish();
         if let Some(now) = probe::memory(self.core_pid, false) {
             peak.footprint = peak.footprint.max(now.footprint);
         }
@@ -700,13 +700,13 @@ async fn udp(ctx: &Ctx, size: usize, window: usize, flows: usize) -> Io<Metrics>
         .collect();
     tokio::time::sleep_until(measure_from.into()).await;
     let windows = Windows::open(ctx.pids);
-    let started = Instant::now();
+    tokio::time::sleep_until(end.into()).await;
+    let closed = windows.close();
     let mut tallies = Vec::with_capacity(flows);
     for task in tasks {
         tallies.push(task.await.map_err(|e| format!("udp flow: {e}"))??);
     }
-    let elapsed = started.elapsed().as_secs_f64();
-    let closed = windows.close();
+    let elapsed = ctx.duration.as_secs_f64();
     let received: u64 = tallies.iter().map(|t| t.received).sum();
     if received == 0 {
         return Err("no UDP packet came back".into());
@@ -735,7 +735,7 @@ async fn udp(ctx: &Ctx, size: usize, window: usize, flows: usize) -> Io<Metrics>
     Ok(m)
 }
 
-/// Counts only packets sent from `measure_from` on, and stops at `end`.
+/// Counts the packets sent from `measure_from` to `end`, and waits for each to come back or be lost.
 async fn udp_flow(
     flow: Udp,
     size: usize,
@@ -751,21 +751,19 @@ async fn udp_flow(
     let mut tally = UdpTally::default();
     loop {
         let now = Instant::now();
-        if now >= end {
+        if now >= end && inflight.is_empty() {
             break;
         }
-        let measuring = now >= measure_from;
-        while inflight.len() < window {
+        while now < end && inflight.len() < window {
             seq += 1;
             packet[header..header + 8].copy_from_slice(&seq.to_le_bytes());
             match flow.send(&mut packet).await {
                 Err(err) if interface_queue_full(&err) => break,
                 sent => sent.map_err(io("udp send"))?,
             }
-            inflight.insert(seq, Instant::now());
-            if measuring {
-                tally.sent += 1;
-            }
+            let sent = Instant::now();
+            inflight.insert(seq, sent);
+            tally.sent += u64::from(sent >= measure_from);
         }
         match tokio::time::timeout(Duration::from_millis(20), flow.recv(&mut buf)).await {
             Ok(Ok(payload)) if payload.len() >= 8 => {

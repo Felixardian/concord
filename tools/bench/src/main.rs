@@ -29,8 +29,11 @@ mod openvpn;
 mod origin;
 mod pace;
 mod peers;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod perf;
 mod plan;
 mod probe;
+mod procs;
 mod reference;
 mod report;
 mod revs;
@@ -396,15 +399,12 @@ fn compare(args: CompareArgs) -> Result<bool, String> {
     };
     let base_core = pick(&base, args.base_core)?;
     let new_core = pick(&new, args.new_core)?;
-    let (table, regressed) = report::compare(&base, &new, &base_core, &new_core, args.threshold);
+    let (table, failures) = report::compare(&base, &new, &base_core, &new_core, args.threshold);
     println!("{table}");
-    if regressed {
-        eprintln!(
-            "regression beyond {:.0}% with significance",
-            args.threshold * 100.0
-        );
+    for failure in &failures {
+        eprintln!("{failure}");
     }
-    Ok(!regressed)
+    Ok(failures.is_empty())
 }
 
 fn parse_attach(text: &str) -> Result<runner::Attached, String> {

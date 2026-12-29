@@ -4,10 +4,10 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::process::Child;
 
 use crate::cases::{Case, Spec};
 use crate::isolate::{self, Placement};
+use crate::procs::Proc;
 
 const PEER_PORT: u16 = 41641;
 
@@ -57,22 +57,6 @@ fn json_of(text: &str) -> std::io::Result<Value> {
     serde_json::from_str(text).map_err(std::io::Error::other)
 }
 
-fn spawn_logged(
-    program: &Path,
-    args: &[String],
-    log: &Path,
-    placement: &Placement,
-) -> std::io::Result<Child> {
-    let file = std::fs::File::create(log)?;
-    let mut command = isolate::command(program, placement);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file);
-    isolate::spawn(&mut command, placement)
-}
-
 async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) -> std::io::Result<()> {
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(20) {
@@ -108,20 +92,19 @@ fn headscale_config(dir: &Path, url: &str, ip: IpAddr) -> String {
 }
 
 /// Starts headscale and the peer for each tailscale case, logs the peer in with its route
-/// approved, and writes the cores' auth key into the case. The peer is first in the list, so
-/// its pid is the case's server pid.
+/// approved, and writes the cores' auth key into the case, which is measured against the peer.
 pub async fn start(
     cases: &mut [Case],
     ip: IpAddr,
     tools: Option<&Path>,
     dir: &Path,
     placement: &Placement,
-) -> std::io::Result<Vec<(String, Child)>> {
-    let mut children = Vec::new();
+) -> std::io::Result<Vec<Proc>> {
+    let mut servers = Vec::new();
     for case in cases.iter_mut().filter(|case| case.tailscale) {
         if ip.is_loopback() {
             return Err(fail(
-                "tailscale needs --netem: the peer routes the far origin",
+                "tailscale needs --link: the peer routes the far origin",
             ));
         }
         let tools = tools.ok_or_else(|| {
@@ -138,17 +121,28 @@ pub async fn start(
             placement,
         };
         let log = |what: &str| dir.join(format!("logs/{}-{what}.log", case.name()));
-        let control = hs.serve(&url, &log("headscale")).await?;
+        let control = hs.serve(&url, log("headscale")).await?;
         let key = hs.auth_key().await?;
-        let peer = peer_up(tools, &home, &url, &key, ip, &log("tailscaled"), placement).await?;
+        let peer = Proc::start(
+            "tailscaled peer",
+            vec![case.name()],
+            isolate::command(&tools.join("tailscaled"), placement)
+                .arg(format!("--state={}", home.join("peer.state").display()))
+                .arg(socket_arg(&home))
+                .arg("--tun=tsbench0")
+                .arg(format!("--port={PEER_PORT}"))
+                .arg(format!("--statedir={}", home.join("peerdir").display())),
+            log("tailscaled"),
+            placement,
+        )?;
+        join(tools, &home, &url, &key, ip, placement).await?;
         hs.approve(ip).await?;
         if let Some(proxy) = case.proxy.as_mut() {
             proxy["auth-key"] = json!(key);
         }
-        children.push((case.name().to_string(), peer));
-        children.push((case.name().to_string(), control));
+        servers.extend([peer, control]);
     }
-    Ok(children)
+    Ok(servers)
 }
 
 fn fail(why: &str) -> std::io::Error {
@@ -168,10 +162,17 @@ impl Headscale<'_> {
         run(&self.bin, &args, self.placement).await
     }
 
-    async fn serve(&self, url: &str, log: &Path) -> std::io::Result<Child> {
-        let config = self.config.to_str().unwrap_or_default().to_string();
-        let args = ["-c".to_string(), config, "serve".to_string()];
-        let control = spawn_logged(&self.bin, &args, log, self.placement)?;
+    async fn serve(&self, url: &str, log: PathBuf) -> std::io::Result<Proc> {
+        let control = Proc::start(
+            "headscale control server",
+            Vec::new(),
+            isolate::command(&self.bin, self.placement)
+                .arg("-c")
+                .arg(&self.config)
+                .arg("serve"),
+            log,
+            self.placement,
+        )?;
         let health = format!("{url}/health");
         until("headscale", async || {
             run(
@@ -235,35 +236,25 @@ impl Headscale<'_> {
     }
 }
 
-async fn peer_up(
+fn socket_arg(home: &Path) -> String {
+    format!("--socket={}", home.join("peer.sock").display())
+}
+
+/// Logs the peer in, with the origin's address as its route.
+async fn join(
     tools: &Path,
     home: &Path,
     url: &str,
     key: &str,
     ip: IpAddr,
-    log: &Path,
     placement: &Placement,
-) -> std::io::Result<Child> {
-    let socket = home.join("peer.sock");
-    let socket_arg = format!("--socket={}", socket.display());
-    let peer = spawn_logged(
-        &tools.join("tailscaled"),
-        &[
-            format!("--state={}", home.join("peer.state").display()),
-            socket_arg.clone(),
-            "--tun=tsbench0".to_string(),
-            format!("--port={PEER_PORT}"),
-            format!("--statedir={}", home.join("peerdir").display()),
-        ],
-        log,
-        placement,
-    )?;
-    until("tailscaled", async || socket.exists()).await?;
+) -> std::io::Result<()> {
+    until("tailscaled", async || home.join("peer.sock").exists()).await?;
     let route = format!("--advertise-routes={ip}/32");
     run(
         &tools.join("tailscale"),
         &[
-            &socket_arg,
+            &socket_arg(home),
             "up",
             &format!("--login-server={url}"),
             &format!("--authkey={key}"),
@@ -273,6 +264,6 @@ async fn peer_up(
         ],
         placement,
     )
-    .await?;
-    Ok(peer)
+    .await
+    .map(drop)
 }

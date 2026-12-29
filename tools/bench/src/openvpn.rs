@@ -1,7 +1,6 @@
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use rand::Rng;
@@ -10,10 +9,10 @@ use rcgen::{
     ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
 };
 use serde_json::json;
-use tokio::process::Child;
 
 use crate::cases::{Case, Spec};
 use crate::isolate::{self, Placement};
+use crate::procs::Proc;
 
 const READY: &str = "Initialization Sequence Completed";
 
@@ -120,16 +119,16 @@ pub async fn start(
     binary: Option<&Path>,
     dir: &Path,
     placement: &Placement,
-) -> std::io::Result<Vec<(String, Child)>> {
+) -> std::io::Result<Vec<Proc>> {
     let fail = std::io::Error::other;
-    let mut children = Vec::new();
+    let mut servers = Vec::new();
     for case in cases {
         let Some(config) = &case.openvpn else {
             continue;
         };
         if ip.is_loopback() {
             return Err(fail(format!(
-                "{} needs --netem: the tunnel ends beside the origin, and a loopback origin is \
+                "{} needs --link: the tunnel ends beside the origin, and a loopback origin is \
                  not reachable through a tunnel device",
                 case.name()
             )));
@@ -142,51 +141,36 @@ pub async fn start(
         })?;
         let file = dir.join(format!("server/{}.conf", case.name()));
         std::fs::write(&file, config)?;
-        let log_path = dir.join(format!("logs/{}-openvpn.log", case.name()));
-        let log = std::fs::File::create(&log_path)?;
-        let mut command = isolate::command(binary, placement);
-        command
-            .arg("--config")
-            .arg(&file)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        let mut child = isolate::spawn(&mut command, placement)
-            .map_err(|error| fail(format!("spawn OpenVPN server: {error}")))?;
+        let mut server = Proc::start(
+            format!("OpenVPN server for {}", case.name()),
+            vec![case.name()],
+            isolate::command(binary, placement)
+                .arg("--config")
+                .arg(&file),
+            dir.join(format!("logs/{}-openvpn.log", case.name())),
+            placement,
+        )?;
         let started = Instant::now();
         loop {
-            let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let text = std::fs::read_to_string(server.log()).unwrap_or_default();
             if text.contains(READY) {
                 break;
             }
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(fail(format!(
-                    "the OpenVPN server for {} exited: {status}; see {}",
-                    case.name(),
-                    log_path.display()
-                )));
+            if let Some(exited) = server.exited() {
+                return Err(fail(exited));
             }
             if started.elapsed() > Duration::from_secs(10) {
                 return Err(fail(format!(
                     "the OpenVPN server for {} did not come up in 10 s; see {}",
                     case.name(),
-                    log_path.display()
+                    server.log().display()
                 )));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        children.push((case.name().to_string(), child));
+        servers.push(server);
     }
-    Ok(children)
-}
-
-pub fn exited(servers: &mut [(String, Child)]) -> Option<String> {
-    servers.iter_mut().find_map(|(name, server)| {
-        let status = server.try_wait().ok()??;
-        Some(format!(
-            "the OpenVPN server for {name} exited: {status}; see logs/{name}-openvpn.log"
-        ))
-    })
+    Ok(servers)
 }
 
 #[cfg(test)]

@@ -55,7 +55,8 @@ measured.
 that needs every cell reads `errors` in `results.json`.
 
 `concord-bench compare <base.json> <new.json>` matches two runs by case and workload. It exits 1 when a headline metric
-got worse beyond `--threshold` (5% by default) with significance, so CI can use it as a gate.
+got worse beyond `--threshold` (5% by default) with significance, or when a cell of either run has no completed trial in
+both, so CI can use it as a gate; give both runs the same cases and workloads.
 
 `concord-bench run --core ref=ssrust:/path/to/sslocal` adds a shadowsocks-rust TCP reference for plain `ss-aes128`
 and `ss-chacha` cases. It derives the endpoint and cipher from the case and enables TCP_NODELAY to match the other
@@ -337,7 +338,14 @@ them. `interval_cv` and `interval_p10_gbps` are computed from those origin-side 
 client-side timer ticks, so reverse-path report delay or frame coalescing does not read as an upload stall; a
 record whose `env.bench_rev` predates the commit that introduced `origin::REPORT_BYTES` (when the origin sent bare
 8-byte totals sampled on the client's timer) is not directly comparable on `tcp-up`'s `interval_cv` and
-`interval_p10_gbps` columns, while headline `gbps` keeps the same definition.
+`interval_p10_gbps` columns. Headline `gbps` divides the bytes between the last report before the window opens and the
+last before it closes by the time between those two reports' own stamps. Records from before `origin::uploaded` divided
+them by the client's window instead: up to 100 ms off at each edge, noise that favours no arm.
+
+The `udp-*` streams count the packets sent inside the window, whenever they come back: after the window each flow stops
+sending and waits until the rest have returned or gone 250 ms without an answer, which counts as lost. The cost figures
+cover the window alone. Records from before this left the packets still in flight at the end out of both the rate and
+the loss.
 
 Bulk TCP trials (`tcp-down`, `tcp-up`, `tcp-multi`) wait for every flow's first payload byte (on uploads, the
 origin's first non-zero progress confirmation) up to `--first-byte-timeout` (default 30 s, chosen above the
@@ -408,7 +416,9 @@ Two counters on Linux serve the mechanism-count and targeted-signal layers of `p
   on that leg, and `*_retrans_per_mb` the retransmits. Segments are counted the way the kernel counts them, so a GRO
   or GSO packet counts as its MSS-sized parts.
 
-`ctx_per_mb` is the context switches per MB; per GB it is a thousand times that.
+`ctx_per_mb` is the context switches per MB; per GB it is a thousand times that. Linux keeps the count and the run
+delay per thread, so a thread that ends inside the window takes what it added there with it. Records from before each
+thread was held to its own start lost its whole life's count instead, and read too low.
 
 `--count-syscalls` (Linux, as root) adds system call counts for the core and the server, read per thread from the
 `syscalls:sys_enter_*` and `raw_syscalls:sys_enter` tracepoints with `perf_event_open` in counting mode, so the
@@ -449,10 +459,13 @@ window and never inside it, at the instants the socket counters above are alread
 Each cell shows the median over rounds and the half-width of its 95% bootstrap interval. The comparison columns show the
 subject (the first `--core`) relative to each other core, with the 95% interval of the ratio. ▲ means better, ▼ worse,
 and ≈ that the difference is not significant: the interval spans zero, the exact Mann-Whitney p is at least 0.05, or the
-difference is under 2%. A run that decides anything has at least 5 rounds. With 3 a side the smallest possible p is 0.1,
-so nothing could ever count as significant. With 4 a side it is 0.029, enough only for differences that never overlap:
-read on their first 4 rounds, past runs found about four in five of the cells their full rounds showed behind the other
-core (which one is unverified). A 4-round run is a targeted signal only; for a close call, raise `--rounds`.
+difference is under 2%. Where the other core's median is 0, as a loss rate's often is, the column shows the bare
+difference in the metric's own unit, and any significant one counts.
+
+A run that decides anything has at least 5 rounds. With 3 a side the smallest possible p is 0.1, so nothing could ever
+count as significant. With 4 a side it is 0.029, enough only for differences that never overlap: read on their first 4
+rounds, past runs found about four in five of the cells their full rounds showed behind the other core (which one is
+unverified). A 4-round run is a targeted signal only; for a close call, raise `--rounds`.
 
 `server_cores`, `origin_cores` and `client_cores` show which process limited a throughput: when one of them uses all
 the CPUs it was given, the core under test was not the limit.
