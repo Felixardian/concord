@@ -13,7 +13,7 @@ use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate, first_load,
 };
 use concord_config::provider::{HttpSource, RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
-use concord_download::{FetchRequest, Fetcher};
+use concord_download::{FetchRequest, Fetcher, digest_open_stream};
 use concord_group::{
     CacheGate, CacheGuard, Claim, PROVIDER_TIMEOUT, Payload, Response, Revalidation, VehicleType,
     commit_cache, confine_source, is_stale, warn_unusable_cache,
@@ -127,13 +127,23 @@ impl RuleProvider {
         for warning in &parsed.warnings {
             tracing::warn!("[Provider] {}: {warning}", self.def.name);
         }
-        if self.handle.used_for_ip() && parsed.set.behavior() == Behavior::Domain {
+        self.warn_of_use(&parsed.set);
+        self.handle.store(parsed.set);
+    }
+
+    fn warn_of_use(&self, set: &RuleSet) {
+        if self.handle.used_for_ip() && set.behavior() == Behavior::Domain {
             tracing::warn!(
                 "[Provider] {} holds domains, so it matches no IP where it is used as an IP list",
                 self.def.name
             );
         }
-        self.handle.store(parsed.set);
+    }
+
+    /// The contents in force are those of the source just read.
+    fn set_unchanged(&self, compiled: Option<String>, at: Option<SystemTime>) {
+        *lock(&self.compiled) = compiled;
+        self.set_updated_at(at.unwrap_or_else(SystemTime::now));
     }
 
     fn size_limit(&self) -> Option<u64> {
@@ -243,7 +253,8 @@ impl RuleProviders {
         self.list.iter().find(|provider| provider.def.name == name)
     }
 
-    /// Keep matching until the first load, but only for the same source and interpretation.
+    /// Keep matching until the first load, but only for the same source and interpretation. The
+    /// digest goes along when it alone tells whether the first load would make the same contents.
     pub fn carry_from(&self, previous: &Self) {
         let mut by_name = HashMap::with_capacity(previous.list.len());
         for old in &previous.list {
@@ -255,7 +266,13 @@ impl RuleProviders {
                 && (&old.def.source, old.def.behavior, old.def.format)
                     == (&def.source, def.behavior, def.format)
             {
-                provider.handle.take_from(&old.handle);
+                let published = old.gate.try_lock();
+                if provider.handle.take_from(&old.handle)
+                    && provider.handle.load().is_self_contained()
+                    && let (Ok(published), Ok(mut gate)) = (published, provider.gate.try_lock())
+                {
+                    *gate = *published;
+                }
             }
         }
     }
@@ -366,6 +383,10 @@ impl RuleProviders {
         });
     }
 
+    fn compiled_name(&self, provider: &RuleProvider, digest: &[u8; 32]) -> Option<String> {
+        rule_cache::file_name(&provider.def, digest).filter(|name| !self.keep.contains(name))
+    }
+
     fn kept_files(&self) -> impl Iterator<Item = String> {
         self.list
             .iter()
@@ -389,8 +410,7 @@ impl RuleProviders {
     ) -> Result<Refresh, RuleLoadError> {
         let body = Arc::new(body);
         let digest = body.sha256();
-        let compiled =
-            rule_cache::file_name(&provider.def, &digest).filter(|name| !self.keep.contains(name));
+        let compiled = self.compiled_name(provider, &digest);
         let parsed = if *gate == Some(digest) {
             None
         } else {
@@ -404,7 +424,7 @@ impl RuleProviders {
             .map_err(RuleLoadError::from_io)?;
         let refresh = match parsed {
             None => {
-                provider.set_updated_at(SystemTime::now());
+                provider.set_unchanged(compiled, updated_at);
                 Refresh::Unchanged
             }
             Some(parsed) => {
@@ -432,6 +452,27 @@ impl RuleProviders {
         Ok((Payload::Read(bytes), modified))
     }
 
+    /// Keeps the contents carried from the last config while `path` holds the source they were
+    /// parsed from. True means it is due for an update; `None` leaves the load to be done.
+    async fn keep_carried(&self, provider: &RuleProvider, path: &Path) -> Option<bool> {
+        let gate = provider.gate.clone().lock_owned().await;
+        let carried = (*gate).filter(|_| provider.updated_at().is_none())?;
+        let (home, limit, path) = (self.home.clone(), provider.limit(), path.to_path_buf());
+        let read = tokio::task::spawn_blocking(move || {
+            let file = home.open_read(path)?;
+            let modified = file.metadata()?.modified().ok();
+            Ok::<_, std::io::Error>((digest_open_stream(file, limit)?, modified))
+        });
+        let (digest, modified) = read.await.ok()?.ok()?;
+        if digest != carried {
+            return None;
+        }
+        provider.warn_of_use(&provider.handle.load());
+        provider.set_unchanged(self.compiled_name(provider, &digest), modified);
+        let interval = Duration::from_secs(u64::from(provider.def.interval));
+        Some(is_stale(provider.updated_at(), interval))
+    }
+
     /// True means the cache was published and is due for an update.
     async fn load_cache(
         &self,
@@ -439,12 +480,13 @@ impl RuleProviders {
         path: &Path,
         fallback: Option<ParsedRuleSet>,
     ) -> Result<bool, RuleLoadError> {
-        let gate = provider.gate.clone().lock_owned().await;
+        let mut gate = provider.gate.clone().lock_owned().await;
         if provider.updated_at().is_some() {
             return Ok(false);
         }
         if let Some(parsed) = fallback {
             self.publish(provider, parsed);
+            *gate = None;
         }
         let (body, modified) = self.read_local(provider, path).await?;
         let refresh = self.load(provider, gate, body, modified).await?;
@@ -459,6 +501,11 @@ impl RuleProviders {
             self.publish(provider, parsed);
             provider.set_updated_at(SystemTime::now());
             return Ok(false);
+        }
+        if let Some(path) = provider.path.as_deref()
+            && let Some(stale) = self.keep_carried(provider, path).await
+        {
+            return Ok(stale);
         }
         // Parse fallback outside `gate` so its geo downloads do not block concurrent commits.
         let fallback = if !provider.def.fallback.is_empty() && provider.updated_at().is_none() {

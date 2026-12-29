@@ -11,7 +11,7 @@ use crate::kind::RuleKind;
 use crate::payload::rule_payload;
 use crate::prog::{Op, Prog, host_match};
 use crate::program::CompileError;
-use crate::runs::{CompiledUrl, DomainItem, DomainRun, IpRun, UrlRun};
+use crate::runs::{CompiledUrl, DomainItem, DomainItems, DomainRun, IpRun, UrlRun};
 use crate::table::TableBuilder;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,7 +49,7 @@ struct OpenRun<D> {
     start: usize,
     count: usize,
     held: Vec<D>,
-    domains: Vec<(u32, DomainItem)>,
+    domains: DomainItems,
     nets: Vec<(u32, IpAddr, u8)>,
     urls: Vec<(u32, CompiledUrl)>,
     url_lines: Vec<Box<str>>,
@@ -65,23 +65,29 @@ impl<D: Borrow<RuleDef>> OpenRun<D> {
             start,
             count: 0,
             held: Vec::new(),
-            domains: Vec::new(),
+            domains: DomainItems::default(),
             nets: Vec::new(),
             urls: Vec::new(),
             url_lines: Vec::new(),
         }
     }
 
-    fn add(&mut self, def: D, merge_min: usize, section: &str) -> Result<(), CompileError> {
+    fn add(
+        &mut self,
+        def: D,
+        merge_min: usize,
+        section: &str,
+        table: &TableBuilder,
+    ) -> Result<(), CompileError> {
         let index = self.start + self.count;
         self.count += 1;
         if self.count > merge_min {
-            return self.add_item(def.borrow(), index, section);
+            return self.add_item(def.borrow(), index, section, table);
         }
         self.held.push(def);
         if self.count == merge_min {
             for (i, def) in std::mem::take(&mut self.held).iter().enumerate() {
-                self.add_item(def.borrow(), self.start + i, section)?;
+                self.add_item(def.borrow(), self.start + i, section, table)?;
             }
         }
         Ok(())
@@ -93,14 +99,22 @@ impl<D: Borrow<RuleDef>> OpenRun<D> {
         self.count += 1;
     }
 
-    fn add_item(&mut self, def: &RuleDef, index: usize, section: &str) -> Result<(), CompileError> {
+    fn add_item(
+        &mut self,
+        def: &RuleDef,
+        index: usize,
+        section: &str,
+        table: &TableBuilder,
+    ) -> Result<(), CompileError> {
         match &def.cond {
             Cond::IpCidr(net) | Cond::IpCidr6(net) | Cond::SrcIpCidr(net) => {
                 self.nets.push((index as u32, net.addr, net.prefix));
             }
             _ => {
                 if let Some(item) = domain_item(def, index, section)? {
-                    self.domains.push((index as u32, item));
+                    let idx = index as u32;
+                    let payload = table.payload(idx).unwrap_or_default();
+                    self.domains.add(idx, item, payload);
                 }
             }
         }
@@ -202,7 +216,7 @@ impl ListBuilder {
         match run.class {
             Class::Domain(extended) => {
                 cx.demands.domain = true;
-                let built = DomainRun::build(start, end, extended, run.domains, &self.table);
+                let built = DomainRun::build(start, end, extended, run.domains);
                 self.domain_runs.push(built);
                 self.ops.push(Op::Domain(self.domain_runs.len() as u32 - 1));
             }
@@ -303,7 +317,7 @@ impl<D: Borrow<RuleDef>> ListCompiler<D> {
         } else {
             self.open
                 .get_or_insert_with(|| OpenRun::new(class, index, cx))
-                .add(def, self.merge_min, section)?;
+                .add(def, self.merge_min, section, &self.list.table)?;
         }
         Ok(())
     }
@@ -341,7 +355,7 @@ fn domain_item(
                 index,
                 line: &def.text,
             };
-            DomainItem::Regex(Box::new(regex(pattern, &loc)?))
+            DomainItem::Regex(regex(pattern, &loc)?)
         }
         _ => return Ok(None),
     }))

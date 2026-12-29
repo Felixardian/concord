@@ -5,18 +5,26 @@ use concord_config::Profile;
 use concord_group::SelectionStore;
 use concord_platform::HomeDir;
 
-use super::{Engine, peer_ports};
-use crate::accepted::GeneralPatch;
+use super::{Engine, mitm, peer_ports};
+use crate::accepted::{BodyRef, Content, GeneralPatch};
 use crate::apply::{self, Applied};
 use crate::error::Failure;
+use crate::ops;
 
 /// What an apply installs: the profile its request asked for, or the built-in default in place
 /// of one it rejected or a host could not make.
 pub(super) struct Candidate {
     pub(super) built: apply::Built,
     pub(super) limits: concord_mitm::Limits,
-    pub(super) save: Option<apply::ToSave>,
+    pub(super) save: Option<ToSave>,
     pub(super) fallback: Option<Fallback>,
+}
+
+/// What a profile that was built leaves for the commit.
+pub(super) enum ToSave {
+    Text(Vec<u8>),
+    /// Durable, but read by no start until the commit's header names it.
+    Body(BodyRef, concord_mitm::Pins),
 }
 
 /// The built-in default standing in for a profile.
@@ -35,6 +43,8 @@ pub(super) struct Base<'a> {
     pub(super) selections: &'a Arc<SelectionStore>,
     pub(super) options: &'a CoreOptions,
     pub(super) previous: Option<&'a Applied>,
+    /// Reads what the saved body pins; `None` for an apply that saves no body.
+    pub(super) body_of: Option<&'a mitm::ActiveTerm>,
 }
 
 /// Where a candidate's profile comes from.
@@ -85,6 +95,12 @@ impl Engine {
         });
         let err = match loaded {
             Ok((limits, profile, save, external_ui, (peer_ports, ignored))) => {
+                // Before the build, which the profile's text would otherwise be held through.
+                let save = match (save, base.body_of) {
+                    (Some(save), Some(term)) => Some(write_body(home, term, &profile, save).await?),
+                    (Some((text, _)), None) if base.standalone => Some(ToSave::Text(text)),
+                    _ => None,
+                };
                 match self.build_over(home, base, profile).await {
                     Ok(mut built) => {
                         built.applied.external_ui = external_ui;
@@ -153,6 +169,26 @@ impl Engine {
             fallback: Some(Fallback { reason, rejected }),
         })
     }
+}
+
+async fn write_body(
+    home: &Arc<HomeDir>,
+    term: &mitm::ActiveTerm,
+    profile: &Profile,
+    (text, modules): apply::ToSave,
+) -> Result<ToSave, Failure> {
+    let read = term.pin_reader(&profile.mitm, &profile.modules);
+    let home = home.clone();
+    let (body, pins) = ops::on_parse_stack(move || {
+        let content = Content {
+            profile: text,
+            modules,
+            resources: read(),
+        };
+        crate::accepted::write_body(&home, content)
+    })
+    .await??;
+    Ok(ToSave::Body(body, pins))
 }
 
 /// Sets what `patch` saves over `profile`, before anything is built from it.

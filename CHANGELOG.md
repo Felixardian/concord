@@ -185,6 +185,8 @@
   handshake.
 - In an iOS Packet Tunnel, scripts, body rewrites and capture go on up to 44 MiB, where the connections are closed. They
   stopped at 38 MiB, sooner for a large body, and for a minute after any memory warning of the system.
+- Applying a config takes less memory at its highest, and rule providers whose files did not change are not parsed
+  again.
 
 ## 0.1.1
 

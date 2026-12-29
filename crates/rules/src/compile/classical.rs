@@ -12,6 +12,7 @@ pub(crate) struct Classical {
     pub(crate) count: usize,
     pub(crate) warnings: Vec<String>,
     pub(crate) geo_faults: Vec<GeoFault>,
+    pub(crate) looked_outside: bool,
 }
 
 pub(crate) fn compile_classical(
@@ -56,6 +57,7 @@ pub(crate) fn compile_classical(
         count,
         warnings,
         geo_faults,
+        looked_outside: cx.looked_outside,
     }
 }
 

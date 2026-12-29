@@ -104,6 +104,7 @@ enum Body {
         prog: Prog,
         heap_bytes: usize,
         demands: Demands,
+        looked_outside: bool,
     },
     /// Bare domains and bare IP ranges in one list; it counts as classical.
     Mixed {
@@ -175,6 +176,7 @@ impl RuleSet {
                 prog: Prog::default(),
                 heap_bytes: 0,
                 demands: Demands::default(),
+                looked_outside: false,
             },
         };
         RuleSet {
@@ -210,6 +212,17 @@ impl RuleSet {
             Body::Ip(_) => Behavior::IpCidr,
             Body::Classical { .. } | Body::Mixed { .. } => Behavior::Classical,
         }
+    }
+
+    /// Its source alone decided it: no geo file or other rule set had a part.
+    pub fn is_self_contained(&self) -> bool {
+        !matches!(
+            self.body,
+            Body::Classical {
+                looked_outside: true,
+                ..
+            }
+        )
     }
 
     pub fn ip_ranges(&self) -> Option<&IpCidrSet> {
@@ -286,6 +299,7 @@ impl RuleSet {
                     heap_bytes: built.prog.heap_bytes(),
                     prog: built.prog,
                     demands: built.demands,
+                    looked_outside: built.looked_outside,
                 }
             }
         };

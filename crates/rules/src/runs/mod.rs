@@ -11,7 +11,7 @@ use concord_config::filter::Matcher;
 
 use crate::eval::Ev;
 use crate::index::{HashIdx, SuffixHash, hash_key};
-use crate::table::{RuleTable, TableBuilder};
+use crate::table::RuleTable;
 
 pub(crate) use url::{CompiledUrl, UrlCache, UrlNode, UrlRun, UrlSet, UrlSlots};
 
@@ -20,11 +20,8 @@ pub(crate) enum DomainItem {
     Suffix,
     Keyword,
     Wildcard,
-    Regex(Box<Matcher>),
+    Regex(Matcher),
 }
-
-// A run holds one item per rule.
-const _: () = assert!(size_of::<DomainItem>() <= 16);
 
 enum Keywords {
     None,
@@ -80,33 +77,42 @@ fn subdomain_literal(pattern: &str) -> Option<&str> {
     (!rest.is_empty() && !rest.contains(['*', '?'])).then_some(rest)
 }
 
-impl DomainRun {
-    pub(crate) fn build(
-        start: u32,
-        end: u32,
-        extended: bool,
-        items: Vec<(u32, DomainItem)>,
-        table: &TableBuilder,
-    ) -> DomainRun {
-        let mut exact = Vec::new();
-        let mut suffix = Vec::new();
-        let mut subdomain = Vec::new();
-        let mut keywords: Vec<(u32, Box<str>)> = Vec::new();
-        let mut wildcards = Vec::new();
-        let mut regexes = Vec::new();
-        for (idx, item) in items {
-            let payload = table.payload(idx).unwrap_or_default();
-            match item {
-                DomainItem::Exact => exact.push((hash_key(payload), idx)),
-                DomainItem::Suffix => suffix.push((hash_key(payload), idx)),
-                DomainItem::Keyword => keywords.push((idx, payload.into())),
-                DomainItem::Wildcard => match subdomain_literal(payload) {
-                    Some(literal) => subdomain.push((hash_key(literal), idx)),
-                    None => wildcards.push((idx, payload.as_bytes().into())),
-                },
-                DomainItem::Regex(matcher) => regexes.push((idx, *matcher)),
-            }
+/// The items of a [`DomainRun`] still being read.
+#[derive(Default)]
+pub(crate) struct DomainItems {
+    exact: Vec<(u64, u32)>,
+    suffix: Vec<(u64, u32)>,
+    subdomain: Vec<(u64, u32)>,
+    keywords: Vec<(u32, Box<str>)>,
+    wildcards: Vec<(u32, Box<[u8]>)>,
+    regexes: Vec<(u32, Matcher)>,
+}
+
+impl DomainItems {
+    pub(crate) fn add(&mut self, idx: u32, item: DomainItem, payload: &str) {
+        match item {
+            DomainItem::Exact => self.exact.push((hash_key(payload), idx)),
+            DomainItem::Suffix => self.suffix.push((hash_key(payload), idx)),
+            DomainItem::Keyword => self.keywords.push((idx, payload.into())),
+            DomainItem::Wildcard => match subdomain_literal(payload) {
+                Some(literal) => self.subdomain.push((hash_key(literal), idx)),
+                None => self.wildcards.push((idx, payload.as_bytes().into())),
+            },
+            DomainItem::Regex(matcher) => self.regexes.push((idx, matcher)),
         }
+    }
+}
+
+impl DomainRun {
+    pub(crate) fn build(start: u32, end: u32, extended: bool, items: DomainItems) -> DomainRun {
+        let DomainItems {
+            exact,
+            suffix,
+            subdomain,
+            keywords,
+            wildcards,
+            regexes,
+        } = items;
         let keywords = if keywords.is_empty() {
             Keywords::None
         } else if keywords.len() < KEYWORD_AUTOMATON_FROM {

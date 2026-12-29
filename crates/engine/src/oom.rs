@@ -20,6 +20,7 @@ mod host;
 mod sampler;
 mod watchdog;
 pub(crate) use arbiter::PressureArbiter;
+pub(crate) use host::release_shared_pools;
 pub(crate) use watchdog::{Memory, WatchdogPlan};
 
 // Adaptive timer and threshold constants from `sing-box v1.15.0-alpha.13`
