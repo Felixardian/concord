@@ -223,7 +223,14 @@ mod tests {
     const PROTOCOLS: [MuxProtocol; 3] = [MuxProtocol::Smux, MuxProtocol::Yamux, MuxProtocol::H2Mux];
 
     fn client(flows: &Arc<Flows>, mux: MuxServer, options: SingMuxOptions) -> Arc<SingMuxClient> {
-        let cx = inbound_cx(flows.clone());
+        client_of(inbound_cx(flows.clone()), mux, options)
+    }
+
+    fn client_of(
+        cx: Arc<InboundCx>,
+        mux: MuxServer,
+        options: SingMuxOptions,
+    ) -> Arc<SingMuxClient> {
         let mux = MuxServe::new(&mux);
         let dial: MuxDialFn = Arc::new(move |_| {
             let (near, far) = tokio::io::duplex(1 << 16);
@@ -279,6 +286,33 @@ mod tests {
             packet.extend_from_slice(&[0, 1, b'p']);
             packets.write_all(&packet).await.unwrap();
             assert_eq!(flows.datagrams(2).await.len(), 2, "{protocol:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_streams_end_with_their_session() {
+        for protocol in PROTOCOLS {
+            let flows = Arc::new(Flows::default());
+            let tracked = crate::testing::Tracked::new();
+            let cx = inbound_cx_on(flows.clone(), tracked.tasks.clone());
+            let client = client_of(cx, MuxServer::default(), options(protocol, false));
+            let to = Address::new("8.8.8.8", 53);
+            let mut udp = client.connect_udp(&to, &Default::default()).await.unwrap();
+            udp.write_all(&[0, 1, b'q']).await.unwrap();
+            let mut packets = client
+                .listen_packet(None, &Default::default())
+                .await
+                .unwrap();
+            let mut packet = vec![0u8; SOCKS.len(&to)];
+            SOCKS.write_into(&to, &mut packet).unwrap();
+            packet.extend_from_slice(&[0, 1, b'p']);
+            packets.write_all(&packet).await.unwrap();
+            assert_eq!(flows.datagrams(2).await.len(), 2, "{protocol:?}");
+            assert!(tracked.running() > 0, "{protocol:?}");
+
+            client.reset();
+            let ended = concord_test_support::eventually(|| tracked.running() == 0).await;
+            assert!(ended, "{protocol:?}: {} left", tracked.running());
         }
     }
 

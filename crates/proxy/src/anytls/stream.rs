@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use super::frame::{CMD_PSH, HEADER, MAX_FRAME, frame, header};
 use super::owner::Half;
-use super::session::{Chunk, Flow, Out, OwnedWrite, Payload, Session};
+use super::session::{Chunk, Flow, Lease, Out, OwnedWrite, Payload, Session};
 #[cfg(feature = "server")]
 use super::writer::ControlEnd;
 use super::writer::OwnedWriteTry;
@@ -19,6 +19,7 @@ struct Closer {
     sid: u32,
     session: Arc<Session>,
     flow: Arc<Flow>,
+    lease: Option<Arc<Lease>>,
 }
 
 impl Closer {
@@ -276,8 +277,21 @@ impl AnyTlsStream {
                 wrote_since_read: false,
                 opened: true,
             },
-            closer: Arc::new(Closer { sid, session, flow }),
+            closer: Arc::new(Closer {
+                sid,
+                session,
+                flow,
+                lease: None,
+            }),
         }
+    }
+
+    /// For a stream not yet split.
+    pub(super) fn holding(mut self, lease: Arc<Lease>) -> Self {
+        if let Some(closer) = Arc::get_mut(&mut self.closer) {
+            closer.lease = Some(lease);
+        }
+        self
     }
 
     /// A client stream, over a flow whose `SYN` is still to be queued.

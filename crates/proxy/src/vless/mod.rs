@@ -83,6 +83,10 @@ impl Outbound for Vless {
         self.link.stack.reset_sessions();
     }
 
+    fn idle(&self) -> Option<&dyn concord_common::IdleConnections> {
+        self.link.stack.idle()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         Ok(Box::new(Kick::new(self.stream(cx, CMD_TCP, dst).await?)))
     }

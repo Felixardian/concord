@@ -19,15 +19,18 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use concord_common::linger::until_closed;
 use concord_common::resets::overtaken;
-use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
+use concord_common::{
+    Address, BoxStream, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession,
+};
 use concord_config::proxy::{AnyTlsOpts, ProxyDef};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use self::padding::{Padding, Size};
 use self::pool::Pool;
-use self::session::{ClientSession, Session};
+use self::session::{ClientSession, Lease, Session};
 use crate::addr_codec::SOCKS;
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::simple_link;
@@ -51,21 +54,22 @@ struct AnyTls {
 }
 
 impl AnyTls {
-    async fn connect_session(&self, cx: &DialCx<'_>) -> io::Result<ClientSession> {
+    async fn connect_session(&self, cx: &DialCx<'_>) -> io::Result<Arc<Lease>> {
         if cx.barred().is_some() {
             let own = Pool::new(true, 0, self.pool.tasks.clone());
-            return Ok(self.start(self.authenticated(cx).await?, &own));
+            return Ok(Lease::new(self.start(self.authenticated(cx).await?, &own)));
         }
         let ticket = self.pool.ticket();
         let conn = ticket.dial(self.authenticated(cx)).await?;
-        let session = self.start(conn, &self.pool);
-        if !self.pool.register(session.clone(), ticket) {
-            session.close();
+        let conn = until_closed(conn, &self.pool.tasks, Some(ticket.clone()));
+        let lease = Lease::new(self.start(conn, &self.pool));
+        if !self.pool.register(&lease, ticket) {
+            lease.close();
             return Err(overtaken());
         }
         self.pool
             .start_cleaner(self.check_interval, self.idle_timeout);
-        Ok(session)
+        Ok(lease)
     }
 
     fn start(&self, conn: BoxStream, pool: &Arc<Pool>) -> ClientSession {
@@ -132,6 +136,10 @@ impl Outbound for AnyTls {
 
     fn reset_sessions(&self) {
         self.pool.close_all();
+    }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        self.pool.idle()
     }
 }
 

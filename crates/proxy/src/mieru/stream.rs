@@ -16,7 +16,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use tokio_util::sync::PollSender;
 
 use super::meta::MAX_PDU;
-use super::underlay::{Event, Link, Out, Queues, broken};
+use super::underlay::{Event, Handle, Link, Out, Queues, broken};
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -181,7 +181,8 @@ impl Sending {
 struct Shared {
     id: u32,
     underlay: Arc<dyn Link>,
-    close_on_drop: bool,
+    /// Dropped once the underlay has heard of the release.
+    _handle: Option<Arc<Handle>>,
     sending: Mutex<Sending>,
     ended: AtomicBool,
 }
@@ -197,9 +198,6 @@ impl Drop for Shared {
         let sent = matches!(self.sending().stage, Stage::Sent(_));
         let close = sent && !*self.ended.get_mut();
         self.underlay.release(self.id, close);
-        if self.close_on_drop {
-            self.underlay.close();
-        }
     }
 }
 
@@ -263,7 +261,7 @@ impl MieruStream {
     pub(super) fn new(
         id: u32,
         underlay: Arc<dyn Link>,
-        close_on_drop: bool,
+        handle: Option<Arc<Handle>>,
         (out, events): Queues,
         fragment: usize,
         request: Vec<u8>,
@@ -275,7 +273,7 @@ impl MieruStream {
                 halves: Arc::default(),
             }),
         };
-        Self::assemble(id, underlay, close_on_drop, events, fragment, sending)
+        Self::assemble(id, underlay, handle, events, fragment, sending)
     }
 
     /// The accepting end's stream: there is no first segment to send and no reply to read.
@@ -285,7 +283,7 @@ impl MieruStream {
             sink: PollSender::new(out),
             stage: Stage::Sent(Instant::now()),
         };
-        let mut stream = Self::assemble(id, underlay, false, events, MAX_PDU, sending);
+        let mut stream = Self::assemble(id, underlay, None, events, MAX_PDU, sending);
         stream.read.response.done = true;
         stream
     }
@@ -293,7 +291,7 @@ impl MieruStream {
     fn assemble(
         id: u32,
         underlay: Arc<dyn Link>,
-        close_on_drop: bool,
+        handle: Option<Arc<Handle>>,
         events: mpsc::Receiver<Event>,
         fragment: usize,
         sending: Sending,
@@ -301,7 +299,7 @@ impl MieruStream {
         let shared = Arc::new(Shared {
             id,
             underlay,
-            close_on_drop,
+            _handle: handle,
             sending: Mutex::new(sending),
             ended: AtomicBool::new(false),
         });
@@ -575,7 +573,7 @@ mod abandon_tests {
             marked: Mutex::new(0),
         });
         let (_tx, events) = mpsc::channel(1);
-        let mut stream = MieruStream::new(1, wire.clone(), false, (out, events), 1024, vec![5]);
+        let mut stream = MieruStream::new(1, wire.clone(), None, (out, events), 1024, vec![5]);
         let handshake = stream.handshake();
         assert!(
             tokio::time::timeout(Duration::from_millis(10), handshake)
@@ -601,7 +599,7 @@ mod abandon_tests {
         });
         let (keep, events) = mpsc::channel(1);
         let queues = (wire.out.clone(), events);
-        let stream = MieruStream::new(1, wire.clone(), false, queues, 1024, vec![5]);
+        let stream = MieruStream::new(1, wire.clone(), None, queues, 1024, vec![5]);
         (stream, queue, wire, keep)
     }
 

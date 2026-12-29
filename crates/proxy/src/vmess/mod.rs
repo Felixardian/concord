@@ -75,6 +75,10 @@ impl Outbound for Vmess {
         self.link.stack.reset_sessions();
     }
 
+    fn idle(&self) -> Option<&dyn concord_common::IdleConnections> {
+        self.link.stack.idle()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let io = self.link.open(cx).await?;
         Ok(Box::new(Kick::new(

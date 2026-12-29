@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use concord_common::dial::{bounded, inherit};
+use concord_common::idle::{IdlePool, IdleSet};
 use concord_common::resets::{Resets, Ticket, overtaken};
 use concord_common::shared;
 use concord_common::sync::lock;
@@ -12,6 +13,7 @@ use futures_util::future::{BoxFuture, Shared, WeakShared};
 
 use crate::h2io::{StreamGuard, reserve_stream};
 
+/// Held by each of its streams. Dropping it closes it once what it queued is written.
 pub trait Pooled: Send + Sync + 'static {
     fn reserve(&self) -> StreamGuard;
     fn streams(&self) -> usize;
@@ -46,7 +48,7 @@ struct Dialing<S: ?Sized> {
 }
 
 pub struct SessionPool<S: ?Sized> {
-    pub(crate) sessions: Vec<Arc<S>>,
+    pub(crate) sessions: IdleSet<S>,
     dialing: Vec<Dialing<S>>,
     pub(crate) dials: u64,
     resets: Resets,
@@ -55,7 +57,7 @@ pub struct SessionPool<S: ?Sized> {
 impl<S: ?Sized> Default for SessionPool<S> {
     fn default() -> Self {
         SessionPool {
-            sessions: Vec::new(),
+            sessions: IdleSet::default(),
             dialing: Vec::new(),
             dials: 0,
             resets: Resets::default(),
@@ -63,8 +65,16 @@ impl<S: ?Sized> Default for SessionPool<S> {
     }
 }
 
+impl<S: Pooled + ?Sized> IdlePool for SessionPool<S> {
+    type Conn = S;
+
+    fn idle(&mut self) -> &mut IdleSet<S> {
+        &mut self.sessions
+    }
+}
+
 enum Pick<'a, S: ?Sized> {
-    Ready(&'a Arc<S>),
+    Ready(Arc<S>),
     Dialing(Shared<Dial<S>>, &'a Arc<AtomicUsize>),
 }
 
@@ -75,7 +85,7 @@ impl<S: Pooled + ?Sized> SessionPool<S> {
         pool: &Arc<Mutex<Self>>,
         limits: PoolLimits,
         usable: impl Fn(&S) -> bool,
-        dial: impl FnOnce(Arc<AtomicUsize>) -> F + Send + 'static,
+        dial: impl FnOnce(Arc<AtomicUsize>, Ticket) -> F + Send + 'static,
     ) -> io::Result<(Arc<S>, StreamGuard)>
     where
         F: Future<Output = io::Result<Arc<S>>> + Send + 'static,
@@ -84,7 +94,10 @@ impl<S: Pooled + ?Sized> SessionPool<S> {
             let mut held = lock(pool);
             held.prune();
             match held.select(limits, usable) {
-                Some(Pick::Ready(session)) => return Ok((session.clone(), session.reserve())),
+                Some(Pick::Ready(session)) => {
+                    let guard = session.reserve();
+                    return Ok((session, guard));
+                }
                 Some(Pick::Dialing(dial, reserved)) => (dial, reserve_stream(reserved)),
                 None => held.start_dial(pool.clone(), limits.dial_timeout, dial),
             }
@@ -98,7 +111,7 @@ impl<S: Pooled + ?Sized> SessionPool<S> {
             let mut held = lock(pool);
             held.resets.bump();
             held.dialing.clear();
-            std::mem::take(&mut held.sessions)
+            held.sessions.take()
         };
         for session in evicted {
             session.close();
@@ -106,21 +119,18 @@ impl<S: Pooled + ?Sized> SessionPool<S> {
     }
 
     fn prune(&mut self) {
-        self.sessions.retain(|session| {
-            let closed = session.is_closed();
-            if closed {
-                session.close();
-            }
-            !closed
-        });
+        for session in self.sessions.retain(|session| !session.is_closed()) {
+            session.close();
+        }
         self.dialing
             .retain(|dialing| dialing.dial.upgrade().is_some());
     }
 
     fn select(&self, limits: PoolLimits, usable: impl Fn(&S) -> bool) -> Option<Pick<'_, S>> {
-        let ready = self
-            .sessions
-            .iter()
+        let sessions: Vec<_> = self.sessions.iter().collect();
+        let open = sessions.len() + self.dialing.len();
+        let ready = sessions
+            .into_iter()
             .filter(|session| usable(session))
             .map(|session| (session.streams(), Pick::Ready(session)));
         let nested = DIALING.try_with(|_| ()).is_ok();
@@ -132,8 +142,7 @@ impl<S: Pooled + ?Sized> SessionPool<S> {
         let (streams, pick) = ready.chain(dialing).min_by_key(|(streams, _)| *streams)?;
         let reuse = streams == 0
             || if limits.max_connections > 0 {
-                self.sessions.len() + self.dialing.len() >= limits.max_connections
-                    || streams < limits.min_streams
+                open >= limits.max_connections || streams < limits.min_streams
             } else {
                 streams < limits.max_streams
             };
@@ -144,7 +153,7 @@ impl<S: Pooled + ?Sized> SessionPool<S> {
         &mut self,
         pool: Arc<Mutex<Self>>,
         timeout: Duration,
-        dial: impl FnOnce(Arc<AtomicUsize>) -> F + Send + 'static,
+        dial: impl FnOnce(Arc<AtomicUsize>, Ticket) -> F + Send + 'static,
     ) -> (Shared<Dial<S>>, StreamGuard)
     where
         F: Future<Output = io::Result<Arc<S>>> + Send + 'static,
@@ -154,9 +163,9 @@ impl<S: Pooled + ?Sized> SessionPool<S> {
         let reserved = Arc::default();
         let guard = reserve_stream(&reserved);
         let streams = reserved.clone();
-        let ticket = self.resets.ticket();
+        let (ticket, resets) = (self.resets.ticket(), self.resets.ticket());
         let dial = inherit(async move {
-            let session = bounded(Some(timeout), DIALING.scope((), dial(streams)));
+            let session = bounded(Some(timeout), DIALING.scope((), dial(streams, resets)));
             let made = ticket.dial(session).await;
             lock(&pool).settle(id, &ticket, made)
         })
@@ -175,7 +184,7 @@ impl<S: Pooled + ?Sized> SessionPool<S> {
             session.close();
             return Err(Arc::new(overtaken()));
         }
-        self.sessions.push(session.clone());
+        self.sessions.push(&session);
         Ok(session)
     }
 }

@@ -6,16 +6,17 @@ mod request;
 
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
+use concord_common::idle::Slots;
 use concord_common::session_slot::SessionSlot;
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, PacketSession,
+    Address, BoxStream, CoreError, DialCx, IdleConnections, Outbound, OutboundInfo, PacketSession,
 };
 use concord_config::proxy::{NaiveOpts, ProxyDef};
 
-use self::conn::{Conn, Dialer, Retired, is_unprocessed};
+use self::conn::{Conn, Dialer, is_unprocessed};
 use self::h2::Windows;
 use self::padding::PaddingType;
 #[cfg(feature = "server")]
@@ -36,9 +37,9 @@ struct Naive {
     template: Template,
     negotiated: Arc<Negotiated>,
     /// Made as the turns reach them, up to `concurrency`.
-    slots: Mutex<Vec<Arc<SessionSlot<Conn>>>>,
+    slots: Mutex<Slots<SessionSlot<Conn>>>,
     concurrency: usize,
-    retired: Mutex<Vec<Retired>>,
+    retired: Mutex<Vec<Weak<Conn>>>,
     next: AtomicUsize,
     uot: Option<u8>,
 }
@@ -47,18 +48,15 @@ impl Naive {
     /// One of `insecure-concurrency` connections, taken in turn as cronet-go does.
     async fn session(&self, cx: &DialCx<'_>) -> io::Result<Arc<Conn>> {
         if cx.barred().is_some() {
-            return bounded(cx.remaining(), self.dialer.connect(cx)).await;
+            return bounded(cx.remaining(), self.dialer.connect(cx, None)).await;
         }
         let turn = self.next.fetch_add(1, Ordering::Relaxed) % self.concurrency;
         let slot = {
             let mut slots = lock(&self.slots);
-            match slots.get(turn) {
-                Some(slot) => slot.clone(),
-                None => {
-                    slots.resize_with(turn, Arc::default);
-                    let slot = Arc::<SessionSlot<Conn>>::default();
-                    slots.push(slot.clone());
-                    slot
+            loop {
+                match slots.made.get(turn) {
+                    Some(slot) => break slot.clone(),
+                    None => drop(slots.add()),
                 }
             }
         };
@@ -67,7 +65,7 @@ impl Naive {
         slot.offer(
             cx,
             Conn::usable,
-            async |cx| bounded(limit, self.dialer.connect(cx)).await,
+            async |cx| bounded(limit, self.dialer.connect(cx, Some(slot.ticket()))).await,
             |conn| conn.close(),
         )
         .await
@@ -79,9 +77,9 @@ impl Naive {
         let Some(held) = slot.get(|conn| !conn.usable()) else {
             return;
         };
-        let held = held.retired();
-        retired.retain(|old| !old.gone());
-        if !retired.iter().any(|old| old.same(&held)) {
+        let held = Arc::downgrade(&held);
+        retired.retain(|old| old.strong_count() > 0);
+        if !retired.iter().any(|old| old.ptr_eq(&held)) {
             retired.push(held);
         }
     }
@@ -168,16 +166,20 @@ impl Outbound for Naive {
 
     fn reset_sessions(&self) {
         let mut retired = lock(&self.retired);
-        for slot in lock(&self.slots).iter() {
+        for slot in lock(&self.slots).made.iter() {
             if let Some(session) = slot.reset() {
                 session.close();
             }
         }
-        for conn in retired.drain(..) {
+        for conn in retired.drain(..).filter_map(|conn| conn.upgrade()) {
             conn.close();
         }
         drop(retired);
         self.negotiated.forget();
+    }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(&self.slots)
     }
 }
 

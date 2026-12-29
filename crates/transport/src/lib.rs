@@ -29,7 +29,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{BoxStream, DialCx, DialEnv, Initiator, Tasks};
+use concord_common::{BoxStream, DialCx, DialEnv, IdleConnections, Initiator, Tasks};
 use concord_tls::TlsConnector;
 use futures_util::future::BoxFuture;
 
@@ -230,6 +230,14 @@ impl TransportStack {
                 | Layer::ShadowTls(_) => {}
             }
         }
+    }
+
+    pub fn idle(&self) -> Option<&dyn IdleConnections> {
+        self.layers.iter().find_map(|layer| match layer {
+            Layer::Grpc(client) => Some(client.idle()),
+            Layer::Xhttp(client) => Some(&**client),
+            _ => None,
+        })
     }
 
     pub fn owns_dial(&self) -> bool {

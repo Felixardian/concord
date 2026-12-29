@@ -4,6 +4,7 @@ use std::task::{Poll, Wake, Waker};
 use std::time::Duration;
 
 use concord_common::stream_buffer::ReadBufferOptions;
+use concord_common::{IdleConnections, Tasks};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::time::Instant;
 
@@ -86,6 +87,68 @@ async fn client_slot_reports_dead_for_poisoned_sender_even_before_activity_ends(
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop((response, send))));
 }
 
+/// A slot whose dials hand out `ends` in turn, waiting for `go` before each.
+fn dialled(ends: Vec<DuplexStream>) -> (Arc<tokio::sync::Semaphore>, crate::DialFn) {
+    let go = Arc::new(tokio::sync::Semaphore::new(0));
+    let ends = Arc::new(std::sync::Mutex::new(ends));
+    let gate = go.clone();
+    let dial: crate::DialFn = Arc::new(move || {
+        let (gate, ends) = (gate.clone(), ends.clone());
+        Box::pin(async move {
+            gate.acquire().await.unwrap().forget();
+            let near = concord_common::sync::lock(&ends).pop().unwrap();
+            Ok(Box::new(near) as BoxStream)
+        })
+    });
+    (go, dial)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reset_during_a_dial_leaves_no_reading_behind() {
+    for handshaking in [false, true] {
+        let (near, mut far) = duplex(8);
+        let (go, dial) = dialled(vec![near]);
+        go.add_permits(usize::from(handshaking));
+        let tracker = tokio_util::task::TaskTracker::new();
+        let tasks = Tasks::current(tracker.clone(), Default::default());
+        let (slot, builder) = (ClientSlot::default(), client_builder_within(None));
+        let scope = Default::default();
+        let ready = slot.ready_sender_for(&dial, &builder, &tasks, None, None, &scope);
+        let reset = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            slot.reset();
+        };
+        let start = Instant::now();
+        assert!(tokio::join!(ready, reset).0.is_err());
+        drop(dial);
+        far.read_to_end(&mut Vec::new()).await.unwrap();
+        tracker.close();
+        tracker.wait().await;
+        assert!(start.elapsed() < Duration::from_secs(2), "{handshaking}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dial_that_waited_through_a_reset_still_reads_until_its_peer_closes() {
+    let (near, mut far) = duplex(1 << 16);
+    let (go, dial) = dialled(vec![near]);
+    let tasks = Tasks::current(Default::default(), Default::default());
+    let (slot, builder) = (ClientSlot::default(), client_builder_within(None));
+    slot.keep(false);
+    let scope = Default::default();
+    let ready = || slot.ready_sender_for(&dial, &builder, &tasks, None, None, &scope);
+    let reset = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        slot.reset();
+        go.add_permits(1);
+    };
+    let (overtaken, waited, ()) = tokio::join!(ready(), ready(), reset);
+    assert!(overtaken.is_err());
+    drop(waited.unwrap());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    far.write_all(b"a late answer").await.unwrap();
+}
+
 #[tokio::test]
 async fn a_reset_ends_a_request_the_peer_has_no_room_for() {
     let (near, far) = duplex(1 << 16);
@@ -108,8 +171,8 @@ async fn a_reset_ends_a_request_the_peer_has_no_room_for() {
     let slot = ClientSlot::default();
     let tasks = concord_common::Tasks::current(Default::default(), Default::default());
     let builder = client_builder_within(None);
-    let mut sender = slot
-        .ready_sender_for(&dial, &builder, &tasks, None, &Default::default())
+    let (mut sender, _conn) = slot
+        .ready_sender_for(&dial, &builder, &tasks, None, None, &Default::default())
         .await
         .unwrap();
     let limited = async {

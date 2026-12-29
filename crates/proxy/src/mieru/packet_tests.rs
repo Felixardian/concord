@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{Address, DialCx, Initiator, NodeDialer, Stream};
+use concord_common::{Address, DialCx, IdleConnections, Initiator, NodeDialer, Stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -25,7 +25,7 @@ use super::packet::{Carrier, EVENT_QUEUE, Inbound, PacketUnderlay, parse};
 use super::pattern::{Fragment, LowEntropy, NonceKind, NoncePattern, Pattern};
 use super::session::MAX_BACK_OFF;
 use super::stream::MieruStream;
-use super::underlay::{Link, Out, Queues, Wire};
+use super::underlay::{Handle, Link, Out, Queues, Wire};
 use crate::testing::{LoopbackHop, test_env};
 
 const USER: &str = "mieru-user";
@@ -203,7 +203,7 @@ fn client_on(
     let stream = MieruStream::new(
         id,
         underlay.clone(),
-        false,
+        None,
         (out.clone(), events),
         meta::MAX_PDU,
         vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80],
@@ -266,7 +266,7 @@ async fn dropping_a_stream_leaves_the_session_that_took_its_id() {
     let mut next = MieruStream::new(
         id,
         underlay.clone(),
-        false,
+        None,
         queues,
         meta::MAX_PDU,
         vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80],
@@ -764,7 +764,7 @@ async fn a_dialer_proxy_session_carries_the_datagrams() {
     let mut stream = MieruStream::new(
         5,
         underlay.clone(),
-        false,
+        None,
         events,
         meta::MAX_PDU,
         vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80],
@@ -781,6 +781,41 @@ async fn a_dialer_proxy_session_carries_the_datagrams() {
     assert_eq!(&client.await.unwrap(), b"pong");
     assert!(carried.load(std::sync::atomic::Ordering::Relaxed) >= 1);
     underlay.close();
+}
+
+#[tokio::test]
+async fn an_underlay_nothing_uses_gives_up_its_carrier() {
+    let pattern = plain_pattern();
+    let peer = Peer::new(&pattern).await;
+    let hop = LoopbackHop::default();
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let session = hop
+        .associate_via("hop", &cx, &Address::from(peer.addr()))
+        .await
+        .unwrap();
+    let carrier = Arc::downgrade(&session);
+    let wire = PacketUnderlay::start(
+        Carrier::Session(session),
+        peer.addr(),
+        &key(),
+        USER,
+        pattern,
+        1400,
+        1,
+        &crate::testing::test_tasks(),
+    );
+    let pool = super::Pool {
+        underlays: Default::default(),
+    };
+    let handle = Arc::new(Handle { wire, pooled: true });
+    assert!(pool.add(&handle, &pool.ticket()));
+    drop(handle);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(carrier.upgrade().is_some(), "a kept underlay closed");
+    pool.underlays.keep(false);
+    let released = concord_test_support::eventually(|| carrier.upgrade().is_none()).await;
+    assert!(released, "the pool still holds the carrier");
 }
 
 #[tokio::test]
@@ -1237,7 +1272,7 @@ async fn a_local_close_frees_the_id_and_keeps_what_was_received() {
         let mut next = MieruStream::new(
             id,
             underlay.clone(),
-            false,
+            None,
             queues,
             meta::MAX_PDU,
             vec![5, 1, 0, 1, 1, 2, 3, 4, 0, 80],

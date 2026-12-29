@@ -21,7 +21,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use concord_common::{Address, BoxStream, Tasks};
+use concord_common::linger::until_closed;
+use concord_common::resets::Ticket;
+use concord_common::{Address, BoxStream, IdleConnections, Tasks};
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -124,14 +126,6 @@ impl Default for SingMuxOptions {
     }
 }
 
-struct CloseSession(Arc<dyn MuxSession>);
-
-impl Drop for CloseSession {
-    fn drop(&mut self) {
-        self.0.close();
-    }
-}
-
 /// The client's socket keeps the system congestion control after the Brutal
 /// exchange: `tcp-brutal` is a Linux module sing-mux ignores when missing.
 pub struct SingMuxClient {
@@ -179,7 +173,7 @@ impl SingMuxClient {
             stream,
             MuxStreamKind::Tcp,
             destination,
-            keep,
+            Some(keep),
         )?))
     }
 
@@ -194,7 +188,7 @@ impl SingMuxClient {
             stream,
             MuxStreamKind::Udp,
             destination,
-            keep,
+            Some(keep),
         )?))
     }
 
@@ -210,7 +204,7 @@ impl SingMuxClient {
             stream,
             MuxStreamKind::UdpAddr,
             &destination,
-            keep,
+            Some(keep),
         )?))
     }
 
@@ -220,22 +214,26 @@ impl SingMuxClient {
         SessionPool::reset(&self.pool);
     }
 
+    pub fn idle(&self) -> &dyn IdleConnections {
+        &*self.pool
+    }
+
+    /// A stream and the session that is to outlive it.
     async fn open_stream(
         self: &Arc<Self>,
         scope: &crate::DialScope,
-    ) -> io::Result<(BoxStream, Option<Arc<dyn Send + Sync>>)> {
+    ) -> io::Result<(BoxStream, Arc<dyn MuxSession>)> {
         if scope.is_barred() {
-            let dial = self.new_session(scope, Arc::default());
+            let dial = self.new_session(scope, Arc::default(), None);
             let session = tokio::time::timeout(self.opts.tcp_timeout, dial)
                 .await
                 .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-            let keep: Arc<dyn Send + Sync> = Arc::new(CloseSession(session.clone()));
             let stream = match tokio::time::timeout(self.opts.tcp_timeout, session.open()).await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(err)) => return Err(err),
                 Err(_) => return Err(io::ErrorKind::TimedOut.into()),
             };
-            return Ok((stream, Some(keep)));
+            return Ok((stream, session));
         }
         let mut last = io::Error::other("no attempt was made");
         for _ in 0..2 {
@@ -247,7 +245,7 @@ impl SingMuxClient {
                 }
             };
             match tokio::time::timeout(self.opts.tcp_timeout, session.open_reserved(guard)).await {
-                Ok(Ok(stream)) => return Ok((stream, None)),
+                Ok(Ok(stream)) => return Ok((stream, session)),
                 Ok(Err(err)) => last = err,
                 Err(_) => last = io::ErrorKind::TimedOut.into(),
             }
@@ -259,8 +257,10 @@ impl SingMuxClient {
         &self,
         scope: &crate::DialScope,
         reserved: Arc<AtomicUsize>,
+        resets: Option<Ticket>,
     ) -> io::Result<Arc<dyn MuxSession>> {
         let conn = scope.scoped((self.dial)(mux_destination())).await?;
+        let conn = until_closed(conn, &self.tasks, resets.clone());
         let version = u8::from(self.opts.padding);
         let request = encode_request(version, self.opts.protocol.id(), self.opts.padding);
         let mut conn: BoxStream = protocol_conn(conn, request);
@@ -268,8 +268,10 @@ impl SingMuxClient {
             conn = padding_conn(conn);
         }
         let session: Arc<dyn MuxSession> = match self.opts.protocol {
-            MuxProtocol::Smux => Arc::new(SmuxSession::client(conn, &self.tasks, reserved)),
-            MuxProtocol::Yamux => Arc::new(YamuxSession::client(conn, &self.tasks, reserved)),
+            MuxProtocol::Smux => Arc::new(SmuxSession::client(conn, &self.tasks, reserved, resets)),
+            MuxProtocol::Yamux => {
+                Arc::new(YamuxSession::client(conn, &self.tasks, reserved, resets))
+            }
             MuxProtocol::H2Mux => Arc::new(
                 H2MuxSession::new(
                     conn,

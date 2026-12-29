@@ -279,7 +279,11 @@ pub(super) async fn run_fin_loop(session: Arc<Session>, mut fin_rx: mpsc::Receiv
             () = session.die.cancelled() => None,
             next = fin_rx.recv() => next,
         };
-        let Some((sid, deadline, end)) = next else {
+        let Some(request) = next else {
+            return;
+        };
+        let Some((sid, deadline, end)) = request else {
+            session.close();
             return;
         };
         let sent = session

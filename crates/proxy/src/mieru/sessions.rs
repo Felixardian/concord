@@ -3,7 +3,7 @@ use std::collections::hash_map::Entry;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::PollSender;
 
 use super::meta;
@@ -14,11 +14,13 @@ use crate::util::lock;
 /// queued for it has been written; frames the peer already sent are not covered.
 pub(crate) struct Sessions {
     table: Mutex<Table>,
+    drained: Notify,
 }
 
 struct Table {
     slots: HashMap<u32, Slot>,
     ended: bool,
+    retired: bool,
 }
 
 struct Slot {
@@ -59,7 +61,9 @@ impl Sessions {
             table: Mutex::new(Table {
                 slots: HashMap::new(),
                 ended: false,
+                retired: false,
             }),
+            drained: Notify::new(),
         })
     }
 
@@ -184,20 +188,38 @@ impl Sessions {
         } else if slot.owed == 0 {
             entry.remove();
         }
+        self.settle(&table);
         owes
     }
 
     /// One of the id's closes has been written.
     pub(crate) fn written(&self, id: u32) {
         let mut table = lock(&self.table);
-        let Entry::Occupied(mut entry) = table.slots.entry(id) else {
-            return;
-        };
-        let slot = entry.get_mut();
-        slot.owed = slot.owed.saturating_sub(1);
-        if !slot.held && slot.owed == 0 {
-            entry.remove();
+        if let Entry::Occupied(mut entry) = table.slots.entry(id) {
+            let slot = entry.get_mut();
+            slot.owed = slot.owed.saturating_sub(1);
+            if !slot.held && slot.owed == 0 {
+                entry.remove();
+            }
         }
+        self.settle(&table);
+    }
+
+    pub(crate) fn retire(&self) {
+        let mut table = lock(&self.table);
+        table.retired = true;
+        self.settle(&table);
+    }
+
+    fn settle(&self, table: &Table) {
+        if table.retired && table.slots.is_empty() {
+            self.drained.notify_one();
+        }
+    }
+
+    /// Resolves once a retired underlay has no session left and owes no close.
+    pub(crate) async fn drained(&self) {
+        self.drained.notified().await;
     }
 
     pub(crate) fn end(&self) {

@@ -118,6 +118,10 @@ impl Outbound for Trojan {
         self.link.stack.reset_sessions();
     }
 
+    fn idle(&self) -> Option<&dyn concord_common::IdleConnections> {
+        self.link.stack.idle()
+    }
+
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let stream = self.open(cx).await?;
         let head = self.header(CMD_TCP, dst)?;

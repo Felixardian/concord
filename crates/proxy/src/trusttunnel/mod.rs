@@ -8,9 +8,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::dial::{POOL_DIALS, enter_dial};
+use concord_common::linger::until_closed;
+use concord_common::resets::Ticket;
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, H2WindowLimit, Outbound, OutboundInfo, PacketSession,
-    Tasks, Underlay,
+    Address, BoxStream, CoreError, DialCx, H2WindowLimit, IdleConnections, Outbound, OutboundInfo,
+    PacketSession, Tasks, Underlay,
 };
 use concord_config::proxy::{ProxyDef, TrustTunnelOpts};
 use concord_quic::{ObfsSpec, Transport};
@@ -61,6 +63,7 @@ impl Dialer {
         &self,
         cx: &DialCx<'_>,
         streams: Arc<AtomicUsize>,
+        ticket: Option<Ticket>,
     ) -> io::Result<Arc<Session>> {
         let dialing = enter_dial(&POOL_DIALS, self.egress().name())?;
         let session = match &self.carrier {
@@ -70,7 +73,8 @@ impl Dialer {
                 if tls.negotiated_alpn().is_some_and(|alpn| alpn != b"h2") {
                     return Err(io::Error::other("trusttunnel server did not negotiate h2"));
                 }
-                Session::over_h2(Box::new(tls), *windows, &self.tasks, streams).await?
+                let io = until_closed(Box::new(tls), &self.tasks, ticket);
+                Session::over_h2(io, *windows, &self.tasks, streams).await?
             }
             Carrier::H3(link) => {
                 let quic = POOL_DIALS.scope(dialing, link.connect_any(cx)).await?;
@@ -94,12 +98,14 @@ struct TrustTunnel {
 impl TrustTunnel {
     async fn session(&self, cx: &DialCx<'_>) -> io::Result<(Arc<Session>, StreamGuard)> {
         if cx.barred().is_some() {
-            let session = self.dialer.connect(cx, Arc::default()).await?;
+            let session = self.dialer.connect(cx, Arc::default(), None).await?;
             let counted = session.reserve();
             return Ok((session, counted));
         }
         let (dialer, scope) = (self.dialer.clone(), DialScope::from_cx(cx));
-        let dial = move |streams| async move { dialer.connect(&scope.cx()?, streams).await };
+        let dial = move |streams, ticket| async move {
+            dialer.connect(&scope.cx()?, streams, Some(ticket)).await
+        };
         SessionPool::offer(&self.pool, self.limits, Session::usable, dial).await
     }
 
@@ -147,6 +153,10 @@ impl Outbound for TrustTunnel {
 
     fn reset_sessions(&self) {
         SessionPool::reset(&self.pool);
+    }
+
+    fn idle(&self) -> Option<&dyn IdleConnections> {
+        Some(&*self.pool)
     }
 }
 

@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use concord_common::linger::DRAIN_TIMEOUT;
+use concord_common::resets::Ticket;
 use concord_common::sync::lock;
 use concord_common::{BoxRead, BoxStream, BoxWrite, Tasks};
 use futures_util::future::BoxFuture;
@@ -17,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 mod stream;
 
-use self::stream::YamuxStream;
+use self::stream::{YamuxStream, return_credit};
 use super::MuxSession;
 use super::inbox::Inbox;
 use crate::h2io::{StreamGuard, reserve_stream};
@@ -68,6 +70,7 @@ enum Outbound {
     Frame(Vec<u8>),
     /// Answered once every frame queued ahead of it is written and flushed.
     Flushed(oneshot::Sender<()>),
+    Ended(oneshot::Sender<()>),
 }
 
 impl From<Vec<u8>> for Outbound {
@@ -84,6 +87,11 @@ async fn write_frames(mut io: BoxWrite, mut rx: mpsc::Receiver<Queued>) -> io::R
         let frame = match next {
             Outbound::Frame(frame) => frame,
             Outbound::Flushed(done) => {
+                let _ = done.send(());
+                continue;
+            }
+            Outbound::Ended(done) => {
+                io.shutdown().await?;
                 let _ = done.send(());
                 continue;
             }
@@ -209,9 +217,7 @@ impl Core {
         self.stop.cancel();
         lock(&self.accept).take();
         for entry in streams.values() {
-            entry
-                .inbox
-                .fail(io::ErrorKind::BrokenPipe, "yamux session closed");
+            entry.inbox.abandon("yamux session closed");
             let mut flow = lock(&entry.flow);
             if !matches!(flow.end, End::Gone(_)) {
                 flow.end = End::Gone(io::ErrorKind::ConnectionReset);
@@ -314,12 +320,21 @@ enum Role {
 pub(super) struct YamuxSession {
     reserved: Arc<AtomicUsize>,
     core: Arc<Core>,
+    /// With one, a dropped session writes out what it queued unless a reset ends the ticket.
+    resets: Option<Ticket>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl YamuxSession {
-    pub fn client(io: BoxStream, tasks: &Tasks, reserved: Arc<AtomicUsize>) -> Self {
-        Self::start(io, Role::Client(reserved), tasks)
+    pub fn client(
+        io: BoxStream,
+        tasks: &Tasks,
+        reserved: Arc<AtomicUsize>,
+        resets: Option<Ticket>,
+    ) -> Self {
+        let mut session = Self::start(io, Role::Client(reserved), tasks);
+        session.resets = resets;
+        session
     }
 
     /// A session that takes the streams its peer opens, as `yamux.Server`; its own would
@@ -382,6 +397,7 @@ impl YamuxSession {
         YamuxSession {
             reserved,
             core,
+            resets: None,
             tasks: vec![reader, writer, keepalive],
         }
     }
@@ -677,27 +693,6 @@ enum Admission {
     Taken(Arc<Entry>),
 }
 
-/// Gives the peer back the window of `n` bytes the stream no longer holds, once enough is free.
-fn return_credit(core: &Arc<Core>, entry: &Arc<Entry>, n: usize) {
-    let n = u32::try_from(n).unwrap_or(u32::MAX);
-    let delta = {
-        let mut flow = lock(&entry.flow);
-        flow.buffered = flow.buffered.saturating_sub(n);
-        if !matches!(flow.end, End::Live { local, remote_open } if local == Half::Open || remote_open)
-        {
-            return;
-        }
-        let window = flow.credit + flow.buffered;
-        let delta = RECV_WINDOW.saturating_sub(window);
-        if delta < RECV_WINDOW / 2 {
-            return;
-        }
-        flow.credit += delta;
-        delta
-    };
-    core.require_control(header(TYPE_WINDOW_UPDATE, 0, entry.sid, delta));
-}
-
 async fn discard(io: &mut BoxRead, mut left: u32) -> io::Result<()> {
     let mut sink = [0u8; 4096];
     while left > 0 {
@@ -713,7 +708,19 @@ async fn discard(io: &mut BoxRead, mut left: u32) -> io::Result<()> {
 
 impl Drop for YamuxSession {
     fn drop(&mut self) {
-        self.core.close();
+        let closing = CloseOnDrop(self.core.clone());
+        let (done, written) = oneshot::channel();
+        if let Some(resets) = self.resets.take()
+            && self.core.control(Outbound::Ended(done)).is_ok()
+        {
+            self.core.tasks.spawn(async move {
+                let _closing = closing;
+                tokio::select! {
+                    () = resets.reset() => {}
+                    _ = tokio::time::timeout(DRAIN_TIMEOUT, written) => {}
+                }
+            });
+        }
     }
 }
 
@@ -801,7 +808,7 @@ mod tests {
 
     impl YamuxSession {
         fn new(io: BoxStream, tasks: &Tasks) -> Self {
-            Self::client(io, tasks, Arc::default())
+            Self::client(io, tasks, Arc::default(), None)
         }
     }
 

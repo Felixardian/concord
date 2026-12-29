@@ -1,15 +1,17 @@
 use std::io;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use concord_common::linger::until_closed;
+use concord_common::resets::Ticket;
 use concord_common::{BoxStream, DialCx, Tasks};
 use concord_transport::h2io::{
-    Activity, H2Body, H2Conn, Incoming, ResponseCheck, checked_handshake, h2_io_error,
+    H2Body, H2Conn, Incoming, ResponseCheck, checked_handshake, h2_io_error,
 };
 use h2::client::ResponseFuture;
 use http::Request;
 
-use super::conn::unprocessed;
+use super::conn::{Conn, unprocessed};
 use crate::node::Link;
 
 const HEADER_TABLE: u32 = 64 * 1024;
@@ -81,7 +83,7 @@ pub(super) struct Session {
 pub(super) struct Opened {
     response: ResponseFuture,
     send: h2::SendStream<Bytes>,
-    tunnel: Tunnel,
+    tunnel: (Tunnel, Arc<Conn>),
 }
 
 /// A tunnel stream new ones depend on until it is dropped.
@@ -120,10 +122,12 @@ impl Session {
         windows: Windows,
         tasks: &Tasks,
         cx: &DialCx<'_>,
+        ticket: Option<Ticket>,
     ) -> io::Result<Session> {
         let tls = Self::connect_tls(link, cx).await?;
+        let io = until_closed(Box::new(tls), tasks, ticket);
         Ok(Session {
-            conn: checked_handshake(&builder(windows), Box::new(tls), tasks).await?,
+            conn: checked_handshake(&builder(windows), io, tasks).await?,
             tunnels: Arc::default(),
         })
     }
@@ -134,17 +138,17 @@ impl Session {
         self.conn.takes_streams()
     }
 
-    pub(super) fn activity_weak(&self) -> Weak<Activity> {
-        Arc::downgrade(self.conn.activity())
-    }
-
     pub(super) fn close(&self) {
         self.conn.close();
     }
 
     /// The CONNECT depends exclusively on the newest tunnel still open, or on the root, as
     /// Chromium's `Http2PriorityDependencies` places a stream among those of its priority.
-    pub(super) async fn open(&self, mut request: Request<()>) -> io::Result<Opened> {
+    pub(super) async fn open(
+        &self,
+        mut request: Request<()>,
+        conn: Arc<Conn>,
+    ) -> io::Result<Opened> {
         self.conn.activity().before_stream();
         let requests = self.conn.requests()?;
         let mut requests = requests.ready().await.map_err(refused)?;
@@ -161,10 +165,13 @@ impl Session {
         Ok(Opened {
             response,
             send,
-            tunnel: Tunnel {
-                id,
-                tunnels: self.tunnels.clone(),
-            },
+            tunnel: (
+                Tunnel {
+                    id,
+                    tunnels: self.tunnels.clone(),
+                },
+                conn,
+            ),
         })
     }
 }

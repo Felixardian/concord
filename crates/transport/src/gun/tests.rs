@@ -291,7 +291,7 @@ async fn a_dead_connection_is_replaced() {
     );
     drop(client.dial(&Default::default()).await.unwrap());
     {
-        let transport = lock(&client.pool).first().cloned().unwrap();
+        let transport = lock(&client.pool).made.first().cloned().unwrap();
         transport.reset();
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -586,7 +586,7 @@ async fn pick_evicts_a_transport_whose_driver_ended() {
     );
     let mut first = client.dial(&Default::default()).await.unwrap();
     echo_once(&mut first, 1).await;
-    let first_transport = lock(&client.pool).first().cloned().unwrap();
+    let first_transport = lock(&client.pool).made.first().cloned().unwrap();
     drop(first);
     release.notify_one();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -594,8 +594,8 @@ async fn pick_evicts_a_transport_whose_driver_ended() {
     let mut second = client.dial(&Default::default()).await.unwrap();
     echo_once(&mut second, 2).await;
     let pool = lock(&client.pool);
-    assert_eq!(pool.len(), 1);
-    assert!(!Arc::ptr_eq(&pool[0], &first_transport));
+    assert_eq!(pool.made.len(), 1);
+    assert!(!Arc::ptr_eq(&pool.made[0], &first_transport));
     assert_eq!(seen.connections.load(Ordering::SeqCst), 2);
 }
 
@@ -614,7 +614,7 @@ async fn pick_evicts_a_transport_whose_h2_streams_lock_is_poisoned() {
         None,
     );
     let mut first = client.dial(&Default::default()).await.unwrap();
-    let first_transport = lock(&client.pool).first().cloned().unwrap();
+    let first_transport = lock(&client.pool).made.first().cloned().unwrap();
     let waker = crate::h2io::tests::panic_waker();
     let mut cx = Context::from_waker(&waker);
     let mut byte = [0u8; 1];
@@ -630,8 +630,8 @@ async fn pick_evicts_a_transport_whose_h2_streams_lock_is_poisoned() {
     let mut second = client.dial(&Default::default()).await.unwrap();
     echo_once(&mut second, 7).await;
     let pool = lock(&client.pool);
-    assert_eq!(pool.len(), 1);
-    assert!(!Arc::ptr_eq(&pool[0], &first_transport));
+    assert_eq!(pool.made.len(), 1);
+    assert!(!Arc::ptr_eq(&pool.made[0], &first_transport));
     assert_eq!(seen.connections.load(Ordering::SeqCst), 2);
     drop(pool);
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(first)));
@@ -751,12 +751,12 @@ async fn mid_flight_lower_peer_limit_opens_another_connection() {
     lower.notify_one();
     lowered.notified().await;
     for _ in 0..40 {
-        if !lock(&client.pool)[0].has_capacity() {
+        if !lock(&client.pool).made[0].has_capacity() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(!lock(&client.pool)[0].has_capacity());
+    assert!(!lock(&client.pool).made[0].has_capacity());
 
     let mut third = tokio::time::timeout(Duration::from_secs(2), client.dial(&Default::default()))
         .await
@@ -789,10 +789,10 @@ async fn cancelled_dial_releases_reserved_stream_count() {
         tokio::spawn(async move { client.dial(&Default::default()).await })
     };
     entered.notified().await;
-    assert_eq!(lock(&client.pool)[0].streams(), 1);
+    assert_eq!(lock(&client.pool).made[0].streams(), 1);
     pending.abort();
     let _ = pending.await;
-    assert_eq!(lock(&client.pool)[0].streams(), 0);
+    assert_eq!(lock(&client.pool).made[0].streams(), 0);
 }
 
 #[tokio::test(start_paused = true)]

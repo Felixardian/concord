@@ -13,9 +13,30 @@ use tokio::time::Instant;
 use tokio_util::sync::PollSemaphore;
 
 use super::{
-    Core, End, Entry, FLAG_FIN, Half, MAX_MESSAGE, Outbound, STREAM_TIMEOUT, TYPE_DATA,
-    TYPE_WINDOW_UPDATE, close_expired, header, return_credit,
+    Core, End, Entry, FLAG_FIN, Half, MAX_MESSAGE, Outbound, RECV_WINDOW, STREAM_TIMEOUT,
+    TYPE_DATA, TYPE_WINDOW_UPDATE, close_expired, header,
 };
+
+/// Gives the peer back the window of `n` bytes the stream no longer holds, once enough is free.
+pub(super) fn return_credit(core: &Arc<Core>, entry: &Arc<Entry>, n: usize) {
+    let n = u32::try_from(n).unwrap_or(u32::MAX);
+    let delta = {
+        let mut flow = lock(&entry.flow);
+        flow.buffered = flow.buffered.saturating_sub(n);
+        if !matches!(flow.end, End::Live { local, remote_open } if local == Half::Open || remote_open)
+        {
+            return;
+        }
+        let window = flow.credit + flow.buffered;
+        let delta = RECV_WINDOW.saturating_sub(window);
+        if delta < RECV_WINDOW / 2 {
+            return;
+        }
+        flow.credit += delta;
+        delta
+    };
+    core.require_control(header(TYPE_WINDOW_UPDATE, 0, entry.sid, delta));
+}
 
 struct Shared {
     core: Arc<Core>,

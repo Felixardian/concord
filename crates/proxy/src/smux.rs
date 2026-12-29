@@ -1,9 +1,11 @@
+use std::any::Any;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::dial::{MUX_DIALS, enter_dial};
+use concord_common::idle::hold_all;
 use concord_common::{
     Address, BoxStream, DialCx, IdleConnections, Network, Outbound, OutboundInfo, PacketSession,
     Tasks, UdpIp,
@@ -87,11 +89,27 @@ impl Outbound for Muxed {
     }
 
     fn idle(&self) -> Option<&dyn IdleConnections> {
-        self.inner.idle()
+        Some(self)
     }
 
     fn link_changed(&self) {
         self.inner.link_changed();
+    }
+}
+
+impl Muxed {
+    fn pools(&self) -> impl Iterator<Item = &dyn IdleConnections> {
+        [self.client.idle()].into_iter().chain(self.inner.idle())
+    }
+}
+
+impl IdleConnections for Muxed {
+    fn keep(&self, keep: bool) {
+        self.pools().for_each(|pool| pool.keep(keep));
+    }
+
+    fn hold(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        hold_all(self.pools())
     }
 }
 

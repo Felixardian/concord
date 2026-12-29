@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -200,6 +200,7 @@ pub(super) struct PacketUnderlay {
     server: SocketAddr,
     pub(super) datagrams: Datagrams,
     sessions: Mutex<HashMap<u32, mpsc::Sender<Inbound>>>,
+    retired: AtomicBool,
     pub(super) die: CancellationToken,
     born: Instant,
     last_used: Mutex<Instant>,
@@ -230,6 +231,7 @@ impl PacketUnderlay {
             server,
             datagrams: Datagrams::new(key, user, pattern, mtu),
             sessions: Mutex::new(HashMap::new()),
+            retired: AtomicBool::new(false),
             die: tasks.child_token(),
             born: Instant::now(),
             last_used: Mutex::new(Instant::now()),
@@ -256,6 +258,13 @@ impl PacketUnderlay {
     pub(super) fn remove(&self, id: u32) {
         lock(&self.sessions).remove(&id);
         *lock(&self.last_used) = Instant::now();
+        self.close_once_drained();
+    }
+
+    fn close_once_drained(&self) {
+        if self.retired.load(Ordering::Relaxed) && lock(&self.sessions).is_empty() {
+            self.close();
+        }
     }
 
     fn route(&self, id: u32, segment: Inbound) -> bool {
@@ -423,6 +432,11 @@ impl Wire for PacketUnderlay {
             return false;
         }
         !(lock(&self.sessions).is_empty() && lock(&self.last_used).elapsed() > self.idle_limit)
+    }
+
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Relaxed);
+        self.close_once_drained();
     }
 }
 

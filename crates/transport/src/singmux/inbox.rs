@@ -51,6 +51,13 @@ impl Inbox {
         self.waker.wake();
     }
 
+    /// The session is gone: a stream whose end had come still reads to it.
+    pub fn abandon(&self, message: &str) {
+        if !self.finned() {
+            self.fail(io::ErrorKind::BrokenPipe, message);
+        }
+    }
+
     /// Drops what is buffered and returns how many bytes that was.
     pub fn close_read(&self) -> usize {
         let mut state = lock(&self.state);

@@ -8,18 +8,21 @@ mod request;
 pub(crate) mod server;
 mod transport;
 
+use std::any::Any;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 
-use concord_common::{BoxStream, Stream, Tasks};
+use concord_common::idle::hold_all;
+use concord_common::resets::Resets;
+use concord_common::{BoxStream, IdleConnections, Stream, Tasks};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio_util::task::AbortOnDropHandle;
 
 use config::{Draw, Mode, SessionIds, Settings, effective_mode, session_id_generator};
 pub use config::{XhttpOptions, XhttpReuse, XhttpSide};
-use packet_up::PacketUp;
+use packet_up::{Launcher, PacketUp};
 use request::RequestFactory;
 pub use server::XhttpServer;
 use transport::{Lease, Maker, Pending, ReuseManager, Transport};
@@ -92,6 +95,7 @@ pub struct XhttpClient {
     ids: SessionIds,
     up: Side,
     down: Option<Side>,
+    resets: Arc<Resets>,
     tasks: Tasks,
 }
 
@@ -102,6 +106,7 @@ fn side(
     dial: XhttpDial,
     tasks: &Tasks,
     windows: Option<concord_common::H2WindowLimit>,
+    resets: &Arc<Resets>,
 ) -> io::Result<Side> {
     let XhttpSide {
         http1,
@@ -109,11 +114,11 @@ fn side(
         stream_window,
         ..
     } = opts.side;
-    let tasks = tasks.clone();
+    let (tasks, resets) = (tasks.clone(), resets.clone());
     let make: Maker = match dial {
         XhttpDial::Tcp(dial) => Arc::new(move || {
-            let (dial, tasks) = (dial.clone(), tasks.clone());
-            Transport::within(http1, dial, period, tasks, windows, stream_window)
+            let (dial, tasks, resets) = (dial.clone(), tasks.clone(), resets.clone());
+            Transport::within(http1, dial, period, tasks, windows, stream_window, resets)
         }),
         XhttpDial::Quic(dial) => Arc::new(move || Transport::h3(dial.clone(), tasks.clone())),
     };
@@ -147,7 +152,18 @@ impl XhttpClient {
         let settings = Settings::resolve(&opts)?;
         let ids = session_id_generator(&opts)?;
         let browser = browser::Browser::new();
-        let build = |opts, dial| side(opts, settings.clone(), &browser, dial, &tasks, windows);
+        let resets = Arc::default();
+        let build = |opts, dial| {
+            side(
+                opts,
+                settings.clone(),
+                &browser,
+                dial,
+                &tasks,
+                windows,
+                &resets,
+            )
+        };
         let down = download
             .map(|download| {
                 let opts = XhttpOptions {
@@ -164,6 +180,7 @@ impl XhttpClient {
             ids,
             up,
             down,
+            resets,
             tasks,
         }))
     }
@@ -177,12 +194,18 @@ impl XhttpClient {
     }
 
     pub fn reset_sessions(&self) {
+        self.resets.bump();
         if let Some(manager) = &self.up.manager {
             manager.reset();
         }
         if let Some(manager) = self.down.as_ref().and_then(|d| d.manager.as_ref()) {
             manager.reset();
         }
+    }
+
+    fn pools(&self) -> impl Iterator<Item = &dyn IdleConnections> {
+        let sides = std::iter::once(&self.up).chain(&self.down);
+        sides.filter_map(|side| Some(side.manager.as_ref()?.idle()))
     }
 
     async fn dial_stream_one(&self, scope: &crate::DialScope) -> io::Result<BoxStream> {
@@ -271,20 +294,31 @@ impl XhttpClient {
         if let Some(env) = &mut upload.env {
             Arc::make_mut(env).resolver = env.session_resolver().clone();
         }
-        let writer = PacketUp::start(
-            self.up.factory.clone(),
-            up_lease.unwrap_or_else(|| Lease::owned(down_lease.shared())),
-            upload,
+        let launcher = Launcher {
+            factory: self.up.factory.clone(),
+            transport: up_lease.unwrap_or_else(|| down_lease.companion()),
+            scope: upload,
             session,
-            self.settings.sc_max_each_post_bytes.rand(),
-            self.settings.sc_min_posts_interval_ms,
-            &self.tasks,
-        );
+            interval: self.settings.sc_min_posts_interval_ms,
+            resets: self.resets.clone(),
+            tasks: self.tasks.clone(),
+        };
+        let writer = PacketUp::start(launcher, self.settings.sc_max_each_post_bytes.rand());
         Ok(Box::new(XhttpConn::new(
             Box::new(writer),
             checked(download, "packet-up download", |status| status == 200),
             vec![Box::new(down_lease)],
         )))
+    }
+}
+
+impl IdleConnections for XhttpClient {
+    fn keep(&self, keep: bool) {
+        self.pools().for_each(|pool| pool.keep(keep));
+    }
+
+    fn hold(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        hold_all(self.pools())
     }
 }
 

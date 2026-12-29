@@ -75,6 +75,23 @@ pub(super) trait Wire: Link {
     fn open_session(&self, id: u32) -> io::Result<Queues>;
     fn is_closed(&self) -> bool;
     fn usable(&self) -> bool;
+    /// Closes it once the closes of its sessions are written.
+    fn retire(&self);
+}
+
+pub(super) struct Handle {
+    pub(super) wire: Arc<dyn Wire>,
+    pub(super) pooled: bool,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if self.pooled {
+            self.wire.retire();
+        } else {
+            self.wire.close();
+        }
+    }
 }
 
 pub(crate) enum Out {
@@ -227,7 +244,11 @@ impl<E: End> Underlay<E> {
         queue: &mut mpsc::Receiver<Out>,
         writer: &mut FrameWriter,
     ) -> io::Result<()> {
-        while let Some(first) = queue.recv().await {
+        while let Some(first) = tokio::select! {
+            biased;
+            first = queue.recv() => first,
+            () = self.sessions.drained() => None,
+        } {
             let mut closes = Vec::new();
             let encode = |writer: &mut FrameWriter, frame| {
                 if let Out::Close { id } | Out::CloseAck { id } = &frame {
@@ -242,7 +263,7 @@ impl<E: End> Underlay<E> {
                 self.sessions.written(id);
             }
         }
-        Ok(())
+        sink.shutdown().await
     }
 
     pub(crate) async fn read(self: &Arc<Self>, reader: &mut Reader) -> Result<(), ReadError> {
@@ -408,6 +429,10 @@ impl Wire for Underlay<Dialed> {
             return false;
         }
         lock(&end.last_used).elapsed() <= end.idle_limit || !self.sessions.none_live()
+    }
+
+    fn retire(&self) {
+        self.sessions.retire();
     }
 }
 
@@ -1009,7 +1034,7 @@ mod writer_tests {
             let events = underlay.open_session(1).unwrap();
             let wire: Arc<dyn Wire> = underlay.clone();
             let mut stream =
-                crate::mieru::stream::MieruStream::new(1, wire, false, events, 1024, vec![0; 8]);
+                crate::mieru::stream::MieruStream::new(1, wire, None, events, 1024, vec![0; 8]);
             stream.write_all(&[0; 64]).await.unwrap();
             // The writer stops in the flush of what came before the close.
             flushing(&held).await;
@@ -1075,7 +1100,7 @@ mod writer_tests {
         drop(crate::mieru::stream::MieruStream::new(
             1,
             wire,
-            false,
+            None,
             events,
             1024,
             Vec::new(),
@@ -1108,7 +1133,7 @@ mod writer_tests {
         let events = underlay.open_session(1).unwrap();
         let wire: Arc<dyn Wire> = underlay.clone();
         let mut stream =
-            crate::mieru::stream::MieruStream::new(1, wire, false, events, 1024, vec![0; 8]);
+            crate::mieru::stream::MieruStream::new(1, wire, None, events, 1024, vec![0; 8]);
         stream.write_all(b"x").await.unwrap();
         underlay.close();
         // On this one-thread runtime the writer has not run yet, so its queue is still open.
@@ -1126,7 +1151,7 @@ mod writer_tests {
         let underlay = Underlay::start(Box::new(conn), &[7; 32], "alice", pattern, 1, &tasks);
         let events = underlay.open_session(1).unwrap();
         let wire: Arc<dyn Wire> = underlay.clone();
-        let stream = crate::mieru::stream::MieruStream::new(1, wire, false, events, 1024, vec![]);
+        let stream = crate::mieru::stream::MieruStream::new(1, wire, None, events, 1024, vec![]);
         let (read, mut write) = concord_common::Stream::into_split(Box::new(stream));
         write.write_all(b"before").await.unwrap();
         drop(read);

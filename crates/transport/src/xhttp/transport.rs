@@ -5,8 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use concord_common::Tasks;
+use concord_common::idle::IdleSet;
+use concord_common::resets::Resets;
 use concord_common::sync::lock;
+use concord_common::{IdleConnections, Tasks};
 use futures_util::future::BoxFuture;
 use h2::client::SendRequest;
 use http::{Method, Request};
@@ -36,19 +38,22 @@ pub(crate) struct H2Transport {
     windows: Option<concord_common::H2WindowLimit>,
     stream_window: u32,
     slot: ClientSlot,
+    /// The client's own: the slot goes with the last stream.
+    resets: Arc<Resets>,
 }
 
 impl H2Transport {
     async fn sender(&self, scope: &crate::DialScope) -> io::Result<SendRequest<Bytes>> {
-        self.slot
-            .ready_sender_for(
-                &self.dial,
-                &client_builder_with(self.stream_window, self.windows),
-                &self.tasks,
-                self.keep_alive,
-                scope,
-            )
-            .await
+        let builder = client_builder_with(self.stream_window, self.windows);
+        let ready = self.slot.ready_sender_for(
+            &self.dial,
+            &builder,
+            &self.tasks,
+            self.keep_alive,
+            Some(&self.resets),
+            scope,
+        );
+        Ok(ready.await?.0)
     }
 
     fn request(req: &Built) -> io::Result<Request<()>> {
@@ -138,6 +143,7 @@ impl Transport {
         tasks: Tasks,
         windows: Option<concord_common::H2WindowLimit>,
         stream_window: u32,
+        resets: Arc<Resets>,
     ) -> Arc<Transport> {
         if http1 {
             return Arc::new(Transport::H1(H1Transport::new(dial)));
@@ -154,6 +160,7 @@ impl Transport {
             windows,
             stream_window,
             slot: ClientSlot::default(),
+            resets,
         }))
     }
 
@@ -233,6 +240,7 @@ impl Transport {
     }
 }
 
+/// Dropped with its last lease once the node is not kept, and its transport's connections with it.
 struct Entry {
     transport: Arc<Transport>,
     open_usage: AtomicI32,
@@ -278,6 +286,7 @@ impl Entry {
 pub(crate) struct Lease {
     transport: Arc<Transport>,
     entry: Option<Arc<Entry>>,
+    _shares: Option<Arc<Entry>>,
     _reserved: Option<StreamGuard>,
 }
 
@@ -286,12 +295,19 @@ impl Lease {
         Lease {
             transport,
             entry: None,
+            _shares: None,
             _reserved: None,
         }
     }
 
-    pub fn shared(&self) -> Arc<Transport> {
-        self.transport.clone()
+    /// The same transport, not counted against its entry but keeping it.
+    pub fn companion(&self) -> Lease {
+        Lease {
+            transport: self.transport.clone(),
+            entry: None,
+            _shares: self.entry.clone(),
+            _reserved: None,
+        }
     }
 }
 
@@ -322,7 +338,7 @@ pub(crate) struct ReuseManager {
     h_max_request_times: Range,
     h_max_reusable_secs: Range,
     maker: Maker,
-    entries: Mutex<Vec<Arc<Entry>>>,
+    entries: Mutex<IdleSet<Entry>>,
 }
 
 impl ReuseManager {
@@ -338,17 +354,22 @@ impl ReuseManager {
             h_max_request_times: parse("h-max-request-times", &cfg.h_max_request_times)?,
             h_max_reusable_secs: parse("h-max-reusable-secs", &cfg.h_max_reusable_secs)?,
             maker,
-            entries: Mutex::new(Vec::new()),
+            entries: Mutex::default(),
         })
     }
 
     pub fn reset(&self) {
-        for entry in lock(&self.entries).drain(..) {
+        let entries = lock(&self.entries).take();
+        for entry in entries {
             entry.reset();
         }
     }
 
-    fn cleanup(entries: &mut Vec<Arc<Entry>>, now: Instant) {
+    pub fn idle(&self) -> &dyn IdleConnections {
+        &self.entries
+    }
+
+    fn cleanup(entries: &mut IdleSet<Entry>, now: Instant) {
         entries.retain(|entry| {
             if entry.closed.load(Ordering::SeqCst) {
                 return false;
@@ -393,12 +414,13 @@ impl ReuseManager {
         let now = Instant::now();
         let mut entries = lock(&self.entries);
         Self::cleanup(&mut entries, now);
-        let should_create = entries.is_empty()
-            || (self.max_connections > 0 && entries.len() < self.max_connections);
+        let open: Vec<_> = entries.iter().collect();
+        let should_create =
+            open.is_empty() || (self.max_connections > 0 && open.len() < self.max_connections);
         let picked = if should_create {
             None
         } else {
-            self.pick(&entries, need, now)
+            self.pick(&open, need, now)
         };
         let reused = picked.is_some();
         let entry = picked.unwrap_or_else(|| {
@@ -420,7 +442,7 @@ impl ReuseManager {
                     .then(|| now + Duration::from_secs(self.h_max_reusable_secs.rand() as u64)),
                 closed: AtomicBool::new(false),
             });
-            entries.push(entry.clone());
+            entries.push(&entry);
             entry
         });
         if reused {
@@ -434,6 +456,7 @@ impl ReuseManager {
         Lease {
             transport: entry.transport.clone(),
             entry: Some(entry),
+            _shares: None,
             _reserved: reserved,
         }
     }
@@ -460,6 +483,7 @@ mod tests {
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,
+                Arc::default(),
             )
         });
         (ReuseManager::new(&reuse, maker).unwrap(), made)
@@ -548,6 +572,7 @@ mod tests {
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,
+                Arc::default(),
             )
         });
         (ReuseManager::new(&reuse, maker).unwrap(), ends)
@@ -585,7 +610,7 @@ mod tests {
             let lease = manager.lease(1);
             post(&lease).await;
             let manager = (!manager_goes_first).then_some(manager);
-            let held = lease.shared();
+            let held = lease.transport.clone();
             post(&lease).await;
             assert!(ends.try_recv().is_err());
             drop(lease);
@@ -618,11 +643,14 @@ mod tests {
             ..idle_entry(&manager)
         });
         let other = Arc::new(idle_entry(&manager));
-        lock(&manager.entries).extend([used_up.clone(), other.clone()]);
+        for entry in [&used_up, &other] {
+            lock(&manager.entries).push(entry);
+        }
         let lease = manager.lease(1);
-        assert!(Arc::ptr_eq(&lease.shared(), &other.transport));
+        assert!(Arc::ptr_eq(&lease.transport, &other.transport));
         assert_eq!(made.load(Ordering::SeqCst), 2);
-        assert!(Arc::ptr_eq(&lock(&manager.entries)[0], &used_up));
+        let first = lock(&manager.entries).iter().next().unwrap();
+        assert!(Arc::ptr_eq(&first, &used_up));
     }
 
     #[tokio::test]
@@ -633,9 +661,9 @@ mod tests {
             unreusable_at: Instant::now().checked_sub(Duration::from_secs(1)),
             ..idle_entry(&manager)
         });
-        lock(&manager.entries).push(expired.clone());
+        lock(&manager.entries).push(&expired);
         let lease = manager.lease(1);
-        assert!(!Arc::ptr_eq(&lease.shared(), &expired.transport));
+        assert!(!Arc::ptr_eq(&lease.transport, &expired.transport));
         assert_eq!(made.load(Ordering::SeqCst), 2);
         assert!(!expired.closed.load(Ordering::SeqCst));
     }
@@ -651,6 +679,7 @@ mod tests {
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,
+                Arc::default(),
             )
         });
         let bad = XhttpReuse {
@@ -709,6 +738,7 @@ mod tests {
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,
+                Arc::default(),
             )
         });
         ReuseManager::new(&XhttpReuse::default(), maker).unwrap()
@@ -831,6 +861,7 @@ mod tests {
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,
+                Arc::default(),
             )
         });
         let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();
@@ -858,7 +889,7 @@ mod tests {
         dl_rd1.read_exact(&mut mark).await.unwrap();
         assert_eq!(&mark, b"d");
 
-        let upload1 = Lease::owned(lease1.shared());
+        let upload1 = lease1.companion();
         let (mut up_wr1, up_pending1) = upload1
             .stream(&post, &crate::DialScope::default())
             .await
@@ -955,6 +986,7 @@ mod tests {
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,
+                Arc::default(),
             )
         });
         let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();
@@ -993,7 +1025,7 @@ mod tests {
         assert_eq!(&mark, b"d");
         assert_eq!(connections.load(Ordering::SeqCst), 2);
 
-        let upload1 = Lease::owned(lease1.shared());
+        let upload1 = lease1.companion();
         let post_status = tokio::time::timeout(
             Duration::from_secs(2),
             upload1.fixed(&post, b"p".to_vec(), &crate::DialScope::default()),
@@ -1080,6 +1112,7 @@ mod tests {
                 concord_common::Tasks::current(Default::default(), Default::default()),
                 None,
                 0,
+                Arc::default(),
             )
         });
         let manager = ReuseManager::new(&XhttpReuse::default(), maker).unwrap();

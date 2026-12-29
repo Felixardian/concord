@@ -13,7 +13,7 @@ use concord_transport::h3io::{
 };
 use http::Request;
 
-use super::conn;
+use super::conn::{Conn, unprocessed};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, controller, node_crypto};
@@ -75,7 +75,7 @@ pub(super) struct Session {
 pub(super) struct Opened {
     send: SendStream,
     recv: RecvStream,
-    session: Arc<Session>,
+    conn: Arc<Conn>,
 }
 
 /// A stream the server never processed (RFC 9114 §5.2, §8.1) may go again.
@@ -86,11 +86,11 @@ fn refused(err: StreamError) -> io::Error {
         _ => false,
     };
     let err = h3_io_error(err);
-    if again { conn::unprocessed(err) } else { err }
+    if again { unprocessed(err) } else { err }
 }
 
 impl Session {
-    pub(super) async fn connect(link: &QuicLink, cx: &DialCx<'_>) -> io::Result<Arc<Session>> {
+    pub(super) async fn connect(link: &QuicLink, cx: &DialCx<'_>) -> io::Result<Session> {
         let quic = link.connect(cx).await?;
         let made = ::h3::client::builder()
             .max_field_section_size(MAX_FIELD_SECTION)
@@ -102,9 +102,9 @@ impl Session {
             .build(h3_quinn::Connection::new(quic.conn.clone()))
             .await
             .map_err(h3_io_error)?;
-        Ok(Arc::new(Session {
+        Ok(Session {
             h3: H3Conn::spawn(quic.conn.clone(), made, quic, &link.tasks),
-        }))
+        })
     }
 
     pub(super) fn usable(&self) -> bool {
@@ -117,23 +117,18 @@ impl Session {
             .close(quinn::VarInt::from_u32(0), b"network changed");
     }
 
-    pub(super) async fn open(self: &Arc<Self>, request: Request<()>) -> io::Result<Opened> {
+    pub(super) async fn open(&self, request: Request<()>, conn: Arc<Conn>) -> io::Result<Opened> {
         let stream = self.h3.send(request).await.map_err(refused)?;
         let (send, recv) = stream.split();
-        Ok(Opened {
-            send,
-            recv,
-            session: self.clone(),
-        })
+        Ok(Opened { send, recv, conn })
     }
 }
 
 impl Opened {
     pub(super) fn early(self, check: ResponseCheck) -> BoxStream {
-        let writer = H3Writer::new(self.send, self.session.clone());
+        let writer = H3Writer::new(self.send, self.conn.clone());
         Box::new(
-            H3Body::new(H3Response::new(self.recv, check, self.session), writer)
-                .without_half_close(),
+            H3Body::new(H3Response::new(self.recv, check, self.conn), writer).without_half_close(),
         )
     }
 
@@ -143,9 +138,9 @@ impl Opened {
     ) -> io::Result<BoxStream> {
         let response = self.recv.recv_response().await.map_err(refused)?;
         check(&response.into_parts().0)?;
-        let writer = H3Writer::new(self.send, self.session.clone());
+        let writer = H3Writer::new(self.send, self.conn.clone());
         Ok(Box::new(
-            H3Body::new(H3Response::answered(self.recv, self.session), writer).without_half_close(),
+            H3Body::new(H3Response::answered(self.recv, self.conn), writer).without_half_close(),
         ))
     }
 }

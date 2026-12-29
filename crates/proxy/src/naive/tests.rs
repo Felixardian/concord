@@ -282,7 +282,7 @@ async fn a_goaway_sends_new_tunnels_to_a_new_connection_and_keeps_the_old_one() 
 }
 
 async fn until_left(node: &Naive) {
-    let slot = lock(&node.slots).first().cloned().unwrap();
+    let slot = lock(&node.slots).made.first().cloned().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while slot.get(Conn::usable).is_some() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
