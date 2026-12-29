@@ -27,11 +27,12 @@
 | `tailscale::control::register::MAX_ANSWER_BYTES` | 1 MiB | B | sing-box's tailscale 1.106.3 `decode` reads at most `1<<20` (`control/controlclient/direct.go:1450`). |
 | `tailscale::control::sign_in::LINK_TIMEOUT` | 30 s | O | The bound a host puts on one control call to a node, `CONTROL_TIMEOUT` (`crates/common/src/mesh.rs:222`). |
 | `tailscale::data::filter::FLOW_CAPACITY` | 512 | B | sing-box's tailscale 1.106.3 `lruMax` (`wgengine/filter/filter.go:109`). |
-| `tailscale::data::queue::PLACES` | 1024 | B | sing-box's wireguard-go (`sagernet/wireguard-go 20261126003404`) `DefaultQueueOutboundSize` and `DefaultQueueInboundSize` = 1024 (`device/queueconstants_default.go:14-15`, `device/queueconstants_ios.go:15-16`). |
-| `tailscale::data::queue::PLACE_BYTES` | 1280 | B | sing-box's tailscale 1.106.3 TUN MTU, `safeTUNMTU` (`net/tstun/mtu.go:79`): one place per MTU of packet, which bounds a queue's bytes too. |
+| `tailscale::data::queue::PLACES` | 1024 | B | sing-box's wireguard-go (`sagernet/wireguard-go 20261126003404`) `DefaultQueueOutboundSize` and `DefaultQueueInboundSize` = 1024 (`device/queueconstants_default.go:14-15`, `device/queueconstants_ios.go:15-16`). A frame that finds a place goes in whole, so the queue to the peers can pass it by one frame, at most 127 packets. |
+| `tailscale::data::queue::PLACE_BYTES` | 1280 | B | sing-box's tailscale 1.106.3 TUN MTU, `safeTUNMTU` (`net/tstun/mtu.go:79`): one place per MTU of packet, which bounds the bytes of the queue from the peers too. |
 | `tailscale::data::queue::BATCH` | 128 | B | sing-box's wireguard-go (`sagernet/wireguard-go 20261126003404`) `IdealBatchSize` (`conn/conn.go:20`). |
 | `tailscale::dns::TTL` | 5 s | B | sing-box's tailscale 1.106.3 `defaultTTL` (`net/dns/resolver/tsdns.go:59`). |
 | `tailscale::dns::NEGATIVE_TTL` | 10 s | B | sing-box's tailscale 1.106.3 `negativeTTL` (`net/dns/resolver/tsdns.go:69`). |
+| `tailscale::dns::doh::IDLE` | 10 s | B | sing-box's tailscale 1.106.3 `dohIdleConnTimeout` (`net/dns/resolver/forwarder.go:94`). |
 | `tailscale::dns::forward::DIAL_STEP` | 300 ms | B | sing-box's tailscale 1.106.3 `fallbackDelay` between the addresses of one host (`net/dnscache/dnscache.go:680`). |
 | `tailscale::dns::forward::TCP_TIMEOUT` | 5 s | B | sing-box's tailscale 1.106.3 `tcpQueryTimeout` (`net/dns/resolver/forwarder.go:115`). |
 | `tailscale::dns::forward::RCODE_HOLD` | 2 s | B | sing-box's tailscale 1.106.3 `rcodeHoldGrace = udpRaceTimeout` (`net/dns/resolver/forwarder.go:123`). |
@@ -41,6 +42,7 @@
 | `tailscale::peerapi::MAX_QUERY_BYTES` | 256 KiB | B | sing-box's tailscale 1.106.3 `maxQueryLen` (`ipn/ipnlocal/peerapi.go:952`). |
 | `tailscale::lock::chain::MAX_SCAN` | 2000 | B | sing-box's tailscale 1.106.3 `maxScanIterations` and `maxSyncIter` (`tka/limits.go:21,27`). |
 | `tailscale::lock::chain::MAX_SYNC_HEAD_WALK` | 1000 | B | sing-box's tailscale 1.106.3 `maxSyncHeadIntersectionIter` (`tka/limits.go:24`). |
+| `tailscale::magic::RECEIVE_IDLE` | 60 s | C | sing-box's tailscale 1.106.3 keeps its receive buffers while the socket is open. Released here as long after the last packet as an idle relay connection is closed (`crates/tailscale/src/magic/relays.rs` (`IDLE`)); the next packet makes them again. |
 | `tailscale::magic::path::PING_TIMEOUT` | 5 s | B | sing-box's tailscale 1.106.3 `DefaultPingTimeout` (`tsconst/ping.go:11`). |
 | `tailscale::magic::derp::MAX_FRAME` | 1 MiB | B | sing-box's tailscale 1.106.3 refuses a longer DERP frame (`derp/derp_client.go:620`). |
 | `tailscale::magic::derp::MAX_GREETING` | 1 KiB | B | sing-box's tailscale 1.106.3 `recvServerKey` reads a frame of at most `1<<10` (`derp/derp_client.go:182`). |

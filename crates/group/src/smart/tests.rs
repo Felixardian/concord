@@ -8,12 +8,13 @@ use super::*;
 pub(super) const A: usize = 0;
 pub(super) const B: usize = 1;
 pub(super) const C: usize = 2;
+pub(super) const SALT: Salt = [7; 16];
 
-fn take_site_name_lookups() -> usize {
+pub(super) fn take_site_name_lookups() -> usize {
     owner::SITE_NAME_LOOKUPS.with(|lookups| lookups.replace(0))
 }
 
-fn take_summaries() -> usize {
+pub(super) fn take_summaries() -> usize {
     select::SUMMARIES.with(|count| count.replace(0))
 }
 
@@ -31,19 +32,22 @@ pub(super) fn names(list: &[&str]) -> Vec<Arc<str>> {
 
 pub(super) struct TestCands {
     members: crate::group::Members,
-    delays: Vec<Option<u16>>,
+    probes: Arc<[owner::Probe]>,
 }
 
 impl TestCands {
     pub fn from_parts(names: &[Arc<str>], delays: &[Option<u16>], factors: &[f64]) -> Self {
-        TestCands {
-            members: crate::group::Members::for_test(names, factors),
-            delays: delays.to_vec(),
-        }
+        let members = crate::group::Members::for_test(names, factors);
+        let probes = CandidateView::from_delays(&members, delays).base_scores;
+        TestCands { members, probes }
     }
 
     pub fn view(&self) -> CandidateView<'_> {
-        CandidateView::from_delays(&self.members, &self.delays)
+        CandidateView {
+            members: &self.members,
+            base_scores: self.probes.clone(),
+            awaits_provider: false,
+        }
     }
 
     pub fn names(&self) -> impl Iterator<Item = &Arc<str>> {
@@ -67,11 +71,53 @@ pub(super) fn settings() -> Settings {
 }
 
 pub(super) fn state() -> Arc<SmartState> {
-    SmartState::new(settings())
+    SmartState::new(settings(), SALT)
 }
 
 pub(super) fn pick(state: &SmartState, now: Stamp, site: Option<&str>, cands: &TestCands) -> usize {
-    state.pick(now, site, &cands.view(), None, true).0
+    state.pick(now, tcp(site), &cands.view(), None, true).0
+}
+
+pub(super) fn key(name: &str) -> SiteKey {
+    SiteKey::new(&SALT, name)
+}
+
+pub(super) fn tcp(site: Option<&str>) -> Traffic {
+    Traffic {
+        network: Network::Tcp,
+        site: site.map(key),
+    }
+}
+
+pub(super) fn udp(site: Option<&str>) -> Traffic {
+    Traffic {
+        network: Network::Udp,
+        site: site.map(key),
+    }
+}
+
+/// The name as the member that has it now carries it.
+pub(super) fn held(state: &SmartState, name: &str) -> Arc<str> {
+    let book = lock(&state.book);
+    let member = book.tcp.nodes.get_key_value(name);
+    member.map_or_else(|| Arc::from(name), |(member, _)| member.clone())
+}
+
+pub(super) fn dial_failed(
+    state: &SmartState,
+    now: Stamp,
+    node: &str,
+    site: Option<&str>,
+    kind: FailKind,
+    elapsed: Duration,
+    corroborated: bool,
+) -> Actions {
+    let failed = Failed {
+        kind,
+        elapsed,
+        cut: Cut::No,
+    };
+    state.dial_failed(now, &held(state, node), tcp(site), failed, corroborated)
 }
 
 pub(super) fn pair(actions: &Actions) -> Option<(Arc<str>, Option<Arc<str>>)> {
@@ -82,7 +128,8 @@ pub(super) fn pair(actions: &Actions) -> Option<(Arc<str>, Option<Arc<str>>)> {
 }
 
 pub(super) fn timeout(state: &SmartState, now: Stamp, node: &str, corroborated: bool) -> Actions {
-    state.dial_failed(
+    dial_failed(
+        state,
         now,
         node,
         None,
@@ -110,6 +157,7 @@ pub(super) fn eject(state: &SmartState, now: Stamp, node: &str) -> Actions {
 
 pub(super) fn penalty(state: &SmartState, node: &str, now: Stamp) -> f64 {
     lock(&state.book)
+        .tcp
         .nodes
         .get(node)
         .map_or(0.0, |node| node.penalty_ms(now, settings().half_life))
@@ -117,6 +165,7 @@ pub(super) fn penalty(state: &SmartState, node: &str, now: Stamp) -> f64 {
 
 pub(super) fn left(state: &SmartState, node: &str, now: Stamp) -> Duration {
     lock(&state.book)
+        .tcp
         .nodes
         .get(node)
         .map_or(Duration::ZERO, |node| node.ejection(now).1)
@@ -216,7 +265,7 @@ fn twenty_percent_failures_move_the_default_and_one_failure_on_a_busy_node_does_
         ok_round(&busy, t0, &names);
     }
     timeout(&busy, t0, "a", true);
-    let (index, actions) = busy.pick(t0, None, &cands.view(), None, true);
+    let (index, actions) = busy.pick(t0, tcp(None), &cands.view(), None, true);
     assert_eq!(index, A);
     assert!(!actions.refresh);
 
@@ -229,7 +278,7 @@ fn twenty_percent_failures_move_the_default_and_one_failure_on_a_busy_node_does_
             ok_round(&flaky, t0, &names);
         }
     }
-    let (index, actions) = flaky.pick(t0, None, &cands.view(), None, true);
+    let (index, actions) = flaky.pick(t0, tcp(None), &cands.view(), None, true);
     assert_eq!(index, B);
     assert!(actions.refresh);
 }
@@ -353,7 +402,7 @@ fn a_failed_test_of_one_node_is_held_and_keeps_the_other_held_failures() {
     let names = names(&["a", "b", "c"]);
     pick(&state, t0, None, &cands(&names, &[10, 20, 30]));
     assert!(timeout(&state, t0, "a", false).arbitrate.is_some());
-    state.probe_round(t0, &[(names[B].clone(), false)]);
+    state.probe_round(t0, &[(held(&state, "b"), false)]);
     assert_eq!(penalty(&state, "b", t0), 0.0);
     state.arbitrated_now(t0, false, true);
     assert!(penalty(&state, "a", t0) > 0.0 && penalty(&state, "b", t0) > 0.0);
@@ -390,10 +439,11 @@ fn the_priority_factor_divides_the_delay_and_tolerance_keeps_the_previous_defaul
     let favoured = TestCands::from_parts(&names, &[Some(100), Some(150)], &[1.0, 2.0]);
     assert_eq!(pick(&state(), t0, None, &favoured), B);
 
-    let tolerant = SmartState::new(Settings {
+    let settings = Settings {
         tolerance_ms: 50,
         ..settings()
-    });
+    };
+    let tolerant = SmartState::new(settings, SALT);
     assert_eq!(pick(&tolerant, t0, None, &cands(&names, &[100, 120])), A);
     assert_eq!(
         pick(&tolerant, t0, None, &cands(&names, &[140, 100])),
@@ -423,14 +473,14 @@ fn a_pin_is_honoured_until_its_node_is_ejected() {
     let t0 = base();
     let names = names(&["a", "b"]);
     let cands = cands(&names, &[10, 20]);
-    let (index, actions) = state.pick(t0, Some("x"), &cands.view(), Some("b"), true);
+    let (index, actions) = state.pick(t0, tcp(Some("x")), &cands.view(), Some("b"), true);
     assert_eq!((index, actions.revoke_pin), (B, false));
     assert_eq!(state.book_sites(), 0, "a pinned pick leaves no site memory");
 
     eject(&state, t0, "b");
-    let (index, actions) = state.pick(t0, Some("x"), &cands.view(), Some("b"), true);
+    let (index, actions) = state.pick(t0, tcp(Some("x")), &cands.view(), Some("b"), true);
     assert_eq!((index, actions.revoke_pin), (A, true));
-    let (_, quiet) = state.pick(t0, Some("x"), &cands.view(), Some("b"), false);
+    let (_, quiet) = state.pick(t0, tcp(Some("x")), &cands.view(), Some("b"), false);
     assert_eq!(quiet, Actions::default());
 }
 
@@ -439,12 +489,18 @@ fn a_read_only_pick_changes_nothing() {
     let state = state();
     let t0 = base();
     let names = names(&["a", "b"]);
-    let (index, actions) = state.pick(t0, Some("x"), &cands(&names, &[10, 20]).view(), None, false);
+    let (index, actions) = state.pick(
+        t0,
+        tcp(Some("x")),
+        &cands(&names, &[10, 20]).view(),
+        None,
+        false,
+    );
     assert_eq!((index, actions), (A, Actions::default()));
     assert_eq!(state.book_sites(), 0);
-    assert!(lock(&state.book).default.is_none());
+    assert!(lock(&state.book).tcp.default.is_none());
     assert_eq!(state.default_index(t0, &cands(&names, &[30, 20]).view()), B);
-    assert!(lock(&state.book).default.is_none());
+    assert!(lock(&state.book).tcp.default.is_none());
 }
 
 #[test]
@@ -456,7 +512,7 @@ fn reset_network_clears_everything() {
     pick(&state, t0, Some("x"), &cands);
     eject(&state, t0, "a");
     timeout(&state, t0, "b", false);
-    state.reset_network();
+    state.reset_network(false);
     assert_eq!(state.book_sites(), 0);
     assert!(left(&state, "a", t0).is_zero());
     assert_eq!(penalty(&state, "a", t0), 0.0);
@@ -472,7 +528,7 @@ fn a_node_that_leaves_the_candidates_is_forgotten() {
     let names = names(&["a", "b"]);
     timeout(&state, t0, "b", true);
     pick(&state, t0, None, &cands(&names[..1], &[10]));
-    assert!(!lock(&state.book).nodes.contains_key("b"));
+    assert!(!lock(&state.book).tcp.nodes.contains_key("b"));
 }
 
 #[test]
@@ -480,17 +536,17 @@ fn the_first_pick_is_not_a_change_but_a_later_move_is() {
     let state = state();
     let t0 = base();
     let names = names(&["a", "b"]);
-    let (_, first) = state.pick(t0, None, &cands(&names, &[10, 20]).view(), None, true);
+    let (_, first) = state.pick(t0, tcp(None), &cands(&names, &[10, 20]).view(), None, true);
     assert!(!first.refresh);
-    let (_, moved) = state.pick(t0, None, &cands(&names, &[90, 20]).view(), None, true);
+    let (_, moved) = state.pick(t0, tcp(None), &cands(&names, &[90, 20]).view(), None, true);
     assert!(moved.refresh);
-    let (_, same) = state.pick(t0, None, &cands(&names, &[90, 20]).view(), None, true);
+    let (_, same) = state.pick(t0, tcp(None), &cands(&names, &[90, 20]).view(), None, true);
     assert!(!same.refresh);
 }
 
 impl SmartState {
     pub(super) fn book_sites(&self) -> usize {
-        lock(&self.book).sites.len()
+        lock(&self.book).tcp.sites.len()
     }
 }
 
@@ -498,15 +554,26 @@ impl SmartState {
 fn a_completed_dial_without_a_site_only_feeds_the_connect_time() {
     let state = state();
     let t0 = base();
-    state.dial_succeeded(t0, &Arc::from("a"), None, Duration::from_millis(80));
-    state.dial_succeeded(t0, &Arc::from("a"), None, Duration::from_millis(160));
+    for ms in [80, 160] {
+        state.dial_succeeded(t0, &held(&state, "a"), None, Duration::from_millis(ms));
+    }
     let srtt = lock(&state.book)
+        .tcp
         .nodes
         .get("a")
-        .and_then(|node| node.connect_srtt());
-    assert!(srtt.is_some_and(|ms| (ms - 90.0).abs() < 1e-6));
+        .and_then(|node| node.connect)
+        .map(|connect| connect.srtt);
+    assert!(srtt.is_some_and(|ms| (ms - 90.0).abs() < 1e-3));
     assert_eq!(penalty(&state, "a", t0), 0.0);
-    let failed = state.dial_failed(t0, "a", None, FailKind::Other, Duration::from_secs(1), true);
+    let failed = dial_failed(
+        &state,
+        t0,
+        "a",
+        None,
+        FailKind::Other,
+        Duration::from_secs(1),
+        true,
+    );
     assert_eq!(failed, booked());
     assert!(penalty(&state, "a", t0) > 0.0);
 }
@@ -524,9 +591,13 @@ fn warm_smart_selection_and_feedback() {
         size_of::<Book>(),
         size_of::<FlowTap>()
     );
-    let sites: Vec<Arc<str>> = (0..SITE_LIMIT * 2)
-        .map(|i| Arc::from(format!("site-{i}.test")))
+    let sites: Vec<SiteKey> = (0..SITE_LIMIT * 2)
+        .map(|i| key(&format!("site-{i}.test")))
         .collect();
+    let to = |site: SiteKey| Traffic {
+        network: Network::Tcp,
+        site: Some(site),
+    };
     for len in [3, 3000] {
         let names: Vec<Arc<str>> = (0..len).map(|i| Arc::from(format!("node-{i}"))).collect();
         let delays: Vec<u16> = (0..len).map(|i| 20 + (i % 100) as u16).collect();
@@ -544,30 +615,30 @@ fn warm_smart_selection_and_feedback() {
             let ns = start.elapsed().as_nanos() as f64 / count as f64;
             println!("members={len} case={case} n={count} ns={ns:.3}");
         };
-        let pick = |site: &str, pin, touch| {
-            black_box(state.pick(Stamp::now(), Some(black_box(site)), &view, pin, touch));
+        let pick = |site: SiteKey, pin, touch| {
+            black_box(state.pick(Stamp::now(), to(black_box(site)), &view, pin, touch));
         };
-        for site in &sites[..SITE_LIMIT] {
+        for &site in &sites[..SITE_LIMIT] {
             pick(site, None, true);
         }
-        time("preview", &mut |_| pick(&sites[0], None, false));
-        time("pinned", &mut |_| pick(&sites[0], Some(current), true));
-        time("sticky", &mut |_| pick(&sites[0], None, true));
+        time("preview", &mut |_| pick(sites[0], None, false));
+        time("pinned", &mut |_| pick(sites[0], Some(current), true));
+        time("sticky", &mut |_| pick(sites[0], None, true));
         time("new", &mut |i| {
-            pick(&sites[(i + SITE_LIMIT) % sites.len()], None, true)
+            pick(sites[(i + SITE_LIMIT) % sites.len()], None, true)
         });
         let dial = Duration::from_millis(10);
         let mut admitted = Stamp::now();
         admitted.mono -= dial;
         admitted.wall -= dial;
-        state.reset_network();
-        for site in &sites[..SITE_LIMIT] {
-            state.pick(admitted, Some(site), &view, None, true);
+        state.reset_network(false);
+        for &site in &sites[..SITE_LIMIT] {
+            state.pick(admitted, to(site), &view, None, true);
         }
         time("flow", &mut |_| {
-            let site = &sites[0];
+            let site = sites[0];
             pick(site, None, true);
-            let tap = state.flow(current.clone(), site.clone(), true);
+            let tap = state.flow(current.clone(), site, Network::Tcp, true);
             tap.dial_succeeded(Stamp::now(), dial);
             tap.on_upload();
             black_box(tap.on_download());
@@ -583,93 +654,6 @@ fn warm_smart_selection_and_feedback() {
 }
 
 #[test]
-fn latency_evidence_has_fixed_site_and_member_budgets() {
-    let site = size_of::<Option<latency::SiteLatency>>();
-    let node = size_of::<Option<Box<latency::SlowDials>>>() + size_of::<latency::SlowDials>();
-    let scores = size_of::<owner::Probe>().saturating_sub(2 * size_of::<f64>());
-    assert!(size_of::<latency::Tails>() <= 32);
-    println!("site={site}, node={node}, scores={scores}");
-    assert!(site <= 128);
-    assert!(node + scores <= 128);
-    assert_eq!(SITE_LIMIT, 4096);
-    assert!(site * SITE_LIMIT <= 512 * 1024);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_network_change_drops_both_kinds_of_learning_even_with_the_same_nodes() {
-    let state = state();
-    let pair = cands(&names(&["a", "b"]), &[20, 60]);
-    let view = pair.view();
-    let node = view.name(A).unwrap();
-    let x: Arc<str> = Arc::from("x.org");
-    let y: Arc<str> = Arc::from("y.org");
-    let pick = |site| state.pick(Stamp::now(), Some(site), &view, None, true).0;
-    let reply = |site: &Arc<str>| state.flow(node.clone(), site.clone(), true);
-    let dial = |tap: &FlowTap| tap.dial_succeeded(Stamp::now(), Duration::from_millis(600));
-    assert_eq!(pick(&x), A);
-    let late = reply(&x);
-    let first = reply(&x);
-    tokio::time::advance(Duration::from_millis(600)).await;
-    assert!(!dial(&first));
-    assert_eq!(pick(&y), A);
-    let second = reply(&y);
-    tokio::time::advance(Duration::from_millis(600)).await;
-    assert!(dial(&second));
-    assert_eq!(pick("new.org"), B);
-    state.reset_network();
-    assert_eq!(pick("new.org"), A);
-    assert_eq!(pick(&x), A);
-    tokio::time::advance(Duration::from_millis(10)).await;
-    assert!(!dial(&late));
-    assert_eq!(pick(&y), A);
-    let other = reply(&y);
-    tokio::time::advance(Duration::from_millis(600)).await;
-    assert!(!dial(&other));
-    assert_eq!(pick("fresh.org"), A);
-    let fast = reply(&x);
-    fast.on_upload();
-    tokio::time::advance(Duration::from_millis(50)).await;
-    fast.on_download();
-    late.on_upload();
-    tokio::time::advance(Duration::from_millis(900)).await;
-    late.on_download();
-    for expected in [A, B] {
-        let slow = reply(&x);
-        slow.on_upload();
-        tokio::time::advance(Duration::from_millis(900)).await;
-        slow.on_download();
-        assert_eq!(pick(&x), expected);
-    }
-}
-
-#[test]
-fn three_times_a_submillisecond_precision_reference_is_not_a_slowdown() {
-    let state = state();
-    let pair = cands(&names(&["a", "b"]), &[20, 60]);
-    let view = pair.view();
-    let site: Arc<str> = Arc::from("x.org");
-    let node = view.name(A).unwrap();
-    let mut now = base();
-    let reference = Duration::from_nanos(20_000_009);
-    for sample in [reference, reference * 3, reference * 3] {
-        assert_eq!(state.pick(now, Some(&site), &view, None, true).0, A);
-        now = now.after(sample);
-        state
-            .flow(node.clone(), site.clone(), false)
-            .dial_succeeded(now, sample);
-    }
-    assert_eq!(state.pick(now, Some(&site), &view, None, true).0, A);
-    for _ in 0..2 {
-        let greater = reference * 3 + Duration::from_nanos(1);
-        now = now.after(greater);
-        state
-            .flow(node.clone(), site.clone(), false)
-            .dial_succeeded(now, greater);
-    }
-    assert_eq!(state.pick(now, Some(&site), &view, None, true).0, B);
-}
-
-#[test]
 fn a_site_keeps_the_first_match_even_when_a_namesake_is_the_default() {
     let unique = cands(&names(&["a", "b"]), &[20, 40]);
     let view = unique.view();
@@ -682,89 +666,4 @@ fn a_site_keeps_the_first_match_even_when_a_namesake_is_the_default() {
     assert_eq!(view.site_index(view.name(C).unwrap(), Some(C)), Some(A));
     assert_eq!(view.site_index(view.name(B).unwrap(), Some(C)), Some(B));
     assert_eq!(view.site_index(&Arc::from("gone"), Some(C)), None);
-}
-
-#[test]
-fn warm_picks_reuse_one_summary_until_the_score_inputs_change() {
-    let list: Vec<Arc<str>> = (0..3000).map(|i| Arc::from(format!("n{i}"))).collect();
-    let mut delays = vec![60; list.len()];
-    delays[0] = 20;
-    let members = cands(&list, &delays);
-    let view = members.view();
-    let state = state();
-    let node = view.name(A).unwrap();
-    let elapsed = Duration::from_millis(600);
-    let now = base();
-    let x: Arc<str> = Arc::from("x.org");
-    let pick = |site: &str, at, touch| state.pick(at, Some(site), &view, None, touch).0;
-    take_summaries();
-    assert_eq!(pick(&x, now, true), A);
-    assert_eq!(take_summaries(), 1);
-    assert!(
-        !state
-            .flow(node.clone(), x.clone(), false)
-            .dial_succeeded(now.after(elapsed), elapsed)
-    );
-    take_row_allocs();
-    take_align_scans();
-    take_site_name_lookups();
-    for i in 1..=SITE_LIMIT {
-        let now = at(now, 1);
-        assert_eq!(pick(&x, now, false), A);
-        assert_eq!(pick(&x, now, true), A);
-        assert_eq!(pick(&format!("s{i}.org"), now, true), A);
-    }
-    assert_eq!(take_summaries(), 0);
-    assert_eq!(take_row_allocs(), 0);
-    assert_eq!(take_align_scans(), 0);
-    assert_eq!(take_site_name_lookups(), 0);
-    assert_eq!(state.book_sites(), SITE_LIMIT);
-    let y: Arc<str> = Arc::from("y.org");
-    assert_eq!(pick(&y, at(now, 2), true), A);
-    assert!(
-        state
-            .flow(node.clone(), y.clone(), false)
-            .dial_succeeded(at(now, 3), elapsed)
-    );
-    assert_eq!(pick("fresh.org", at(now, 3), true), B);
-    assert_eq!(take_summaries(), 1);
-    assert_eq!(pick("later.org", at(now, 303), true), A);
-    assert_eq!(pick("again.org", at(now, 304), true), A);
-    assert_eq!(take_summaries(), 1);
-    timeout(&state, at(now, 305), node, true);
-    assert_eq!(pick("last.org", at(now, 306), true), B);
-    assert_eq!(take_summaries(), 1);
-}
-
-#[test]
-fn ejection_forgets_the_dial_floor_and_recovery_still_uses_the_remaining_penalty() {
-    let state = state();
-    let list = cands(&names(&["a", "b"]), &[20, 60]);
-    let view = list.view();
-    let start = base();
-    let node = view.name(A).unwrap();
-    let pick = |t| state.pick(at(start, t), None, &view, None, true).0;
-    for (i, site) in [(0, "x.org"), (1, "y.org")] {
-        assert_eq!(state.pick(at(start, i), Some(site), &view, None, true).0, A);
-        state
-            .flow(node.clone(), Arc::from(site), false)
-            .dial_succeeded(at(start, i + 1), Duration::from_millis(600));
-    }
-    assert_eq!(pick(2), B);
-    for _ in 0..5 {
-        state.dial_failed(
-            at(start, 2),
-            node,
-            None,
-            FailKind::Refused,
-            Duration::from_millis(1),
-            true,
-        );
-    }
-    assert_eq!(pick(31), B);
-    assert_eq!(pick(32), A);
-    eject(&state, at(start, 33), node);
-    assert_eq!(pick(93), B);
-    state.probe_round(at(start, 94), &[(node.clone(), true)]);
-    assert_eq!(pick(94), A);
 }

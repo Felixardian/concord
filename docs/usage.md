@@ -118,35 +118,60 @@ proxy-groups:
 
 The dashboard's `now` shows the first choice for a new site. Lower scores win. The group starts with the median
 successful probe delay, applies the priority factor and adds a penalty for failures. Failed dials, failed UDP
-associations and proxy errors before the first response count as failures. It keeps the previous choice
-while it is within `tolerance` milliseconds of the best. Selecting a member manually pins it until you clear the
-selection or the member is ejected. The dashboard shows the pin as `fixed`.
+associations, proxy errors before the first response and requests without a response count as failures. It keeps the
+previous choice while it is within `tolerance` milliseconds of the best. Selecting a member manually pins it until you
+clear the selection or the member is ejected. The dashboard shows the pin as `fixed`.
 
-- **Slow connections across sites.** Two consecutive slow TCP dials through the same member to different sites
-  raise its delay to at least the shorter of the two times, before applying the priority factor. Each dial must
-  succeed, take more than three times the probe delay and exceed it by more than `tolerance`. A normal dial clears
-  the correction. It also expires after one `interval` without fresh confirmation (300 seconds without a schedule).
-  This affects both new TCP sites and UDP.
-- **Intermittently slow members.** A member can be slow too often to trust while usual dials keep clearing the
-  correction above. A TCP dial or TLS first response is slow for the member when it exceeds both thresholds against
-  the probe delay and against the site's best time on that member. Slow dials to two sites among the member's last
-  ten dials, or slow first responses from three sites among its last ten, raise its delay to at least the shortest
-  of them for one `interval`. URL tests count too: when at least three of the last ten are slow against the
-  member's usual test, the third slowest replaces the median, unless the member's last ten dials were all usual.
-- **One slow site.** TCP remembers a member for an hour after each use, by registrable domain or destination IP.
-  Faster probes elsewhere alone leave it there. If two dials in a row or two TLS first responses in a row exceed
-  both thresholds above against the site's best time on that member, the next connection can try the default or
-  runner-up. The group takes the shorter of the two slow times and divides it by the current member's priority
-  factor. The alternative's score must beat that value by more than `tolerance`. If the new member is also slow,
-  the site stops trying alternatives for slowness until that same measure recovers. UDP keeps no per-site history.
+- **What is measured.** For TLS and HTTP/3 the group times the dial and the first response together, for each site
+  and member. Other connections only show whether a member works. The group opens no connections of its own for
+  this, and transfer speed after the first byte has no effect.
+- **One slow site.** The group remembers which member carries a site, by registrable domain or destination IP.
+  Faster tests elsewhere leave it there. The site moves for its next connection when its last two waits were both
+  clearly longer than another member needs: at least 1.5 times what the site usually waited through that member, or
+  what the member's other sites and its tests suggest when the site never used it. The gain must also exceed
+  `tolerance`. A new member that turns out no faster keeps the site, so a slow server does not send its site around
+  the group.
+- **A slow member.** Once a member has carried three sites, the median wait of its last ten also counts. When that is
+  clearly longer than its tests suggest, it raises the member's score. When it is clearly longer than it was within
+  the last hour, one slow wait is enough to move a site away. The first test the member passes after an hour without a
+  measured wait puts it back to its tests alone; without tests the older waits keep counting. When at least three of
+  its last ten tests are slow against its usual one, the third slowest replaces the median, unless the waits of its
+  last ten sites are as short as its usual tests suggest.
+- **A member that stops answering.** A dial that could still go to another member is cut short soon after the time
+  that member usually needs. A dial tries up to five different members. When the others did not connect either, it
+  goes back to those it left early for the rest of the second or more that each has, unless the five seconds of the
+  whole dial are over. A member that says the target refused the connection ends the search for others, but not that
+  return. When two members run out of time in one dial and at least one of them was left early, or when the one that
+  connects takes longer than usual too, the group treats the local network as slow and blames none, but waits longer
+  for the ones it left early until they connect as usual again. Two members that each had their full time still count
+  as failed once another connects. If all others time out, a member that turned slow can miss a connection or two
+  before that, and one whose connect time is not known yet gets one second.
+- **HTTP/3.** UDP to port 443 has its own history, so a member that is good for TCP and drops UDP loses only HTTP/3,
+  and one that is slow for TCP keeps its HTTP/3 sites. Only a flow whose first packet opens a QUIC connection is
+  measured. A site's first HTTP/3 connection uses the member that carries the site over TCP while both would start
+  from the same first choice. No reply for three seconds counts as a failure. Other UDP is never judged by its
+  replies.
+- **Networks and restarts.** The group keeps what it learned for each network apart. It tells networks by the router's
+  address, or by the DNS servers where the system does not show the router, so two networks whose routers share an
+  address share a history. On a network that neither identifies it starts empty and saves nothing. After a restart, an
+  hour without use or a return to a network, a remembered member is only the place to start: it must not have failed
+  its latest test, so until its first test ends it is used as before, and the first real wait replaces the old ones.
+  What was remembered of a member across its sites stays until three sites have waited through it and their median
+  differs by an eighth or more.
 
-A dial or first response counts only while the site keeps the same binding to that member from the start of
-the dial. A retry or a manual pin can use a member outside that binding. When the user-space TUN stack takes
-over a connection, its byte totals confirm a response without giving the group a first-response time.
-Existing connections keep running. Learning stays in memory and resets on a network or membership change.
-If two providers use the same member name, the group skips latency learning for that name. Give members unique
-names to let the group learn from each one. Transfer speed after the first byte has no effect.
-See [compatibility](compatibility.md) for unsupported model and data collection options.
+Learned times are saved in `smart.cache` in the home directory. It holds no names in plain text, but whoever has the
+file can test a guessed site name against it. The file holds at most 1 MiB: networks are kept from the one used last
+on, and one that no longer fits is left out while a smaller, older one can stay. A damaged file or one of another
+version is dropped. One that cannot be read when Concord starts is left as it is, and nothing is saved in that run. To
+forget everything, stop Concord and delete the file.
+
+A pin or a retry can send a connection through a member other than the site's own; its time then counts for that
+member. A site first visited while a member is pinned is not remembered. When the user-space TUN stack takes over a
+connection, its byte totals confirm a response without giving the group a first-response time. Existing connections
+keep running when a site moves. While two providers use the same member name, the group judges that name by its tests
+alone and takes back nothing saved for it, but it still records waits under the name. Once the name is unique again,
+they can count for the other member until new ones replace them. Give members unique names to let the group learn from
+each one. See [compatibility](compatibility.md) for unsupported model and data collection options.
 
 ## The Home Directory
 
@@ -155,6 +180,7 @@ The home directory (`-d`, default `~/.config/concord`) holds:
 - `config.yaml`, the working copy of the profile, which Concord replaces with the `-c` file on every start and
   reload. Edit the `-c` file, not this copy;
 - provider caches;
+- `smart.cache`, what the [smart groups](#smart-groups) learned;
 - geodata.
 
 ### Geodata

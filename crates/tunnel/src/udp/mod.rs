@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::{ControlFlow, Range};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ use concord_common::{
     Address, ConnEnd, ConnStep, EndReason, FlowMeta, Outbound, PacketBuf, UdpFlow, UdpPayload,
     UdpReply,
 };
-use concord_group::Touch;
+use concord_group::{SmartFlow, Touch};
 use dashmap::DashMap;
 use tokio::sync::Notify;
 #[cfg(test)]
@@ -200,6 +200,8 @@ struct Flow {
     last_active: AtomicU32,
     /// In seconds.
     idle: AtomicU32,
+    /// Set for a QUIC flow through a smart group.
+    tap: OnceLock<Box<SmartFlow>>,
 }
 
 impl Flow {
@@ -213,7 +215,14 @@ impl Flow {
             sniffed: Notify::new(),
             last_active: AtomicU32::new(now),
             idle: AtomicU32::new(idle::seconds(idle)),
+            tap: OnceLock::new(),
         })
+    }
+
+    fn answered(&self) {
+        if let Some(tap) = self.tap.get() {
+            tap.on_download();
+        }
     }
 
     fn end(&self) -> u32 {
@@ -995,6 +1004,7 @@ pub(crate) mod tests {
             sniffed: Notify::new(),
             last_active: AtomicU32::new(0),
             idle: AtomicU32::new(idle::seconds(UDP_IDLE)),
+            tap: OnceLock::new(),
         })
     }
 

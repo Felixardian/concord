@@ -313,6 +313,7 @@ impl Engine {
             events,
             dns_endpoint: Default::default(),
             fake_ip_store: Arc::default(),
+            smart_store: Arc::default(),
             host: config.host,
             proxy_tasks,
             scripts: Arc::default(),
@@ -494,18 +495,21 @@ impl Engine {
     pub fn update_system_dns(self: &Arc<Self>, value: String) {
         let seq = self.dns_update_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let engine = self.clone();
+        let servers: Vec<SocketAddr> = value
+            .split(',')
+            .filter(|server| !server.is_empty())
+            .filter_map(|server| {
+                let parsed = server.parse().ok();
+                if parsed.is_none() {
+                    tracing::warn!("[DNS] updateDns: invalid address {server}");
+                }
+                parsed
+            })
+            .collect();
+        // Here and not in the task: the network change this comes with tells networks apart by it.
+        let addresses = servers.iter().map(SocketAddr::ip).collect();
+        self.env.smart_store.set_dns(addresses);
         let update = async move {
-            let servers: Vec<SocketAddr> = value
-                .split(',')
-                .filter(|server| !server.is_empty())
-                .filter_map(|server| {
-                    let parsed = server.parse().ok();
-                    if parsed.is_none() {
-                        tracing::warn!("[DNS] updateDns: invalid address {server}");
-                    }
-                    parsed
-                })
-                .collect();
             let mut held = lock(&engine.runtime_settings);
             if engine.dns_update_seq.load(Ordering::SeqCst) != seq {
                 return;
@@ -582,7 +586,7 @@ impl Engine {
     pub fn network_changed(&self) {
         self.forget_network();
         if let Some(outbounds) = self.outbounds() {
-            outbounds.network_changed();
+            outbounds.network_changed(self.network_name().as_deref());
         }
         self.resources.retry_first_loads();
     }
@@ -592,6 +596,12 @@ impl Engine {
         self.reset_resolver_connections();
         self.clear_dns_cache();
         self.mitm.network_changed();
+    }
+
+    fn network_name(&self) -> Option<String> {
+        let gateway = self.env.platform.gateway();
+        let gateway = gateway.map(|(router, _)| router);
+        self.env.smart_store.network(gateway)
     }
 
     /// Takes effect with the network update it comes with.
@@ -622,7 +632,7 @@ impl Engine {
         self.close_all_connections();
         self.forget_network();
         if let Some(outbounds) = self.outbounds() {
-            outbounds.reset_network();
+            outbounds.reset_network(self.network_name().as_deref());
         }
         self.resources.retry_first_loads();
         self.route.reset();

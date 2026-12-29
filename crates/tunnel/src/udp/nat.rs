@@ -4,6 +4,7 @@ use tokio::task::coop::consume_budget;
 use super::assoc::AssocScope;
 use super::session::{aborted, dispatch, send};
 use super::*;
+use crate::sniff::opens_quic;
 
 pub(super) enum FlowSlot {
     Created(Arc<Flow>),
@@ -22,6 +23,8 @@ pub(super) struct FlowInit {
     pub(super) scope: Option<Arc<AssocScope>>,
     pub(super) id: FlowId,
     pub(super) state: FlowState,
+    /// Its first datagram opens a QUIC connection.
+    pub(super) quic: bool,
     pub(super) reply: Arc<dyn UdpReply>,
     pub(super) closing: CancellationToken,
 }
@@ -394,6 +397,7 @@ fn start_flow(
         return;
     };
     let idle = idle_for(id.dst.port(), payload.as_slice());
+    let quic = opens_quic(payload.as_slice());
     let slot = inner
         .nat
         .get_or_create_flow(id.clone(), move || build_flow(inner, plan, idle));
@@ -411,6 +415,7 @@ fn start_flow(
                 scope,
                 id,
                 state,
+                quic,
                 reply,
                 closing,
             },
@@ -548,7 +553,14 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
         closing: &init.closing,
         deadline,
     };
-    connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await
+    let outbounds = &init.runtime.outbounds;
+    let tap = (init.quic && decision.smart)
+        .then(|| {
+            let traffic = outbounds.smart_traffic(&init.state.meta, init.state.host.as_deref());
+            outbounds.smart_flow(&decision.chain, traffic)
+        })
+        .flatten();
+    connect_and_flush(inner, &init.runtime, &init.flow, &init.id, tap, &spec).await
 }
 
 pub(super) async fn connect_and_flush(
@@ -556,9 +568,17 @@ pub(super) async fn connect_and_flush(
     runtime: &Arc<Runtime>,
     flow: &Arc<Flow>,
     id: &FlowId,
+    tap: Option<SmartFlow>,
     spec: &session::SessionSpec<'_>,
 ) -> io::Result<()> {
+    let started = Instant::now();
     let (session, target) = session_for(inner, runtime, spec).await?;
+    if let Some(tap) = tap {
+        let tap = tap.with_handshake(true);
+        tap.dial_took(started.elapsed());
+        tap.on_upload();
+        let _ = flow.tap.set(Box::new(tap));
+    }
     let bound = bind_flow_to_session(flow.clone(), id, session.clone(), target, spec.reply);
     let Some(bound) = bound else {
         sweep_by(inner, idle::end(&session.last_active, &session.idle));

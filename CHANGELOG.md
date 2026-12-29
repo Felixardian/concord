@@ -61,6 +61,9 @@
 
 ### Features
 
+- `smart` groups move a site only when connections through its member wait clearly longer than through another, judge
+  HTTP/3 apart from TCP, give up sooner on a member that does not answer, and keep what they learned for each network
+  in `smart.cache` across restarts.
 - `trusttunnel` nodes and listeners carry TCP and UDP over HTTP/2 and HTTP/3. Listeners serve mihomo's client and the
   official one. They do not serve sing-mux, so leave `smux` off for the node.
 - `naive` listeners serve CONNECT over HTTP/2, HTTP/1.1 and, with `network: [udp]`, HTTP/3. Without a certificate,

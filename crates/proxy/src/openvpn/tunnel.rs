@@ -110,7 +110,6 @@ impl Tunnel {
             &StackConfig {
                 addrs: push.prefixes.iter().map(|prefix| prefix.ip()).collect(),
                 mtu: config.mtu,
-                gso: false,
             },
             HEADROOM,
             config.tcp_buffers,

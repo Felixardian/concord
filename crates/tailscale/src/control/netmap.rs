@@ -133,7 +133,7 @@ pub(crate) fn build(
         let mut peer = peer(node, key, config.accept_routes, exit);
         let untagged = node.tags.is_empty() && tailnet.own.tags.is_empty();
         peer.owner = untagged && node.user == tailnet.own.user;
-        Some(peer)
+        Some(Arc::new(peer))
     });
     let unmeasured = is_auto(&config.exit_node) && !exit.report.has_nearest();
     let complaints: Vec<String> = exit_problem
@@ -976,7 +976,12 @@ mod tests {
         let name = Name::from_ascii(name).unwrap();
         query.add_query(Query::query(name, RecordType::A));
         let query = query.to_vec().unwrap();
-        let reply = resolve(&built.map.dns, &TestEnv::new(), &query, &|_| false).await;
+        let doh = crate::dns::Connections::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        ))
+        .begin();
+        let reply = resolve(&built.map.dns, &TestEnv::new(), &doh, &query, &|_| false).await;
         Message::from_vec(&reply.unwrap())
             .unwrap()
             .metadata

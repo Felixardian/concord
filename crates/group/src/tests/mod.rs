@@ -662,6 +662,7 @@ impl Rig {
             extra_builtins: mesh.collect(),
             tasks,
             etag_support: profile.general.etag_support,
+            memory: keep.map_or_else(Arc::default, |rig| rig.out.shared.memory.clone()),
         };
         let out = Outbounds::build(&mut profile.clone(), deps)?;
         Ok(Rig {
@@ -674,6 +675,49 @@ impl Rig {
             defaults,
             _dir: dir,
         })
+    }
+
+    /// The names as the members of these outbounds carry them, which is how a dial names them.
+    pub fn dialed(&self, names: &[impl AsRef<str>]) -> Vec<Arc<str>> {
+        let own = |name: &str| Some(self.out.node(name)?.name().clone());
+        let names = names.iter().map(AsRef::as_ref);
+        names
+            .map(|name| own(name).unwrap_or_else(|| Arc::from(name)))
+            .collect()
+    }
+
+    /// A failure of a flow to `host`, or of one without a site.
+    pub fn smart_failed(
+        &self,
+        chain: &[Arc<str>],
+        host: Option<&str>,
+        err: &io::Error,
+        elapsed: Duration,
+        corroborated: bool,
+    ) {
+        let traffic = host.map_or(
+            crate::Traffic {
+                network: Network::Tcp,
+                site: None,
+            },
+            |host| self.traffic(host),
+        );
+        let failure = crate::DialFailure {
+            err,
+            elapsed,
+            cut: crate::Cut::No,
+            corroborated,
+        };
+        self.out.smart_dial_failed(
+            self.out.network_epoch(),
+            &self.dialed(chain),
+            traffic,
+            &failure,
+        );
+    }
+
+    pub fn traffic(&self, host: &str) -> crate::Traffic {
+        self.out.smart_traffic(&Rig::flow(host), None)
     }
 
     pub fn flow(host: &str) -> FlowMeta {

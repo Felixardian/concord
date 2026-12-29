@@ -255,6 +255,11 @@ impl Engine {
     ) -> Result<(), TunStartError> {
         tun.close().await;
         let (options, congestion) = vpn_options(&inherited, &self.env.host.resources)?;
+        let dns = inherited
+            .dns
+            .iter()
+            .filter_map(|server| server.trim().parse().ok());
+        self.env.smart_store.set_vpn_dns(dns.collect());
         let starting = self.begin_tun(
             &options,
             DeviceSource::Adopt(fd),

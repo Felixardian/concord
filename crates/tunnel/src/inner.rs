@@ -140,7 +140,7 @@ pub(crate) async fn associate_inner(
     {
         Ok(associated) => associated,
         Err(err) => {
-            attempt.failed(inner, &runtime.outbounds, &decision, &err);
+            attempt.failed(inner, &runtime.outbounds, &flow, &decision, &err);
             return Err(FailedDial::logged(&flow, decision, err).error);
         }
     };

@@ -30,8 +30,11 @@ async fn delays(rig: &Rig, values: &[(&str, u64)]) {
 }
 
 fn budget(rig: &Rig, on: &[Arc<str>], tried: &[Arc<str>]) -> Option<Duration> {
-    rig.out
-        .smart_attempt_budget(on, &Rig::flow("example.com"), None, tried)
+    let flow = Rig::flow("example.com");
+    if !rig.out.smart_has_more(on, &flow, None, tried) {
+        return None;
+    }
+    rig.out.smart_budget(on, rig.traffic("example.com"))?.short
 }
 
 fn target_refused() -> io::Error {
@@ -58,8 +61,7 @@ async fn a_refusing_target_moves_only_its_site() {
     let rig = Rig::new(&config());
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
     assert_eq!(rig.leaf_at("s", "two.org"), "a");
-    rig.out.smart_dial_failed(
-        rig.out.network_epoch(),
+    rig.smart_failed(
         &chain(&["a", "s"]),
         Some("one.org"),
         &target_refused(),
@@ -77,8 +79,7 @@ async fn five_corroborated_timeouts_in_a_row_eject_the_node() {
     let rig = Rig::new(&config());
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
     for _ in 0..4 {
-        rig.out.smart_dial_failed(
-            rig.out.network_epoch(),
+        rig.smart_failed(
             &chain(&["a", "s"]),
             None,
             &timed_out(),
@@ -87,8 +88,7 @@ async fn five_corroborated_timeouts_in_a_row_eject_the_node() {
         );
     }
     assert_eq!(rig.leaf_at("s", "two.org"), "a");
-    rig.out.smart_dial_failed(
-        rig.out.network_epoch(),
+    rig.smart_failed(
         &chain(&["a", "s"]),
         None,
         &timed_out(),
@@ -111,8 +111,7 @@ async fn refusals_behind_another_address_failure_are_booked_without_a_test() {
         ]),
     );
     let fail = || {
-        rig.out.smart_dial_failed(
-            rig.out.network_epoch(),
+        rig.smart_failed(
             &chain(&["a", "s"]),
             None,
             &joined,
@@ -148,14 +147,7 @@ async fn a_dial_error_that_says_nothing_about_the_node_counts_for_nothing() {
     ];
     for err in &ignored {
         for _ in 0..6 {
-            rig.out.smart_dial_failed(
-                rig.out.network_epoch(),
-                &chain(&["a", "s"]),
-                None,
-                err,
-                Duration::from_secs(5),
-                true,
-            );
+            rig.smart_failed(&chain(&["a", "s"]), None, err, Duration::from_secs(5), true);
         }
     }
     assert_eq!(rig.leaf_at("s", "two.org"), "a");
@@ -166,12 +158,12 @@ async fn a_tls_flow_the_remote_closed_first_without_a_byte_demotes_the_node_for_
     let rig = Rig::new(&config());
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
     assert_eq!(rig.leaf_at("s", "two.org"), "a");
-    let site: Arc<str> = Arc::from("one.org");
+    let site = rig.traffic("one.org");
     let flow = rig
         .out
-        .smart_flow(&chain(&["a", "s"]), &site)
+        .smart_flow(&rig.dialed(&["a", "s"]), site)
         .expect("the chain has a smart group")
-        .with_tls(true);
+        .with_handshake(true);
     flow.on_upload();
     flow.finish(FlowEnd {
         download: 0,
@@ -188,12 +180,12 @@ async fn a_tls_flow_the_remote_closed_first_without_a_byte_demotes_the_node_for_
 async fn a_flow_that_got_its_bytes_demotes_nothing() {
     let rig = Rig::new(&config());
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
-    let site: Arc<str> = Arc::from("one.org");
+    let site = rig.traffic("one.org");
     let flow = rig
         .out
-        .smart_flow(&chain(&["a", "s"]), &site)
+        .smart_flow(&rig.dialed(&["a", "s"]), site)
         .expect("the chain has a smart group")
-        .with_tls(true);
+        .with_handshake(true);
     flow.on_upload();
     flow.on_download();
     flow.finish(FlowEnd {
@@ -204,11 +196,7 @@ async fn a_flow_that_got_its_bytes_demotes_nothing() {
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
-    assert!(
-        rig.out
-            .smart_flow(&chain(&["a", "DIRECT"]), &site)
-            .is_none()
-    );
+    assert!(rig.out.smart_flow(&chain(&["a", "DIRECT"]), site).is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -218,7 +206,7 @@ async fn a_network_change_makes_the_next_pick_of_a_site_start_fresh() {
     delays(&rig, &[("a", 200), ("b", 20)]).await;
     assert_eq!(rig.leaf_at("s", "one.org"), "a");
     let before = rig.book.get("c").connects.load(Ordering::SeqCst);
-    rig.out.network_changed();
+    rig.out.network_changed(None);
     assert_eq!(rig.leaf_at("s", "one.org"), "b");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(rig.book.get("c").connects.load(Ordering::SeqCst) > before);
@@ -275,15 +263,16 @@ async fn a_redial_skips_what_was_tried_and_keeps_the_outer_part_of_the_chain() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_redial_budget_waits_for_a_connect_sample_and_is_at_least_a_second() {
+async fn a_redial_budget_waits_for_a_connect_sample_and_follows_it() {
     let rig = Rig::new(&config());
-    let on_a = chain(&["a", "s"]);
+    let on_a = rig.dialed(&["a", "s"]);
     let tried = chain(&["a"]);
     assert_eq!(budget(&rig, &on_a, &tried), None);
     assert_eq!(budget(&rig, &chain(&["a", "DIRECT"]), &tried), None);
     rig.out
         .smart_dial_succeeded(&on_a, None, Duration::from_millis(200));
-    assert_eq!(budget(&rig, &on_a, &tried), Some(Duration::from_secs(1)));
+    let short = budget(&rig, &on_a, &tried).expect("a sample exists");
+    assert_eq!((short.as_secs_f32() * 1000.0).round(), 600.0);
     for _ in 0..3 {
         rig.out
             .smart_dial_succeeded(&on_a, None, Duration::from_secs(4));
@@ -296,7 +285,7 @@ async fn a_redial_budget_waits_for_a_connect_sample_and_is_at_least_a_second() {
 #[tokio::test(start_paused = true)]
 async fn the_last_member_left_and_a_pinned_group_get_no_budget() {
     let rig = Rig::new(&config());
-    let on_a = chain(&["a", "s"]);
+    let on_a = rig.dialed(&["a", "s"]);
     rig.out
         .smart_dial_succeeded(&on_a, None, Duration::from_millis(200));
     assert!(budget(&rig, &on_a, &chain(&["a", "b"])).is_some());
@@ -313,12 +302,11 @@ async fn the_last_member_left_and_a_pinned_group_get_no_budget() {
 #[tokio::test(start_paused = true)]
 async fn an_ejected_member_left_untried_does_not_cut_an_attempt_short() {
     let rig = Rig::new(&config());
-    let on_a = chain(&["a", "s"]);
+    let on_a = rig.dialed(&["a", "s"]);
     rig.out
         .smart_dial_succeeded(&on_a, None, Duration::from_millis(200));
     for _ in 0..5 {
-        rig.out.smart_dial_failed(
-            rig.out.network_epoch(),
+        rig.smart_failed(
             &chain(&["b", "s"]),
             None,
             &timed_out(),
@@ -390,30 +378,38 @@ fn only_node_level_failures_are_worth_a_redial() {
 }
 
 #[test]
-fn a_site_is_the_registrable_domain_or_the_address_and_never_a_udp_flow() {
-    let key =
-        |flow: &FlowMeta, host| Outbounds::smart_site(flow, host).map(|site| site.to_string());
-    assert_eq!(
-        key(&Rig::flow("a.b.example.com"), None).as_deref(),
-        Some("example.com")
-    );
-    assert_eq!(
-        key(&Rig::flow("10.0.0.1"), None).as_deref(),
-        Some("10.0.0.1")
-    );
+fn a_refused_target_lets_a_dial_go_back_and_a_failure_of_this_device_does_not() {
+    assert!(Outbounds::smart_returnable(&timed_out()));
+    assert!(Outbounds::smart_returnable(&target_refused()));
+    for core in [
+        CoreError::FdPressure,
+        CoreError::Rejected("a".into()),
+        CoreError::BarredNode("a".into()),
+    ] {
+        assert!(!Outbounds::smart_returnable(&core.into()));
+    }
+}
+
+#[test]
+fn a_site_is_the_registrable_domain_or_the_address_and_of_udp_only_what_http3_uses() {
+    let memory = crate::SmartMemory::default();
+    let key = |flow: &FlowMeta, host| memory.site_key(flow, host);
+    let example = key(&Rig::flow("example.com"), None);
+    assert!(example.is_some());
+    assert_eq!(key(&Rig::flow("a.b.example.com"), None), example);
+    assert_ne!(key(&Rig::flow("example.org"), None), example);
     assert_eq!(key(&Rig::flow("co.uk"), None), None);
 
     let mut by_ip = Rig::flow("example.com");
     by_ip.dst = Address::Socket(SocketAddr::from(([9, 9, 9, 9], 443)));
-    assert_eq!(key(&by_ip, None).as_deref(), Some("9.9.9.9"));
-    assert_eq!(
-        key(&by_ip, Some("www.bbc.co.uk")).as_deref(),
-        Some("bbc.co.uk")
-    );
+    assert_eq!(key(&by_ip, None), key(&Rig::flow("9.9.9.9"), None));
+    assert_eq!(key(&by_ip, Some("www.example.com")), example);
 
-    let mut udp = Rig::flow("example.com");
+    let mut udp = by_ip;
     udp.network = Network::Udp;
-    assert_eq!(key(&udp, None), None);
+    assert_eq!(key(&udp, Some("www.example.com")), example);
+    udp.dst = Address::Socket(SocketAddr::from(([9, 9, 9, 9], 3478)));
+    assert_eq!(key(&udp, Some("www.example.com")), None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -432,7 +428,7 @@ async fn a_test_round_begun_before_a_network_change_books_nothing() {
     let [a, b, c] = ["a", "b", "c"].map(|name| rig.out.node(name).unwrap());
     let results = [(&a, false), (&b, true), (&c, true)];
     let before = rig.out.shared.network.current();
-    rig.out.network_changed();
+    rig.out.network_changed(None);
     tokio::time::sleep(Duration::from_secs(1)).await;
     for _ in 0..5 {
         rig.out.feed_smart(&key(TEST_URL), &results, before);
@@ -482,4 +478,123 @@ async fn a_failed_test_of_a_member_moves_the_group_off_it() {
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(group.now(&flow), "b");
     assert_eq!(rig.leaf_at("s", "new.org"), "b");
+}
+
+/// Another config of the same home.
+fn next(rig: &Rig, yaml: &str) -> Rig {
+    Rig::with(&profile(yaml), Arc::new(SelectionStore::new()), Some(rig))
+}
+
+fn refuse(rig: &Rig, site: &str) -> String {
+    let from = rig.leaf_at("s", site);
+    rig.smart_failed(
+        &chain(&[&from, "s"]),
+        Some(site),
+        &target_refused(),
+        Duration::from_millis(40),
+        true,
+    );
+    let to = rig.leaf_at("s", site);
+    assert_ne!(from, to);
+    to
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replaced_config_files_what_it_learned_under_the_network_it_was_on() {
+    let old = Rig::new(&config());
+    old.out.begin_network(Some("home"));
+    let moved = refuse(&old, "one.org");
+    let new = next(&old, &config());
+    new.out.network_changed(Some("office"));
+    new.out.begin_network(Some("home"));
+
+    let file = old.out.sync_smart(&[]).expect("something was learned");
+    new.out.sync_smart(&file);
+    assert_eq!(new.leaf_at("s", "one.org"), "a", "it is in the office");
+    let back = next(&old, &config());
+    back.out.begin_network(Some("home"));
+    back.out.sync_smart(&file);
+    assert_eq!(back.leaf_at("s", "one.org"), moved);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_network_that_cannot_be_told_from_others_is_not_filed_and_never_the_same_one() {
+    let rig = Rig::new(&config());
+    rig.out.begin_network(None);
+    refuse(&rig, "one.org");
+    let empty = rig.out.sync_smart(&[]).unwrap();
+    assert_eq!(rig.out.sync_smart(&empty), None);
+    rig.out.network_changed(None);
+    assert_eq!(rig.out.sync_smart(&empty), None);
+    assert_eq!(rig.leaf_at("s", "one.org"), "a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_left_behind_is_filed_even_when_the_network_moves_on_at_once() {
+    let rig = Rig::new(&config());
+    rig.out.begin_network(Some("home"));
+    let moved = refuse(&rig, "one.org");
+    for network in [Some("office"), None, Some("train")] {
+        rig.out.network_changed(network);
+    }
+    let file = rig.out.sync_smart(&[]).unwrap();
+    rig.out.network_changed(Some("home"));
+    rig.out.sync_smart(&file);
+    assert_eq!(rig.leaf_at("s", "one.org"), moved);
+}
+
+#[tokio::test]
+async fn members_of_a_provider_that_loads_after_the_file_was_read_find_their_sites() {
+    let yaml = format!(
+        "proxies: [{{name: own, type: direct}}]
+proxy-providers:
+  p: {{type: file, path: p.yaml}}
+proxy-groups:
+  - {{name: s, type: smart, proxies: [own], use: [p], url: '{TEST_URL}'}}
+"
+    );
+    let load = async |rig: &Rig| {
+        let list = "proxies: [{name: a, type: direct}]";
+        let provider = rig.out.provider("p").unwrap();
+        provider.side_load(list.as_bytes()).await.unwrap();
+    };
+    let first = Rig::new(&yaml);
+    first.out.begin_network(Some("home"));
+    load(&first).await;
+    assert_eq!(refuse(&first, "one.org"), "a");
+    let file = first.out.sync_smart(&[]).unwrap();
+
+    let second = next(&first, &yaml);
+    second.out.begin_network(Some("home"));
+    second.out.sync_smart(&file);
+    assert_eq!(second.leaf_at("s", "one.org"), "own");
+    assert_eq!(second.out.sync_smart(&file), None, "the file stands");
+    load(&second).await;
+    assert_eq!(second.leaf_at("s", "one.org"), "a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_members_health_is_read_once_each() {
+    let rig = Rig::new(&config());
+    delays(&rig, &[("a", 200), ("b", 20), ("c", 100)]).await;
+    crate::health::take_lock_calls();
+    rig.leaf_at("s", "one.org");
+    assert_eq!(crate::health::take_lock_calls(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redial_can_go_back_to_a_member_unless_the_group_is_pinned() {
+    let rig = Rig::new(&config());
+    let meta = Rig::flow("example.com");
+    let on_c = chain(&["c", "s", "o"]);
+    let back = |member: &str| rig.out.smart_return(&on_c, &meta, None, member);
+    let (Route { chain, .. }, member) = back("a").unwrap();
+    assert_eq!(&*member, "a");
+    assert_eq!(
+        chain.iter().map(|name| &**name).collect::<Vec<_>>(),
+        ["a", "s", "o"]
+    );
+    assert!(back("gone").is_none());
+    rig.out.select("s", "b").await.unwrap();
+    assert!(back("a").is_none());
 }

@@ -343,7 +343,6 @@ pub(crate) enum ExitReason {
     Halted,
     NodeFailed(String),
     StackDriverEnded,
-    SendLoopFailed(String),
     HandoverLost(&'static str),
     Refused(&'static str),
     SupervisorDropped,
@@ -352,7 +351,7 @@ pub(crate) enum ExitReason {
 impl ExitReason {
     pub(crate) fn as_str(&self) -> &str {
         match self {
-            Self::NodeFailed(why) | Self::SendLoopFailed(why) => why,
+            Self::NodeFailed(why) => why,
             Self::StartCancelled => "tailscale start cancelled",
             Self::StopTimedOut => "tailscale previous node stop timed out",
             Self::Halted => "tailscale mesh halted",
@@ -364,7 +363,7 @@ impl ExitReason {
 
     pub(crate) fn into_message(self) -> String {
         match self {
-            Self::NodeFailed(why) | Self::SendLoopFailed(why) => why,
+            Self::NodeFailed(why) => why,
             other => other.as_str().into(),
         }
     }

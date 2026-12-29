@@ -7,26 +7,16 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use concord_common::{
-    Address, BoxStream, IpVersion, PacketBuf, PacketSession, Tasks, recv_packet, send_packet,
+    Address, BoxStream, IpVersion, PacketBuf, PacketSession, recv_packet, send_packet,
 };
-use concord_tls::{TlsConnector, TlsOptions};
-use futures_util::future::BoxFuture;
+use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
-use futures_util::{FutureExt as _, StreamExt as _};
 use hickory_proto::op::ResponseCode;
-use http::header::{ACCEPT, CONTENT_TYPE, HOST};
-use http::{Request, Response, StatusCode, Uri};
-use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::body::Incoming;
-use hyper::client::conn::{http1, http2};
-use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::{sleep, timeout};
-use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 
+use super::doh::{Doh, endpoint};
 use super::{DnsError, InTailnet, Question};
 use crate::types::{Env, Resolver, Upstream};
 
@@ -37,12 +27,10 @@ const RCODE_HOLD: Duration = Duration::from_secs(2);
 const DIAL_STEP: Duration = Duration::from_millis(300);
 /// The longest datagram passed on, and the largest size a query may advertise.
 const MAX_UDP_BYTES: u16 = 4095;
-const MAX_MESSAGE_BYTES: usize = u16::MAX as usize;
-const HEADER_BYTES: usize = 12;
+pub(super) const HEADER_BYTES: usize = 12;
 const OPT_BYTES: usize = 11;
 const SERVER_FAILURE: u8 = 2;
 const REFUSED: u8 = 5;
-const DOH_TYPE: &str = "application/dns-message";
 
 enum Failure {
     /// REFUSED or SERVFAIL, handed to the client if no other resolver does better.
@@ -68,9 +56,11 @@ impl From<io::Error> for Failure {
     }
 }
 
-/// The first good answer, else a resolver's own refusal, else SERVFAIL. The caller bounds it.
+/// The first good answer, else a resolver's own refusal, else SERVFAIL. The caller bounds it. Only
+/// with `doh` are resolvers over HTTP asked.
 pub(super) async fn forward(
     env: &dyn Env,
+    doh: Option<&Doh>,
     in_tailnet: InTailnet<'_>,
     question: &Question,
     upstreams: &[Upstream],
@@ -83,7 +73,7 @@ pub(super) async fn forward(
         .iter()
         .map(|upstream| async move {
             sleep(upstream.after).await;
-            send(env, in_tailnet, &upstream.resolver, query).await
+            send(env, doh, in_tailnet, &upstream.resolver, query).await
         })
         .collect();
     let last = upstreams.iter().map(|upstream| upstream.after).max();
@@ -120,6 +110,7 @@ pub(super) async fn forward(
 
 async fn send(
     env: &dyn Env,
+    doh: Option<&Doh>,
     in_tailnet: InTailnet<'_>,
     resolver: &Resolver,
     query: &[u8],
@@ -127,13 +118,16 @@ async fn send(
     match resolver {
         Resolver::Plain(to) => plain(env, in_tailnet, *to, query).await,
         Resolver::Http { url, addrs } => {
+            let doh = doh.ok_or(io::Error::from(io::ErrorKind::Unsupported))?;
             let (host, port) = endpoint(url)?;
-            let stream = if addrs.is_empty() {
-                connect(env, in_tailnet, &host, port).await?
-            } else {
-                connect_any(env, in_tailnet, addrs, port).await?
+            let dial = async {
+                if addrs.is_empty() {
+                    connect(env, in_tailnet, &host, port).await
+                } else {
+                    connect_any(env, in_tailnet, addrs, port).await
+                }
             };
-            Ok(over_http(env, stream, url, query).await?)
+            Ok(doh.ask(env, resolver, url, query, dial).await?)
         }
     }
 }
@@ -299,112 +293,6 @@ async fn connect(
     match host.parse::<IpAddr>() {
         Ok(ip) if in_tailnet(ip) => env.dial_tailnet(SocketAddr::new(ip, port)).await,
         _ => env.dial(host, port, IpVersion::Dual).await,
-    }
-}
-
-fn endpoint(url: &str) -> io::Result<(String, u16)> {
-    let uri: Uri = url.parse().map_err(io::Error::other)?;
-    let default = if uri.scheme_str() == Some("https") {
-        443
-    } else {
-        80
-    };
-    let host = uri.host().ok_or(io::ErrorKind::InvalidInput)?;
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    Ok((host.to_owned(), uri.port_u16().unwrap_or(default)))
-}
-
-/// One query as a `POST`, on a connection of its own.
-async fn over_http(
-    env: &dyn Env,
-    mut stream: BoxStream,
-    url: &str,
-    query: &[u8],
-) -> Result<Vec<u8>, DnsError> {
-    let uri: Uri = url.parse().map_err(io::Error::other)?;
-    let mut by_h2 = false;
-    if uri.scheme_str() == Some("https") {
-        let (host, _) = endpoint(url)?;
-        let options = TlsOptions {
-            alpn: vec!["h2".into(), "http/1.1".into()],
-            tls13_only: true,
-            ..TlsOptions::default()
-        };
-        let tls = TlsConnector::new(options, env.trust().clone()).map_err(io::Error::from)?;
-        let secured = tls.connect_unaligned(stream, &host).await?;
-        by_h2 = secured.negotiated_alpn() == Some(b"h2");
-        stream = Box::new(secured);
-    }
-    let request = if by_h2 {
-        Request::post(&uri)
-    } else {
-        let authority = uri
-            .authority()
-            .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?;
-        Request::post(uri.path_and_query().map_or("/", |path| path.as_str()))
-            .header(HOST, authority.as_str())
-    };
-    let request = request
-        .header(CONTENT_TYPE, DOH_TYPE)
-        .header(ACCEPT, DOH_TYPE)
-        .body(Full::new(Bytes::copy_from_slice(query)))
-        .map_err(io::Error::other)?;
-    let stop = CancellationToken::new();
-    let _stop = stop.clone().drop_guard();
-    let (mut sender, connection) = Sender::open(stream, by_h2, stop).await?;
-    let exchange = async move {
-        let response = sender.send(request).await.map_err(io::Error::other)?;
-        if response.status() != StatusCode::OK {
-            return Err(DnsError::Status(response.status()));
-        }
-        let kind = response.headers().get(CONTENT_TYPE);
-        if kind.is_none_or(|kind| kind != DOH_TYPE) {
-            return Err(DnsError::Reply);
-        }
-        let body = Limited::new(response.into_body(), MAX_MESSAGE_BYTES);
-        let body = body.collect().await.map_err(io::Error::other)?.to_bytes();
-        if body.len() < HEADER_BYTES {
-            return Err(DnsError::Reply);
-        }
-        Ok(body.to_vec())
-    };
-    let mut exchange = pin!(exchange);
-    tokio::select! {
-        reply = &mut exchange => reply,
-        // What the connection read before it ended is still there to take.
-        _ = connection => exchange.await,
-    }
-}
-
-enum Sender {
-    H1(http1::SendRequest<Full<Bytes>>),
-    H2(http2::SendRequest<Full<Bytes>>),
-}
-
-impl Sender {
-    /// Also gives the connection, to be driven until the answer is read. `stop` ends the task
-    /// that HTTP/2 needs beside it.
-    async fn open(
-        stream: BoxStream,
-        by_h2: bool,
-        stop: CancellationToken,
-    ) -> io::Result<(Self, BoxFuture<'static, ()>)> {
-        let io = TokioIo::new(stream);
-        if by_h2 {
-            let tasks = Tasks::current(TaskTracker::new(), stop);
-            let opened = http2::handshake(tasks, io).await;
-            let (sender, connection) = opened.map_err(io::Error::other)?;
-            return Ok((Self::H2(sender), connection.map(drop).boxed()));
-        }
-        let (sender, connection) = http1::handshake(io).await.map_err(io::Error::other)?;
-        Ok((Self::H1(sender), connection.map(drop).boxed()))
-    }
-
-    async fn send(&mut self, request: Request<Full<Bytes>>) -> hyper::Result<Response<Incoming>> {
-        match self {
-            Self::H1(sender) => sender.send_request(request).await,
-            Self::H2(sender) => sender.send_request(request).await,
-        }
     }
 }
 

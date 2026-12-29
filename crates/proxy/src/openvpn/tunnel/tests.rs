@@ -14,7 +14,6 @@ fn end(address: &str, key: DataKey, carrier: DuplexStream) -> Arc<Tunnel> {
         &StackConfig {
             addrs: vec![address.parse().unwrap()],
             mtu: 1500,
-            gso: false,
         },
         HEADROOM,
         None,

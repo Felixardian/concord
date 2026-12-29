@@ -52,7 +52,6 @@ fn config() -> StackConfig {
     StackConfig {
         addrs: vec![ADDR.into(), ADDR6.into()],
         mtu: 1280,
-        gso: false,
     }
 }
 

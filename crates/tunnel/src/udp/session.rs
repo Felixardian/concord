@@ -99,7 +99,7 @@ pub(super) async fn session_for(
         Ok(session) => session,
         Err(AssociateError::PreDial(err)) => return Err(err),
         Err(AssociateError::Dial(err)) => {
-            associating.failed(inner, &runtime.outbounds, spec.decision, &err);
+            associating.failed(inner, &runtime.outbounds, spec.state, spec.decision, &err);
             list_failed(inner, spec, &err);
             return Err(err);
         }

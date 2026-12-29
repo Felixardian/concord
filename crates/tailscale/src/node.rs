@@ -13,12 +13,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::control::{self, Control};
-use crate::data::{self, Data, Inbound, Outbound};
-use crate::dns::resolve;
+use crate::data::{self, Data, Inbound};
+use crate::dns::{Connections, resolve};
 use crate::peerapi::{PeerApi, Visitor, is_filtered};
 use crate::types::{
-    ControlCommand, Env, Install, Installed, LocalReport, Netmap, NodeConfig, NodeError, NodeView,
-    Peer, Reply, Traffic, WireCommand,
+    ControlCommand, Env, Install, Installed, LocalReport, NodeConfig, NodeError, NodeView, Peer,
+    Reply, Traffic, WireCommand,
 };
 
 /// How long a stopping node goes on telling the control server so. The state it is writing is
@@ -36,8 +36,8 @@ pub struct Node {
     install: watch::Receiver<Install>,
     env: Arc<dyn Env>,
     peer_api: Arc<PeerApi>,
+    doh: Arc<Connections>,
     tasks: Tasks,
-    outbound: Outbound,
     stop: CancellationToken,
 }
 
@@ -66,7 +66,8 @@ impl Node {
         let (report_tx, report_rx) = watch::channel(LocalReport::default());
         let (polling_tx, polling) = watch::channel(false);
         let (ended_tx, ended) = oneshot::channel();
-        let (outbound, inbound, queues) = data::queues();
+        let (inbound, queues) = data::queues();
+        let doh = Connections::new(tasks.with_stop(stop.clone()));
         let control = Control {
             config,
             env: env.clone(),
@@ -77,6 +78,7 @@ impl Node {
             report: report_rx,
             link: link_rx.clone(),
             polling: polling_tx,
+            doh: doh.clone(),
             tasks: tasks.clone(),
         };
         let data = Data {
@@ -104,8 +106,8 @@ impl Node {
             install: install_rx,
             env,
             peer_api: Arc::new(PeerApi::new()),
+            doh,
             tasks: tasks.clone(),
-            outbound,
             stop,
         };
         Started {
@@ -119,13 +121,10 @@ impl Node {
         self.view.clone()
     }
 
-    pub fn outbound(&self) -> &Outbound {
-        &self.outbound
-    }
-
     pub fn link_changed(&self) {
         self.link
             .send_modify(|changes| *changes = changes.wrapping_add(1));
+        self.doh.reset();
     }
 
     pub fn login(&self) -> impl Future<Output = Result<(), NodeError>> + Send + use<> {
@@ -150,12 +149,13 @@ impl Node {
         &self,
         query: Vec<u8>,
     ) -> impl Future<Output = io::Result<Vec<u8>>> + Send + use<> {
+        let doh = self.doh.begin();
         let (env, map) = (self.env.clone(), self.install.borrow().map.clone());
         let stop = self.stop.clone();
         async move {
             let map = map.ok_or(io::ErrorKind::NotConnected)?;
-            let in_tailnet = |ip| reaches(&map, ip);
-            let resolving = resolve(&map.dns, &*env, &query, &in_tailnet);
+            let in_tailnet = |ip| map.reaches(ip);
+            let resolving = resolve(&map.dns, &*env, &doh, &query, &in_tailnet);
             let reply = stop.run_until_cancelled(resolving).await;
             reply
                 .ok_or(io::ErrorKind::NotConnected)?
@@ -169,7 +169,7 @@ impl Node {
         let Some(map) = self.install.borrow().map.clone() else {
             return;
         };
-        let holds = |peer: &Peer| peer.addrs.iter().any(|net| net.contains(remote));
+        let holds = |peer: &Arc<Peer>| peer.addrs.iter().any(|net| net.contains(remote));
         let Some(peer) = map.peers.iter().find(|peer| holds(peer)).cloned() else {
             return;
         };
@@ -185,7 +185,7 @@ impl Node {
                 own: own.collect(),
                 owner: peer.owner,
                 withheld: &|name| current().is_none_or(|map| is_filtered(&map.withheld, name)),
-                in_tailnet: &|ip| current().is_some_and(|map| reaches(&map, ip)),
+                in_tailnet: &|ip| current().is_some_and(|map| map.reaches(ip)),
             };
             let served = stop.run_until_cancelled(api.serve(conn, &visitor, &*env));
             if let Some(Err(err)) = served.await {
@@ -203,14 +203,6 @@ impl Drop for Node {
     fn drop(&mut self) {
         self.stop.cancel();
     }
-}
-
-fn reaches(map: &Netmap, ip: IpAddr) -> bool {
-    let mut nets = map
-        .peers
-        .iter()
-        .flat_map(|peer| peer.addrs.iter().chain(&peer.routes));
-    map.own.addrs.contains(&ip) || nets.any(|net| net.contains(ip))
 }
 
 async fn ask<C, T>(

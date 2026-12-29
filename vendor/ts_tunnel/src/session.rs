@@ -44,6 +44,9 @@ const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (2 << 13);
 /// packet as well.
 const PADDING_MULTIPLE: usize = 16;
 
+/// Concord: the room a packet to be sent leaves in front of its contents, for the header.
+pub const HEADROOM: usize = size_of::<TransportDataHeader>();
+
 impl NonceGenerator {
     #[cfg(test)]
     fn new_with(value: u64) -> Self {
@@ -195,7 +198,8 @@ impl ReceiveSession {
     }
 
     /// Decrypt a wireguard transport data message in place.
-    #[tracing::instrument(skip_all, fields(session_id = ?self.session_handle))]
+    // Concord: at trace level, as the other spans on the way of a packet.
+    #[tracing::instrument(level = "trace", skip_all, fields(session_id = ?self.session_handle))]
     #[must_use]
     fn decrypt_one(&mut self, pkt: &mut PacketMut) -> bool {
         let Ok((header, _)) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()) else {
@@ -320,6 +324,8 @@ impl BidiSession {
     }
 
     /// Encrypt wireguard transport data messages in place.
+    ///
+    /// Concord: each comes with [`HEADROOM`] bytes in front, where the header goes.
     pub fn encrypt<'a, Into, Iter>(&self, packets: Into)
     where
         Iter: ExactSizeIterator<Item = &'a mut PacketMut>,
@@ -333,18 +339,18 @@ impl BidiSession {
                 nonce: nonce.counter,
                 ..Default::default()
             };
-            packet.resize(packet.len().next_multiple_of(PADDING_MULTIPLE));
+            let len = packet.len().saturating_sub(HEADROOM);
+            packet.resize(HEADROOM + len.next_multiple_of(PADDING_MULTIPLE));
+            let (room, contents) = packet.as_mut().split_at_mut(HEADROOM);
+            // Write only fails if the room is too small, and it is the size of the header.
+            header.write_to(room).unwrap();
             // Sealing only fails for inputs over ChaCha20-Poly1305's per-nonce limit (~256 GiB),
             // far beyond any packet.
             let tag = self
                 .send_cipher
-                .seal_in_place_separate_tag(nonce.into(), Aad::empty(), packet.as_mut())
+                .seal_in_place_separate_tag(nonce.into(), Aad::empty(), contents)
                 .expect("packet fits within the AEAD's per-nonce length limit");
             packet.extend_from_slice(tag.as_ref());
-            packet.grow_front(size_of_val(&header));
-            // Write only fails if the packet is too small, and we just extended it to have
-            // enough space.
-            header.write_to_prefix(packet.as_mut()).unwrap();
         }
     }
 
@@ -461,7 +467,7 @@ impl Session {
     pub fn send_keepalive(&mut self, now: Instant) -> Option<PacketMut> {
         self.cleanup_expired(now);
         let session = self.0.as_mut()?;
-        let mut packet = vec![PacketMut::new(0)];
+        let mut packet = vec![PacketMut::new(HEADROOM)];
         session.cur.encrypt(&mut packet);
         packet.pop()
     }
@@ -518,12 +524,19 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use ts_keys::{NodeKeyPair, NodePublicKey};
     use ts_noise::core::Role;
 
     use super::*;
     use crate::{PeerId, Psk, ids::IdMap, messages::Message};
+
+    /// Concord: `contents` as a packet to be sent.
+    pub(crate) fn outgoing(contents: &[u8]) -> PacketMut {
+        let mut packet = PacketMut::new(HEADROOM);
+        packet.extend_from_slice(contents);
+        packet
+    }
 
     #[test]
     fn test_session_parts() {
@@ -561,7 +574,7 @@ mod tests {
         );
 
         const CLEARTEXT: &[u8] = b"foobarfoobarfoob";
-        let mut pkt = [PacketMut::from(CLEARTEXT)];
+        let mut pkt = [outgoing(CLEARTEXT)];
 
         send.encrypt(&mut pkt);
         assert_eq!(pkt[0].len(), 48);
@@ -574,6 +587,7 @@ mod tests {
         assert!(recv.decrypt_one(&mut pkt[0]));
         assert_eq!(pkt[0].as_ref(), CLEARTEXT);
 
+        let mut pkt = [outgoing(CLEARTEXT)];
         send.encrypt(&mut pkt);
         assert_eq!(pkt[0].len(), 48);
         let Ok(Message::TransportDataHeader(msg)) = Message::try_from(pkt[0].as_ref()) else {
@@ -609,7 +623,7 @@ mod tests {
             (1265, 1280),
             (1280, 1280),
         ] {
-            let mut sealed = vec![PacketMut::from(vec![7; len])];
+            let mut sealed = vec![outgoing(&vec![7; len])];
             session.encrypt(&mut sealed);
             assert_eq!(
                 sealed[0].len(),

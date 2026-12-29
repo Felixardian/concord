@@ -9,24 +9,16 @@ use concord_common::sync::lock;
 use concord_common::{LookupIps, Tasks};
 use concord_platform::Platform;
 use concord_proxy::stack::dns;
-use concord_proxy::stack::{
-    DirectRx, GSO_MAX_SEGMENTS, Outbound, RxReturn, Stack, StackConfig, StackDriver, StackRecv,
-    TAILSCALE_MTU,
-};
+use concord_proxy::stack::{DirectRx, RxReturn, Stack, StackConfig, StackDriver, TAILSCALE_MTU};
 use concord_tailscale::Digest;
 use hickory_proto::rr::RecordType;
-use tokio::sync::{oneshot, watch};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::watch;
 
 use super::attempt::GateReject;
-use super::launch::{Attempt, AttemptExit, ManagedNode, NodeSlot};
-use super::probe::{Point, Probes};
+use super::launch::{Attempt, AttemptExit, NodeSlot};
+use super::probe::Probes;
 use super::slot::{ExitReason, GenerationEnv, SlotEvent, TailnetSlot, TunnelUpdate};
 use super::tailnet::{Sink, Wanted, listen_peerapi};
-
-/// Packets handed to the node at a time.
-const BATCH: usize = 128;
-const _: () = assert!(GSO_MAX_SEGMENTS <= BATCH);
 
 /// mihomo's DNS request timeout, for a query to the node's resolver and for the node's own
 /// lookup of a control or relay host.
@@ -158,7 +150,6 @@ pub(crate) struct Tunnel {
     bridge: Arc<Bridge>,
     stack_id: u64,
     addrs: Vec<IpAddr>,
-    send_stop: CancellationToken,
     driver: StackDriver,
 }
 
@@ -177,35 +168,26 @@ impl Tunnel {
         rx: Box<dyn DirectRx>,
         addrs: Vec<IpAddr>,
         tasks: &Tasks,
-    ) -> (
-        Arc<Self>,
-        tokio::task::JoinHandle<()>,
-        oneshot::Receiver<io::Result<()>>,
-        RxReturn,
-    ) {
+    ) -> (Arc<Self>, RxReturn) {
         let wired = Stack::start_with_rx(
             &StackConfig {
                 addrs: addrs.clone(),
                 mtu: TAILSCALE_MTU,
-                gso: true,
             },
             bridge.gen_env.tcp_buffers,
             tasks,
             Some(rx),
         );
         let stack_id = NEXT_STACK_ID.fetch_add(1, Ordering::Relaxed);
-        let send_stop = CancellationToken::new();
         let tunnel = Arc::new(Tunnel {
             stack: wired.stack,
             bridge,
             stack_id,
             addrs,
-            send_stop,
             driver: wired.driver,
         });
         tunnel.carry_node(tasks);
-        let (send, send_done) = tunnel.spawn_send(tasks, wired.recv);
-        (tunnel, send, send_done, wired.rx_return)
+        (tunnel, wired.rx_return)
     }
 
     fn node(&self) -> &Arc<NodeSlot> {
@@ -220,33 +202,6 @@ impl Tunnel {
         });
     }
 
-    fn spawn_send(
-        &self,
-        tasks: &Tasks,
-        mut outgoing: StackRecv,
-    ) -> (
-        tokio::task::JoinHandle<()>,
-        oneshot::Receiver<io::Result<()>>,
-    ) {
-        let bridge = self.bridge.clone();
-        let driver = self.driver.clone();
-        let (done_tx, done_rx) = oneshot::channel();
-        let handle = tasks.with_stop(self.send_stop.clone()).spawn(async move {
-            let outcome = send(&mut outgoing, &bridge, &driver).await;
-            if let Err(err) = &outcome {
-                tracing::warn!("[Tailscale]({}) send ended: {err}", bridge.name);
-            }
-            let _ = done_tx.send(outcome);
-            bridge.probes.hit(Point::SendEnded);
-            driver.wait_exited().await;
-            drop(outgoing);
-        });
-        self.bridge
-            .probes
-            .tell(Point::SendSpawned, || handle.abort_handle());
-        (handle, done_rx)
-    }
-
     pub(super) fn addrs(&self) -> &[IpAddr] {
         &self.addrs
     }
@@ -256,9 +211,7 @@ impl Tunnel {
     }
 
     pub(super) fn usable(&self) -> bool {
-        !self.bridge.attempt.stop.is_cancelled()
-            && !self.send_stop.is_cancelled()
-            && !self.driver.is_finished()
+        !self.bridge.attempt.stop.is_cancelled() && !self.driver.is_stopping()
     }
 
     pub(super) async fn wait_driver_exited(&self) {
@@ -266,7 +219,6 @@ impl Tunnel {
     }
 
     pub(super) fn request_stop(&self) {
-        self.send_stop.cancel();
         self.driver.stop();
     }
 
@@ -351,51 +303,19 @@ impl Drop for Tunnel {
     }
 }
 
-async fn send(outgoing: &mut StackRecv, bridge: &Bridge, driver: &StackDriver) -> io::Result<()> {
-    let node = &bridge.attempt.node;
-    let mut packets: Vec<Outbound> = Vec::with_capacity(BATCH);
-    loop {
-        outgoing.recycle_gso(&mut packets);
-        outgoing.recv_many_gso(&mut packets, BATCH).await?;
-        let mut done = 0;
-        while done < packets.len() {
-            let rest = packets.get(done..).unwrap_or_default();
-            let sent = node.with(|node| {
-                node.send_gso(
-                    rest.iter()
-                        .map(|item| (item.packet.as_ref(), item.gso_size)),
-                )
-            })?;
-            let Some(sent) = sent else {
-                break;
-            };
-            done += sent;
-            if sent == 0 {
-                let room = node.with(ManagedNode::room)?;
-                bridge.probes.hit(Point::SendBlocked);
-                tokio::select! {
-                    biased;
-                    () = driver.wait_exited() => {
-                        return Err(io::Error::from(io::ErrorKind::BrokenPipe));
-                    }
-                    () = room => {}
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::path::PathBuf;
 
     use concord_common::mesh::MeshLogin;
+    use concord_proxy::stack::DirectTx;
     use tokio::sync::Notify;
 
     use super::*;
+    use crate::launch::ManagedNode;
     use crate::slot::{ApplyResult, DirReceipts, StartRequest};
     use crate::tailnet::Tailnet;
-    use crate::test_node::{TestNode, TestState};
+    use crate::test_node::{TestNode, TestState, TestTx};
     use crate::testing::{login_ready, test_env};
 
     #[tokio::test]
@@ -647,7 +567,46 @@ pub(crate) mod tests {
         });
     }
 
+    struct ToNode(Box<dyn DirectRx>, Arc<TestState>);
+
+    impl DirectRx for ToNode {
+        fn open(&mut self) {
+            self.0.open();
+        }
+
+        fn sender(&self) -> Option<Box<dyn DirectTx>> {
+            Some(Box::new(TestTx(self.1.clone())))
+        }
+
+        fn close(&mut self) {
+            self.0.close();
+        }
+
+        fn drain_batches(&mut self, visit: &mut dyn FnMut(&[&[u8]])) {
+            self.0.drain_batches(visit);
+        }
+
+        fn wake(&self) -> Arc<Notify> {
+            self.0.wake()
+        }
+    }
+
     impl Tunnel {
+        /// A stack on `rx` that sends to the test node of `bridge`.
+        pub(crate) fn on_test_node(
+            bridge: Arc<Bridge>,
+            rx: Box<dyn DirectRx>,
+            addrs: Vec<IpAddr>,
+            tasks: &Tasks,
+        ) -> Arc<Self> {
+            let state = bridge.attempt.node.with(|node| match node {
+                ManagedNode::Test(node) => node.state(),
+                ManagedNode::Tailnet(..) => panic!("not a test node"),
+            });
+            let rx = Box::new(ToNode(rx, state.unwrap_or_default()));
+            Self::wire(bridge, rx, addrs, tasks).0
+        }
+
         pub(crate) fn driver_finished(&self) -> bool {
             self.driver.is_finished()
         }

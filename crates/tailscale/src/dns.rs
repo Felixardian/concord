@@ -1,6 +1,7 @@
 //! Split DNS, one whole message in and one out: the tailnet's own names first, then the resolvers
 //! of the longest suffix that routes the name. The device's DNS is never asked.
 
+mod doh;
 mod forward;
 #[cfg(test)]
 mod tests;
@@ -42,13 +43,16 @@ pub(crate) enum DnsError {
     Io(#[from] io::Error),
 }
 
+pub(crate) use doh::{Connections, Doh};
+
 /// Whether an address is reached through the tailnet.
 pub(crate) type InTailnet<'a> = &'a (dyn Fn(IpAddr) -> bool + Send + Sync);
 
-/// Dropping the future ends the query and closes its sockets.
+/// Dropping the future ends the query, but not an HTTP/2 connection that others use as well.
 pub(crate) async fn resolve(
     plan: &DnsPlan,
     env: &dyn Env,
+    doh: &Doh,
     query: &[u8],
     in_tailnet: InTailnet<'_>,
 ) -> Result<Vec<u8>, DnsError> {
@@ -59,7 +63,8 @@ pub(crate) async fn resolve(
     } else {
         match upstreams(plan, &question.name) {
             Some(resolvers) if !is_bonjour(&question.name) => {
-                let forwarded = forward::forward(env, in_tailnet, &question, resolvers, query);
+                let forwarded =
+                    forward::forward(env, Some(doh), in_tailnet, &question, resolvers, query);
                 tokio::time::timeout(DNS_TIMEOUT, forwarded)
                     .await
                     .map_err(|_| DnsError::Timeout)??
@@ -84,7 +89,7 @@ pub(crate) async fn relay(
     let question = Question::read(query).ok_or(DnsError::Query)?;
     let servers = servers.into_iter().map(Resolver::Plain);
     let servers: Vec<Upstream> = servers.map(Upstream::from).collect();
-    forward::forward(env, in_tailnet, &question, &servers, query).await
+    forward::forward(env, None, in_tailnet, &question, &servers, query).await
 }
 
 pub(crate) struct Question {

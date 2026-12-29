@@ -1,6 +1,6 @@
 //! The node of the tests of this crate and of its hosts.
 
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use concord_common::Tasks;
 use concord_common::mesh::MeshPing;
 use concord_common::sync::lock;
-use concord_proxy::stack::DirectRx;
+use concord_proxy::stack::{DirectRx, DirectTx};
 use concord_tailscale::Traffic;
 use tokio::sync::{Notify, oneshot};
 
@@ -25,6 +25,7 @@ pub struct HandoverLog {
     pub rx_dropped: AtomicBool,
     pub on_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pause_once: AtomicBool,
+    pub panic_once: AtomicBool,
     release_visit: (Mutex<bool>, std::sync::Condvar),
 }
 
@@ -48,7 +49,7 @@ impl Drop for ReleaseOnDrop {
     }
 }
 
-struct ControlledRx(Arc<HandoverLog>);
+struct ControlledRx(Arc<HandoverLog>, Arc<TestState>);
 
 impl DirectRx for ControlledRx {
     fn open(&mut self) {
@@ -58,6 +59,10 @@ impl DirectRx for ControlledRx {
         if let Some(hook) = hook {
             hook();
         }
+    }
+
+    fn sender(&self) -> Option<Box<dyn DirectTx>> {
+        Some(Box::new(TestTx(self.1.clone())))
     }
 
     fn close(&mut self) {
@@ -70,6 +75,10 @@ impl DirectRx for ControlledRx {
     }
 
     fn drain_batches(&mut self, visit: &mut dyn FnMut(&[&[u8]])) {
+        assert!(
+            !self.0.panic_once.swap(false, Ordering::SeqCst),
+            "a test had the driver panic"
+        );
         if self.0.pause_once.swap(false, Ordering::SeqCst) {
             self.0.in_visit.store(true, Ordering::SeqCst);
             lock(&self.0.events).push("visit_enter");
@@ -101,6 +110,23 @@ impl Drop for ControlledRx {
     }
 }
 
+pub(crate) struct TestTx(pub(crate) Arc<TestState>);
+
+impl DirectTx for TestTx {
+    fn has_room(&self) -> bool {
+        let blocked = self.0.block_send.load(Ordering::SeqCst);
+        self.0.held_back.fetch_or(blocked, Ordering::SeqCst);
+        !blocked
+    }
+
+    fn send(&mut self, head: &[u8], payload: &[IoSlice<'_>], _segment: u16) {
+        if let Some(hook) = lock(&self.0.on_send).as_ref() {
+            let parts = payload.iter().flat_map(|part| part.iter());
+            hook(&head.iter().chain(parts).copied().collect::<Vec<u8>>());
+        }
+    }
+}
+
 pub type SendHook = Box<dyn Fn(&[u8]) + Send + Sync>;
 pub type Reply<T> = oneshot::Sender<io::Result<T>>;
 pub type DnsHook = Box<dyn Fn(&[u8], Reply<Vec<u8>>) + Send + Sync>;
@@ -120,6 +146,8 @@ pub struct TestState {
     pub dropped: AtomicBool,
     pub handover: Arc<HandoverLog>,
     pub block_send: AtomicBool,
+    /// Whether a stack has been told that there is no room.
+    pub held_back: AtomicBool,
     pub on_send: Mutex<Option<SendHook>>,
     pub on_dns: Mutex<Option<DnsHook>>,
     pub on_ask: Mutex<Option<AskHook>>,
@@ -158,25 +186,13 @@ impl TestNode {
         Self::new(Arc::new(state))
     }
 
-    pub(crate) fn send_gso<'p>(
-        &self,
-        packets: impl IntoIterator<Item = (&'p [u8], u16)>,
-    ) -> Option<usize> {
-        if self.state.block_send.load(Ordering::SeqCst) {
-            return Some(0);
-        }
-        let mut n = 0;
-        for (pkt, _) in packets {
-            if let Some(cb) = lock(&self.state.on_send).as_ref() {
-                cb(pkt);
-            }
-            n += 1;
-        }
-        Some(n)
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> Arc<TestState> {
+        self.state.clone()
     }
 
     pub(crate) fn ready(self) -> (ManagedNode, Box<dyn DirectRx>) {
-        let rx = ControlledRx(self.state.handover.clone());
+        let rx = ControlledRx(self.state.handover.clone(), self.state.clone());
         (ManagedNode::Test(self), Box::new(rx))
     }
 

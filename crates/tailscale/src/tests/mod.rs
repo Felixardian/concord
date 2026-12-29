@@ -3,6 +3,7 @@
 mod lock;
 mod login;
 mod network;
+mod resolver;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
@@ -321,7 +322,12 @@ impl Running {
     }
 
     fn send(&self, packet: &[u8]) -> Option<usize> {
-        self.node.outbound().send(self.epoch, [(packet, 0)])
+        let outbound = self.inbound.outbound();
+        let room = outbound.has_room()?;
+        if room {
+            outbound.send(packet, &[], 0);
+        }
+        Some(usize::from(room))
     }
 
     async fn arrived(&mut self) -> Vec<u8> {

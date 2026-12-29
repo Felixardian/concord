@@ -51,7 +51,7 @@ async fn a_new_interface_retests_the_groups_in_use() {
     assert_eq!(used, ["a", "c", "balanced", "unscheduled"]);
 
     let all = ["a", "b", "c", "d", "idle", "balanced", "unscheduled"];
-    rig.out.network_changed();
+    rig.out.network_changed(None);
     settle().await;
     assert_eq!(
         connects(&rig, &all),
@@ -62,7 +62,7 @@ async fn a_new_interface_retests_the_groups_in_use() {
     for node in ["a", "c"] {
         rig.book.get(node).fail.store(true, Ordering::SeqCst);
     }
-    rig.out.reset_network();
+    rig.out.reset_network(None);
     settle().await;
     assert_eq!(connects(&rig, &all), [2, 2, 2, 2, 1, 1, 0]);
     assert_eq!([rig.leaf("fast"), rig.leaf("first")], ["b", "d"]);
@@ -91,7 +91,7 @@ proxy-groups:
     settle().await;
     rig.leaf("fast");
     let before = connects(&rig, &["a"])[0];
-    rig.out.reset_network();
+    rig.out.reset_network(None);
     settle().await;
     assert_eq!(connects(&rig, &["a"]), [before + 1]);
 }
@@ -116,12 +116,12 @@ async fn interrupted(change: impl Fn(&Outbounds), times: usize) -> Vec<i32> {
 
 #[tokio::test(start_paused = true)]
 async fn a_round_a_dns_change_interrupts_runs_again() {
-    assert_eq!(interrupted(Outbounds::network_changed, 1).await, [20]);
+    assert_eq!(interrupted(|out| out.network_changed(None), 1).await, [20]);
 }
 
 #[tokio::test(start_paused = true)]
 async fn interface_changes_in_a_row_leave_one_result_from_the_last() {
-    assert_eq!(interrupted(Outbounds::reset_network, 3).await, [20]);
+    assert_eq!(interrupted(|out| out.reset_network(None), 3).await, [20]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -133,6 +133,6 @@ async fn no_test_starts_on_the_new_network_before_the_old_sessions_are_gone() {
     *lock(&rig.book.get("a").on_reset) = Some(Box::new(move || {
         lock(&seen).push(out.upgrade().unwrap().shared.network.is_held());
     }));
-    rig.out.reset_network();
+    rig.out.reset_network(None);
     assert_eq!(*lock(&held), [true]);
 }

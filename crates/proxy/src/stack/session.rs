@@ -252,7 +252,6 @@ mod tests {
             &StackConfig {
                 addrs: vec![ADDR.into()],
                 mtu: 1400,
-                gso: false,
             },
             None,
             &crate::testing::test_tasks(),
@@ -306,7 +305,6 @@ mod tests {
             &StackConfig {
                 addrs: vec![ADDR.into()],
                 mtu: 1400,
-                gso: false,
             },
             None,
             &crate::testing::test_tasks(),
@@ -595,7 +593,6 @@ mod tests {
             &StackConfig {
                 addrs: vec![ADDR.into()],
                 mtu: 1400,
-                gso: false,
             },
             None,
             &crate::testing::test_tasks(),

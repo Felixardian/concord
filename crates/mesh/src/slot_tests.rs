@@ -510,9 +510,7 @@ pub(super) fn stub_tunnel(tasks: &Tasks, stop: &CancellationToken) -> Arc<Tunnel
     };
     let (bridge, ..) = Bridge::new(start);
     let rx: Box<dyn DirectRx> = Box::new(MatrixRx(Arc::new(Notify::new())));
-    let (tunnel, _send, _send_done, _rx_return) =
-        Tunnel::wire(bridge, rx, vec![IpAddr::from([100, 64, 0, 1])], tasks);
-    tunnel
+    Tunnel::on_test_node(bridge, rx, vec![IpAddr::from([100, 64, 0, 1])], tasks)
 }
 
 fn closed_tracker() -> TaskTracker {
@@ -1966,9 +1964,7 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier() {
         });
         assert!(attempt.node.launch(|| node.ready()).is_some());
         let rx: Box<dyn DirectRx> = Box::new(MatrixRx(Arc::new(Notify::new())));
-        let (tunnel, _send, _send_done, _rx_return) =
-            Tunnel::wire(bridge, rx, vec![IpAddr::from([100, 64, 0, 1])], node_tasks);
-        tunnel
+        Tunnel::on_test_node(bridge, rx, vec![IpAddr::from([100, 64, 0, 1])], node_tasks)
     }
 
     let tasks = Tasks::current(Default::default(), Default::default());

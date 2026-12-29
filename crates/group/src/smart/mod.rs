@@ -7,9 +7,17 @@ mod book;
 #[cfg(test)]
 mod diff_tests;
 mod flow;
-mod latency;
+#[cfg(test)]
+mod learning_tests;
+mod memory;
+#[cfg(test)]
+mod memory_tests;
 mod node;
 mod owner;
+mod record;
+mod redial;
+#[cfg(test)]
+mod redial_tests;
 #[cfg(test)]
 mod replay_tests;
 mod select;
@@ -18,16 +26,16 @@ mod site;
 mod site_tests;
 mod stamp;
 #[cfg(test)]
-mod tail_tests;
-#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod timeline_tests;
+mod wait;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use concord_common::Network;
 use concord_common::sync::lock;
 use smallvec::SmallVec;
 use std::sync::Mutex;
@@ -36,31 +44,40 @@ use std::sync::Mutex;
 pub(crate) use book::take_align_scans;
 use book::{Book, Failure};
 pub use flow::{FlowEnd, FlowTap};
+pub use memory::SmartMemory;
+pub(crate) use memory::{Learned, Left, Salt, Stored, Unsaved};
 #[cfg(test)]
 pub(crate) use node::take_exp2_calls;
 pub use owner::SmartFlow;
 pub(crate) use owner::{CandidateView, Owner, answered, run};
 #[cfg(test)]
 pub(crate) use owner::{set_candidates_mid_scan, take_table_builds};
-use select::Row;
+pub use redial::{Budget, Cut, Redial, Slow, Verdict};
 #[cfg(test)]
 pub(crate) use select::take_row_allocs;
+use select::{Move, Row, Scorer, Summary};
+pub use site::SiteKey;
+pub(crate) use site::hashed;
 pub use stamp::Stamp;
+use wait::{UNKNOWN_SLOWER, Wait};
 
 const DEFAULT_HALF_LIFE: Duration = Duration::from_secs(300);
 const RTO_FLOOR: Duration = Duration::from_secs(1);
+const RTO_VARIATION_MIN: Duration = Duration::from_millis(200);
 
 const SITE_TTL: Duration = Duration::from_secs(3600);
 const NO_RESPONSE: Duration = Duration::from_secs(3);
 const SITE_LIMIT: usize = 4096;
+const SITE_KEPT: usize = 1024;
 const EJECT_BASE: Duration = Duration::from_secs(30);
 const EJECT_MAX: Duration = Duration::from_secs(300);
 const EJECT_DECAY: Duration = Duration::from_secs(10);
-const RTT_ALPHA: f64 = 1.0 / 8.0;
-const RTT_BETA: f64 = 1.0 / 4.0;
+const RTT_ALPHA: f32 = 1.0 / 8.0;
+const RTT_BETA: f32 = 1.0 / 4.0;
 const T_FAIL_GAIN: f64 = 1.0 / 8.0;
 const SITE_PROBLEM_NODES: usize = 3;
 const ESCALATION_SITES: usize = 2;
+const TRIAL_MISSES: u8 = 2;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Settings {
@@ -119,6 +136,19 @@ pub(crate) enum FailKind {
     Other,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Failed {
+    pub kind: FailKind,
+    pub elapsed: Duration,
+    pub cut: Cut,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Traffic {
+    pub network: Network,
+    pub site: Option<SiteKey>,
+}
+
 pub(crate) struct SmartState {
     settings: Settings,
     book: Mutex<Book>,
@@ -126,20 +156,18 @@ pub(crate) struct SmartState {
 }
 
 impl SmartState {
-    pub fn new(settings: Settings) -> Arc<SmartState> {
+    pub fn new(settings: Settings, salt: Salt) -> Arc<SmartState> {
         Arc::new(SmartState {
             settings,
-            book: Mutex::new(Book::default()),
+            book: Mutex::new(Book::new(salt)),
             flows: AtomicU64::new(0),
         })
     }
 
-    /// TCP with a site key, or UDP (`site` `None`). `touch` false is read-only: no memory update, no judgement
-    /// and no actions. `candidates` is every member, ejected ones included.
     pub fn pick(
         &self,
         now: Stamp,
-        site: Option<&str>,
+        flow: Traffic,
         candidates: &CandidateView<'_>,
         pin: Option<&str>,
         touch: bool,
@@ -148,165 +176,211 @@ impl SmartState {
         let mut book = lock(&self.book);
         let mut actions = Actions::default();
         if touch {
-            book.sites.expire(now);
+            book.side_mut(flow.network).sites.expire(now);
             actions.merge(book.judge_overdue(now, settings));
         }
         let aligned = if touch {
-            book.ensure_aligned(candidates, now)
+            book.ensure_aligned(flow.network, candidates, now)
         } else {
-            book.is_synced(candidates)
+            book.side(flow.network).is_synced(candidates)
         };
-        let tolerance = f64::from(settings.tolerance_ms);
-        let summarize = |book: &Book, runner_up| {
-            select::summarize(
-                &book.nodes,
-                aligned,
-                now,
-                candidates,
-                settings.half_life,
-                book.default.as_deref(),
-                tolerance,
-                runner_up,
-            )
-        };
-        let mut cached = book.cached(candidates);
+        let mut cached = book.side(flow.network).cached(candidates);
         if touch && cached.is_none() {
-            let summary = summarize(&book, true);
+            let summary = self.summarize(&book, flow.network, aligned, candidates, now);
             let default = candidates.name(summary.global);
             let runner_up = summary.runner_up.and_then(|i| candidates.name(i));
-            book.track_default_names(default, runner_up, &mut actions);
-            book.remember(candidates, summary);
+            let side = book.side_mut(flow.network);
+            side.track_default_names(default, runner_up, &mut actions);
+            side.remember(candidates, summary);
             cached = Some(summary);
         }
+        if touch && let Some(site) = flow.site {
+            book.side_mut(flow.network).sites.renew(site, now);
+        }
         if let Some(index) = pin.and_then(|pin| candidates.index_of(pin)) {
-            if !select::is_ejected(&book.nodes, aligned, index, candidates.name(index), now) {
+            if !self
+                .scorer(&book, flow.network, aligned, candidates, now)
+                .ejected(index)
+            {
                 return (index, finish(&mut book, touch, actions));
             }
             actions.revoke_pin |= touch;
         }
-        let summary = |runner_up| cached.unwrap_or_else(|| summarize(&book, runner_up));
-        let entry = site.and_then(|site| book.sites.live(site, now));
-        let live = entry.is_some();
-        let (index, trial) = if let Some(entry) = entry {
-            let current = candidates
-                .site_index(&entry.node, cached.map(|s| s.global))
-                .filter(|&index| {
-                    !select::is_ejected(&book.nodes, aligned, index, candidates.name(index), now)
-                });
-            if let Some(index) = current
-                && (entry.problem || !entry.is_demoted(&entry.node))
-            {
-                let slower = entry
-                    .latency
-                    .as_ref()
-                    .filter(|_| !entry.problem)
-                    .and_then(|l| l.slowdown(candidates.learning_id(index), now));
-                if let Some((reason, ms)) = slower
-                    && let Some(next) = summary(true).faster(
-                        &book.nodes,
-                        candidates,
-                        entry,
-                        now,
-                        ms / candidates.factor(index),
-                        settings,
-                    )
-                {
-                    (next, Some(reason))
-                } else {
-                    (index, None)
-                }
-            } else {
-                let rows = select::rows(&book.nodes, now, candidates, settings.half_life);
-                let index = select::site_choice(
-                    &rows,
-                    entry,
-                    book.default.as_deref(),
-                    tolerance,
-                    summary(false).global,
-                );
-                (index, None)
-            }
-        } else {
-            (summary(false).global, None)
+        let summary = || {
+            cached.unwrap_or_else(|| self.summarize(&book, flow.network, aligned, candidates, now))
+        };
+        let choice = match flow.site {
+            Some(site) => self.place(&book, flow.network, site, aligned, candidates, now, summary),
+            None => Move::to(summary().global),
         };
         if touch
-            && let Some(site) = site
-            && let Some(name) = candidates.name(index)
+            && let Some(site) = flow.site
+            && let Some(name) = candidates.name(choice.to)
         {
-            let entry = if live {
-                book.sites.renew(site, now)
+            let sites = &mut book.side_mut(flow.network).sites;
+            let entry = if sites.get(site).is_some() {
+                sites.get_mut(site)
             } else {
-                Some(book.sites.insert(site, name, now))
+                Some(sites.insert(site, name, now))
             };
             if let Some(entry) = entry {
-                entry.select(
-                    name,
-                    candidates.learning_id(index),
-                    candidates.probe_ms(index),
-                    trial,
-                    self.flows.load(Ordering::Relaxed),
-                );
+                entry.select(name, choice.trial);
             }
         }
-        (index, finish(&mut book, touch, actions))
+        (choice.to, finish(&mut book, touch, actions))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of one pick, borrowed from different owners"
+    )]
+    fn place(
+        &self,
+        book: &Book,
+        network: Network,
+        site: SiteKey,
+        aligned: bool,
+        candidates: &CandidateView<'_>,
+        now: Stamp,
+        summary: impl Fn() -> Summary,
+    ) -> Move {
+        let side = book.side(network);
+        let scorer = self.scorer(book, network, aligned, candidates, now);
+        let tolerance = f64::from(self.settings.tolerance_ms);
+        let Some(entry) = side.sites.get(site) else {
+            let global = summary().global;
+            return Move::to(
+                self.beside_tcp(book, network, site, &scorer, global)
+                    .unwrap_or(global),
+            );
+        };
+        let default = side.cached(candidates).map(|summary| summary.global);
+        let current = candidates
+            .site_index(&entry.node, default)
+            .filter(|&index| !scorer.ejected(index));
+        if entry.is_aged(now) {
+            let current = current.filter(|&index| candidates.is_alive(index));
+            return Move::to(current.unwrap_or_else(|| summary().global));
+        }
+        if let Some(index) = current
+            && (entry.problem || !entry.is_demoted(&entry.node))
+        {
+            if entry.problem || !entry.has_waited() || candidates.is_ambiguous(index) {
+                return Move::to(index);
+            }
+            return scorer
+                .better(entry, index, summary(), side.misses, tolerance)
+                .unwrap_or(Move::to(index));
+        }
+        Move::to(select::site_choice(
+            &scorer.rows(Some(entry)),
+            entry,
+            side.default.as_deref(),
+            tolerance,
+            summary().global,
+        ))
+    }
+
+    /// The member TCP flows to the site use, for the first UDP flow to it, so that both leave by one address.
+    /// Not when UDP has its own reasons for another default.
+    fn beside_tcp(
+        &self,
+        book: &Book,
+        network: Network,
+        site: SiteKey,
+        scorer: &Scorer<'_, '_>,
+        global: usize,
+    ) -> Option<usize> {
+        if network == Network::Tcp || scorer.view.name(global) != book.tcp.default.as_ref() {
+            return None;
+        }
+        let entry = book.tcp.sites.get(site)?;
+        let index = scorer.view.index_of(&entry.node)?;
+        (!entry.is_aged(scorer.now) && !scorer.ejected(index)).then_some(index)
+    }
+
+    fn scorer<'a, 'm>(
+        &self,
+        book: &'a Book,
+        network: Network,
+        aligned: bool,
+        view: &'a CandidateView<'m>,
+        now: Stamp,
+    ) -> Scorer<'a, 'm> {
+        Scorer {
+            nodes: &book.side(network).nodes,
+            aligned,
+            view,
+            now,
+            half_life: self.settings.half_life,
+        }
+    }
+
+    fn summarize(
+        &self,
+        book: &Book,
+        network: Network,
+        aligned: bool,
+        candidates: &CandidateView<'_>,
+        now: Stamp,
+    ) -> Summary {
+        let previous = book.side(network).default.as_ref();
+        self.scorer(book, network, aligned, candidates, now)
+            .summarize(
+                previous.or(book.tcp.default.as_ref()).map(|name| &**name),
+                f64::from(self.settings.tolerance_ms),
+            )
     }
 
     #[cfg(test)]
     pub fn default_index(&self, now: Stamp, candidates: &CandidateView<'_>) -> usize {
         let book = lock(&self.book);
-        let aligned = book.is_synced(candidates);
-        select::summarize(
-            &book.nodes,
-            aligned,
-            now,
-            candidates,
-            self.settings.half_life,
-            book.default.as_deref(),
-            f64::from(self.settings.tolerance_ms),
-            false,
-        )
-        .global
+        let aligned = book.tcp.is_synced(candidates);
+        self.summarize(&book, Network::Tcp, aligned, candidates, now)
+            .global
     }
 
     pub fn dial_failed(
         &self,
         now: Stamp,
-        node: &str,
-        site: Option<&str>,
-        kind: FailKind,
-        elapsed: Duration,
+        node: &Arc<str>,
+        flow: Traffic,
+        failed: Failed,
         corroborated: bool,
     ) -> Actions {
         let mut book = lock(&self.book);
-        let node = book.arc(node);
-        let site: Option<Arc<str>> = site.map(Arc::from);
-        let failure = |site_level| Failure {
+        if failed.cut != Cut::No {
+            book.dial_cut(node);
+        }
+        let failure = Failure {
             node: node.clone(),
-            site: site.clone(),
-            site_level,
+            network: flow.network,
+            site: flow.site,
+            site_level: failed.kind == FailKind::TargetRefused,
+            cut: failed.cut,
         };
-        let mut actions = match kind {
-            FailKind::TargetRefused if site.is_some() => {
-                book.report(now, failure(true), elapsed, corroborated, &self.settings)
-            }
-            FailKind::TargetRefused => Actions::default(),
-            FailKind::Refused => book.report(now, failure(false), elapsed, true, &self.settings),
-            FailKind::Timeout | FailKind::Other => {
-                book.report(now, failure(false), elapsed, corroborated, &self.settings)
+        let actions = match failed.kind {
+            FailKind::TargetRefused if flow.site.is_none() => Actions::default(),
+            kind => {
+                let corroborated = corroborated || kind == FailKind::Refused;
+                book.report(now, failure, failed.elapsed, corroborated, &self.settings)
             }
         };
-        actions.merge(book.finish(Actions::default()));
-        actions
+        book.finish(actions)
+    }
+
+    pub fn dial_cut(&self, node: &Arc<str>) {
+        lock(&self.book).dial_cut(node);
     }
 
     pub fn dial_succeeded(
         &self,
         now: Stamp,
         node: &Arc<str>,
-        site: Option<(&Arc<str>, u64)>,
+        site: Option<(SiteKey, u64)>,
         elapsed: Duration,
-    ) -> bool {
-        lock(&self.book).dial_succeeded(now, node, site, elapsed, &self.settings)
+    ) {
+        lock(&self.book).dial_succeeded(now, node, site, elapsed);
     }
 
     pub fn probe_round(&self, now: Stamp, results: &[(Arc<str>, bool)]) -> Actions {
@@ -326,8 +400,10 @@ impl SmartState {
         if let [(name, false)] = results {
             let failure = Failure {
                 node: name.clone(),
+                network: Network::Tcp,
                 site: None,
                 site_level: false,
+                cut: Cut::No,
             };
             actions.merge(book.report(now, failure, settings.probe_timeout, false, settings));
             return book.finish(actions);
@@ -338,14 +414,7 @@ impl SmartState {
         }
         actions.merge(book.book_pending(now, settings));
         for (name, ok) in results {
-            if *ok {
-                book.answered_test(name);
-                let node = book.node_mut(name, now);
-                actions.refresh |= node.penalized();
-                node.probe_success(now, settings.half_life);
-            } else {
-                book.node_failure(now, name, settings.probe_timeout, settings, &mut actions);
-            }
+            book.tested(now, name, *ok, settings, &mut actions);
         }
         book.finish(actions)
     }
@@ -378,13 +447,24 @@ impl SmartState {
         })
     }
 
-    pub fn reset_network(&self) {
+    /// Forgets what failed, and on another network what was waited too, which it then returns.
+    pub fn reset_network(&self, stays: bool) -> Option<Learned> {
         let mut book = lock(&self.book);
-        book.reset(self.flows.load(Ordering::Relaxed));
+        let learned = (!stays).then(|| book.learned());
+        book.reset(self.flows.load(Ordering::Relaxed), stays, Stamp::now());
+        learned
+    }
+
+    /// What was learned on this network. The first time on it, `stored` is what the file holds of it.
+    pub fn sync_memory(&self, stored: Option<&[u8]>) -> Learned {
+        let mut book = lock(&self.book);
+        let learned = book.learned();
+        book.recall(stored);
+        learned
     }
 
     /// How long until the choice a read-only pick without a site makes can change with time alone: the soonest
-    /// end of an ejection or dial correction, or the first time decaying penalties change the winner. `None`
+    /// end of an ejection, or the first time decaying penalties change the winner. `None`
     /// when only evidence, a test or a member change can change it.
     pub fn next_change(
         &self,
@@ -393,23 +473,41 @@ impl SmartState {
         pin: Option<&str>,
     ) -> Option<Duration> {
         let book = lock(&self.book);
-        select::next_change(
-            &book.nodes,
-            now,
-            candidates,
-            self.settings.half_life,
-            book.default.as_deref(),
-            f64::from(self.settings.tolerance_ms),
-            pin.and_then(|pin| candidates.index_of(pin)),
-        )
+        self.scorer(&book, Network::Tcp, false, candidates, now)
+            .next_change(
+                book.tcp.default.as_deref(),
+                f64::from(self.settings.tolerance_ms),
+                pin.and_then(|pin| candidates.index_of(pin)),
+            )
     }
 
-    /// The time one connect attempt through `node` is given: its connect time's RFC 6298 retransmission timeout,
-    /// at least `RTO_FLOOR`. `None` before the first connect sample.
-    pub fn connect_budget(&self, node: &str) -> Option<Duration> {
+    pub fn connect_budget(&self, node: &str, site: Option<SiteKey>, tests: Option<u16>) -> Budget {
+        let tested = f32::from(tests.unwrap_or(0)) * UNKNOWN_SLOWER;
+        let duration = |ms: f32| Duration::try_from_secs_f32(ms / 1000.0).unwrap_or(RTO_FLOOR);
         let book = lock(&self.book);
-        let rto = book.nodes.get(node)?.connect?.rto_ms();
-        Some(Duration::try_from_secs_f64(rto / 1000.0).map_or(RTO_FLOOR, |rto| rto.max(RTO_FLOOR)))
+        let state = book.tcp.nodes.get(node);
+        let Some((state, connect)) = state.and_then(|state| Some((state, state.connect?))) else {
+            return Budget {
+                full: duration(tested).max(RTO_FLOOR),
+                ..Budget::default()
+            };
+        };
+        let full = duration(connect.rto_ms()).max(RTO_FLOOR);
+        let usual = site
+            .and_then(|site| book.tcp.sites.get(site)?.wait(node))
+            .map_or(0.0, Wait::rto_ms);
+        let ms = connect.short_rto_ms().max(usual).max(tested);
+        let doubled = 1_u32.checked_shl(state.cuts.into()).unwrap_or(u32::MAX);
+        let short = duration(ms).saturating_mul(doubled);
+        Budget {
+            short: Some(short.min(full)),
+            full,
+            cut: if state.cuts == 0 {
+                Cut::First
+            } else {
+                Cut::Again
+            },
+        }
     }
 
     /// Snapshot the live alternatives through the first certain route. Walking a group
@@ -425,7 +523,7 @@ impl SmartState {
         let mut live = SmallVec::new();
         for (index, name) in names.enumerate() {
             if exclude.contains(name)
-                || select::state_of(&book.nodes, index, name)
+                || select::state_of(&book.tcp.nodes, index, name)
                     .0
                     .is_some_and(|state| state.ejected(now))
             {
@@ -444,14 +542,17 @@ impl SmartState {
     pub fn retry_order(
         &self,
         now: Stamp,
+        site: Option<SiteKey>,
         candidates: &CandidateView<'_>,
         exclude: &[Arc<str>],
     ) -> Vec<usize> {
         let book = lock(&self.book);
-        let rows = select::rows(&book.nodes, now, candidates, self.settings.half_life);
+        let rows = self
+            .scorer(&book, Network::Tcp, false, candidates, now)
+            .rows(site.and_then(|site| book.tcp.sites.get(site)));
         let open = |row: &Row<'_>| !exclude.contains(row.name);
         let tolerance = f64::from(self.settings.tolerance_ms);
-        let first = select::default_of(&rows, book.default.as_deref(), tolerance, open);
+        let first = select::default_of(&rows, book.tcp.default.as_deref(), tolerance, open);
         let mut order: Vec<usize> = Vec::with_capacity(rows.len());
         if let Some(index) = first {
             order.push(index);
@@ -484,9 +585,15 @@ impl SmartState {
         order
     }
 
-    pub fn flow(self: &Arc<Self>, node: Arc<str>, site: Arc<str>, tls: bool) -> FlowTap {
+    pub fn flow(
+        self: &Arc<Self>,
+        node: Arc<str>,
+        site: SiteKey,
+        network: Network,
+        handshake: bool,
+    ) -> FlowTap {
         let id = self.flows.fetch_add(1, Ordering::Relaxed);
-        FlowTap::new(self.clone(), id, node, site, tls)
+        FlowTap::new(self.clone(), id, node, site, network, handshake)
     }
 
     pub(super) fn flow_uploaded(&self, flow: &flow::FlowRef<'_>, now: Stamp) {

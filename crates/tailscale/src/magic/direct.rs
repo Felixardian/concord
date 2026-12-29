@@ -15,7 +15,7 @@ use ts_packet::PacketMut;
 
 use super::netcheck::{self, Input, Netcheck, Output, Start};
 use super::portmap::{Mapper, Wanted};
-use super::socket::{Broken, Socket, Sockets};
+use super::socket::{Broken, Buffers, Socket, Sockets};
 use super::{relay, stun};
 use crate::types::{EndpointKind, Env, LocalEndpoint, Mappers, RegionId, RelayMap, Transport};
 
@@ -381,6 +381,10 @@ impl Direct {
         self.sockets.send(to, packets)
     }
 
+    pub(super) fn release_buffers(&mut self) {
+        self.sockets.buffers = Buffers::default();
+    }
+
     pub(super) fn is_full(&self) -> bool {
         self.sockets.is_full()
     }
@@ -463,6 +467,7 @@ impl Direct {
                 self.sockets = Sockets {
                     v4: v4.ok().map(Socket::new),
                     v6: v6.ok().map(Socket::new),
+                    ..Sockets::default()
                 };
                 self.state = State::Bound(now);
                 self.check(now);
@@ -522,6 +527,10 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    pub(in crate::magic) fn receive_buffer(direct: &mut Direct) -> &mut Vec<u8> {
+        &mut direct.sockets.buffers.single
     }
 
     #[tokio::test]

@@ -56,7 +56,7 @@ async fn tested(outbounds: &Arc<Outbounds>, target: SocketAddr, name: &str) {
     assert!(tested.value > 0, "{name}");
 }
 
-async fn web() -> SocketAddr {
+pub(super) async fn web() -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

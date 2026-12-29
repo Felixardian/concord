@@ -167,6 +167,7 @@ impl Group {
                 parts.max_failed,
                 parts.interval,
                 parts.test_timeout,
+                *parts.shared.memory.salt(),
             )),
             _ => None,
         };
@@ -316,7 +317,7 @@ impl Group {
                     .selections
                     .restore_provider_pick(&self.parts.name, pick);
                 *pending = None;
-            } else if !self.awaiting_provider(&next) {
+            } else if !self.awaits_provider(&next) {
                 *pending = None;
             }
         }
@@ -340,7 +341,7 @@ impl Group {
         self.lists(members, proxy) || self.is_dropped(members, proxy)
     }
 
-    fn awaiting_provider(&self, members: &Members) -> bool {
+    pub(crate) fn awaits_provider(&self, members: &Members) -> bool {
         self.parts
             .uses
             .iter()
@@ -353,7 +354,7 @@ impl Group {
         if self.keeps(&members, proxy) {
             return true;
         }
-        if self.awaiting_provider(&members) {
+        if self.awaits_provider(&members) {
             *lock(&self.rebuild) = Some(proxy.to_owned());
         }
         false

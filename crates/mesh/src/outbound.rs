@@ -689,9 +689,7 @@ mod tests {
                 .unwrap();
         }
         let rx: Box<dyn DirectRx> = Box::new(IdleRx(Arc::new(Notify::new())));
-        let (tunnel, _send, _send_done, _rx_return) =
-            Tunnel::wire(bridge, rx, vec![IpAddr::from([100, 64, 0, 1])], node_tasks);
-        tunnel
+        Tunnel::on_test_node(bridge, rx, vec![IpAddr::from([100, 64, 0, 1])], node_tasks)
     }
 
     #[tokio::test]
@@ -1773,9 +1771,7 @@ mod tests {
         rx: Box<dyn DirectRx>,
     ) -> Arc<Tunnel> {
         let bridge = outbound_test_bridge(slot, attempt, stop);
-        let (tunnel, _send, _send_done, _rx_return) =
-            Tunnel::wire(bridge, rx, vec![IpAddr::from([100, 64, 0, 1])], node_tasks);
-        tunnel
+        Tunnel::on_test_node(bridge, rx, vec![IpAddr::from([100, 64, 0, 1])], node_tasks)
     }
 
     fn outbound_test_bridge(
@@ -2901,7 +2897,7 @@ mod tests {
             links: &[],
         }), ApplyResult::Applied));
         let stop2 = CancellationToken::new();
-        let (v1, _send, _sent, _returned) = Tunnel::wire(
+        let v1 = Tunnel::on_test_node(
             bridge,
             Box::new(rx),
             vec![Ipv4Addr::new(100, 64, 0, 1).into()],
@@ -3040,7 +3036,7 @@ mod tests {
             exit: AttemptExit::inert(),
             platform: test_platform(),
         });
-        let (v2, _send2, _send_done2, _rx_ret2) = Tunnel::wire(
+        let v2 = Tunnel::on_test_node(
             bridge2.clone(),
             Box::new(IdleRx(Arc::new(Notify::new()))),
             vec![IpAddr::from([100, 64, 0, 1])],
@@ -3307,7 +3303,7 @@ mod tests {
             exit: AttemptExit::inert(),
             platform: test_platform(),
         });
-        let (v2, _send2, _send_done2, _rx_ret2) = Tunnel::wire(
+        let v2 = Tunnel::on_test_node(
             bridge2.clone(),
             Box::new(IdleRx(Arc::new(Notify::new()))),
             vec![IpAddr::from([100, 64, 0, 1])],

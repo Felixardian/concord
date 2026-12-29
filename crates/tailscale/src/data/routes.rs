@@ -15,9 +15,9 @@ pub(crate) struct Routes {
 }
 
 impl Routes {
-    pub(crate) fn new(peers: &[Peer], exit: Option<NodeId>) -> Self {
+    pub(crate) fn new<'p>(peers: impl IntoIterator<Item = &'p Peer>, exit: Option<NodeId>) -> Self {
         let mut peers: Vec<&Peer> = peers
-            .iter()
+            .into_iter()
             .filter(|peer| peer.disco.is_some() || peer.home_relay.is_some() || peer.wireguard_only)
             .collect();
         // Equal prefixes go to an address's owner, then to the lowest ID: Go's scores are all unset.

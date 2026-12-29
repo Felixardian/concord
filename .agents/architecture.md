@@ -71,9 +71,12 @@ The control crates take what they need below `api` from the crate that owns it: 
    and load-balance groups on the chain. A chain through a smart group is the exception (`tunnel/src/smart.rs`):
    after a node-level failure (a timeout, a refused connect or another node error, not a target refusal) the
    group's next member is dialed, at most four more within the same 5 s, ejected members last. An attempt that a
-   member not yet tried, not ejected and with a route could still follow is bounded by the RTO of its member's
-   connect time (at least 1 s); a member that ran out of that bound while another then connected is reported as
-   failed. A group a selection holds on one member is not
+   member not yet tried, not ejected and with a route could still follow is bounded by what its member's connects
+   usually take, never above their RTO (at least 1 s); a member that ran out of that bound while another then
+   connected in its usual time is reported as failed. What a member left of its RTO is kept for it: the last other
+   member gets the time beyond that, and then the dial goes back to those it left early
+   (`group/src/smart/redial.rs`). Two of a dial that ran out, one of them before its RTO, mean a slow local network:
+   none is reported, and those left early get a longer bound next time. A group a selection holds on one member is not
    redialed.
 6. Track: the connection is registered in `ConnTable`, which owns metering and cancellation; dropping the
    registration removes it.

@@ -22,7 +22,6 @@ mod tests {
             let config = StackConfig {
                 addrs: Vec::new(),
                 mtu: 1400,
-                gso: false,
             };
             let ceilings = NonZeroU32::new(receive)
                 .zip(NonZeroU32::new(send))

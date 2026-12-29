@@ -9,6 +9,7 @@ use concord_common::mesh::MeshClaims;
 use concord_common::{ClockOffset, CoreOptions, EventSink, SockOpts};
 use concord_config::general::General;
 use concord_config::geox::GeoConfig;
+use concord_config::group::GroupKind;
 use concord_config::ntp::NtpConfig;
 use concord_config::sniffer::{SniffProtocol, SnifferConfig};
 use concord_config::tun::TunConfig;
@@ -37,6 +38,7 @@ use crate::fake_ip_store::FakeIpStore;
 use crate::ops::on_parse_stack;
 use crate::resources::{Identity, RuleProviders, TunnelFetcher};
 use crate::route::RouteCounters;
+use crate::smart_store::SmartStore;
 use crate::trust::TrustCache;
 use crate::views::{ConfigWarnings, log_warnings};
 
@@ -351,6 +353,7 @@ pub(crate) struct BuildEnv {
     pub events: Arc<dyn EventSink>,
     pub dns_endpoint: crate::dns_server::Endpoint,
     pub fake_ip_store: Arc<FakeIpStore>,
+    pub smart_store: Arc<SmartStore>,
     pub host: crate::HostProfile,
     pub proxy_tasks: Arc<crate::proxy_tasks::ProxyTasks>,
     pub scripts: Arc<concord_common::scripts::ScriptSlot>,
@@ -701,8 +704,21 @@ async fn build_outbounds(
     ctx.h2_windows = env.host.resources.h2_windows;
     ctx.tcp_buffers = env.host.resources.tcp_buffers;
     let extra_builtins: Vec<_> = mesh_outbound.into_iter().collect();
+    let has_smart = profile
+        .groups
+        .iter()
+        .any(|group| group.kind == GroupKind::Smart);
+    let memory = if has_smart {
+        let (smart_store, of) = (env.smart_store.clone(), home.clone());
+        tokio::task::spawn_blocking(move || smart_store.open(&of))
+            .await
+            .map_err(ApplyError::OutboundsTask)?
+    } else {
+        Arc::default()
+    };
     let deps = GroupDeps {
         selections,
+        memory,
         env: env_factory,
         fetcher,
         events: env.events.clone(),

@@ -1,44 +1,45 @@
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::time::Duration;
 
-use super::latency::{SlowDials, Tails};
+use super::wait::{Level, millis};
 use super::{
-    EJECT_BASE, EJECT_DECAY, EJECT_MAX, ESCALATION_SITES, RTT_ALPHA, RTT_BETA, SITE_LIMIT,
-    Settings, Stamp, T_FAIL_GAIN,
+    Cut, EJECT_BASE, EJECT_DECAY, EJECT_MAX, ESCALATION_SITES, RTO_VARIATION_MIN, RTT_ALPHA,
+    RTT_BETA, SITE_LIMIT, Settings, SiteKey, Stamp, T_FAIL_GAIN,
 };
 
 /// RFC 6298 smoothed round-trip time and variation, in milliseconds.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Rtt {
-    pub srtt: f64,
-    rttvar: f64,
+    pub srtt: f32,
+    pub rttvar: f32,
 }
 
 impl Rtt {
-    pub fn first(sample: Duration) -> Rtt {
-        let sample = sample.as_secs_f64() * 1000.0;
+    pub fn first_ms(sample: f32) -> Rtt {
         Rtt {
             srtt: sample,
             rttvar: sample / 2.0,
         }
     }
 
-    pub fn update(&mut self, sample: Duration) {
-        let sample = sample.as_secs_f64() * 1000.0;
+    pub fn update_ms(&mut self, sample: f32) {
         self.rttvar = (1.0 - RTT_BETA) * self.rttvar + RTT_BETA * (self.srtt - sample).abs();
         self.srtt = (1.0 - RTT_ALPHA) * self.srtt + RTT_ALPHA * sample;
     }
 
     /// The retransmission timeout of RFC 6298 §2: `srtt + 4 * rttvar`.
-    pub fn rto_ms(&self) -> f64 {
+    pub fn rto_ms(&self) -> f32 {
         self.srtt + 4.0 * self.rttvar
+    }
+
+    pub fn short_rto_ms(&self) -> f32 {
+        self.srtt + (4.0 * self.rttvar).max(millis(RTO_VARIATION_MIN))
     }
 
     pub fn observe(slot: &mut Option<Rtt>, sample: Duration) {
         match slot {
-            Some(rtt) => rtt.update(sample),
-            None => *slot = Some(Rtt::first(sample)),
+            Some(rtt) => rtt.update_ms(millis(sample)),
+            None => *slot = Some(Rtt::first_ms(millis(sample))),
         }
     }
 }
@@ -72,10 +73,10 @@ pub(super) struct NodeState {
     multiplier: u32,
     idle_since: Option<Stamp>,
     recovering: bool,
-    site_fails: HashSet<Arc<str>>,
+    site_fails: HashSet<SiteKey>,
     pub connect: Option<Rtt>,
-    pub slow_dials: Option<Box<SlowDials>>,
-    pub tails: Tails,
+    pub cuts: u8,
+    pub level: Option<Box<Level>>,
 }
 
 impl NodeState {
@@ -92,9 +93,25 @@ impl NodeState {
             recovering: false,
             site_fails: HashSet::new(),
             connect: None,
-            slow_dials: None,
-            tails: Tails::default(),
+            cuts: 0,
+            level: None,
         }
+    }
+
+    pub fn forgive(&mut self, now: Stamp) {
+        *self = NodeState {
+            connect: self.connect,
+            level: self.level.take(),
+            ..NodeState::new(now)
+        };
+    }
+
+    /// For another member of the same name, perhaps with another server: the level only says where to start.
+    pub fn rebuilt(&mut self, now: Stamp) {
+        self.connect = None;
+        self.cuts = 0;
+        let usual = self.level.take().and_then(|level| level.usual());
+        self.level = usual.map(|usual| Box::new(Level::recalled(usual, now)));
     }
 
     fn decay(&mut self, now: Stamp, half_life: Duration) {
@@ -151,16 +168,6 @@ impl NodeState {
         self.eject.is_some_and(|(at, span)| now.since(&at) < span)
     }
 
-    #[cfg(test)]
-    pub fn raw_penalty_parts(&self) -> (f64, f64, Stamp, Option<f64>) {
-        (
-            self.successes,
-            self.failures,
-            self.counted_at,
-            self.t_fail_ms,
-        )
-    }
-
     /// Ends an expired ejection and lets the multiplier fall by one per `EJECT_DECAY` since it ended.
     pub fn settle(&mut self, now: Stamp) {
         if let Some((at, span)) = self.eject
@@ -211,14 +218,21 @@ impl NodeState {
     }
 
     /// Returns true when this failure ejects the node.
-    pub fn failure(&mut self, now: Stamp, elapsed: Duration, settings: &Settings) -> bool {
+    pub fn failure(
+        &mut self,
+        now: Stamp,
+        elapsed: Duration,
+        cut: Cut,
+        settings: &Settings,
+    ) -> bool {
         self.settle(now);
         if self.ejected(now) {
             return false;
         }
         self.decay(now, settings.half_life);
         self.failures += 1.0;
-        self.consecutive = self.consecutive.saturating_add(1);
+        let counts = u32::from(cut != Cut::First);
+        self.consecutive = self.consecutive.saturating_add(counts);
         let ms = elapsed.as_secs_f64() * 1000.0;
         self.t_fail_ms = Some(match self.t_fail_ms {
             Some(t) => t + T_FAIL_GAIN * (ms - t),
@@ -230,8 +244,6 @@ impl NodeState {
         self.multiplier = self.multiplier.saturating_add(1);
         let span = EJECT_BASE.saturating_mul(self.multiplier).min(EJECT_MAX);
         self.eject = Some((now, span));
-        self.slow_dials = None;
-        self.tails = Tails::default();
         self.idle_since = None;
         self.recovering = true;
         self.consecutive = 0;
@@ -240,13 +252,8 @@ impl NodeState {
     }
 
     /// Records a site-level failure; true when it counts as one more node-level failure.
-    pub fn site_failure(&mut self, site: &Arc<str>) -> bool {
-        let new = self.site_fails.len() < SITE_LIMIT && self.site_fails.insert(site.clone());
+    pub fn site_failure(&mut self, site: SiteKey) -> bool {
+        let new = self.site_fails.len() < SITE_LIMIT && self.site_fails.insert(site);
         new && self.site_fails.len() >= ESCALATION_SITES
-    }
-
-    #[cfg(test)]
-    pub fn connect_srtt(&self) -> Option<f64> {
-        self.connect.map(|rtt| rtt.srtt)
     }
 }

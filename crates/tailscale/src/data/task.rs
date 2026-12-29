@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::iter;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -17,9 +18,8 @@ use super::control::{self, Control};
 use super::filter::{Filter, PeerApiPorts, Verdict};
 use super::masquerade::Masquerade;
 use super::packet::Parsed;
-use super::queue::{Outgoing, Queues};
+use super::queue::{Outgoing, Queues, contents};
 use super::routes::Routes;
-use super::segment;
 use crate::magic::{Arrived, From, Magic};
 use crate::types::{
     IdentityEpoch, Install, Installed, Netmap, NodeError, NodeId, Peer, Traffic, WireCommand,
@@ -88,7 +88,7 @@ struct Bytes {
 struct Wire {
     epoch: IdentityEpoch,
     session: Option<Session>,
-    peers: HashMap<PeerId, Peer>,
+    peers: HashMap<PeerId, Arc<Peer>>,
     ids: HashMap<NodeId, PeerId>,
     next_id: u32,
     routes: Routes,
@@ -175,7 +175,7 @@ impl Wire {
             self.peers.insert(id, peer.clone());
         }
         self.traffic.retain(|id, _| self.peers.contains_key(id));
-        self.routes = Routes::new(&map.peers, map.exit);
+        self.routes = Routes::new(map.peers.iter().map(|peer| &**peer), map.exit);
         self.masquerade = Masquerade::new(&map.own);
         let serves = |v4: bool| {
             let mut addrs = map.own.addrs.iter();
@@ -196,44 +196,51 @@ impl Wire {
     }
 
     fn outbound(&mut self, outgoing: &mut Vec<Outgoing>, magic: &mut Magic) {
-        let Some(session) = &mut self.session else {
+        if self.session.is_none() {
             outgoing.clear();
             return;
-        };
+        }
         let now = Instant::now();
         // As in Go, one that is to go nowhere counts too.
         if !outgoing.is_empty() {
             magic.active(now);
         }
         let mut batches: HashMap<PeerId, Vec<PacketMut>> = HashMap::new();
-        for outgoing in outgoing.drain(..) {
-            let Outgoing {
-                mut packet,
-                gso_size,
-            } = outgoing;
-            let target = packet.get_dst_addr().and_then(|to| self.routes.to(to));
-            let Some((id, peer)) = target
-                .and_then(|node| self.ids.get(&node))
-                .and_then(|id| Some((*id, self.peers.get(id)?)))
-            else {
+        let mut waiting = outgoing.drain(..).peekable();
+        while let Some(mut first) = waiting.next() {
+            let target = self.target(contents(&mut first.packet));
+            let rest = iter::from_fn(|| waiting.next_if(|next| next.follows));
+            let frame = iter::once(first).chain(rest);
+            let Some((id, peer)) = target else {
+                frame.for_each(drop);
                 continue;
             };
-            match self.filter.outbound(packet.as_ref(), peer.jailed) {
-                Verdict::Pass => {
-                    self.masquerade.outbound(peer, packet.as_mut());
-                    let batch = batches.entry(id).or_default();
-                    if gso_size == 0 {
-                        batch.push(packet);
-                    } else if let Err(why) = segment::split(packet.as_ref(), gso_size, batch) {
-                        tracing::trace!("[Tailscale] outgoing packet: {why}");
-                    }
-                }
-                Verdict::Control => {}
-                Verdict::Drop(why) => tracing::trace!("[Tailscale] outgoing packet: {why}"),
+            let batch = batches.entry(id).or_default();
+            batch.extend(frame.map(|Outgoing { mut packet, .. }| {
+                self.masquerade.outbound(&peer, contents(&mut packet));
+                packet
+            }));
+        }
+        if let Some(session) = &mut self.session {
+            let sealed = session.tunnel.send(now.into_std(), batches).to_peers;
+            self.transmit(sealed, magic, now);
+        }
+    }
+
+    /// Whom the packets of a frame go to, by its first.
+    fn target(&mut self, packet: &[u8]) -> Option<(PeerId, Arc<Peer>)> {
+        let parsed = Parsed::parse(packet);
+        let node = self.routes.to(parsed.ok()?.dst)?;
+        let id = *self.ids.get(&node)?;
+        let peer = self.peers.get(&id)?;
+        match self.filter.outbound(packet, peer.jailed) {
+            Verdict::Pass => Some((id, peer.clone())),
+            Verdict::Control => None,
+            Verdict::Drop(why) => {
+                tracing::trace!("[Tailscale] outgoing packet: {why}");
+                None
             }
         }
-        let sealed = session.tunnel.send(now.into_std(), batches).to_peers;
-        self.transmit(sealed, magic, now);
     }
 
     fn transmit(
@@ -311,7 +318,7 @@ impl Wire {
                                 let port = self.peer_api.at(parsed.dst).unwrap_or_default();
                                 let pong = control::pong(parsed.dst, parsed.src, data, port);
                                 if let Some(mut pong) = pong {
-                                    self.masquerade.outbound(peer, pong.as_mut());
+                                    self.masquerade.outbound(peer, contents(&mut pong));
                                     answers.entry(id).or_default().push(pong);
                                 }
                             }
@@ -378,6 +385,8 @@ impl Wire {
     }
 
     fn peer_at(&self, addr: IpAddr) -> Option<&Peer> {
-        self.peers.get(self.ids.get(&self.routes.to(addr)?)?)
+        self.peers
+            .get(self.ids.get(&self.routes.to(addr)?)?)
+            .map(|peer| &**peer)
     }
 }

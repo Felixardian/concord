@@ -502,7 +502,7 @@ mod tests {
     use zerocopy::TryFromBytes;
 
     use super::*;
-    use crate::PeerId;
+    use crate::{PeerId, session::tests::outgoing};
 
     #[test]
     fn test_handshake() {
@@ -535,7 +535,7 @@ mod tests {
             panic!("failed to process handshake response from peer B");
         };
         let a_plaintext = vec![PacketMut::from("xyzzyxyzzyxyzzyx".as_bytes())];
-        let mut packets = a_plaintext.clone();
+        let mut packets = vec![outgoing(a_plaintext[0].as_ref())];
         a_session.encrypt(packets.iter_mut());
 
         // Peer B confirms and decrypts packet
@@ -543,7 +543,7 @@ mod tests {
         assert_eq!(packets, a_plaintext);
 
         let b_plaintext = vec![PacketMut::from("ploverploverplov".as_bytes())];
-        packets = b_plaintext.clone();
+        packets = vec![outgoing(b_plaintext[0].as_ref())];
         b_session.encrypt(&mut packets);
         let a_received = a_session.decrypt(packets);
         assert_eq!(a_received, b_plaintext);

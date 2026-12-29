@@ -37,6 +37,9 @@ use crate::types::{Env, LocalReport, Netmap, NodeError, Peer, RegionId, Reply, T
 /// (`tailcfg.DerpMagicIPAddr`).
 const RELAY_MAGIC: Ipv4Addr = Ipv4Addr::new(127, 3, 3, 40);
 
+/// How long after the last packet the receive buffers are kept.
+const RECEIVE_IDLE: Duration = Duration::from_secs(60);
+
 /// A `WireGuard` packet, not yet authenticated.
 pub(crate) struct Arrived {
     pub(crate) from: From,
@@ -109,6 +112,8 @@ pub(crate) struct Magic {
     calls: HashSet<(NodePublicKey, RegionId)>,
     own: Option<NodePublicKey>,
     peers: HashMap<NodePublicKey, Remote>,
+    /// The earliest time one of their paths wants a tick.
+    paths_due: Option<Instant>,
     pings: HashMap<u64, Pinging>,
     next_ping: u64,
 }
@@ -134,6 +139,7 @@ impl Magic {
             calls: HashSet::new(),
             own: None,
             peers: HashMap::new(),
+            paths_due: None,
             pings: HashMap::new(),
             next_ping: 0,
         }
@@ -144,6 +150,7 @@ impl Magic {
         self.relays.set_key(map.map(|map| map.key.clone()), now);
         let Some(map) = map else {
             self.peers.clear();
+            self.paths_due = None;
             self.pings.clear();
             self.calls.clear();
             self.relays.set_home(None, now);
@@ -178,6 +185,7 @@ impl Magic {
             self.peers.insert(peer.key, remote);
             self.update_path(peer, disco, map.silent, now);
         }
+        self.paths_due = self.first_due();
         self.forget_unused();
         if limited {
             self.forget_paths(now);
@@ -388,6 +396,9 @@ impl Magic {
                 }
             }
         }
+        if into.is_empty() {
+            self.rest(now);
+        }
     }
 
     fn disco_from(
@@ -449,16 +460,21 @@ impl Magic {
         };
         let (Ways { direct, relayed }, home) = (peer.path.ways(now), peer.path.home());
         let mut by_relay = 0;
-        if relayed {
-            for packet in &packets {
-                if self.relays.send(home, to, packet.clone(), now) {
-                    by_relay += packet.len();
-                }
+        let mut relay = |packet: PacketMut| {
+            let len = packet.len();
+            if self.relays.send(home, to, packet, now) {
+                by_relay += len;
             }
-        }
+        };
         let Some(addr) = direct else {
+            if relayed {
+                packets.into_iter().for_each(relay);
+            }
             return by_relay;
         };
+        if relayed {
+            packets.iter().cloned().for_each(&mut relay);
+        }
         let (by_socket, sent) = self.direct.send(addr, packets);
         if let Err(err) = sent {
             tracing::trace!("[Tailscale] UDP send: {err}");
@@ -491,7 +507,16 @@ impl Magic {
             return;
         };
         let mut out = Vec::new();
+        let before = peer.path.deadline();
         peer.path.on(input, now, &mut out);
+        let after = peer.path.deadline();
+        if before != after {
+            self.paths_due = if before == self.paths_due {
+                self.first_due()
+            } else {
+                self.paths_due.into_iter().chain(after).min()
+            };
+        }
         for output in out {
             let (way, message) = match output {
                 Output::Answered(token, way, latency) => {
@@ -544,10 +569,15 @@ impl Magic {
         let _ = pinging.reply.send(Ok(MeshPing { latency, path }));
     }
 
+    fn first_due(&self) -> Option<Instant> {
+        let paths = self.peers.values().map(|peer| &peer.path);
+        paths.filter_map(Path::deadline).min()
+    }
+
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        let paths = self.peers.values().filter_map(|peer| peer.path.deadline());
         let pings = self.pings.values().map(|pinging| pinging.until);
-        paths
+        self.paths_due
+            .into_iter()
             .chain(pings)
             .chain(self.relays.deadline())
             .chain(self.direct.deadline())
@@ -555,20 +585,34 @@ impl Magic {
     }
 
     pub(crate) fn tick(&mut self, now: Instant) {
-        let due: Vec<NodePublicKey> = self
-            .peers
-            .iter()
-            .filter(|(_, peer)| peer.path.deadline().is_some_and(|at| at <= now))
-            .map(|(node, _)| *node)
-            .collect();
-        for node in due {
-            self.step(&node, Input::Tick, now);
+        if self.paths_due.is_some_and(|at| at <= now) {
+            let due: Vec<NodePublicKey> = self
+                .peers
+                .iter()
+                .filter(|(_, peer)| peer.path.deadline().is_some_and(|at| at <= now))
+                .map(|(node, _)| *node)
+                .collect();
+            // With none to replace, no step looks for the next one.
+            self.paths_due = None;
+            for node in due {
+                self.step(&node, Input::Tick, now);
+            }
+            self.paths_due = self.first_due();
         }
         for (_, late) in self.pings.extract_if(|_, pinging| pinging.until <= now) {
             let _ = late.reply.send(Err(no_answer()));
         }
         self.relays.close_idle(now);
         self.direct.tick(now);
+        self.rest(now);
+    }
+
+    /// No timer of its own: something wakes a node that has been in use within minutes, a session
+    /// that expires at the latest.
+    fn rest(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_active) >= RECEIVE_IDLE {
+            self.direct.release_buffers();
+        }
     }
 }
 
@@ -577,7 +621,7 @@ fn no_answer() -> NodeError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use tokio_util::sync::CancellationToken;
     use tokio_util::task::TaskTracker;
     use ts_keys::NodeKeyPair;
@@ -593,14 +637,14 @@ mod tests {
         Magic::new(Arc::new(TestEnv::new()), tasks, report, polling)
     }
 
-    fn map(peers: Vec<Peer>) -> Netmap {
+    pub(crate) fn map(peers: Vec<Peer>) -> Netmap {
         Netmap {
             key: NodeKeyPair::random(),
             own: Own {
                 addrs: Vec::new(),
                 local: Vec::new(),
             },
-            peers,
+            peers: peers.into_iter().map(Arc::new).collect(),
             exit: None,
             rules: Vec::new(),
             dns: DnsPlan::default(),
@@ -611,7 +655,7 @@ mod tests {
         }
     }
 
-    fn peer() -> Peer {
+    pub(crate) fn peer() -> Peer {
         Peer {
             id: NodeId(2),
             stable_id: "n2".into(),
@@ -659,6 +703,52 @@ mod tests {
         map.transport = Transport::RelayOnly;
         magic.install(Some(&map), now);
         assert_eq!(direct(&magic), None);
+    }
+
+    #[tokio::test]
+    async fn the_next_tick_is_that_of_the_peer_that_wants_it_first() {
+        let (mut magic, start) = (magic(), Instant::now());
+        let peers: Vec<Peer> = (0..4).map(|_| peer()).collect();
+        let nodes: Vec<NodePublicKey> = peers.iter().map(|peer| peer.key).collect();
+        magic.install(Some(&map(peers.clone())), start);
+        assert_eq!(magic.paths_due, None);
+        for second in 0..40 {
+            let now = start + Duration::from_secs(second);
+            if let Some(node) = nodes.get(second as usize % 9) {
+                magic.send(node, vec![PacketMut::new(1)], now);
+            }
+            magic.tick(now);
+            assert_eq!(magic.paths_due, magic.first_due(), "after {second} s");
+        }
+        magic.send(&nodes[0], vec![PacketMut::new(1)], start);
+        assert!(magic.paths_due.is_some());
+        magic.install(Some(&map(peers[1..].to_vec())), start);
+        assert_eq!(magic.paths_due, magic.first_due());
+
+        let mut now = start + Duration::from_secs(60);
+        for node in &nodes {
+            magic.send(node, vec![PacketMut::new(1)], now);
+        }
+        while let Some(at) = magic
+            .paths_due
+            .filter(|at| *at < start + Duration::from_secs(90))
+        {
+            now = now.max(at);
+            magic.tick(now);
+            assert_eq!(magic.paths_due, magic.first_due());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_receive_buffers_go_a_minute_after_the_last_packet() {
+        let (mut magic, now) = (magic(), Instant::now());
+        let held = |magic: &mut Magic| !direct::tests::receive_buffer(&mut magic.direct).is_empty();
+        direct::tests::receive_buffer(&mut magic.direct).push(0);
+        magic.active(now);
+        magic.tick(now + RECEIVE_IDLE - Duration::from_secs(1));
+        assert!(held(&mut magic));
+        magic.tick(now + RECEIVE_IDLE);
+        assert!(!held(&mut magic));
     }
 
     #[tokio::test]

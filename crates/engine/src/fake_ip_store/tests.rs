@@ -70,7 +70,12 @@ fn spawn_pool_saver(
         store.commit([(V4, &*pool)], |name, bytes| disk.write(name, bytes));
         std::future::ready(())
     };
-    tokio::spawn(save_coalesced(stop, changed, save))
+    tokio::spawn(save_coalesced(
+        stop,
+        changed,
+        std::future::pending::<()>,
+        save,
+    ))
 }
 
 async fn settle() {
@@ -155,6 +160,33 @@ fn a_config_reads_back_what_the_saving_config_holds_now() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_urgent_change_is_saved_at_once() {
+    let urgent = Arc::new(tokio::sync::Notify::new());
+    let saved = Arc::new(AtomicUsize::new(0));
+    let stop = CancellationToken::new();
+    let (hurry, count) = (urgent.clone(), saved.clone());
+    let task = tokio::spawn(save_coalesced(
+        stop.clone(),
+        std::future::pending::<()>,
+        move || {
+            let hurry = hurry.clone();
+            async move { hurry.notified().await }
+        },
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(())
+        },
+    ));
+    pass(FLUSH_INTERVAL).await;
+    assert_eq!(saved.load(Ordering::SeqCst), 0);
+    urgent.notify_one();
+    settle().await;
+    assert_eq!(saved.load(Ordering::SeqCst), 1);
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn allocations_within_a_window_are_written_once_when_it_ends() {
     let pool = Arc::new(pool("198.18.0.1/16"));
     let disk = Disk::default();
@@ -216,7 +248,12 @@ async fn a_change_during_an_in_flight_write_lands_in_the_next_window() {
             }
         }
     };
-    let task = tokio::spawn(save_coalesced(stop.clone(), changed, save));
+    let task = tokio::spawn(save_coalesced(
+        stop.clone(),
+        changed,
+        std::future::pending::<()>,
+        save,
+    ));
     settle().await;
 
     let first = pool.lookup("first.test").unwrap();

@@ -33,6 +33,7 @@ use crate::shared::Shared;
 
 use self::references::Referenced;
 pub use self::select::{Prepared, SelectError, Staged};
+pub use self::smart::DialFailure;
 
 pub(crate) enum Entry {
     Leaf(Arc<Leaf>),

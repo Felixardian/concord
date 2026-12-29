@@ -101,7 +101,7 @@ async fn main() -> BoxResult<()> {
             _ = pinger.tick() => {
                 eprintln!("sending ping to peer");
 
-                let mut packet = PacketMut::new(0);
+                let mut packet = PacketMut::new(ts_tunnel::HEADROOM);
                 packet.put_slice(b"test test");
 
                 let ts_tunnel::SendResult { to_peers } = ep.send(Instant::now(), [(peer_id, vec![packet])]);

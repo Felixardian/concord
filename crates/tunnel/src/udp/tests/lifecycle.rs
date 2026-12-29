@@ -167,7 +167,7 @@ async fn forwarded_udp_case(at: Withdrawal) {
         };
         let flow = pending_flow();
         deliver(&inner, &flow, UdpPayload::Borrowed(payload), &reply);
-        super::nat::connect_and_flush(&inner, &runtime, &flow, &id, &spec)
+        super::nat::connect_and_flush(&inner, &runtime, &flow, &id, None, &spec)
             .await
             .unwrap();
         flow
@@ -1151,6 +1151,7 @@ fn test_runtime_built(
         &mut profile,
         GroupDeps {
             selections: Arc::new(SelectionStore::new()),
+            memory: Arc::default(),
             env: Arc::new(move |nodes| DialEnv {
                 sockets: env_sockets.clone(),
                 resolver: env_dns.clone(),
@@ -2297,6 +2298,7 @@ async fn a_flow_routes_with_the_options_of_the_runtime_it_began_in() {
             scope: None,
             id,
             state: udp_state(dst),
+            quic: false,
             reply,
             closing,
         },
@@ -2342,6 +2344,7 @@ async fn close_all_after_admission_before_first_poll_blocks_establish() {
             scope: None,
             id: id.clone(),
             state: udp_state(dst.clone()),
+            quic: false,
             reply: reply.clone(),
             closing,
         },
@@ -2382,6 +2385,7 @@ async fn close_all_after_admission_before_first_poll_blocks_establish() {
             scope: None,
             id,
             state: udp_state(dst),
+            quic: false,
             reply,
             closing: live_closing,
         },
@@ -3862,6 +3866,7 @@ async fn a_lookup_and_the_session_after_it_share_one_deadline() {
         scope: None,
         id,
         state: udp_state(dst),
+        quic: false,
         reply: Arc::new(Client::default()),
         closing: inner.table.closing(),
     };
@@ -4273,7 +4278,7 @@ rules: ['MATCH,{}']",
             async {
                 outbound.entered.notified().await;
                 if run.network_changes {
-                    runtime.outbounds.network_changed();
+                    runtime.outbounds.network_changed(None);
                 }
                 outbound.release.notify_one();
             }

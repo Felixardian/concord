@@ -165,7 +165,7 @@ fn read(reply: &[u8]) -> (ResponseCode, Vec<String>) {
 }
 
 /// What `node` answers for the A records of `name`.
-async fn a_records(node: &Running, name: &str) -> (ResponseCode, Vec<String>) {
+pub(super) async fn a_records(node: &Running, name: &str) -> (ResponseCode, Vec<String>) {
     let asked = node.node.query_dns(a_query(name));
     read(&within("an answer", asked).await.unwrap())
 }
@@ -174,7 +174,7 @@ fn nxdomain() -> (ResponseCode, Vec<String>) {
     (ResponseCode::NXDomain, Vec::new())
 }
 
-fn found(address: &str) -> (ResponseCode, Vec<String>) {
+pub(super) fn found(address: &str) -> (ResponseCode, Vec<String>) {
     (ResponseCode::NoError, vec![address.to_owned()])
 }
 

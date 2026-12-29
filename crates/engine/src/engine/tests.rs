@@ -1877,6 +1877,265 @@ async fn the_fake_ips_carried_into_another_home_are_written_there_whole() {
     restarted.shutdown().await;
 }
 
+/// The native platform on a network whose router the test names.
+struct Router {
+    native: NativePlatform,
+    router: StdMutex<Option<std::net::Ipv4Addr>>,
+}
+
+#[async_trait::async_trait]
+impl Platform for Router {
+    fn protect(&self, socket: concord_common::RawSocket) -> concord_platform::Protection {
+        self.native.protect(socket)
+    }
+
+    async fn find_owner(
+        &self,
+        flow: &concord_common::FlowKey,
+    ) -> Option<concord_common::ProcessInfo> {
+        self.native.find_owner(flow).await
+    }
+
+    fn gateway(&self) -> Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
+        let router = *lock(&self.router);
+        router.map(|router| (router, std::net::Ipv4Addr::LOCALHOST))
+    }
+
+    fn set_gateway(&self, gateway: Option<std::net::Ipv4Addr>) {
+        *lock(&self.router) = gateway;
+    }
+}
+
+fn engine_behind(router: [u8; 4]) -> Arc<Engine> {
+    Engine::new(EngineConfig {
+        platform: Arc::new(Router {
+            native: NativePlatform::new(),
+            router: StdMutex::new(Some(router.into())),
+        }),
+        ..quiet_config()
+    })
+}
+
+/// A smart group whose default is `a`, and whose members pass their tests.
+async fn smart_config() -> String {
+    let web = super::idle_tests::web().await;
+    format!(
+        "proxies:
+  - {{name: a, type: direct}}
+  - {{name: b, type: direct}}
+proxy-groups:
+  - {{name: s, type: smart, proxies: [a, b], url: 'http://{web}/', policy-priority: '^a$:100'}}
+rules:
+  - MATCH,s
+"
+    )
+}
+
+fn smart_flow(host: &str) -> concord_common::FlowMeta {
+    concord_common::FlowMeta {
+        dscp: 0,
+        network: concord_common::Network::Tcp,
+        inbound: concord_common::InboundInfo::new(concord_common::InboundKind::Socks5),
+        src: ([127, 0, 0, 1], 5000).into(),
+        dst: concord_common::Address::new(host, 443),
+    }
+}
+
+/// The member `site.example` leaves by.
+fn smart_exit(engine: &Engine) -> String {
+    let runtime = engine.runtime().unwrap();
+    let group = runtime.outbounds.group("s").unwrap();
+    group.now(&smart_flow("site.example"))
+}
+
+/// Until both members passed a test, the first to pass one is the default.
+async fn both_tested(engine: &Engine) {
+    let outbounds = &engine.runtime().unwrap().outbounds;
+    let group = outbounds.group("s").unwrap();
+    let fresh = smart_flow("fresh.example");
+    let tested = |name: &str| {
+        let health = outbounds.node(name).unwrap().health().snapshot();
+        health.extra.iter().any(|url| !url.history.is_empty())
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !tested("a") || !tested("b") || group.now(&fresh) != "a" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both members are tested");
+}
+
+/// Has the target refuse `site.example` through the member in use, so that it moves to the other.
+async fn move_smart_site(engine: &Engine) {
+    both_tested(engine).await;
+    let outbounds = &engine.runtime().unwrap().outbounds;
+    let meta = smart_flow("site.example");
+    let from = smart_exit(engine);
+    let _ = outbounds.resolve("s", &meta, None, concord_group::Touch::Yes);
+    let err = concord_common::CoreError::TargetRefused("refused".into()).into();
+    let failure = concord_group::DialFailure {
+        err: &err,
+        elapsed: Duration::from_millis(1),
+        cut: concord_group::Cut::No,
+        corroborated: true,
+    };
+    let member = outbounds.node(&from).unwrap().name().clone();
+    let chain = [member, Arc::from("s")];
+    let traffic = outbounds.smart_traffic(&meta, None);
+    outbounds.smart_dial_failed(outbounds.network_epoch(), &chain, traffic, &failure);
+    let _ = outbounds.resolve("s", &meta, None, concord_group::Touch::Yes);
+    assert_ne!(smart_exit(engine), from);
+}
+
+/// Waits until the file is read; the next connection, here to another site, then takes over what it holds.
+async fn comes_to(engine: &Engine, exit: &str) {
+    both_tested(engine).await;
+    let outbounds = &engine.runtime().unwrap().outbounds;
+    let other = smart_flow("other.example");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while smart_exit(engine) != exit {
+            let _ = outbounds.resolve("s", &other, None, concord_group::Touch::Yes);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the site did not come to {exit}"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_smart_group_remembers_its_sites_across_an_apply_and_a_restart() {
+    const ROUTER: [u8; 4] = [192, 168, 1, 1];
+    let smart = smart_config().await;
+    let (engine, port, home) = running_as(engine_behind(ROUTER), &smart).await;
+    let whole = format!("mixed-port: {port}\n{smart}");
+    comes_to(&engine, "a").await;
+    move_smart_site(&engine).await;
+    reapply(&engine, home.path(), &whole).await;
+    comes_to(&engine, "b").await;
+    engine.shutdown().await;
+    let file = std::fs::read(home.path().join("smart.cache")).unwrap();
+    assert!(!file.windows(4).any(|part| part == b"site"));
+
+    let engine = restarted(ROUTER, home.path()).await;
+    comes_to(&engine, "b").await;
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_network_has_its_own_smart_memory() {
+    let (engine, _, _home) =
+        running_as(engine_behind([192, 168, 1, 1]), &smart_config().await).await;
+    let arrive = |router: Option<[u8; 4]>| {
+        engine.set_gateway(router.map(Into::into));
+        engine.network_changed();
+    };
+    move_smart_site(&engine).await;
+    arrive(Some([10, 0, 0, 1]));
+    assert_eq!(smart_exit(&engine), "a");
+    arrive(Some([192, 168, 1, 1]));
+    comes_to(&engine, "b").await;
+    arrive(None);
+    assert_eq!(smart_exit(&engine), "a");
+    engine.shutdown().await;
+}
+
+/// Starts another run in `home`.
+async fn restarted(router: [u8; 4], home: &std::path::Path) -> Arc<Engine> {
+    let engine = engine_behind(router);
+    engine.init_async(home.to_str().unwrap(), 0).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
+    engine
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_home_has_its_own_smart_memory() {
+    const ROUTER: [u8; 4] = [192, 168, 1, 1];
+    let smart = smart_config().await;
+    let (engine, _, first) = running_as(engine_behind(ROUTER), &smart).await;
+    move_smart_site(&engine).await;
+    engine.shutdown().await;
+
+    let (engine, _, _second) = running_as(engine_behind(ROUTER), &smart).await;
+    comes_to(&engine, "a").await;
+    let path = first.path().to_str().unwrap();
+    engine.init_async(path, 0).await.unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
+    comes_to(&engine, "b").await;
+    engine.shutdown().await;
+    let engine = restarted(ROUTER, first.path()).await;
+    comes_to(&engine, "b").await;
+    engine.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_smart_memory_that_cannot_be_read_now_is_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const ROUTER: [u8; 4] = [192, 168, 1, 1];
+    let (engine, _, home) = running_as(engine_behind(ROUTER), &smart_config().await).await;
+    move_smart_site(&engine).await;
+    engine.shutdown().await;
+    let engine = restarted(ROUTER, home.path()).await;
+    comes_to(&engine, "b").await;
+    engine.shutdown().await;
+    let file = home.path().join("smart.cache");
+    let mode = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+    let kept = std::fs::read(&file).unwrap();
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    mode(0o000);
+    let engine = restarted(ROUTER, home.path()).await;
+    move_smart_site(&engine).await;
+    engine.shutdown().await;
+    mode(0o600);
+    assert_eq!(std::fs::read(&file).unwrap(), kept);
+
+    let engine = restarted(ROUTER, home.path()).await;
+    comes_to(&engine, "b").await;
+    mode(0o000);
+    move_smart_site(&engine).await;
+    engine.shutdown().await;
+    mode(0o600);
+    assert_eq!(std::fs::read(&file).unwrap(), kept);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_config_without_smart_groups_does_not_open_their_memory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const ROUTER: [u8; 4] = [192, 168, 1, 1];
+    let smart = smart_config().await;
+    let (engine, _, home) = running_as(engine_behind(ROUTER), &smart).await;
+    move_smart_site(&engine).await;
+    engine.shutdown().await;
+    let (config, file) = (
+        home.path().join("config.yaml"),
+        home.path().join("smart.cache"),
+    );
+    let mode = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+
+    mode(0o000);
+    std::fs::write(&config, "rules: ['MATCH,DIRECT']").unwrap();
+    let engine = restarted(ROUTER, home.path()).await;
+    mode(0o600);
+    std::fs::write(&config, &smart).unwrap();
+    engine.host_setup(setup_request()).await.unwrap();
+    comes_to(&engine, "b").await;
+    engine.shutdown().await;
+}
+
 const MEMORY_FAKE_IP: &str = "dns:
   enable: true
   enhanced-mode: fake-ip

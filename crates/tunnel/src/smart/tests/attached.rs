@@ -146,13 +146,21 @@ async fn a_fast_attached_reply_reported_late_cannot_move_the_site() {
         classify(
             runtime
                 .outbounds
-                .smart_flow(&decision.chain, &Arc::from("x.org"))
+                .smart_flow(
+                    &decision.chain,
+                    runtime.outbounds.smart_traffic(&flow.meta, None),
+                )
                 .unwrap(),
             &[TLS_RECORD],
         )
     };
+    let connected = |tap: &SmartFlow| {
+        let outbounds = &runtime.outbounds;
+        outbounds.smart_dial_succeeded(&decision.chain, Some(tap), Duration::ZERO);
+    };
     let timed = async |ms| {
         let tap = start();
+        connected(&tap);
         let registration = tunnel.inner().table.register(record(), 0);
         let meter = SmartMeter {
             tracked: registration.tracked(),
@@ -176,11 +184,12 @@ async fn a_fast_attached_reply_reported_late_cannot_move_the_site() {
         assert!(matches!(outcome.end, RelayEnd::Eof));
         tap.finish(flow_end(&outcome, registration.tracked().record.start));
     };
-    timed(50).await;
+    timed(2).await;
     for report in reports {
         for _ in 0..2 {
             let (socket, _peer) = sockets.pop().unwrap();
             let tap = start();
+            connected(&tap);
             let registration = tunnel.inner().table.register(record(), 0);
             let meter = SmartMeter {
                 tracked: registration.tracked(),
@@ -234,7 +243,10 @@ async fn moves_the_site_after_a_reset(remote_resets: bool) -> bool {
     let tap = classify(
         runtime
             .outbounds
-            .smart_flow(&decision.chain, &Arc::from("x.org"))
+            .smart_flow(
+                &decision.chain,
+                runtime.outbounds.smart_traffic(&flow.meta, None),
+            )
             .unwrap(),
         &[TLS_RECORD],
     );
@@ -280,9 +292,12 @@ async fn a_download_report_breaks_a_failure_streak_before_the_flow_ends() {
         .unwrap();
     let tap = runtime
         .outbounds
-        .smart_flow(&decision.chain, &Arc::from("x.org"))
+        .smart_flow(
+            &decision.chain,
+            runtime.outbounds.smart_traffic(&flow.meta, None),
+        )
         .unwrap()
-        .with_tls(true);
+        .with_handshake(true);
     let record = crate::tcp::new_record(&flow, &decision, String::new(), None);
     let registration = tunnel.inner().table.register(record, 0);
     let meter = SmartMeter {
@@ -290,14 +305,20 @@ async fn a_download_report_breaks_a_failure_streak_before_the_flow_ends() {
         flow: &tap,
     };
     let fail = || {
-        runtime.outbounds.smart_dial_failed(
-            runtime.outbounds.network_epoch(),
-            &decision.chain,
-            None,
-            &io::ErrorKind::TimedOut.into(),
-            DIAL_TIMEOUT,
-            true,
-        )
+        let traffic = Traffic {
+            network: Network::Tcp,
+            site: None,
+        };
+        let failure = DialFailure {
+            err: &io::ErrorKind::TimedOut.into(),
+            elapsed: DIAL_TIMEOUT,
+            cut: Cut::No,
+            corroborated: true,
+        };
+        let epoch = runtime.outbounds.network_epoch();
+        runtime
+            .outbounds
+            .smart_dial_failed(epoch, &decision.chain, traffic, &failure)
     };
     meter.on_upload(1);
     fail();

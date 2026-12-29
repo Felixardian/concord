@@ -33,6 +33,7 @@ use self::pings::Pings;
 use self::sign_in::Joined;
 use self::tailnet_lock::TailnetLock;
 use crate::digest::Digest;
+use crate::dns::Connections;
 use crate::state::{Change, Profile, Store};
 use crate::types::{
     BackendState, ControlCommand, Env, IdentityEpoch, Install, Installed, LocalReport, Netmap,
@@ -55,6 +56,7 @@ pub(crate) struct Control {
     pub(crate) link: watch::Receiver<u64>,
     /// Whether the server would hear of a new home relay.
     pub(crate) polling: watch::Sender<bool>,
+    pub(crate) doh: Arc<Connections>,
     /// For blocking work on the state files, which outlives every token.
     pub(crate) tasks: Tasks,
 }
@@ -152,6 +154,7 @@ struct Actor {
     report: watch::Receiver<LocalReport>,
     link: watch::Receiver<u64>,
     polling: watch::Sender<bool>,
+    doh: Arc<Connections>,
     tasks: Tasks,
     connections: Tasks,
     epoch: IdentityEpoch,
@@ -200,6 +203,7 @@ impl Actor {
             report: control.report,
             link: control.link,
             polling: control.polling,
+            doh: control.doh,
             tasks: control.tasks,
             connections,
             epoch: IdentityEpoch::default(),
@@ -516,10 +520,13 @@ impl Actor {
         let epoch = self.epoch;
         let mut version = 0;
         self.install.send_modify(|install| {
+            let before = install.clone();
             install.version += 1;
             version = install.version;
             install.epoch = epoch;
             install.map = map.map(Arc::new);
+            // Nobody reads the new map before this is done.
+            self.doh.follow(&before, install);
         });
         if self
             .installed

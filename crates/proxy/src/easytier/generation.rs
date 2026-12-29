@@ -61,7 +61,6 @@ impl Generation {
             &StackConfig {
                 addrs: spec.ipv4.into_iter().map(Into::into).collect(),
                 mtu: spec.mtu,
-                gso: false,
             },
             spec.buffers,
             &spec.tasks,

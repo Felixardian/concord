@@ -61,7 +61,6 @@ impl Tunnel {
             &StackConfig {
                 addrs: config.addrs.clone(),
                 mtu,
-                gso: false,
             },
             datagram::HEADER_MAX,
             config.tcp_buffers,

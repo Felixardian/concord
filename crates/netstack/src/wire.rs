@@ -379,30 +379,45 @@ pub fn build_udp(
     payload: &[u8],
     checksum: L4Checksum,
 ) -> Result<usize, BuildError> {
+    let head = emit_udp_head(out, src, dst, payload, checksum)?;
+    put(out, head, payload).ok_or(BuildError::TooLarge)?;
+    Ok(head + payload.len())
+}
+
+/// The headers of a datagram whose `payload` stays where it lies. Returns their length.
+pub fn emit_udp_head(
+    out: &mut [u8],
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+    checksum: L4Checksum,
+) -> Result<usize, BuildError> {
     if src.is_ipv4() != dst.is_ipv4() {
         return Err(BuildError::Family);
     }
     let l4_len = UDP_HEADER + payload.len();
     let header = ip_header_len(src.ip());
-    let total = header + l4_len;
-    if l4_len > usize::from(u16::MAX) || total > out.len() {
+    let head = header + UDP_HEADER;
+    if l4_len > usize::from(u16::MAX) || head > out.len() {
         return Err(BuildError::TooLarge);
     }
     emit_ip(out, src.ip(), dst.ip(), PROTO_UDP, l4_len).ok_or(BuildError::TooLarge)?;
-    let udp = out.get_mut(header..total).ok_or(BuildError::TooLarge)?;
+    let udp = out.get_mut(header..head).ok_or(BuildError::TooLarge)?;
     let len = l4_len as u16;
     put16(udp, 0, src.port()).ok_or(BuildError::TooLarge)?;
     put16(udp, 2, dst.port()).ok_or(BuildError::TooLarge)?;
     put16(udp, 4, len).ok_or(BuildError::TooLarge)?;
     put16(udp, 6, 0).ok_or(BuildError::TooLarge)?;
-    put(udp, UDP_HEADER, payload).ok_or(BuildError::TooLarge)?;
     let pseudo = pseudo_header(src.ip(), dst.ip(), PROTO_UDP, l4_len);
-    let mut sum = l4_checksum(checksum, pseudo, udp);
+    let mut sum = match checksum {
+        L4Checksum::Full => finish(sum_parts(sum_bytes(pseudo, udp), &[IoSlice::new(payload)])),
+        L4Checksum::Pseudo => fold(pseudo),
+    };
     if sum == 0 && checksum == L4Checksum::Full {
         sum = 0xffff;
     }
     put16(udp, 6, sum).ok_or(BuildError::TooLarge)?;
-    Ok(total)
+    Ok(head)
 }
 
 const FRAG_MORE: u16 = 0x2000;

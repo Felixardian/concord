@@ -1,16 +1,17 @@
 //! The node as the rest of the mesh drives it: typed requests, the receive side of a stack, and
 //! what the node shows turned into what a slot takes.
 
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
 
 use concord_common::mesh::{MeshLogin, MeshPing, PEERAPI_PORT};
 use concord_common::{BoxStream, Tasks};
-use concord_proxy::stack::{DirectRx, Stack};
+use concord_proxy::stack::{DirectRx, DirectTx, Stack};
 use concord_tailscale::{
-    Digest, Env, IdentityEpoch, Inbound, Node, NodeConfig, NodeError, NodeView, Started, Traffic,
+    Digest, Env, IdentityEpoch, Inbound, Node, NodeConfig, NodeError, NodeView, Outbound, Started,
+    Traffic,
 };
 use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -87,21 +88,6 @@ impl TailnetNode {
     /// Names the identity of the stack about to be wired, before it takes the receive side.
     pub(crate) fn attach_for(&self, epoch: IdentityEpoch) {
         self.stack_epoch.send_replace(epoch);
-    }
-
-    /// Under the identity of the stack that is wired: none is before the last one has ended.
-    pub(crate) fn send_gso<'p>(
-        &self,
-        packets: impl IntoIterator<Item = (&'p [u8], u16)>,
-    ) -> Option<usize> {
-        let epoch = *self.stack_epoch.borrow();
-        self.node.outbound().send(epoch, packets)
-    }
-
-    /// Ends once the node takes packets again.
-    pub(crate) fn room(&self) -> impl Future<Output = ()> + Send + use<> {
-        let queue = self.node.outbound().clone();
-        async move { queue.writable().await }
     }
 
     pub(crate) fn query_dns(
@@ -185,6 +171,10 @@ impl DirectRx for NodeRx {
         }
     }
 
+    fn sender(&self) -> Option<Box<dyn DirectTx>> {
+        Some(Box::new(NodeTx(self.inbound.outbound())))
+    }
+
     fn close(&mut self) {
         self.inbound.close();
     }
@@ -199,6 +189,19 @@ impl DirectRx for NodeRx {
 
     fn prepare_park(&mut self) -> bool {
         self.inbound.prepare_park()
+    }
+}
+
+struct NodeTx(Outbound);
+
+impl DirectTx for NodeTx {
+    /// Once the identity is over the stack need not hold anything back: it goes nowhere.
+    fn has_room(&self) -> bool {
+        self.0.has_room().unwrap_or(true)
+    }
+
+    fn send(&mut self, head: &[u8], payload: &[IoSlice<'_>], segment: u16) {
+        self.0.send(head, payload, segment);
     }
 }
 
@@ -320,13 +323,15 @@ mod tests {
         let tracked = Tracked::new();
         let (node, mut rx) = cut_off_node(&tracked.tasks, &tracked.token);
         let epoch = IdentityEpoch::default();
-        let packet = [0u8; 20];
-        let send = |node: &TailnetNode| node.send_gso([(&packet[..], 0)]);
-        assert_eq!(send(&node), Some(0));
-
+        let held = |mut tx: Box<dyn DirectTx>| {
+            (0..4096).any(|_| {
+                tx.send(&[0; 20], &[], 0);
+                !tx.has_room()
+            })
+        };
         node.attach_for(epoch);
         rx.open();
-        assert_eq!(send(&node), Some(1));
+        assert!(held(rx.sender().unwrap()));
         assert!(!rx.prepare_park());
         let mut seen = 0;
         rx.drain_batches(&mut |batch| seen += batch.len());

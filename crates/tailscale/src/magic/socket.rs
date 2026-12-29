@@ -22,16 +22,22 @@ const PER_V6_SUBNET: usize = 2;
 pub(super) struct Socket {
     udp: UdpSocket,
     batch: UdpBatch,
-    received: RecvBatch,
-    single: Vec<u8>,
     /// Sent before anything else once the socket takes more.
     waiting: VecDeque<(SocketAddr, PacketMut)>,
+}
+
+/// `batch` where the platform takes many at once, else `single`.
+#[derive(Default)]
+pub(super) struct Buffers {
+    batch: RecvBatch,
+    pub(super) single: Vec<u8>,
 }
 
 #[derive(Default)]
 pub(super) struct Sockets {
     pub(super) v4: Option<Socket>,
     pub(super) v6: Option<Socket>,
+    pub(super) buffers: Buffers,
 }
 
 /// Nothing after it can be sent or received on that family's socket.
@@ -61,8 +67,6 @@ impl Socket {
         Self {
             udp,
             batch: UdpBatch::default(),
-            received: RecvBatch::default(),
-            single: Vec::new(),
             waiting: VecDeque::new(),
         }
     }
@@ -135,20 +139,22 @@ impl Socket {
     fn poll_recv(
         &mut self,
         cx: &mut Context<'_>,
+        buffers: &mut Buffers,
         into: &mut Vec<(SocketAddr, PacketMut)>,
     ) -> Poll<io::Result<()>> {
         loop {
             let read = if UdpBatch::RECEIVES {
                 std::task::ready!(self.udp.poll_recv_ready(cx))?;
-                UdpBatch::recv(&self.udp, &mut self.received).map(|()| {
-                    into.extend(self.received.iter().filter_map(|(bytes, from)| match from {
+                UdpBatch::recv(&self.udp, &mut buffers.batch).map(|()| {
+                    into.extend(buffers.batch.iter().filter_map(|(bytes, from)| match from {
                         Address::Socket(from) => Some((*from, PacketMut::from(bytes))),
                         _ => None,
                     }));
                 })
             } else {
-                self.single.resize(concord_common::packet::RECV_SLOT, 0);
-                let mut buf = ReadBuf::new(&mut self.single);
+                std::task::ready!(self.udp.poll_recv_ready(cx))?;
+                buffers.single.resize(concord_common::packet::RECV_SLOT, 0);
+                let mut buf = ReadBuf::new(&mut buffers.single);
                 std::task::ready!(self.udp.poll_recv_from(cx, &mut buf))
                     .map(|from| into.push((from, PacketMut::from(buf.filled()))))
             };
@@ -196,12 +202,19 @@ impl Sockets {
         let was_full = self.is_full();
         poll_fn(|cx| {
             for v6 in [false, true] {
-                let Some(socket) = self.of(v6) else { continue };
+                let Self {
+                    v4,
+                    v6: six,
+                    buffers,
+                } = &mut *self;
+                let Some(socket) = (if v6 { six } else { v4 }) else {
+                    continue;
+                };
                 let broken = |err| Poll::Ready(Err(Broken { v6, err }));
                 if let Poll::Ready(Err(err)) = socket.poll_flush(cx) {
                     return broken(err);
                 }
-                if let Poll::Ready(Err(err)) = socket.poll_recv(cx, into) {
+                if let Poll::Ready(Err(err)) = socket.poll_recv(cx, buffers, into) {
                     return broken(err);
                 }
             }
@@ -309,7 +322,7 @@ mod tests {
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         Sockets {
             v4: Some(Socket::new(udp)),
-            v6: None,
+            ..Sockets::default()
         }
     }
 
@@ -331,6 +344,11 @@ mod tests {
             got.append(&mut arrived);
         }
         assert_eq!(got[2].1.as_ref(), [2; 9]);
+        b.buffers = Buffers::default();
+        a.send(to, vec![PacketMut::from(vec![3; 9])]).1.unwrap();
+        got.clear();
+        assert!(b.drive(&mut got).await.is_ok());
+        assert_eq!(got[0].1.as_ref(), [3; 9]);
         let v6 = SocketAddr::new("::1".parse().unwrap(), 1);
         assert!(a.send(v6, vec![PacketMut::from(vec![1])]).1.is_err());
     }

@@ -1,10 +1,13 @@
 //! Cuts a GSO packet from the stack into packets of its segment size, as wireguard-go's `gsoSplit`
 //! does. Every checksum is computed anew, so what the stack left in them does not matter.
 
+use std::io::IoSlice;
+use std::iter;
+
 use ts_packet::PacketMut;
 
 use super::packet::{TCP, UDP};
-use super::queue::SEAL_ROOM;
+use super::queue::{contents, sealable};
 
 const IPV4_HEADER: usize = 20;
 const IPV6_HEADER: usize = 40;
@@ -33,40 +36,56 @@ pub(crate) enum SegmentError {
     NoPayload,
 }
 
-/// Appends to `into` the packets `packet` stands for, each with at most `size` bytes of payload
-/// and room to be sealed where it is. Appends nothing on an error.
-pub(crate) fn split(
-    packet: &[u8],
+/// Appends nothing on an error.
+pub(super) fn split(
+    head: &[u8],
+    payload: &[IoSlice<'_>],
     size: u16,
     into: &mut Vec<PacketMut>,
 ) -> Result<(), SegmentError> {
     if size == 0 {
         return Err(SegmentError::NoSegmentSize);
     }
-    let frame = Frame::read(packet)?;
+    let frame = Frame::read(head, payload.iter().map(|part| part.len()).sum())?;
     let size = usize::from(size);
-    let chunks = frame.payload.chunks(size);
-    let count = chunks.len();
-    into.reserve(count);
-    into.extend(
-        chunks
-            .enumerate()
-            .map(|(index, chunk)| frame.segment(index, index * size, index + 1 == count, chunk)),
-    );
+    let mut parts = iter::once(frame.first).chain(payload.iter().map(|part| &**part));
+    let mut part: &[u8] = &[];
+    into.reserve(frame.payload.div_ceil(size));
+    for (index, offset) in (0..frame.payload).step_by(size).enumerate() {
+        let len = size.min(frame.payload - offset);
+        let mut packet = sealable(frame.headers.len() + len);
+        packet.extend_from_slice(frame.headers);
+        let mut left = len;
+        while left > 0 {
+            if part.is_empty() {
+                let Some(next) = parts.next() else { break };
+                part = next;
+            }
+            let (now, later) = part.split_at(part.len().min(left));
+            packet.extend_from_slice(now);
+            part = later;
+            left -= now.len();
+        }
+        let last = offset + len == frame.payload;
+        frame.finish(contents(&mut packet), index, offset, last);
+        into.push(packet);
+    }
     Ok(())
 }
 
 struct Frame<'a> {
     /// IP and transport headers.
     headers: &'a [u8],
-    payload: &'a [u8],
+    first: &'a [u8],
+    /// With what lies elsewhere.
+    payload: usize,
     ip_len: usize,
     v4: bool,
     protocol: u8,
 }
 
 impl<'a> Frame<'a> {
-    fn read(packet: &'a [u8]) -> Result<Self, SegmentError> {
+    fn read(packet: &'a [u8], rest: usize) -> Result<Self, SegmentError> {
         let first = *packet.first().ok_or(SegmentError::NotIp)?;
         let (v4, ip_len, protocol) = match first >> 4 {
             4 => {
@@ -75,7 +94,7 @@ impl<'a> Frame<'a> {
                     .ok_or(SegmentError::IpHeader)?;
                 let ip_len = usize::from(first & 0x0f) * 4;
                 let total = usize::from(u16::from_be_bytes([header[2], header[3]]));
-                if ip_len < IPV4_HEADER || total != packet.len() {
+                if ip_len < IPV4_HEADER || total != packet.len() + rest {
                     return Err(SegmentError::IpHeader);
                 }
                 // The more-fragments flag and the offset.
@@ -89,7 +108,7 @@ impl<'a> Frame<'a> {
                     .first_chunk::<IPV6_HEADER>()
                     .ok_or(SegmentError::IpHeader)?;
                 let len = usize::from(u16::from_be_bytes([header[4], header[5]]));
-                if IPV6_HEADER + len != packet.len() {
+                if IPV6_HEADER + len != packet.len() + rest {
                     return Err(SegmentError::IpHeader);
                 }
                 (false, IPV6_HEADER, header[6])
@@ -111,14 +130,16 @@ impl<'a> Frame<'a> {
             UDP => UDP_HEADER,
             other => return Err(SegmentError::Protocol(other)),
         };
-        let (headers, payload) = packet
+        let (headers, first) = packet
             .split_at_checked(ip_len + transport_len)
             .ok_or(SegmentError::TransportHeader)?;
-        if payload.is_empty() {
+        let payload = first.len() + rest;
+        if payload == 0 {
             return Err(SegmentError::NoPayload);
         }
         Ok(Self {
             headers,
+            first,
             payload,
             ip_len,
             v4,
@@ -126,15 +147,11 @@ impl<'a> Frame<'a> {
         })
     }
 
-    /// `chunk` starts `offset` bytes into the payload. No length here passes the whole packet's,
-    /// which its own header holds in 16 bits.
-    fn segment(&self, index: usize, offset: usize, last: bool, chunk: &[u8]) -> PacketMut {
-        let len = self.headers.len() + chunk.len();
-        let mut out = PacketMut::with_capacity(len + SEAL_ROOM);
-        out.extend_from_slice(self.headers);
-        out.extend_from_slice(chunk);
-        let Some((ip, transport)) = out.as_mut().split_at_mut_checked(self.ip_len) else {
-            return out;
+    /// No length here passes the whole frame's, which its own header holds in 16 bits.
+    fn finish(&self, packet: &mut [u8], index: usize, offset: usize, last: bool) {
+        let len = packet.len();
+        let Some((ip, transport)) = packet.split_at_mut_checked(self.ip_len) else {
+            return;
         };
         let addresses = if self.v4 {
             let id = u16::from_be_bytes(get(ip, 4)).wrapping_add(index as u16);
@@ -176,7 +193,6 @@ impl<'a> Frame<'a> {
             checksum = 0xffff;
         }
         put(transport, field, checksum.to_be_bytes());
-        out
     }
 }
 
@@ -325,14 +341,33 @@ pub(super) mod tests {
         ip(src, dst, UDP, &datagram)
     }
 
-    fn segments(packet: &[u8], size: u16) -> Vec<PacketMut> {
-        let mut out = Vec::new();
-        split(packet, size, &mut out).unwrap();
-        for segment in &out {
-            assert_checksums(segment.as_ref());
-            assert!(segment.capacity() >= segment.len() + SEAL_ROOM);
-        }
-        out
+    pub(crate) fn frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = tcp(V4, ACK, 1, 0, payload.len());
+        let at = frame.len() - payload.len();
+        frame[at..].copy_from_slice(payload);
+        seal(&mut frame);
+        frame
+    }
+
+    fn segments(packet: &[u8], size: u16) -> Vec<Vec<u8>> {
+        let cut = |parts: &[&[u8]]| {
+            let (head, rest) = parts.split_first().unwrap();
+            let rest: Vec<IoSlice<'_>> = rest.iter().map(|part| IoSlice::new(part)).collect();
+            let mut out = Vec::new();
+            split(head, &rest, size, &mut out).unwrap();
+            let room = |packet: &PacketMut| packet.capacity() - packet.len();
+            assert!(out.iter().all(|packet| room(packet) >= 32));
+            let plain = out.iter_mut().map(|packet| contents(packet).to_vec());
+            plain.collect::<Vec<_>>()
+        };
+        let whole = cut(&[packet]);
+        whole.iter().for_each(|segment| assert_checksums(segment));
+        let headers = packet.len().min(72);
+        let (head, payload) = packet.split_at(headers);
+        assert!(cut(&[head, payload]) == whole);
+        let (one, two) = payload.split_at(payload.len() / 3);
+        assert!(cut(&[head, one, &[], two]) == whole);
+        whole
     }
 
     #[test]
@@ -346,7 +381,7 @@ pub(super) mod tests {
             assert_eq!(out.len(), 3);
             let mut joined: Vec<u8> = Vec::new();
             for (index, segment) in out.iter().enumerate() {
-                let bytes = segment.as_ref();
+                let bytes = segment.as_slice();
                 let body = &bytes[at + 32..];
                 assert_eq!(body.len(), [1000, 1000, 500][index]);
                 joined.extend(body);
@@ -371,19 +406,19 @@ pub(super) mod tests {
         let out = segments(&tcp(V4, ACK | PSH, 1, 0, 2000), 1000);
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].len(), 20 + 32 + 1000);
-        assert_eq!(out[1].as_ref()[33], ACK | PSH);
+        assert_eq!(out[1][33], ACK | PSH);
 
         let whole = tcp(V6, CWR | ACK | FIN, 1, 0, 40);
         let out = segments(&whole, 1000);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].as_ref()[53], CWR | ACK | FIN);
+        assert_eq!(out[0][53], CWR | ACK | FIN);
     }
 
     #[test]
     fn sequence_numbers_and_ids_wrap() {
         let out = segments(&tcp(V4, ACK, u32::MAX - 499, u16::MAX, 2000), 1000);
-        assert_eq!(u32::from_be_bytes(get(out[1].as_ref(), 24)), 500);
-        assert_eq!(u16::from_be_bytes(get(out[1].as_ref(), 4)), 0);
+        assert_eq!(u32::from_be_bytes(get(&out[1], 24)), 500);
+        assert_eq!(u16::from_be_bytes(get(&out[1], 4)), 0);
     }
 
     #[test]
@@ -393,7 +428,7 @@ pub(super) mod tests {
             let at = if ends == V4 { 20 } else { 40 };
             let lengths: Vec<u16> = out
                 .iter()
-                .map(|datagram| u16::from_be_bytes(get(datagram.as_ref(), at + 4)))
+                .map(|datagram| u16::from_be_bytes(get(datagram, at + 4)))
                 .collect();
             assert_eq!(lengths, [1208, 1208, 9]);
         }
@@ -406,7 +441,7 @@ pub(super) mod tests {
         // Adding a checksum to what it covers brings the sum to all ones.
         let body: [u8; 2] = get(&probe, 26);
         let out = segments(&udp(V4, &body), 2);
-        assert_eq!(out[0].as_ref()[26..28], [0xff, 0xff]);
+        assert_eq!(out[0][26..28], [0xff, 0xff]);
     }
 
     #[test]
@@ -450,9 +485,12 @@ pub(super) mod tests {
         ];
         let mut out = Vec::new();
         for (packet, why) in cases {
-            assert_eq!(split(&packet, 50, &mut out), Err(why));
+            assert_eq!(split(&packet, &[], 50, &mut out), Err(why));
         }
-        assert_eq!(split(&good, 0, &mut out), Err(SegmentError::NoSegmentSize));
+        assert_eq!(
+            split(&good, &[], 0, &mut out),
+            Err(SegmentError::NoSegmentSize)
+        );
         assert!(out.is_empty());
     }
 
@@ -463,9 +501,9 @@ pub(super) mod tests {
                 for byte in [0, 1, 0x0f, 0x45, 0x60, 0xf0, 0xff] {
                     let mut packet = good.clone();
                     packet[at] = byte;
-                    let _ = split(&packet, 7, &mut Vec::new());
+                    let _ = split(&packet, &[], 7, &mut Vec::new());
                     packet.truncate(at);
-                    let _ = split(&packet, 7, &mut Vec::new());
+                    let _ = split(&packet, &[], 7, &mut Vec::new());
                 }
             }
         }

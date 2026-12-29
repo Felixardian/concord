@@ -108,11 +108,16 @@ impl FakeIpStore {
     }
 }
 
-/// Saves `FLUSH_INTERVAL` after a change, taking in what changed meanwhile, and once more as
-/// soon as `stop` is cancelled.
-async fn save_coalesced<C: Future<Output = ()>, S: Future<Output = ()>>(
+/// Saves `FLUSH_INTERVAL` after a change, taking in what changed meanwhile, at once when `urgent`
+/// says so, and once more as soon as `stop` is cancelled.
+pub(crate) async fn save_coalesced<
+    C: Future<Output = ()>,
+    U: Future<Output = ()>,
+    S: Future<Output = ()>,
+>(
     stop: CancellationToken,
     mut changed: impl FnMut() -> C,
+    mut urgent: impl FnMut() -> U,
     mut save: impl FnMut() -> S,
 ) {
     loop {
@@ -122,6 +127,7 @@ async fn save_coalesced<C: Future<Output = ()>, S: Future<Output = ()>>(
         };
         let stopped = tokio::select! {
             () = stop.cancelled() => true,
+            () = urgent() => false,
             () = window => false,
         };
         save().await;
@@ -157,7 +163,12 @@ pub(crate) fn start(
     };
     let mut files = lock(&store.files);
     files.saver = Some(saver);
-    files.last_task = Some(tasks.spawn_to_end_join(save_coalesced(stop, changed, save)));
+    files.last_task = Some(tasks.spawn_to_end_join(save_coalesced(
+        stop,
+        changed,
+        std::future::pending::<()>,
+        save,
+    )));
 }
 
 #[cfg(test)]

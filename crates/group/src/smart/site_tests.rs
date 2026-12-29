@@ -3,12 +3,14 @@ use std::time::Duration;
 use tokio::time::advance;
 
 use super::tests::{
-    A, B, C, at, base, booked, cands, eject, names, pair, penalty, pick, settings, state, timeout,
+    A, B, C, SALT, TestCands, at, base, booked, cands, dial_failed, eject, held, key, names, pair,
+    penalty, pick, settings, state, tcp, timeout, udp,
 };
 use super::*;
 
 fn target_refused(state: &SmartState, now: Stamp, node: &str, site: &str) -> Actions {
-    state.dial_failed(
+    dial_failed(
+        state,
         now,
         node,
         Some(site),
@@ -19,7 +21,8 @@ fn target_refused(state: &SmartState, now: Stamp, node: &str, site: &str) -> Act
 }
 
 fn answered(state: &Arc<SmartState>, node: &str, site: &str) {
-    let tap = state.flow(Arc::from(node), Arc::from(site), false);
+    let node = held(state, node);
+    let tap = state.flow(node, key(site), Network::Tcp, false);
     tap.on_upload();
     tap.on_download();
     tap.finish(FlowEnd {
@@ -41,31 +44,48 @@ fn a_site_sticks_to_its_node_and_never_moves_for_a_faster_probe() {
     assert_eq!(pick(&state, t0, None, &cands(&names, &[90, 20])), B);
 }
 
+/// The members with `a` having failed its last test, so that only a site that is still fresh stays on it.
+fn without_a(names: &[Arc<str>]) -> TestCands {
+    TestCands::from_parts(names, &[None, Some(20)], &[1.0, 1.0])
+}
+
 #[test]
-fn a_site_entry_expires_an_hour_after_its_last_use_and_each_use_renews_it() {
+fn a_site_unused_for_an_hour_goes_back_to_its_member_only_if_that_passes_its_tests() {
     let state = state();
     let t0 = base();
     let names = names(&["a", "b"]);
     let faster_b = cands(&names, &[90, 20]);
     pick(&state, t0, Some("x"), &cands(&names, &[10, 20]));
-    assert_eq!(pick(&state, at(t0, 3599), Some("x"), &faster_b), A);
-    assert_eq!(pick(&state, at(t0, 3599 + 3599), Some("x"), &faster_b), A);
+    assert_eq!(pick(&state, at(t0, 3599), Some("x"), &without_a(&names)), A);
+    let renewed = at(t0, 3599 + 3599);
+    assert_eq!(pick(&state, renewed, Some("x"), &without_a(&names)), A);
+    let hour = SITE_TTL.as_secs();
+    let later = at(renewed, hour);
+    assert_eq!(pick(&state, later, Some("x"), &faster_b), A);
+    let last = at(later, hour);
+    assert_eq!(pick(&state, last, Some("x"), &without_a(&names)), B);
     assert_eq!(state.book_sites(), 1);
-    assert_eq!(
-        pick(&state, at(t0, 3599 + 3599 + 3600), Some("x"), &faster_b),
-        B
-    );
-
-    let idle = self::state();
-    pick(&idle, t0, Some("x"), &cands(&names, &[10, 20]));
-    assert_eq!(pick(&idle, at(t0, 3600), Some("x"), &faster_b), B);
 }
 
 #[test]
-fn a_device_sleep_expires_sites_and_a_wall_clock_step_back_does_not() {
+fn a_site_unused_for_an_hour_forgets_which_members_failed_it() {
+    let state = state();
     let t0 = base();
     let names = names(&["a", "b"]);
-    let faster_b = cands(&names, &[90, 20]);
+    let cands = cands(&names, &[10, 20]);
+    pick(&state, t0, Some("x"), &cands);
+    target_refused(&state, t0, "a", "x");
+    assert_eq!(pick(&state, t0, Some("x"), &cands), B);
+    let later = at(t0, SITE_TTL.as_secs());
+    assert_eq!(pick(&state, later, Some("x"), &cands), B);
+    target_refused(&state, later, "b", "x");
+    assert_eq!(pick(&state, later, Some("x"), &cands), A);
+}
+
+#[test]
+fn a_device_sleep_ages_sites_and_a_wall_clock_step_back_does_not() {
+    let t0 = base();
+    let names = names(&["a", "b"]);
 
     let slept = state();
     pick(&slept, t0, Some("x"), &cands(&names, &[10, 20]));
@@ -73,7 +93,7 @@ fn a_device_sleep_expires_sites_and_a_wall_clock_step_back_does_not() {
         mono: t0.mono,
         wall: t0.wall + Duration::from_secs(3601),
     };
-    assert_eq!(pick(&slept, woke, Some("x"), &faster_b), B);
+    assert_eq!(pick(&slept, woke, Some("x"), &without_a(&names)), B);
 
     let stepped = state();
     pick(&stepped, t0, Some("x"), &cands(&names, &[10, 20]));
@@ -81,11 +101,11 @@ fn a_device_sleep_expires_sites_and_a_wall_clock_step_back_does_not() {
         mono: t0.mono + Duration::from_secs(10),
         wall: t0.wall - Duration::from_secs(7200),
     };
-    assert_eq!(pick(&stepped, back, Some("x"), &faster_b), A);
+    assert_eq!(pick(&stepped, back, Some("x"), &without_a(&names)), A);
 }
 
 #[test]
-fn the_site_table_holds_4096_entries() {
+fn the_site_table_holds_4096_entries_and_1024_once_they_are_an_hour_old() {
     let state = state();
     let t0 = base();
     let names = names(&["a"]);
@@ -94,6 +114,8 @@ fn the_site_table_holds_4096_entries() {
         pick(&state, t0, Some(&format!("s{site}")), &cands);
     }
     assert_eq!(state.book_sites(), SITE_LIMIT);
+    pick(&state, at(t0, SITE_TTL.as_secs()), None, &cands);
+    assert_eq!(state.book_sites(), SITE_KEPT);
 }
 
 #[test]
@@ -117,7 +139,15 @@ fn a_target_refusal_without_a_site_asks_for_no_test_of_the_member() {
         let t0 = base();
         let members = cands(&names(&["a", "b"]), &[10, 20]);
         pick(&state, t0, None, &members);
-        pair(&state.dial_failed(t0, "a", None, kind, Duration::from_secs(5), false))
+        pair(&dial_failed(
+            &state,
+            t0,
+            "a",
+            None,
+            kind,
+            Duration::from_secs(5),
+            false,
+        ))
     };
     for control in [FailKind::Other, FailKind::Timeout] {
         assert!(asked(control).is_some_and(|(suspect, _)| &*suspect == "a"));
@@ -132,7 +162,8 @@ fn a_node_failure_with_a_site_demotes_it_for_the_site_as_well() {
     let names = names(&["a", "b"]);
     let cands = cands(&names, &[10, 20]);
     pick(&state, t0, Some("x"), &cands);
-    state.dial_failed(
+    dial_failed(
+        &state,
         t0,
         "a",
         Some("x"),
@@ -148,7 +179,8 @@ fn a_node_failure_with_a_site_demotes_it_for_the_site_as_well() {
 fn a_refused_connect_is_booked_once_without_a_test() {
     let state = state();
     let t0 = base();
-    let actions = state.dial_failed(
+    let actions = dial_failed(
+        &state,
         t0,
         "a",
         None,
@@ -168,7 +200,7 @@ async fn a_tls_flow_the_remote_closed_first_without_a_download_demotes_the_node(
     let cands = cands(&names, &[10, 20]);
     pick(&state, t0, Some("x"), &cands);
 
-    let tap = state.flow(names[A].clone(), Arc::from("x"), true);
+    let tap = state.flow(held(&state, "a"), key("x"), Network::Tcp, true);
     tap.on_upload();
     let held = tap.finish(FlowEnd {
         download: 0,
@@ -193,7 +225,7 @@ async fn a_cancelled_or_locally_closed_flow_is_not_a_failure() {
     let cands = cands(&names, &[10, 20]);
     pick(&state, t0, Some("x"), &cands);
     for (remote_first, cancelled) in [(Some(true), true), (Some(false), false), (None, false)] {
-        let tap = state.flow(names[A].clone(), Arc::from("x"), true);
+        let tap = state.flow(held(&state, "a"), key("x"), Network::Tcp, true);
         tap.on_upload();
         let actions = tap.finish(FlowEnd {
             download: 0,
@@ -203,7 +235,7 @@ async fn a_cancelled_or_locally_closed_flow_is_not_a_failure() {
         });
         assert_eq!(actions, Actions::default());
     }
-    let dropped = state.flow(names[A].clone(), Arc::from("x"), true);
+    let dropped = state.flow(held(&state, "a"), key("x"), Network::Tcp, true);
     dropped.on_upload();
     drop(dropped);
     state.arbitrated_now(t0, true, true);
@@ -217,13 +249,13 @@ async fn a_tls_flow_without_a_download_for_three_seconds_is_judged_once() {
     let names = names(&["a", "b"]);
     let cands = cands(&names, &[10, 20]);
     pick(&state, t0, Some("x"), &cands);
-    let tap = state.flow(names[A].clone(), Arc::from("x"), true);
+    let tap = state.flow(held(&state, "a"), key("x"), Network::Tcp, true);
     tap.on_upload();
 
     advance(Duration::from_millis(2900)).await;
     let early = state.pick(
         at(t0, 0).after(Duration::from_millis(2900)),
-        Some("y"),
+        tcp(Some("y")),
         &cands.view(),
         None,
         true,
@@ -232,7 +264,7 @@ async fn a_tls_flow_without_a_download_for_three_seconds_is_judged_once() {
 
     advance(Duration::from_millis(200)).await;
     let late = state
-        .pick(at(t0, 3), Some("y"), &cands.view(), None, true)
+        .pick(at(t0, 3), tcp(Some("y")), &cands.view(), None, true)
         .1;
     assert_eq!(
         pair(&late),
@@ -242,7 +274,7 @@ async fn a_tls_flow_without_a_download_for_three_seconds_is_judged_once() {
     assert_eq!(pick(&state, at(t0, 3), Some("x"), &cands), B);
 
     let again = state
-        .pick(at(t0, 4), Some("y"), &cands.view(), None, true)
+        .pick(at(t0, 4), tcp(Some("y")), &cands.view(), None, true)
         .1;
     assert_eq!(again.arbitrate, None);
     advance(Duration::from_secs(2)).await;
@@ -261,7 +293,7 @@ async fn a_slow_flow_that_ends_after_three_seconds_counts_even_when_cancelled() 
     let t0 = base();
     let names = names(&["a", "b"]);
     pick(&state, t0, Some("x"), &cands(&names, &[10, 20]));
-    let tap = state.flow(names[A].clone(), Arc::from("x"), true);
+    let tap = state.flow(held(&state, "a"), key("x"), Network::Tcp, true);
     tap.on_upload();
     advance(Duration::from_secs(4)).await;
     let ended = tap.finish(FlowEnd {
@@ -281,7 +313,8 @@ async fn a_download_total_answers_once_without_a_latency_sample() {
     let cands = cands(&names, &[10, 20]);
     pick(&state, t0, Some("x"), &cands);
     timeout(&state, t0, "a", true);
-    let tap = state.flow(names[A].clone(), Arc::from("x"), true);
+    let node = cands.names().next().unwrap().clone();
+    let tap = state.flow(node, key("x"), Network::Tcp, true);
     tap.on_upload();
     advance(Duration::from_secs(1)).await;
     let now = base();
@@ -293,9 +326,9 @@ async fn a_download_total_answers_once_without_a_latency_sample() {
     assert_eq!(tap.on_download(), None);
     {
         let book = lock(&state.book);
-        let site = book.sites.live("x", now).unwrap();
+        let site = book.tcp.sites.get(key("x")).unwrap();
         assert!(site.flows.is_empty());
-        assert_eq!(site.srtt("a"), None);
+        assert!(site.wait("a").is_none());
     }
     assert_eq!(
         tap.finish(FlowEnd {
@@ -321,13 +354,13 @@ async fn a_download_books_a_success_and_answers_the_flow() {
     answered(&state, "a", "x");
     assert!(penalty(&state, "a", t0) < before);
 
-    let tap = state.flow(names[A].clone(), Arc::from("x"), true);
+    let tap = state.flow(held(&state, "a"), key("x"), Network::Tcp, true);
     tap.on_upload();
     tap.on_download();
     advance(Duration::from_secs(10)).await;
     assert_eq!(
         state
-            .pick(at(t0, 10), Some("y"), &cands.view(), None, true)
+            .pick(at(t0, 10), tcp(Some("y")), &cands.view(), None, true)
             .1
             .arbitrate,
         None
@@ -336,10 +369,11 @@ async fn a_download_books_a_success_and_answers_the_flow() {
 
 #[test]
 fn failures_on_two_distinct_sites_without_a_success_count_against_the_node() {
-    let state = SmartState::new(Settings {
+    let settings = Settings {
         max_failed: 2,
         ..settings()
-    });
+    };
+    let state = SmartState::new(settings, SALT);
     let t0 = base();
     let names = names(&["a", "b"]);
     let cands = cands(&names, &[10, 20]);
@@ -371,10 +405,11 @@ fn failures_on_two_distinct_sites_without_a_success_count_against_the_node() {
 
 #[tokio::test(start_paused = true)]
 async fn a_success_between_site_failures_resets_the_escalation() {
-    let state = SmartState::new(Settings {
+    let settings = Settings {
         max_failed: 2,
         ..settings()
-    });
+    };
+    let state = SmartState::new(settings, SALT);
     let t0 = base();
     let names = names(&["a", "b"]);
     let cands = cands(&names, &[10, 20]);
@@ -394,8 +429,9 @@ async fn a_site_that_demoted_three_nodes_stays_on_the_one_that_answered_fastest(
     let names = names(&["a", "b", "c"]);
     let cands = cands(&names, &[10, 20, 30]);
     assert_eq!(pick(&state, t0, Some("x"), &cands), A);
-    for (node, millis) in [("a", 200), ("b", 100), ("c", 300)] {
-        let tap = state.flow(Arc::from(node), Arc::from("x"), false);
+    for (node, millis) in cands.names().zip([200, 100, 300]) {
+        let tap = state.flow(node.clone(), key("x"), Network::Tcp, true);
+        tap.dial_took(Duration::from_millis(1));
         tap.on_upload();
         advance(Duration::from_millis(millis)).await;
         tap.on_download();
@@ -410,7 +446,7 @@ async fn a_site_that_demoted_three_nodes_stays_on_the_one_that_answered_fastest(
         assert_eq!(
             pick(&state, now, Some("x"), &cands),
             B,
-            "fixed on the least srtt"
+            "fixed on the shortest wait"
         );
     }
     assert_eq!(
@@ -451,24 +487,26 @@ fn a_site_on_an_ejected_node_moves_and_comes_back_to_the_default_afterwards() {
 }
 
 #[test]
-fn udp_uses_the_default_not_the_site_memory() {
+fn a_datagram_flow_without_a_site_uses_the_default() {
     let state = state();
     let t0 = base();
     let names = names(&["a", "b"]);
     pick(&state, t0, Some("x"), &cands(&names, &[10, 20]));
-    assert_eq!(pick(&state, t0, None, &cands(&names, &[90, 20])), B);
-    assert_eq!(pick(&state, t0, Some("x"), &cands(&names, &[90, 20])), A);
+    let faster_b = cands(&names, &[90, 20]);
+    let index = state.pick(t0, udp(None), &faster_b.view(), None, true).0;
+    assert_eq!(index, B);
+    assert_eq!(pick(&state, t0, Some("x"), &faster_b), A);
 }
 
 mod failed_before_the_reply {
     use std::time::Duration;
 
     use super::super::flow::FlowRef;
-    use super::super::tests::{base, cands, names, pick, state};
+    use super::super::tests::{base, cands, held, key, names, pick, state, tcp};
     use super::super::*;
 
     struct Ended {
-        tls: bool,
+        handshake: bool,
         uploaded: Option<Duration>,
         end: FlowEnd,
     }
@@ -488,17 +526,19 @@ mod failed_before_the_reply {
         let members = cands(&names(&["a", "b"]), &[20, 60]);
         let t0 = base();
         pick(&state, t0, Some("x.org"), &members);
-        let (node, site): (Arc<str>, Arc<str>) = (Arc::from("a"), Arc::from("x.org"));
+        let (node, site) = (held(&state, "a"), key("x.org"));
         let id = state.flows.fetch_add(1, Ordering::Relaxed);
         let upload_at = ended.uploaded.map(|_| t0);
         let flow = FlowRef {
             id,
             node: &node,
-            site: &site,
-            tls: ended.tls,
+            site,
+            network: Network::Tcp,
+            handshake: ended.handshake,
+            dial: None,
             upload_at,
         };
-        if ended.tls && upload_at.is_some() {
+        if ended.handshake && upload_at.is_some() {
             state.flow_uploaded(&flow, t0);
         }
         before_end(&state, t0);
@@ -515,8 +555,12 @@ mod failed_before_the_reply {
 
     const SOON: Duration = Duration::from_millis(50);
 
-    fn case(tls: bool, uploaded: Option<Duration>, end: FlowEnd) -> Ended {
-        Ended { tls, uploaded, end }
+    fn case(handshake: bool, uploaded: Option<Duration>, end: FlowEnd) -> Ended {
+        Ended {
+            handshake,
+            uploaded,
+            end,
+        }
     }
 
     #[test]
@@ -568,7 +612,13 @@ mod failed_before_the_reply {
             &case(true, Some(NO_RESPONSE), reset_after(SOON)),
             |state, t0| {
                 let judged = state
-                    .pick(t0.after(NO_RESPONSE), None, &members.view(), None, true)
+                    .pick(
+                        t0.after(NO_RESPONSE),
+                        tcp(None),
+                        &members.view(),
+                        None,
+                        true,
+                    )
                     .1;
                 let token = judged.arbitrate.expect("the overdue request").token;
                 state.arbitrated(t0.after(NO_RESPONSE), token, false, false);
@@ -580,7 +630,7 @@ mod failed_before_the_reply {
     #[test]
     fn a_flow_from_before_the_network_changed_is_not_blamed() {
         let actions = end(&case(false, None, reset_after(SOON)), |state, _| {
-            state.reset_network();
+            state.reset_network(false);
         });
         assert_eq!(actions.arbitrate, None);
     }
@@ -591,12 +641,14 @@ mod failed_before_the_reply {
         let members = cands(&names(&["a", "b"]), &[20, 60]);
         let t0 = base();
         assert_eq!(pick(&state, t0, Some("x.org"), &members), 0);
-        let (node, site): (Arc<str>, Arc<str>) = (Arc::from("a"), Arc::from("x.org"));
+        let (node, site) = (held(&state, "a"), key("x.org"));
         let flow = FlowRef {
             id: state.flows.fetch_add(1, Ordering::Relaxed),
             node: &node,
-            site: &site,
-            tls: true,
+            site,
+            network: Network::Tcp,
+            handshake: true,
+            dial: None,
             upload_at: None,
         };
         let actions = state.flow_ended(&flow, t0, false, &reset_after(SOON));

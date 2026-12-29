@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, IoSlice};
 use std::sync::Arc;
 
 use gotatun::packet::{Ip, Packet};
@@ -15,6 +15,11 @@ pub(super) type RxReturnTx = oneshot::Sender<Box<dyn DirectRx>>;
 pub trait DirectRx: Send + 'static {
     /// Discards stale batches and opens the source for this driver.
     fn open(&mut self);
+    /// Where the packets of this driver go, asked for once it is open; without one they go to
+    /// [`StackRecv`](super::StackRecv).
+    fn sender(&self) -> Option<Box<dyn DirectTx>> {
+        None
+    }
     /// Stops accepting incoming batches and wakes any blocked producer.
     fn close(&mut self);
     /// Drains ready batches. Each `visit` slice stays valid until `visit` returns so `Gather` can
@@ -27,6 +32,18 @@ pub trait DirectRx: Send + 'static {
     fn prepare_park(&mut self) -> bool {
         false
     }
+}
+
+/// The carrier's own queue, which the stack writes its packets into under its lock. Nothing is sent
+/// through it once the driver has handed the [`DirectRx`] back.
+pub trait DirectTx: Send + 'static {
+    /// Asked before each send. After a `false` the carrier signals [`DirectRx::wake`] once there is
+    /// room, or once what is sent no longer matters.
+    fn has_room(&self) -> bool;
+    /// Takes the packet that starts with `head` and goes on with `payload`. One with a `segment`
+    /// stands for as many as it takes to carry that much payload each, and only they have to have
+    /// their checksums right.
+    fn send(&mut self, head: &[u8], payload: &[IoSlice<'_>], segment: u16);
 }
 
 /// The `DirectRx` a driver holds, with the sender that hands it back. A panic mid-drain drops

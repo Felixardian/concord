@@ -155,7 +155,7 @@ pub(crate) struct Installed {
 pub(crate) struct Netmap {
     pub(crate) key: NodeKeyPair,
     pub(crate) own: Own,
-    pub(crate) peers: Vec<Peer>,
+    pub(crate) peers: Vec<Arc<Peer>>,
     pub(crate) exit: Option<NodeId>,
     pub(crate) rules: Vec<Rule>,
     pub(crate) dns: DnsPlan,
@@ -163,6 +163,17 @@ pub(crate) struct Netmap {
     pub(crate) relays: Arc<RelayMap>,
     pub(crate) silent: bool,
     pub(crate) transport: Transport,
+}
+
+impl Netmap {
+    /// Whether `ip` is an address of the tailnet or behind one of its devices.
+    pub(crate) fn reaches(&self, ip: IpAddr) -> bool {
+        let mut nets = self
+            .peers
+            .iter()
+            .flat_map(|peer| peer.addrs.iter().chain(&peer.routes));
+        self.own.addrs.contains(&ip) || nets.any(|net| net.contains(ip))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

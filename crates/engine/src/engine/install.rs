@@ -190,6 +190,15 @@ impl Live {
             old.cancel();
         }
         env.fake_ip_store.retire().await;
+        env.smart_store.retire().await;
+        self.outbounds
+            .begin_network(engine.network_name().as_deref());
+        env.smart_store.start(
+            &engine.own,
+            self.home.clone(),
+            self.outbounds.clone(),
+            applied.stop.clone(),
+        );
         if applied.store_fake_ip {
             crate::fake_ip_store::start(
                 env.fake_ip_store.clone(),

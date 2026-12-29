@@ -76,11 +76,19 @@ use std::fmt::Debug;
 /// so far are unconditionally accepted (and advance the tracker's sliding window); values that
 /// fall within the window are tracked explicitly with a bitset, to ensure they are accepted once
 /// only.
-#[derive(Default)]
 pub struct ReplayWindow {
     // nonce counter value of the end of the sliding window
     last: u64,
     blocks: [u64; ReplayWindow::N_BLOCKS as usize],
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self {
+            last: 0,
+            blocks: [0; Self::N_BLOCKS as usize],
+        }
+    }
 }
 
 impl Debug for ReplayWindow {
@@ -105,7 +113,8 @@ impl Debug for ReplayWindow {
 }
 
 impl ReplayWindow {
-    const TOTAL_BITS: u64 = 256;
+    // Concord: wireguard-go's `ringBlocks` of 128 blocks (`replay/replay.go`).
+    const TOTAL_BITS: u64 = 8192;
     const N_BLOCKS: u64 = Self::TOTAL_BITS / u64::BITS as u64;
     const BIT_IDX_BITMASK: u64 = (u64::BITS - 1) as u64;
     const BIT_IDX_SHIFT: u32 = u64::BITS.ilog2();
@@ -113,8 +122,9 @@ impl ReplayWindow {
 
     pub const WINDOW_SIZE: u64 = (Self::N_BLOCKS - 1) * u64::BITS as u64;
 
+    // Concord: `WINDOW_SIZE` late is still taken, as in wireguard-go.
     fn smallest_valid(&self) -> u64 {
-        self.last.saturating_sub(Self::WINDOW_SIZE - 1)
+        self.last.saturating_sub(Self::WINDOW_SIZE)
     }
 
     fn block_idx_unbounded(&self, counter: u64) -> u64 {
@@ -211,12 +221,14 @@ mod tests {
     fn just_advance() {
         let mut window = ReplayWindow::default();
 
-        for counter in 0..600 {
+        for counter in 0..3 * ReplayWindow::WINDOW_SIZE {
             assert!(window.check_and_set(counter));
-            assert_eq!(
-                window.received_in_window(),
-                (counter + 1).clamp(0, ReplayWindow::WINDOW_SIZE)
-            );
+            if counter % 97 == 0 {
+                assert_eq!(
+                    window.received_in_window(),
+                    (counter + 1).clamp(0, ReplayWindow::WINDOW_SIZE + 1)
+                );
+            }
         }
     }
 
@@ -224,23 +236,41 @@ mod tests {
     fn out_of_order() {
         let mut window = ReplayWindow::default();
 
-        assert!(window.check_and_set(500));
-        assert!(!window.check(500));
+        assert!(window.check_and_set(10_500));
+        assert!(!window.check(10_500));
         assert!(!window.check(100));
         assert_eq!(window.received_in_window(), 1);
-        for (i, counter) in (400..450).rev().enumerate() {
+        for (i, counter) in (10_400..10_450).rev().enumerate() {
             assert!(window.check_and_set(counter));
             assert_eq!(window.received_in_window(), (i + 2) as u64);
         }
-        for (i, counter) in (451..500).enumerate() {
+        for (i, counter) in (10_451..10_500).enumerate() {
             assert!(window.check_and_set(counter));
             assert_eq!(window.received_in_window(), (i + 52) as u64);
         }
     }
 
+    // Concord: 8128 packets, as wireguard-go has it.
+    #[test]
+    fn a_packet_is_taken_once_however_late_within_the_window() {
+        let latest = 100_000;
+        let mut window = ReplayWindow::default();
+        assert!(window.check_and_set(latest));
+        for late in [1, 193, 8000, 8128] {
+            assert!(window.check_and_set(latest - late), "{late} late");
+            assert!(!window.check(latest - late), "{late} late, again");
+        }
+        assert!(!window.check(latest - 8129));
+
+        assert!(window.check_and_set(latest + 5000));
+        assert!(!window.check(latest));
+        assert!(window.check(latest + 1));
+        assert!(!window.check(latest - 8000));
+    }
+
     proptest::proptest! {
         #[test]
-        fn any_order(counters in proptest::collection::vec(0u64..1000, 0..2000)) {
+        fn any_order(counters in proptest::collection::vec(0u64..20_000, 0..2000)) {
             let mut seen = HashSet::new();
             let mut latest = None;
             let mut window = ReplayWindow::default();

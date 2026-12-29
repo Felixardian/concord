@@ -18,7 +18,7 @@ use crate::{
         HandshakeInitiation, HandshakeResponse, Message, MessageMut, SessionId, TransportDataHeader,
     },
     queue::Queue,
-    session::Session,
+    session::{HEADROOM, Session},
     time::TAI64NClock,
 };
 
@@ -36,9 +36,10 @@ const UNANSWERED_TIMEOUT: Duration =
 // Concord: what a data message adds to its payload, the header and the authentication tag.
 const DATA_OVERHEAD: usize = size_of::<TransportDataHeader>() + 16;
 
-// Concord: an empty packet is a keepalive, which asks for no answer.
-fn has_data(packets: &[PacketMut]) -> bool {
-    packets.iter().any(|packet| !packet.is_empty())
+// Concord: an empty packet is a keepalive, which asks for no answer. One to be sent has `room` in
+// front of its contents.
+fn has_data(packets: &[PacketMut], room: usize) -> bool {
+    packets.iter().any(|packet| packet.len() > room)
 }
 
 struct Peer {
@@ -103,7 +104,7 @@ impl Peer {
     ) {
         self.check_invariants(now);
         // Concord: read before encryption makes a keepalive non-empty.
-        let data = has_data(&packets);
+        let data = has_data(&packets, HEADROOM);
 
         match self.session.send(&mut packets, now) {
             Ok(_) => {
@@ -124,7 +125,8 @@ impl Peer {
         self.maybe_start_handshake(endpoint, now, out);
     }
 
-    #[tracing::instrument(skip_all, fields(?session_id, n_packets = packets.len()))]
+    // Concord: at trace level.
+    #[tracing::instrument(level = "trace", skip_all, fields(?session_id, n_packets = packets.len()))]
     fn recv(
         &mut self,
         endpoint: &mut EndpointState,
@@ -186,11 +188,11 @@ impl Peer {
         self.session
             .activate(endpoint, self.config.id, session, now);
         let mut packets = self.queue.drain();
-        let data = has_data(&packets);
+        let data = has_data(&packets, HEADROOM);
         if packets.is_empty() {
             // Initiator must transmit one packet to confirm session. If there are none queued,
             // send a keepalive.
-            packets.push(PacketMut::new(0));
+            packets.push(PacketMut::new(HEADROOM));
         }
         // Session was just activated, so can always send.
         self.session.send(&mut packets, now).unwrap();
@@ -216,7 +218,7 @@ impl Peer {
                 // Concord: even a keepalive answers us, but only data is answered in turn, or two
                 // idle peers would trade keepalives for ever.
                 self.unanswered = None;
-                if has_data(&packets) {
+                if has_data(&packets, 0) {
                     self.schedule_keepalive(&mut endpoint.scheduler, now);
                 }
                 out.queue_to_local(self.config.id, packets);
@@ -238,7 +240,7 @@ impl Peer {
         out.count_data(self.config.id, &packets);
         // Concord: as above.
         self.unanswered = None;
-        if has_data(&packets) {
+        if has_data(&packets, 0) {
             self.schedule_keepalive(&mut endpoint.scheduler, now);
         }
         out.queue_to_local(self.config.id, packets);
@@ -247,7 +249,7 @@ impl Peer {
             .activate(endpoint, self.config.id, session, now);
         let mut packets = self.queue.drain();
         if !packets.is_empty() {
-            let data = has_data(&packets);
+            let data = has_data(&packets, HEADROOM);
             // Session was just activated, so can always send.
             self.session.send(&mut packets, now).unwrap();
             self.answered();
@@ -277,7 +279,8 @@ impl Peer {
         }
     }
 
-    #[tracing::instrument(skip_all, fields(now, peer_id = ?self.config.id))]
+    // Concord: at trace level.
+    #[tracing::instrument(level = "trace", skip_all, fields(now, peer_id = ?self.config.id))]
     fn handshake_timeout(
         &mut self,
         endpoint: &mut EndpointState,
@@ -343,7 +346,8 @@ impl Peer {
         self.unanswered = None;
     }
 
-    #[tracing::instrument(skip_all, fields(now, peer_id = ?self.config.id))]
+    // Concord: at trace level.
+    #[tracing::instrument(level = "trace", skip_all, fields(now, peer_id = ?self.config.id))]
     fn maybe_start_handshake(
         &mut self,
         endpoint: &mut EndpointState,
@@ -496,6 +500,8 @@ impl Endpoint {
     }
 
     /// Send packets to peers.
+    ///
+    /// Concord: each packet starts with [`HEADROOM`] bytes that are written over with its header.
     pub fn send(
         &mut self,
         now: Instant,
@@ -523,7 +529,8 @@ impl Endpoint {
     /// host can check them against a new routing table.
     pub fn retain_queued(&mut self, mut keep: impl FnMut(PeerId, &[u8]) -> bool) {
         for (&id, peer) in &mut self.peers {
-            peer.queue.retain(|packet| keep(id, packet));
+            peer.queue
+                .retain(|packet| keep(id, packet.get(HEADROOM..).unwrap_or_default()));
         }
     }
 
@@ -741,7 +748,7 @@ mod tests {
         config::PeerConfig,
         handshake::{HANDSHAKE_FAILURE_TIMEOUT, HANDSHAKE_RETRY_TIMEOUT},
         messages::{HandshakeInitiation, TransportDataHeader},
-        session::SESSION_LIFETIME,
+        session::{SESSION_LIFETIME, tests::outgoing},
     };
 
     /// Matches different shapes of packets.
@@ -855,7 +862,8 @@ mod tests {
             out: &mut Vec<PacketMut>,
         ) {
             let id = PeerId(1);
-            let mut acts = sender.send(now, HashMap::from([(id, packets.into_iter().collect())]));
+            let packets = packets.into_iter().map(|packet| outgoing(packet.as_ref()));
+            let mut acts = sender.send(now, HashMap::from([(id, packets.collect())]));
             match acts.to_peers.len() {
                 0 => (),
                 1 => {

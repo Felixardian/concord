@@ -6,7 +6,7 @@ use ts_keys::DiscoPublicKey;
 use ts_packet::PacketMut;
 
 use super::packet::{Parsed, TSMP};
-use super::queue::SEAL_ROOM;
+use super::queue::sealable;
 use super::segment::{fold, put, sum};
 
 const DISCO_KEY: u8 = b'a';
@@ -37,13 +37,14 @@ pub(super) fn read(packet: &Parsed<'_>) -> Option<Control> {
     }
 }
 
-/// The answer to a ping from `to`, with the port of this node's `PeerAPI` or zero.
+/// The answer to a ping from `to`, with the port of this node's `PeerAPI` or zero, to be sealed where
+/// it is.
 pub(super) fn pong(from: IpAddr, to: IpAddr, data: [u8; 8], port: u16) -> Option<PacketMut> {
     let mut body = [PONG, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     put(&mut body, 1, data);
     put(&mut body, 9, port.to_be_bytes());
     let len = body.len() as u16;
-    let mut packet = PacketMut::with_capacity(40 + body.len() + SEAL_ROOM);
+    let mut packet = sealable(40 + body.len());
     match (from, to) {
         (IpAddr::V4(from), IpAddr::V4(to)) => {
             let mut header = [0; 20];
@@ -74,6 +75,7 @@ pub(super) fn pong(from: IpAddr, to: IpAddr, data: [u8; 8], port: u16) -> Option
 #[cfg(test)]
 mod tests {
     use super::super::packet::tests::ip;
+    use super::super::queue::contents;
     use super::super::segment::tests::ones;
     use super::*;
 
@@ -99,11 +101,12 @@ mod tests {
     fn a_pong_is_a_whole_packet_of_either_family() {
         for [from, to] in [["100.64.0.1", "100.64.0.2"], ["fd7a::1", "fd7a::2"]] {
             let (from, to): (IpAddr, IpAddr) = (from.parse().unwrap(), to.parse().unwrap());
-            let packet = pong(from, to, *b"12345678", 80).unwrap();
-            let read = Parsed::parse(packet.as_ref()).unwrap();
+            let mut packet = pong(from, to, *b"12345678", 80).unwrap();
+            let packet = contents(&mut packet);
+            let read = Parsed::parse(packet).unwrap();
             assert_eq!((read.src, read.dst, read.protocol), (from, to, TSMP));
             assert_eq!(read.packet.len(), packet.len());
-            let (header, body) = packet.as_ref().split_at(read.transport_offset);
+            let (header, body) = packet.split_at(read.transport_offset);
             assert_eq!(body, b"o12345678\x00\x50");
             if from.is_ipv4() {
                 assert_eq!(ones(header), 0xffff);

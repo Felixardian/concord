@@ -11,10 +11,6 @@ pub enum Point {
     AdmittedCall,
     NameWaits,
     BeforeHandOut,
-    /// Tells the send task's `AbortHandle`.
-    SendSpawned,
-    SendBlocked,
-    SendEnded,
     Supervise,
     /// Tells the `TaskTracker` of the stopping node that is waited for.
     StopWaits,

@@ -126,7 +126,6 @@ impl Rig {
             &StackConfig {
                 addrs: vec![NODE_V4, NODE_V6],
                 mtu: 1280,
-                gso: false,
             },
             None,
             &tasks,
@@ -469,7 +468,6 @@ async fn a_dropped_write_back_withdraws_its_waiter() {
         &StackConfig {
             addrs: vec!["10.9.0.1".parse().unwrap()],
             mtu: 1400,
-            gso: false,
         },
         None,
         &crate::testing::test_tasks(),

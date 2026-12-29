@@ -24,7 +24,10 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::*;
+use crate::magic::tests::{map, peer};
 use crate::testing::TestEnv;
+use crate::types::{IdentityEpoch, Install, Netmap, Peer};
+use crate::wire::Prefix;
 
 const ID: u16 = 0x1234;
 
@@ -91,7 +94,7 @@ fn plan<U: Into<Upstream>>(routes: Vec<(&str, Vec<U>)>) -> DnsPlan {
 
 async fn split(plan: &DnsPlan, name: &str, kind: RecordType) -> (ResponseCode, Vec<String>) {
     let env = TestEnv::new();
-    let reply = resolve(plan, &env, &query(name, kind), &|_| false).await;
+    let reply = resolve(plan, &env, &doh().begin(), &query(name, kind), &|_| false).await;
     data(&reply.unwrap())
 }
 
@@ -166,7 +169,7 @@ async fn a_route_without_a_resolver_is_authoritative() {
     ]);
     let query = query("gone.tail.ts.net", RecordType::A);
     let in_tailnet = &|_| false;
-    let reply = resolve(&plan, &TestEnv::new(), &query, in_tailnet)
+    let reply = resolve(&plan, &TestEnv::new(), &doh().begin(), &query, in_tailnet)
         .await
         .unwrap();
     assert_eq!(data(&reply), nxdomain());
@@ -275,7 +278,9 @@ async fn a_tailnet_resolver_is_asked_through_the_tailnet() {
     let plan = plan(routes);
     let in_tailnet = &|_| true;
     let query = query("a.corp.example", RecordType::A);
-    let reply = resolve(&plan, &env, &query, in_tailnet).await.unwrap();
+    let reply = resolve(&plan, &env, &doh().begin(), &query, in_tailnet)
+        .await
+        .unwrap();
     assert_eq!(data(&reply).0, ResponseCode::ServFail);
     asked.notified().await;
     assert!(env.dialed().is_empty());
@@ -310,7 +315,7 @@ async fn asked_for(kind: RecordType) -> Vec<RecordType> {
     let plan = plan(routes);
     let in_tailnet = &|_| false;
     let query = query("svc.corp.example", kind);
-    let reply = resolve(&plan, &TestEnv::new(), &query, in_tailnet)
+    let reply = resolve(&plan, &TestEnv::new(), &doh().begin(), &query, in_tailnet)
         .await
         .unwrap();
     let message = Message::from_vec(&reply).unwrap();
@@ -383,11 +388,15 @@ async fn a_resolver_is_asked_from_a_socket_of_the_environments() {
     let env = TestEnv::new();
     let in_tailnet = &|_| false;
     let query = query("a.corp.example", RecordType::A);
-    let reply = resolve(&plan, &env, &query, in_tailnet).await.unwrap();
+    let reply = resolve(&plan, &env, &doh().begin(), &query, in_tailnet)
+        .await
+        .unwrap();
     assert_eq!(data(&reply), ok(&["192.0.2.1"]));
 
     env.refuse_udp();
-    let reply = resolve(&plan, &env, &query, in_tailnet).await.unwrap();
+    let reply = resolve(&plan, &env, &doh().begin(), &query, in_tailnet)
+        .await
+        .unwrap();
     assert_eq!(data(&reply).0, ResponseCode::ServFail);
     assert_eq!(asks.load(Ordering::SeqCst), 1);
 }
@@ -458,7 +467,9 @@ async fn a_tailnet_resolver_answers_over_datagrams_or_a_stream() {
         let plan = plan(vec![("corp.example", vec![Resolver::Plain(to)])]);
         let in_tailnet = &|_| true;
         let query = query("db.corp.example", RecordType::A);
-        let reply = resolve(&plan, &env, &query, in_tailnet).await.unwrap();
+        let reply = resolve(&plan, &env, &doh().begin(), &query, in_tailnet)
+            .await
+            .unwrap();
         assert_eq!(data(&reply), ok(&["10.1.0.9"]), "datagrams: {datagrams}");
         assert!(env.dialed().is_empty());
     }
@@ -467,8 +478,12 @@ async fn a_tailnet_resolver_answers_over_datagrams_or_a_stream() {
 /// What the server saw: the start of the TLS hello, and the request's version and host.
 type Heard = (Vec<u8>, Version, String);
 
-/// Answers one query. Gives its port and certificate.
-async fn doh_server(alpn: &str) -> (u16, String, oneshot::Receiver<Heard>) {
+/// Gives its port and certificate, what it saw first, and how many connections it has taken. It
+/// closes a connection at request number `fails_at` of it.
+async fn doh_server(
+    alpn: &str,
+    fails_at: usize,
+) -> (u16, String, oneshot::Receiver<Heard>, Arc<AtomicUsize>) {
     let made = rcgen::generate_simple_self_signed(vec!["doh.test".to_owned()]).unwrap();
     let (pem, key) = (made.cert.pem(), made.signing_key.serialize_pem());
     let tls = TlsServer::new(&ServerOptions {
@@ -481,45 +496,64 @@ async fn doh_server(alpn: &str) -> (u16, String, oneshot::Receiver<Heard>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (heard, seen) = oneshot::channel();
+    let heard = Arc::new(Mutex::new(Some(heard)));
+    let taken = Arc::new(AtomicUsize::new(0));
+    let count = taken.clone();
     tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut hello = vec![0; 4096];
-        let len = stream.peek(&mut hello).await.unwrap();
-        hello.truncate(len);
-        let stream = tls.accept(stream).await.unwrap();
-        let by_h2 = stream.alpn() == Some(b"h2");
-        let heard = Arc::new(Mutex::new(Some((heard, hello))));
-        let service = service_fn(move |request: Request<Incoming>| {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            count.fetch_add(1, Ordering::SeqCst);
+            let mut hello = vec![0; 4096];
+            let len = stream.peek(&mut hello).await.unwrap();
+            hello.truncate(len);
+            let stream = tls.accept(stream).await.unwrap();
+            let by_h2 = stream.alpn() == Some(b"h2");
             let heard = heard.clone();
-            async move {
+            let asked = AtomicUsize::new(0);
+            let service = service_fn(move |request: Request<Incoming>| {
                 let host = match request.uri().authority() {
                     Some(authority) => authority.to_string(),
                     None => request.headers()[HOST].to_str().unwrap().to_owned(),
                 };
-                let (tx, hello) = lock(&heard).take().unwrap();
-                tx.send((hello, request.version(), host)).unwrap();
-                let query = request.into_body().collect().await.unwrap().to_bytes();
-                let response = Response::builder().header(CONTENT_TYPE, "application/dns-message");
-                response.body(Full::new(Bytes::from(answer(&query, "192.0.2.1"))))
-            }
-        });
-        let io = TokioIo::new(stream);
-        let _ = if by_h2 {
-            let tasks = Tasks::current(TaskTracker::new(), CancellationToken::new());
-            http2::Builder::new(tasks)
-                .serve_connection(io, service)
-                .await
-        } else {
-            http1::Builder::new().serve_connection(io, service).await
-        };
+                if let Some(heard) = lock(&heard).take() {
+                    let _ = heard.send((hello.clone(), request.version(), host));
+                }
+                let fails = asked.fetch_add(1, Ordering::SeqCst) + 1 == fails_at;
+                async move {
+                    if fails {
+                        return Err(io::Error::from(io::ErrorKind::ConnectionReset));
+                    }
+                    let query = request.into_body().collect().await.unwrap().to_bytes();
+                    let response =
+                        Response::builder().header(CONTENT_TYPE, "application/dns-message");
+                    let body = Full::new(Bytes::from(answer(&query, "192.0.2.1")));
+                    Ok(response.body(body).unwrap())
+                }
+            });
+            let io = TokioIo::new(stream);
+            tokio::spawn(async move {
+                if by_h2 {
+                    let tasks = Tasks::current(TaskTracker::new(), CancellationToken::new());
+                    let _ = http2::Builder::new(tasks)
+                        .serve_connection(io, service)
+                        .await;
+                } else {
+                    let _ = http1::Builder::new().serve_connection(io, service).await;
+                }
+            });
+        }
     });
-    (port, pem, seen)
+    (port, pem, seen, taken)
+}
+
+fn doh() -> Arc<Connections> {
+    Connections::new(Tasks::current(TaskTracker::new(), CancellationToken::new()))
 }
 
 #[tokio::test]
 async fn an_http_resolver_is_dialed_at_its_addresses_and_verified_by_its_name() {
     for (alpn, version) in [("h2", Version::HTTP_2), ("http/1.1", Version::HTTP_11)] {
-        let (port, pem, seen) = doh_server(alpn).await;
+        let (port, pem, seen, _) = doh_server(alpn, 0).await;
         let env = TestEnv::trusting(&pem);
         env.refuse("127.0.0.2");
         let resolver = Resolver::Http {
@@ -528,7 +562,9 @@ async fn an_http_resolver_is_dialed_at_its_addresses_and_verified_by_its_name() 
         };
         let plan = plan(vec![("corp.example", vec![resolver])]);
         let query = query("a.corp.example", RecordType::A);
-        let reply = resolve(&plan, &env, &query, &|_| false).await.unwrap();
+        let reply = resolve(&plan, &env, &doh().begin(), &query, &|_| false)
+            .await
+            .unwrap();
         assert_eq!(data(&reply), ok(&["192.0.2.1"]));
         let dialed = ["127.0.0.2", "127.0.0.1"].map(|addr| (addr.to_owned(), port));
         assert_eq!(env.dialed(), dialed);
@@ -541,5 +577,62 @@ async fn an_http_resolver_is_dialed_at_its_addresses_and_verified_by_its_name() 
                 .windows(only_tls13.len())
                 .any(|part| part == only_tls13)
         );
+    }
+}
+
+#[tokio::test]
+async fn an_http_connection_serves_the_queries_of_ten_seconds_on_one_network() {
+    for alpn in ["h2", "http/1.1"] {
+        let (port, pem, _seen, taken) = doh_server(alpn, 4).await;
+        let env = TestEnv::trusting(&pem);
+        let resolver = Resolver::Http {
+            url: format!("https://doh.test:{port}/dns-query"),
+            addrs: vec!["127.0.0.1".parse().unwrap()],
+        };
+        let plan = plan(vec![("corp.example", vec![resolver])]);
+        let query = query("a.corp.example", RecordType::A);
+        let doh = doh();
+        let ask = async || {
+            let reply = resolve(&plan, &env, &doh.begin(), &query, &|_| false).await;
+            assert_eq!(data(&reply.unwrap()), ok(&["192.0.2.1"]), "{alpn}");
+            taken.load(Ordering::SeqCst)
+        };
+        assert_eq!([ask().await, ask().await, ask().await], [1; 3], "{alpn}");
+        assert_eq!(ask().await, 2, "{alpn}: the server ended the first");
+        assert_eq!(ask().await, 2, "{alpn}");
+
+        doh.reset();
+        assert_eq!([ask().await, ask().await], [3; 2], "{alpn}: a new network");
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        assert_eq!(ask().await, 4, "{alpn}: kept while idle");
+
+        let install = |routes: Vec<Prefix>, epoch| {
+            let other = Peer { routes, ..peer() };
+            let map = Netmap {
+                dns: plan.clone(),
+                ..map(vec![other])
+            };
+            let (version, map) = (1, Some(Arc::new(map)));
+            Install {
+                version,
+                epoch,
+                map,
+            }
+        };
+        let epoch = IdentityEpoch::default();
+        let routed = || vec!["127.0.0.0/8".parse().unwrap()];
+        let elsewhere = || vec!["10.0.0.0/8".parse().unwrap()];
+        doh.follow(&install(vec![], epoch), &install(elsewhere(), epoch));
+        assert_eq!(ask().await, 4, "{alpn}: the way is the same");
+        let begun = doh.begin();
+        doh.follow(&install(elsewhere(), epoch), &install(routed(), epoch));
+        let reply = resolve(&plan, &env, &begun, &query, &|_| false).await;
+        assert!(reply.is_ok());
+        assert_eq!(ask().await, 6, "{alpn}: kept one made for the old map");
+        doh.follow(&install(routed(), epoch), &install(routed(), epoch.next()));
+        assert_eq!(ask().await, 7, "{alpn}: kept for another identity");
     }
 }

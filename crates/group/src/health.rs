@@ -186,39 +186,13 @@ impl Inner {
             (History::Manual, None) => {}
         }
     }
-}
 
-impl NodeHealth {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        #[cfg(test)]
-        LOCK_CALLS.with(|calls| calls.set(calls.get() + 1));
-        lock(&self.inner)
+    fn alive(&self, url: &TestUrl) -> bool {
+        self.extra.get(url).unwrap_or(&self.global).alive
     }
 
-    pub fn alive_for(&self, url: &TestUrl) -> bool {
-        let inner = self.lock();
-        match inner.extra.get(url) {
-            Some(state) => state.alive,
-            None => inner.global.alive,
-        }
-    }
-
-    /// `NOT_ALIVE` when the node is dead or has no result at that URL, so the
-    /// fastest node is the smallest value.
-    pub fn last_delay_for(&self, url: &TestUrl) -> u16 {
-        let inner = self.lock();
-        let Some(state) = inner.extra.get(url) else {
-            return NOT_ALIVE;
-        };
-        match state.history.back() {
-            Some(record) if state.alive && record.delay != 0 => record.delay,
-            _ => NOT_ALIVE,
-        }
-    }
-
-    pub(crate) fn delays_for(&self, url: &TestUrl) -> Option<Delays> {
-        let inner = self.lock();
-        let state = inner.extra.get(url)?;
+    fn delays(&self, url: &TestUrl) -> Option<Delays> {
+        let state = self.extra.get(url)?;
         let mut buffer = [0u16; HISTORY];
         let mut count = 0;
         for record in state.history.iter().filter(|record| record.delay != 0) {
@@ -236,6 +210,41 @@ impl NodeHealth {
             low_median,
             third_slowest: delays.get(count.saturating_sub(3)).copied().unwrap_or(high),
         })
+    }
+}
+
+impl NodeHealth {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        #[cfg(test)]
+        LOCK_CALLS.with(|calls| calls.set(calls.get() + 1));
+        lock(&self.inner)
+    }
+
+    pub fn alive_for(&self, url: &TestUrl) -> bool {
+        self.lock().alive(url)
+    }
+
+    /// Its delays, and whether its last test passed, both as of one moment.
+    pub(crate) fn tested_for(&self, url: &TestUrl) -> (Option<Delays>, bool) {
+        let inner = self.lock();
+        (inner.delays(url), inner.alive(url))
+    }
+
+    /// `NOT_ALIVE` when the node is dead or has no result at that URL, so the
+    /// fastest node is the smallest value.
+    pub fn last_delay_for(&self, url: &TestUrl) -> u16 {
+        let inner = self.lock();
+        let Some(state) = inner.extra.get(url) else {
+            return NOT_ALIVE;
+        };
+        match state.history.back() {
+            Some(record) if state.alive && record.delay != 0 => record.delay,
+            _ => NOT_ALIVE,
+        }
+    }
+
+    pub(crate) fn delays_for(&self, url: &TestUrl) -> Option<Delays> {
+        self.lock().delays(url)
     }
 
     /// The global state and each tested URL's, URLs in sorted order.

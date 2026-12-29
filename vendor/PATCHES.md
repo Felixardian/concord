@@ -129,6 +129,9 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | ts_tunnel | `RecvResult::received` counts the authenticated bytes from each peer | None as of 0.8.1 | Propose to tailscale/tailscale-rs with its test |
 | ts_tunnel | A pending keepalive is dropped once any authenticated packet has been sent | None as of 0.8.1 | Bug-fix PR to tailscale/tailscale-rs with its test |
 | ts_tunnel | Pad data messages to a multiple of 16 bytes | None as of 0.8.1 | Bug-fix PR to tailscale/tailscale-rs with its test |
+| ts_tunnel | Accept a packet up to 8128 behind the latest one | None as of 0.8.1 | PR to tailscale/tailscale-rs with its test |
+| ts_tunnel | Spans for each batch and packet are at trace level | None as of 0.8.1 | PR to tailscale/tailscale-rs |
+| ts_tunnel | A packet to be sent brings the room for its header | None as of 0.8.1 | Propose to tailscale/tailscale-rs: it changes what `Endpoint::send` takes |
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | None | PR to tun-rs |
 | tun-rs | `AsyncDevice::poll_read_with` on macOS runs a caller's read under the device's readiness | None | PR to tun-rs |
 | tun-rs | `try_send_vectored` on Windows, and without an allocation on Apple systems | None | PR to tun-rs |
@@ -252,6 +255,9 @@ and a row that holds several fixes says which fix each revert or mutation took a
 | ts_tunnel | `RecvResult::received` counts the authenticated bytes from each peer | The plaintext handed over leaves out handshakes, keepalives, padding and overhead, so the host cannot count what a peer sent | The traffic a device list shows is what crossed the wire | none | API: `vendor/ts_tunnel/src/endpoint.rs::received_counts_authenticated_bytes_once` |
 | ts_tunnel | A pending keepalive is dropped once any authenticated packet has been sent | Upstream sends it even right after data that answered the peer already, against section 6.5 of the WireGuard whitepaper | A device that is answering sends no extra packets, so its radio is woken less | none | Reverted: `vendor/ts_tunnel/src/endpoint.rs::a_keepalive_is_not_sent_after_another_answer` |
 | ts_tunnel | Pad data messages to a multiple of 16 bytes | Upstream seals a packet at its own length, against section 5.4.6 of the WireGuard whitepaper, so anyone on the path sees the exact size of each packet | A tailnet packet shows no more of its size than the Go node's does | 16 bytes: wireguard-go `device/constants.go:26` (B) | Reverted: `vendor/ts_tunnel/src/session.rs::data_is_padded_as_wireguard_go_does` |
+| ts_tunnel | Accept a packet up to 8128 behind the latest one | Upstream tracks 192, so a packet overtaken by more than that on the way was dropped although it had never been seen | A fast connection over a path that reorders loses no packets the Go node would take | 128 blocks of 64 bits: wireguard-go `replay/replay.go:15` (B) | Reverted: `vendor/ts_tunnel/src/replay.rs::a_packet_is_taken_once_however_late_within_the_window` |
+| ts_tunnel | Spans for each batch and packet are at trace level | At the info level Concord logs at, every packet received built and dropped a span that no line of the log needs | Less CPU for each packet while a log is open | none | none: only the level of a span |
+| ts_tunnel | A packet to be sent brings the room for its header | `BytesMut` cannot grow at the front, so every sealed packet was moved 16 bytes on, a second copy of it | An upload copies each packet once less | 16 bytes: the header, WireGuard whitepaper section 5.4.6 (A) | Covered: `vendor/ts_tunnel/src/session.rs::data_is_padded_as_wireguard_go_does` |
 | tun-rs | `AsyncDevice::into_sync` keeps the owned device | Handing a TUN device to Concord's queue reactor by adopting its raw fd reset VNET and offload state and dropped queued packets | Linux and Android TUN queue owner, which the TUN throughput gain needs; not measured alone | none | none: a type-level accessor; `crates/tun/src/device/queued.rs` does not compile on Linux or Android without it, and no test opens a real TUN device |
 | tun-rs | `AsyncDevice::poll_read_with` on macOS runs a caller's read under the device's readiness | The macOS utun batch read ran without asking whether the device was readable, so each driver pass called `recvmsg_x` on an empty queue and then `readv` only to clear the readiness: 8.25 empty reads per TUN `tcp-rr` transaction | Less CPU on macOS TUN: a diagnostic build of this change on `abad2278f` took 22% off the CPU per `tcp-rr` transaction (macOS VM, five paired rounds) | none | API: `crates/tun/src/device/apple.rs::an_unreadable_utun_is_not_read`, `crates/tun/src/device/apple.rs::a_packet_after_a_drained_utun_wakes_the_reader` |
 | tun-rs | `try_send_vectored` on Windows, and without an allocation on Apple systems | A TCP segment written from its send queue is a header and up to three payload parts. Wintun took one contiguous buffer, and the utun prefix cost each such write a `Vec` | One copy less per byte a proxied TUN download carries on Windows, macOS and iOS; not measured alone | sing-tun `611d83b7` `stack_go_io_darwin.go` (`writeData`) writes a frame's segments from where they lie | API: `crates/tun/src/device/apple.rs::a_packet_in_parts_is_written_as_one`; the wintun side was not run |
@@ -1136,6 +1142,16 @@ The package archive checksum is `79a6eb8014b0f844f8cbf701b1f6e2814830f3f13beb432
 - `src/session.rs`: data is padded with zeros to a multiple of 16 bytes before it is sealed, as wireguard-go does
   (`device/send.go:854`). The MTU, 1280 bytes, is a multiple too, so no padded packet exceeds it. The upstream tests in
   `src/session.rs`, `src/handshake.rs` and `src/endpoint.rs` that compare plaintexts use 16-byte ones.
+- `src/replay.rs`: the replay window holds 128 blocks, as wireguard-go's does (`replay/replay.go:15`), 1 KiB for each
+  session instead of 32 bytes. `Default` is written out: the standard library has none for an array this long. The
+  upstream tests use counters that lie outside the larger window.
+- `src/session.rs`, `src/endpoint.rs`: the spans of `decrypt_one`, `recv`, `handshake_timeout` and
+  `maybe_start_handshake` are at trace level.
+- `src/lib.rs`, `src/session.rs`, `src/endpoint.rs`: a packet given to `Endpoint::send` starts with `HEADROOM` bytes, into
+  which the header is written, as wireguard-go's `MessageTransportHeaderSize` offset (`device/send.go`). Upstream seals
+  the packet and then moves it to make the room. `src/handshake.rs`, `src/endpoint.rs`: the upstream tests give theirs
+  that room.
+- `examples/handshake.rs`: its packet starts with that room.
 - `LICENSE`, `PATENTS`: added from the upstream repository; the package carries neither.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 

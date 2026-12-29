@@ -178,6 +178,9 @@ fn answer_from(session: &Session, answered: &mut Answered, now: u32, from: &Addr
         .is_none_or(|(known, since, _)| *known != from || now != *since);
     if stale {
         let flow = answered_flow(session, &from);
+        if let Some(flow) = &flow {
+            flow.answered();
+        }
         *answered = Some((from.clone(), now, flow));
     }
     if let Some((_, _, Some(flow))) = answered {

@@ -278,6 +278,7 @@ impl EngineFixture {
         let base_env = runtime.outbounds.env();
         let deps = GroupDeps {
             selections: Arc::default(),
+            memory: Arc::default(),
             env: Arc::new(move |_| (*base_env).clone()),
             fetcher: self.engine.resources.fetcher().clone(),
             events: self.engine.env.events.clone(),

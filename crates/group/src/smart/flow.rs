@@ -1,8 +1,10 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use super::{Actions, SmartState, Stamp};
+use concord_common::Network;
+
+use super::{Actions, SiteKey, SmartState, Stamp};
 
 #[derive(Clone, Copy, Debug)]
 pub struct FlowEnd {
@@ -15,14 +17,17 @@ pub struct FlowEnd {
     pub remote_failed: Option<Duration>,
 }
 
-/// One TCP flow through a smart group. After its first call each of `on_upload` and `on_download` is one
-/// relaxed atomic load.
+const UNTIMED: u32 = u32::MAX;
+
 pub struct FlowTap {
     state: Arc<SmartState>,
     id: u64,
     node: Arc<str>,
-    site: Arc<str>,
-    pub(super) tls: bool,
+    site: SiteKey,
+    network: Network,
+    /// The flow opens with a TLS or QUIC handshake, which the other side answers at once.
+    pub(super) handshake: bool,
+    dial: AtomicU32,
     uploaded: AtomicBool,
     answered: AtomicBool,
     upload_at: OnceLock<Stamp>,
@@ -32,8 +37,10 @@ pub struct FlowTap {
 pub(crate) struct FlowRef<'a> {
     pub id: u64,
     pub node: &'a Arc<str>,
-    pub site: &'a Arc<str>,
-    pub tls: bool,
+    pub site: SiteKey,
+    pub network: Network,
+    pub handshake: bool,
+    pub dial: Option<Duration>,
     pub upload_at: Option<Stamp>,
 }
 
@@ -42,15 +49,18 @@ impl FlowTap {
         state: Arc<SmartState>,
         id: u64,
         node: Arc<str>,
-        site: Arc<str>,
-        tls: bool,
+        site: SiteKey,
+        network: Network,
+        handshake: bool,
     ) -> FlowTap {
         FlowTap {
             state,
             id,
             node,
             site,
-            tls,
+            network,
+            handshake,
+            dial: AtomicU32::new(UNTIMED),
             uploaded: AtomicBool::new(false),
             answered: AtomicBool::new(false),
             upload_at: OnceLock::new(),
@@ -58,9 +68,15 @@ impl FlowTap {
         }
     }
 
-    pub(super) fn dial_succeeded(&self, now: Stamp, elapsed: Duration) -> bool {
+    pub(super) fn dial_succeeded(&self, now: Stamp, elapsed: Duration) {
+        self.dial_took(elapsed);
         self.state
-            .dial_succeeded(now, &self.node, Some((&self.site, self.id)), elapsed)
+            .dial_succeeded(now, &self.node, Some((self.site, self.id)), elapsed);
+    }
+
+    pub(super) fn dial_took(&self, elapsed: Duration) {
+        let micros = u32::try_from(elapsed.as_micros()).unwrap_or(UNTIMED);
+        self.dial.store(micros, Ordering::Relaxed);
     }
 
     pub fn on_upload(&self) {
@@ -92,7 +108,7 @@ impl FlowTap {
         }
         let now = Stamp::now();
         let _ = self.upload_at.set(now);
-        if self.tls {
+        if self.handshake {
             self.state.flow_uploaded(&self.flow(), now);
         }
     }
@@ -122,8 +138,12 @@ impl FlowTap {
         FlowRef {
             id: self.id,
             node: &self.node,
-            site: &self.site,
-            tls: self.tls,
+            site: self.site,
+            network: self.network,
+            handshake: self.handshake,
+            dial: Some(self.dial.load(Ordering::Relaxed))
+                .filter(|&micros| micros != UNTIMED)
+                .map(|micros| Duration::from_micros(micros.into())),
             upload_at: self.upload_at.get().copied(),
         }
     }

@@ -8,7 +8,7 @@ use concord_common::mesh::{CONTROL_TIMEOUT, MeshPing};
 use concord_common::{BoxStream, Tasks};
 use concord_proxy::stack::{DirectRx, RxReturn};
 use concord_tailscale::{IdentityEpoch, Traffic};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::probe::Point;
@@ -32,27 +32,6 @@ pub(super) enum ManagedNode {
 
 /// No call waits, so each is made under the node's gate.
 impl ManagedNode {
-    /// How many it took; `None` when the stack's identity is over, and its packets with it.
-    pub(super) fn send_gso<'p>(
-        &self,
-        packets: impl IntoIterator<Item = (&'p [u8], u16)>,
-    ) -> Option<usize> {
-        match self {
-            Self::Tailnet(node, _) => node.send_gso(packets),
-            #[cfg(any(test, feature = "test-support"))]
-            Self::Test(node) => node.send_gso(packets),
-        }
-    }
-
-    /// Ends once the node takes packets again.
-    pub(super) fn room(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        match self {
-            Self::Tailnet(node, _) => Box::pin(node.room()),
-            #[cfg(any(test, feature = "test-support"))]
-            Self::Test(_) => Box::pin(std::future::pending()),
-        }
-    }
-
     fn attach_for(&self, epoch: IdentityEpoch) {
         match self {
             Self::Tailnet(node, _) => node.attach_for(epoch),
@@ -242,12 +221,8 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// One live userspace stack and its send task, bundled so teardown stops the stack, awaits the
-/// send task, and reclaims exclusive ownership of `DirectRx` before another stack opens it.
 pub(super) struct ActiveStack {
     tunnel: Arc<Tunnel>,
-    send: tokio::task::JoinHandle<()>,
-    send_done: oneshot::Receiver<io::Result<()>>,
     rx_return: RxReturn,
     _stop_on_drop: StopOnDrop,
 }
@@ -259,87 +234,33 @@ impl ActiveStack {
         addrs: Vec<IpAddr>,
         tasks: &Tasks,
     ) -> Self {
-        let (tunnel, send, send_done, rx_return) = Tunnel::wire(bridge, rx, addrs, tasks);
+        let (tunnel, rx_return) = Tunnel::wire(bridge, rx, addrs, tasks);
         let stop_on_drop = StopOnDrop(tunnel.clone());
         Self {
             tunnel,
-            send,
-            send_done,
             rx_return,
             _stop_on_drop: stop_on_drop,
         }
     }
 
-    async fn exited(&mut self) -> ExitReason {
-        tokio::select! {
-            biased;
-            () = self.tunnel.wait_driver_exited() => ExitReason::StackDriverEnded,
-            res = &mut self.send_done => match res {
-                Ok(Err(err)) => ExitReason::SendLoopFailed(err.to_string()),
-                _ => ExitReason::SendLoopFailed("tailscale send loop exited".into()),
-            },
-        }
+    async fn exited(&self) -> ExitReason {
+        self.tunnel.wait_driver_exited().await;
+        ExitReason::StackDriverEnded
     }
 
     pub(super) async fn teardown(self) -> Option<Box<dyn DirectRx>> {
         let deadline = tokio::time::Instant::now() + SWAP_GRACE;
         self.tunnel.request_stop();
-        await_teardown(
-            self.tunnel.bridge().name(),
-            self.send,
-            self.tunnel.wait_driver_stopped_until(deadline),
-            self.rx_return,
-            deadline,
-        )
-        .await
-    }
-}
-
-async fn await_teardown(
-    name: &str,
-    mut send: tokio::task::JoinHandle<()>,
-    stop_done: impl std::future::Future<Output = bool>,
-    rx_return: RxReturn,
-    deadline: tokio::time::Instant,
-) -> Option<Box<dyn DirectRx>> {
-    let send_done = tokio::time::timeout_at(deadline, &mut send);
-    let rx_done = tokio::time::timeout_at(deadline, rx_return);
-    let (send_res, stopped, rx_res) = tokio::join!(send_done, stop_done, rx_done);
-    let send_ok = match send_res {
-        Ok(Ok(())) => true,
-        Ok(Err(err)) => {
-            tracing::warn!("[Tailscale]({name}) stack send task ended abnormally: {err}");
-            false
-        }
-        Err(_) => {
+        if !self.tunnel.wait_driver_stopped_until(deadline).await {
             tracing::warn!(
-                "[Tailscale]({name}) stack send task did not stop within {}s; aborting",
+                "[Tailscale]({}) stack driver did not finish stop within {}s",
+                self.tunnel.bridge().name(),
                 SWAP_GRACE.as_secs()
             );
-            send.abort();
-            false
+            return None;
         }
-    };
-    if !send_ok {
-        return None;
-    }
-    if !stopped {
-        tracing::warn!(
-            "[Tailscale]({name}) stack RX driver did not finish stop within {}s",
-            SWAP_GRACE.as_secs()
-        );
-        return None;
-    }
-    match rx_res {
-        Ok(Ok(rx)) => Some(rx),
-        Ok(Err(_)) => None,
-        Err(_) => {
-            tracing::warn!(
-                "[Tailscale]({name}) stack RX driver did not return its source within {}s",
-                SWAP_GRACE.as_secs()
-            );
-            None
-        }
+        // By now it has been handed back, or lost to a panic.
+        self.rx_return.await.ok()
     }
 }
 
@@ -484,13 +405,11 @@ async fn supervise(
 #[cfg(test)]
 pub(super) mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::task::{Context, Wake, Waker};
 
     use concord_common::SockOpts;
     use concord_common::sync::lock;
-    use tokio::sync::{Notify, oneshot};
-    use tokio::task::AbortHandle;
 
     use super::*;
     use crate::slot::{ApplyResult, DirReceipts, GenerationEnv, StartRequest, TailnetSlot};
@@ -700,125 +619,6 @@ pub(super) mod tests {
         wait_until(|| h.state.dropped.load(Ordering::SeqCst)).await;
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn stack_teardown_aborts_stuck_tasks_after_swap_grace() {
-        struct DropSignal(Option<oneshot::Sender<()>>);
-        impl Drop for DropSignal {
-            fn drop(&mut self) {
-                if let Some(tx) = self.0.take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
-
-        let (aborted_tx, aborted_rx) = oneshot::channel();
-        let guard = DropSignal(Some(aborted_tx));
-        let stuck = tokio::spawn(async move {
-            let _guard = guard;
-            std::future::pending::<()>().await;
-        });
-
-        let (_rx_tx, rx_rx) = oneshot::channel();
-        let started = tokio::time::Instant::now();
-        let returned = await_teardown(
-            "ts",
-            stuck,
-            std::future::ready(false),
-            rx_rx,
-            started + SWAP_GRACE,
-        )
-        .await;
-        assert!(returned.is_none());
-        assert!(started.elapsed() >= SWAP_GRACE);
-        assert!(
-            aborted_rx.await.is_ok(),
-            "stuck task was aborted and dropped"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn await_teardown_send_timeout_or_panic_fails_handover_and_drops_rx_f265() {
-        struct DropTrackRx {
-            wake: Arc<Notify>,
-            dropped: Arc<AtomicBool>,
-        }
-        impl DirectRx for DropTrackRx {
-            fn open(&mut self) {}
-            fn close(&mut self) {}
-            fn drain_batches(&mut self, _visit: &mut dyn FnMut(&[&[u8]])) {}
-            fn wake(&self) -> Arc<Notify> {
-                self.wake.clone()
-            }
-        }
-        impl Drop for DropTrackRx {
-            fn drop(&mut self) {
-                self.dropped.store(true, Ordering::SeqCst);
-            }
-        }
-        struct DropSignal(Option<oneshot::Sender<()>>);
-        impl Drop for DropSignal {
-            fn drop(&mut self) {
-                if let Some(tx) = self.0.take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
-
-        // Subcase A: driver stops cleanly and returns Some(rx), while send alone times out.
-        let (aborted_tx, aborted_rx) = oneshot::channel();
-        let guard = DropSignal(Some(aborted_tx));
-        let stuck_send = tokio::spawn(async move {
-            let _guard = guard;
-            std::future::pending::<()>().await;
-        });
-        let rx_dropped = Arc::new(AtomicBool::new(false));
-        let (rx_tx, rx_rx) = oneshot::channel();
-        let _ = rx_tx.send(Box::new(DropTrackRx {
-            wake: Arc::new(Notify::new()),
-            dropped: rx_dropped.clone(),
-        }) as Box<dyn DirectRx>);
-        let started = tokio::time::Instant::now();
-        let returned = await_teardown(
-            "ts",
-            stuck_send,
-            std::future::ready(true),
-            rx_rx,
-            started + SWAP_GRACE,
-        )
-        .await;
-        assert!(
-            returned.is_none(),
-            "send timeout must fail handover even when driver stopped and rx returned Some"
-        );
-        assert!(rx_dropped.load(Ordering::SeqCst));
-        assert!(started.elapsed() >= SWAP_GRACE);
-        assert!(aborted_rx.await.is_ok(), "stuck send task must be aborted");
-
-        // Subcase B: driver stops cleanly and returns Some(rx), while send panics (JoinError).
-        let panicking_send = tokio::spawn(async {
-            panic!("simulated send task panic");
-        });
-        let rx_dropped_b = Arc::new(AtomicBool::new(false));
-        let (rx_tx_b, rx_rx_b) = oneshot::channel();
-        let _ = rx_tx_b.send(Box::new(DropTrackRx {
-            wake: Arc::new(Notify::new()),
-            dropped: rx_dropped_b.clone(),
-        }) as Box<dyn DirectRx>);
-        let returned_b = await_teardown(
-            "ts",
-            panicking_send,
-            std::future::ready(true),
-            rx_rx_b,
-            tokio::time::Instant::now() + SWAP_GRACE,
-        )
-        .await;
-        assert!(
-            returned_b.is_none(),
-            "send JoinError must fail handover and drop returned rx"
-        );
-        assert!(rx_dropped_b.load(Ordering::SeqCst));
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stack_swap_waits_for_in_flight_visit_before_opening_new_stack() {
         let tracked = crate::testing::Tracked::new();
@@ -906,16 +706,15 @@ pub(super) mod tests {
         wait_until(|| h.state.dropped.load(Ordering::SeqCst)).await;
     }
 
-    /// Has the supervisor take the stack back for `change` when its send task is gone.
     async fn lose_handover(h: &MockHarness, change: impl FnOnce(&Bridge)) -> Arc<Tunnel> {
-        let mut spawned = h.bridge.probes.told::<AbortHandle>(Point::SendSpawned);
         h.bridge.runs_on(&["100.64.0.2"]);
         let first = wait_tunnel(&h.slot, SWAP_WAIT).await.unwrap();
-        let send = spawned.next().await;
         let mut supervise = h.bridge.probes.stall(Point::Supervise);
         change(&h.bridge);
         supervise.entered().await;
-        send.abort();
+        h.state.handover.panic_once.store(true, Ordering::SeqCst);
+        h.state.handover.wake.notify_one();
+        first.wait_driver_exited().await;
         supervise.release();
         first
     }
@@ -958,72 +757,11 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn driver_exit_while_send_blocked_on_backpressure_fails_slot_and_drops_node() {
-        // Part 1: Direct `Tunnel::wire` (without `supervise` cancelling `tunnel.stop`) verifies
-        // `send()` itself observes real `writable.notified()` `Poll::Pending` AND wakes directly
-        // via `driver_exited.cancelled()` returning `BrokenPipe`.
-        {
-            let tracked = crate::testing::Tracked::new();
-            let state = Arc::new(TestState::default());
-            state.block_send.store(true, Ordering::SeqCst);
-            let slot = TailnetSlot::for_test(
-                Tailnet::ephemeral(),
-                PathBuf::from("/tmp/launch-bp-direct"),
-                DirReceipts::default(),
-                tracked.tasks.clone(),
-            );
-            let gen_env = GenerationEnv::new(test_env(), SockOpts::default());
-            let (mut attempt, _) = Attempt::new(1, &tracked.tasks);
-            attempt.generation = 1;
-            let (bridge, ..) = Bridge::new(Start {
-                name: "ts".into(),
-                gen_env,
-                slot,
-                attempt,
-                exit: AttemptExit::inert(),
-                platform: crate::testing::test_platform(),
-            });
-            let mut blocked = bridge.probes.told::<()>(Point::SendBlocked);
-            let (node, rx) = TestNode::new(state.clone()).ready();
-            assert!(bridge.attempt().node.launch(|| (node, ())).is_some());
-            let (tunnel, send_handle, send_done, rx_return) = Tunnel::wire(
-                bridge,
-                rx,
-                vec![IpAddr::from([100, 64, 0, 2])],
-                &tracked.tasks,
-            );
-
-            let _conn = tunnel
-                .stack
-                .connect_tcp(
-                    "100.64.0.9:80".parse().unwrap(),
-                    concord_proxy::stack::Congestion::default(),
-                )
-                .unwrap();
-            blocked.next().await;
-
-            // Stop ONLY the driver (the attempt's `stop` is NOT cancelled): `send()` MUST wake via
-            // `driver_exited.cancelled()` and report `BrokenPipe`!
-            tunnel.stop_driver();
-            let outcome = tokio::time::timeout(Duration::from_secs(2), send_done)
-                .await
-                .expect("send loop hung in writable.notified() after driver exited")
-                .expect("send_done oneshot dropped unexpectedly");
-            assert_eq!(
-                outcome.expect_err("expected BrokenPipe").kind(),
-                io::ErrorKind::BrokenPipe
-            );
-            let _ = send_handle.await;
-            let _ = rx_return.await;
-        }
-
-        // Part 2: Full `supervise` path: real `writable.notified()` Pending -> driver exit ->
-        // slot fails with stack driver reason and node drops.
+    async fn driver_exit_while_the_node_has_no_room_fails_slot_and_drops_node() {
         let tracked = crate::testing::Tracked::new();
         let state = Arc::new(TestState::default());
         state.block_send.store(true, Ordering::SeqCst);
         let h = mock_harness(&tracked.tasks, state);
-        let mut blocked = h.bridge.probes.told::<()>(Point::SendBlocked);
         h.bridge.runs_on(&["100.64.0.2"]);
         let tunnel = wait_tunnel(&h.slot, SWAP_WAIT).await.unwrap();
 
@@ -1034,7 +772,7 @@ pub(super) mod tests {
                 concord_proxy::stack::Congestion::default(),
             )
             .unwrap();
-        blocked.next().await;
+        wait_until(|| h.state.held_back.load(Ordering::SeqCst)).await;
 
         tunnel.stop_driver();
         wait_until(|| !h.slot.is_running()).await;
@@ -1121,32 +859,6 @@ pub(super) mod tests {
         assert!(state.dropped.load(Ordering::SeqCst));
         assert!(receipt.is_empty());
         assert!(tracked.tracker.is_empty());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn send_loop_independent_failure_fails_slot_while_driver_alive() {
-        let tracked = crate::testing::Tracked::new();
-        let state = Arc::new(TestState::default());
-        let h = mock_harness(&tracked.tasks, state);
-        let mut spawned = h.bridge.probes.told::<AbortHandle>(Point::SendSpawned);
-        h.bridge.runs_on(&["100.64.0.2"]);
-        let tunnel = wait_tunnel(&h.slot, SWAP_WAIT).await.unwrap();
-        let send_abort = spawned.next().await;
-
-        // While `StackDriver` is alive and healthy, drop the production `send` future (closing
-        // `send_done` oneshot independently of driver exit).
-        assert!(!tunnel.driver_finished());
-        send_abort.abort();
-        wait_until(|| !h.slot.is_running()).await;
-        assert_eq!(
-            h.slot.failed_reason().as_deref(),
-            Some("tailscale send loop exited")
-        );
-        tokio::time::timeout(Duration::from_secs(2), tunnel.wait_driver_exited())
-            .await
-            .expect("driver did not exit after send loop aborted");
-        wait_until(|| h.state.handover.rx_dropped.load(Ordering::SeqCst)).await;
-        wait_until(|| h.state.dropped.load(Ordering::SeqCst)).await;
     }
 
     #[tokio::test]
@@ -1255,66 +967,26 @@ pub(super) mod tests {
         assert!(err.to_string().contains("https://login.test/v4"));
     }
 
-    /// Once `supervise` chooses a failure reason, it declares the failure
-    /// BEFORE awaiting async `old.teardown()` so a concurrent `Halt` during stack
-    /// teardown cannot steal first-declarer ownership or overwrite the failure into `Stopped`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn supervisor_declares_failure_before_stack_teardown_so_halt_cannot_steal_reason() {
+    async fn a_halt_after_the_stack_has_failed_does_not_hide_the_failure() {
         let tracked = crate::testing::Tracked::new();
         let state = Arc::new(TestState::default());
-        let h = mock_harness(&tracked.tasks, state.clone());
+        let h = mock_harness(&tracked.tasks, state);
         h.bridge.runs_on(&["100.64.0.1"]);
-        let tunnel = tokio::time::timeout(
-            Duration::from_secs(2),
-            h.slot.tunnel_for_gen(1, Duration::from_secs(2)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let tunnel = wait_tunnel(&h.slot, SWAP_WAIT).await.unwrap();
 
-        // Arm ControlledRx pause so `old.teardown().await` blocks inside driver visit!
-        state.handover.arm_pause();
-        let _release = ReleaseOnDrop(state.handover.clone());
-        h.state.handover.wake.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !state.handover.in_visit.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("driver did not enter paused visit");
-
-        // Break the active stack so `supervise` exits loop with `StackExited` and enters teardown.
-        tunnel.request_stop();
-        // Wait until `supervise` has declared `Closing` (which cancels `attempt.stop`!) BEFORE
-        // releasing `ControlledRx` — proving `Fail` was declared BEFORE `old.teardown` finished!
-        tokio::time::timeout(Duration::from_secs(2), h.attempt.stop.cancelled())
+        tunnel.stop_driver();
+        tokio::time::timeout(SWAP_WAIT, h.attempt.stop.cancelled())
             .await
-            .expect(
-                "supervise must declare Fail (cancelling attempt.stop) before teardown finishes",
-            );
-        assert!(
-            state.handover.in_visit.load(Ordering::SeqCst),
-            "teardown must still be blocked on ControlledRx when Fail declaration runs"
-        );
-
-        // Concurrent Halt arrives while `old.teardown` is still blocked: must NOT overwrite reason!
+            .expect("the supervisor did not end the attempt");
         let _ = h.slot.declare_teardown(crate::slot::TeardownEvent::Admin {
             target: crate::slot::ClosingTarget::Stopped,
             reason: Some(ExitReason::Halted),
         });
-        state.handover.release();
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while h.slot.is_running() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("slot did not finish teardown");
-        assert!(
-            h.slot.failed_reason().is_some(),
-            "Halt during stack teardown must not overwrite supervisor failure into Stopped"
+        wait_until(|| !h.slot.is_running()).await;
+        assert_eq!(
+            h.slot.failed_reason().as_deref(),
+            Some(ExitReason::StackDriverEnded.as_str())
         );
     }
 

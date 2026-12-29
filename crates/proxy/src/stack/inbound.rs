@@ -230,8 +230,11 @@ impl Stack {
             return Poll::Pending;
         }
         let result = inner.tx.send_udp(src, dst, data);
+        let queued = !inner.tx.queue.is_empty();
         drop(guard);
-        self.poke();
+        if queued {
+            self.poke();
+        }
         Poll::Ready(result)
     }
 }

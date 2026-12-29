@@ -246,7 +246,7 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
-    use crate::dns::resolve;
+    use crate::dns::{Connections, resolve};
     use crate::testing::TestEnv;
     use crate::types::{DnsPlan, Resolver};
 
@@ -425,7 +425,12 @@ mod tests {
             routes: vec![("example".to_owned(), vec![peer.into()])],
             ..DnsPlan::default()
         };
-        let reply = resolve(&plan, &near_env, &query("public.example"), &|_| true).await;
+        let doh = Connections::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        ))
+        .begin();
+        let reply = resolve(&plan, &near_env, &doh, &query("public.example"), &|_| true).await;
         let message = Message::from_vec(&reply.unwrap()).unwrap();
         assert_eq!(message.metadata.response_code, ResponseCode::NotImp);
     }
