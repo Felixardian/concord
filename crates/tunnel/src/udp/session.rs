@@ -276,15 +276,13 @@ pub(super) fn send(
     target: UdpTarget,
 ) {
     session.last_active.store(now, Ordering::Relaxed);
-    if target.exit
-        && session.inner.batches()
-        && session.overflow.idle()
-        && stage(inner, session, payload.as_slice(), target.addr)
+    // Behind datagrams already staged, one waits even when the overflow has filled meanwhile:
+    // the round's end queues them all in order.
+    if session.inner.batches()
+        && (session.overflow.idle() || is_staged(session))
+        && stage(session, &payload, target.addr)
     {
         return;
-    }
-    if is_staged(session) {
-        flush_batch(inner);
     }
     let waiting = |payload: UdpPayload<'_>| [(Queued::unsent(payload.as_slice()), target)];
     if let Some(payload) = session.overflow.claim(payload, waiting) {
@@ -327,11 +325,12 @@ fn start(
     let wire = &session.inner;
     let mut copy = None;
     let polled = match &mut payload {
-        UdpPayload::Borrowed(payload) => {
-            poll_inline(|cx| wire.poll_target_slice(cx, None, &mut copy, payload, target))
-        }
         UdpPayload::Owned(packet) => {
             poll_inline(|cx| wire.poll_target_with(cx, None, packet, target))
+        }
+        borrowed => {
+            let payload = borrowed.as_slice();
+            poll_inline(|cx| wire.poll_target_slice(cx, None, &mut copy, payload, target))
         }
     };
     let unsent = match polled {

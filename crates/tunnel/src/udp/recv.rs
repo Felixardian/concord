@@ -82,16 +82,16 @@ fn take_one(
         }
         let reply = session.reply.load();
         let polled = match &payload {
-            UdpPayload::Borrowed(data) => reply.poll_write_back(cx, Some(ticket), data, to),
             UdpPayload::Owned(packet) => {
                 let mut once = Context::from_waker(Waker::noop());
                 reply.poll_write_back(&mut once, None, packet.as_slice(), to)
             }
+            borrowed => reply.poll_write_back(cx, Some(ticket), borrowed.as_slice(), to),
         };
         match (polled, payload) {
             (Poll::Ready(result), _) => open = delivered(session, result),
-            (Poll::Pending, UdpPayload::Borrowed(_)) => return Err(from),
             (Poll::Pending, UdpPayload::Owned(packet)) => backlog.push((packet, to.clone())),
+            (Poll::Pending, _) => return Err(from),
         }
         *waiting = None;
         Ok(())

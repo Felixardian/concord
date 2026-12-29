@@ -5,7 +5,7 @@ use std::time::Duration;
 use concord_common::cidr::IpCidrSet;
 use concord_common::{
     BoxStream, FlowHandler, FlowMeta, IcmpAnswer, Origin, SockOpts, Tasks, UdpFlow, UdpPayload,
-    UdpReply,
+    UdpReply, UdpRound,
 };
 use concord_config::net::IpCidr;
 use concord_config::tun::TunConfig;
@@ -99,7 +99,7 @@ impl FlowHandler for TunFlows {
         self.tunnel.handle_udp(flow, payload, reply);
     }
 
-    fn udp_round(&self, round: &mut dyn FnMut()) {
+    fn udp_round(&self, round: &mut dyn UdpRound) {
         self.tunnel.udp_round(round);
     }
 

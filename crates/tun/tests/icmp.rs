@@ -22,7 +22,13 @@ struct Forwarder {
 impl FlowSink for Forwarder {
     fn tcp(&self, _flow: FlowKey, _stream: BoxStream) {}
 
-    fn udp(&self, _flow: FlowKey, _payload: &[u8], _reply: &Arc<dyn UdpReply>) {}
+    fn udp(
+        &self,
+        _flow: FlowKey,
+        _payload: concord_common::UdpPayload<'_>,
+        _reply: &Arc<dyn UdpReply>,
+    ) {
+    }
 
     fn icmp(&self, dst: IpAddr, message: &[u8], answer: IcmpAnswer) -> bool {
         lock(&self.held).push((dst, message.to_vec(), answer));

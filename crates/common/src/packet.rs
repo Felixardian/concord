@@ -1,7 +1,8 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
@@ -346,7 +347,7 @@ pub trait PacketSession: Send + Sync {
         Poll::Ready(Err(io::Error::from(io::ErrorKind::Unsupported)))
     }
 
-    /// Front room for a batch that goes to `poll_send_in_place` and not `poll_send_batch`.
+    /// Front room, fixed for a session, for a batch that goes to `poll_send_in_place` and not `poll_send_batch`.
     fn batch_room(&self) -> Option<usize> {
         None
     }
@@ -407,13 +408,32 @@ impl<T: PacketSession + ?Sized> PacketSessionExt for T {}
 /// reader gives away. The handler copies a borrowed one only if it keeps it.
 pub enum UdpPayload<'a> {
     Borrowed(&'a [u8]),
+    Round(RoundPayload<'a>),
     Owned(PacketBuf),
+}
+
+pub struct RoundPayload<'a> {
+    bytes: &'a [u8],
+    start: usize,
+    kept: &'a Cell<bool>,
+}
+
+impl<'a> RoundPayload<'a> {
+    pub fn new(bytes: &'a [u8], start: usize, kept: &'a Cell<bool>) -> Self {
+        RoundPayload { bytes, start, kept }
+    }
+
+    pub fn keep(&self) -> Range<usize> {
+        self.kept.set(true);
+        self.start..self.start + self.bytes.len()
+    }
 }
 
 impl UdpPayload<'_> {
     pub fn as_slice(&self) -> &[u8] {
         match self {
             UdpPayload::Borrowed(bytes) => bytes,
+            UdpPayload::Round(payload) => payload.bytes,
             UdpPayload::Owned(packet) => packet.as_slice(),
         }
     }
@@ -428,8 +448,8 @@ impl UdpPayload<'_> {
 
     pub fn into_packet(self) -> PacketBuf {
         match self {
-            UdpPayload::Borrowed(bytes) => PacketBuf::from_slice(bytes),
             UdpPayload::Owned(packet) => packet,
+            borrowed => PacketBuf::from_slice(borrowed.as_slice()),
         }
     }
 }

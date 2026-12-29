@@ -94,9 +94,16 @@ impl Encoder for SsrUdp {
         MAX_ADDR_LEN + self.cipher.headroom()
     }
 
+    fn headroom_to(&self, dst: &Address) -> usize {
+        SOCKS.len(dst) + self.cipher.headroom()
+    }
+
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
         let len = SOCKS.len(dst);
         SOCKS.write_into(dst, pkt.prepend(len))?;
+        if pkt.spare_mut().len() < self.protocol.sealed_tail().unwrap_or_default() {
+            return Err(crate::util::invalid_data("udp packet too large"));
+        }
         self.protocol.seal(pkt);
         self.cipher.seal_packet(pkt)
     }

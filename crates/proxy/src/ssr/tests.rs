@@ -167,6 +167,19 @@ fn the_largest_datagram_unseals_to_what_it_was() {
 }
 
 #[test]
+fn a_datagram_without_room_for_its_whole_tail_is_refused_uncut() {
+    let payload = pattern(PacketBuf::CAPACITY - PacketBuf::DEFAULT_HEADROOM - 7);
+    let dst = Address::new("203.0.113.9", 443);
+    for protocol in ["auth_aes128_md5", "auth_aes128_sha1"] {
+        let mut pkt = PacketBuf::take();
+        pkt.extend_from_slice(&payload);
+        assert_eq!(pkt.spare_mut().len(), 7);
+        assert!(datagrams(protocol).encode(&mut pkt, &dst).is_err());
+        assert!(pkt.as_slice().ends_with(&payload), "{protocol}");
+    }
+}
+
+#[test]
 fn a_chain_datagram_is_never_sealed_in_place() {
     assert!(datagrams("auth_chain_a").unframe().is_none());
 }

@@ -113,10 +113,12 @@ each insert (as sing-tun's freelru does) from queues kept per second, moving the
 new flow. One eviction can move every entry first, under the queues' lock.
 
 The TUN driver hands each receive round to the tunnel as one batch (`udp/batch.rs`). Inside a `BatchRound`, datagrams
-for sessions that send in batches are copied into a per-thread buffer, chained per session, and each session's run is
-sent when the round ends. A session that rewrites the payload (Shadowsocks, SSR) names the front room it needs
+for sessions that send in batches stay in the driver's read buffer (`RoundPayload::keep`), chained per session, and each
+session's run is sent from there when the round ends; the driver reads the rest of the round behind them. A reassembled
+datagram lies outside that buffer and is copied into a per-thread one. A session that rewrites the payload (Shadowsocks, SSR) names the front room it needs
 (`PacketSession::batch_room`): its datagrams are copied into packet buffers instead, framed there, and turned back
-into the payload when the socket is not ready. The round also keeps its last flow, so a run of datagrams to one flow skips the flow table,
+into the payload when the socket is not ready. A batch carries no admission, so a session that tells `UdpTarget::exit`
+apart does not report `PacketSession::batches`. The round also keeps its last flow, so a run of datagrams to one flow skips the flow table,
 as sing-tun's `packetFlows` does; a flow this thread removes is forgotten at once, and another thread's removal
 reaches the round at the next round. Outside a round, sending tries the borrowed datagram inline and copies it into a
 bounded per-session queue when the session is not ready. Each session has one receive task, which writes a reply back

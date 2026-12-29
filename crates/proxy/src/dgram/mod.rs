@@ -7,7 +7,7 @@ mod relay;
 mod stream;
 
 #[cfg(all(test, unix))]
-pub(crate) use self::relay::refused::assert_sealed_anew_in_place;
+pub(crate) use self::relay::refused::{assert_sealed_anew_in_place, assert_two_layers_keep_order};
 pub(crate) use self::relay::{UdpRelay, Watch};
 #[cfg(feature = "server")]
 pub(crate) use self::stream::INITIAL_READ_BUFFER;
@@ -28,6 +28,17 @@ pub(crate) enum Decoded {
 pub(crate) trait Encoder: Send + 'static {
     fn headroom(&self) -> usize;
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()>;
+
+    /// The part of `headroom` a datagram to `dst` needs.
+    fn headroom_to(&self, _dst: &Address) -> usize {
+        self.headroom()
+    }
+
+    /// `encode` with `payload`, still in the caller's buffer, after what `pkt` holds.
+    fn encode_from(&self, pkt: &mut PacketBuf, dst: &Address, payload: &[u8]) -> io::Result<()> {
+        pkt.extend_from_slice(payload);
+        self.encode(pkt, dst)
+    }
 
     /// `None` when framing rewrites the payload.
     fn prefix(&self) -> Option<Prefix> {

@@ -2,6 +2,9 @@ mod dispatch;
 mod rx;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test setup and assertions")]
+mod rx_tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test setup and assertions")]
 mod shutdown_tests;
 mod tx;
 
@@ -31,6 +34,7 @@ use super::stats::report;
 use super::udp::UdpTable;
 use super::{DnsConfig, FlowSink, StackOptions};
 use crate::device::{Device, MAX_BATCH};
+use rx::RxRound;
 use tx::{BlockedFrame, DeviceEgress, PoolEgress};
 
 const RX_BATCH: usize = 64;
@@ -348,10 +352,9 @@ impl<D: Device> Driver<D> {
         while busy && tokio::task::coop::has_budget_remaining() {
             self.udp.set_now(self.tcp.now());
             let sink = Arc::clone(&self.sink);
-            let mut drained = Ok(false);
-            sink.udp_round(&mut || {
-                drained = self.drain_rx(cx).map(|read| self.drain_handoffs() | read);
-            });
+            let mut round = RxRound::new(self, cx);
+            sink.udp_round(&mut round);
+            let drained = round.drained;
             // Once a poll, after the first TUN reads, as sing-tun dispatches socket events once a
             // run loop (`stack_go_engine.go:283-298`).
             if std::mem::take(&mut first) {
@@ -470,7 +473,12 @@ mod owner_tests {
     struct Idle;
     impl FlowSink for Idle {
         fn tcp(&self, _: concord_common::FlowKey, _: concord_common::BoxStream) {}
-        fn udp(&self, _: concord_common::FlowKey, _: &[u8], _: &Arc<dyn concord_common::UdpReply>) {
+        fn udp(
+            &self,
+            _: concord_common::FlowKey,
+            _: concord_common::UdpPayload<'_>,
+            _: &Arc<dyn concord_common::UdpReply>,
+        ) {
         }
     }
 
@@ -978,13 +986,21 @@ mod owner_tests {
         .unwrap();
 
         tracker.close();
-        driver.handle_packet(&packet[..len], &mut concord_netstack::Gather::default());
+        driver.handle_packet(
+            &packet[..len],
+            None,
+            &mut concord_netstack::Gather::default(),
+        );
         tokio::time::timeout(Duration::from_millis(100), tracker.wait())
             .await
             .expect("DNS reply waited for a transmit slot");
         driver.pool.give_back(&mut occupied, 0);
         assert!(driver.pool.pop_filled().is_none());
-        driver.handle_packet(&packet[..len], &mut concord_netstack::Gather::default());
+        driver.handle_packet(
+            &packet[..len],
+            None,
+            &mut concord_netstack::Gather::default(),
+        );
         tracker.wait().await;
         assert!(driver.pool.pop_filled().is_some());
     }
@@ -1025,7 +1041,11 @@ mod owner_tests {
             &packet[20..len]
         ));
 
-        driver.handle_packet(&packet[..len], &mut concord_netstack::Gather::default());
+        driver.handle_packet(
+            &packet[..len],
+            None,
+            &mut concord_netstack::Gather::default(),
+        );
         assert_eq!(driver.tcp.len(), 1);
     }
 
@@ -1066,7 +1086,11 @@ mod owner_tests {
             L4Checksum::Full,
         )
         .unwrap();
-        driver.handle_packet(&packet[..len], &mut concord_netstack::Gather::default());
+        driver.handle_packet(
+            &packet[..len],
+            None,
+            &mut concord_netstack::Gather::default(),
+        );
         assert!(Arc::ptr_eq(&held, driver.udp.reply_for(session)));
     }
 
@@ -1087,7 +1111,7 @@ mod owner_tests {
         frame[10..12].fill(0);
         let checksum = finish(sum_bytes(0, &frame[..20]));
         frame[10..12].copy_from_slice(&checksum.to_be_bytes());
-        driver.handle_packet(&frame, &mut concord_netstack::Gather::default());
+        driver.handle_packet(&frame, None, &mut concord_netstack::Gather::default());
         assert!(driver.fragments.is_empty());
         assert_eq!(driver.pool.stats.snapshot().rx_dropped, 1);
     }

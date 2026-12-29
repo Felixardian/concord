@@ -5,7 +5,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 use self::assoc::AssocScope;
 pub(crate) use self::assoc::open_assoc;
 pub(crate) use self::batch::BatchRound;
-use self::batch::{flush_batch, forget_round_flow, is_staged, stage, take_round_flow};
+use self::batch::{forget_round_flow, is_staged, stage, take_round_flow};
 #[cfg(test)]
 use self::idle::UDP_IDLE;
 pub(crate) use self::idle::idle_for;
@@ -470,13 +470,14 @@ impl Session {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::cell::Cell;
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
     use std::task::Poll;
 
     use concord_common::{
         ConnRecord, InboundInfo, InboundKind, Network, NullSink, Outbound, Replies, ReplyOut,
-        ReplySource,
+        ReplySource, RoundPayload,
     };
     use concord_net::LoopbackGuard;
     use tokio::time::sleep;
@@ -485,7 +486,7 @@ pub(crate) mod tests {
 
     use super::batch::{BATCH, BATCH_DATAGRAMS};
     use super::nat::deliver;
-    use super::session::retire;
+    use super::session::{hand_over, retire};
     use super::*;
     use crate::runtime::Tunnel;
     use crate::table::ConnTable;
@@ -550,6 +551,8 @@ pub(crate) mod tests {
         /// How many of each batch call to take; an empty script takes them all, 0 is Pending.
         accepts: Mutex<VecDeque<usize>>,
         batched: Mutex<Vec<Vec<Vec<u8>>>>,
+        /// Where each payload in `batched` lay when it was sent.
+        lay_at: Mutex<Vec<usize>>,
         recv_batches: bool,
         recv_error: Option<io::ErrorKind>,
         arriving: Mutex<VecDeque<(Vec<u8>, SocketAddr)>>,
@@ -648,6 +651,8 @@ pub(crate) mod tests {
             if take == 0 {
                 return Poll::Pending;
             }
+            let lay_at = batch[..take].iter().map(|d| d.payload.as_ptr() as usize);
+            lock(&self.lay_at).extend(lay_at);
             let payloads = batch[..take].iter().map(|d| d.payload.to_vec()).collect();
             lock(&self.batched).push(payloads);
             Poll::Ready(Ok(take))
@@ -1340,6 +1345,118 @@ pub(crate) mod tests {
         );
     }
 
+    fn read_in<'a>(buffer: &'a [u8], at: Range<usize>, kept: &'a Cell<bool>) -> UdpPayload<'a> {
+        let start = at.start;
+        UdpPayload::Round(RoundPayload::new(&buffer[at], start, kept))
+    }
+
+    #[tokio::test]
+    async fn a_rounds_datagrams_are_sent_from_where_they_were_read() {
+        let (_tunnel, inner) = inner();
+        let wire = batching();
+        let session = session(&inner, wire.clone(), Arc::default());
+        let buffer: Vec<u8> = (0..=255).cycle().take(70_000).collect();
+        let kept = Cell::new(false);
+        let read = [28..29, 100..100, 200..65_707, 65_800..65_803];
+
+        let round = BatchRound::begin(&inner);
+        for at in &read {
+            let payload = read_in(&buffer, at.clone(), &kept);
+            send(&inner, &session, payload, &target());
+        }
+        send(
+            &inner,
+            &session,
+            UdpPayload::Borrowed(b"rebuilt"),
+            &target(),
+        );
+        send(
+            &inner,
+            &session,
+            read_in(&buffer, 66_000..66_001, &kept),
+            &target(),
+        );
+        assert!(kept.get());
+        assert_eq!(held().0, b"rebuilt".len(), "a datagram was copied");
+        round.finish(&buffer);
+
+        let mut expected: Vec<_> = read.iter().map(|at| buffer[at.clone()].to_vec()).collect();
+        expected.extend([b"rebuilt".to_vec(), buffer[66_000..66_001].to_vec()]);
+        assert_eq!(payloads(&wire), [expected]);
+        let lay_at = lock(&wire.lay_at);
+        let starts = [(0, 28), (2, 200), (3, 65_800), (5, 66_000)];
+        for (index, start) in starts {
+            assert_eq!(lay_at[index], buffer[start..].as_ptr() as usize);
+        }
+        assert_eq!(held(), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn what_a_full_socket_leaves_survives_the_next_read_into_the_buffer() {
+        let (_tunnel, inner) = inner();
+        let wire = batching();
+        lock(&wire.accepts).extend([2, 0]);
+        let session = session(&inner, wire.clone(), Arc::default());
+        let mut buffer = b"abcd".to_vec();
+        let kept = Cell::new(false);
+
+        let round = BatchRound::begin(&inner);
+        for at in 0..4 {
+            send(
+                &inner,
+                &session,
+                read_in(&buffer, at..at + 1, &kept),
+                &target(),
+            );
+        }
+        round.finish(&buffer);
+        buffer.fill(b'!');
+        sent_count(&wire, 2).await;
+
+        assert_eq!(payloads(&wire), [vec![b"a".to_vec(), b"b".to_vec()]]);
+        assert_eq!(per_packet(&wire), [b"c".to_vec(), b"d".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn a_datagram_keeps_its_place_when_another_thread_starts_sending_in_the_round() {
+        let (_tunnel, inner) = inner();
+        let wire = batching();
+        let session = session(&inner, wire.clone(), Arc::default());
+        let buffer = b"ab".to_vec();
+        let kept = Cell::new(false);
+
+        let round = BatchRound::begin(&inner);
+        send(&inner, &session, read_in(&buffer, 0..1, &kept), &target());
+        assert!(session.overflow.claim((), |()| []).is_some());
+        send(&inner, &session, read_in(&buffer, 1..2, &kept), &target());
+        round.finish(&buffer);
+        hand_over(&inner, &session, std::iter::empty());
+        sent_count(&wire, 2).await;
+
+        assert!(payloads(&wire).is_empty());
+        assert_eq!(per_packet(&wire), [b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn a_session_closed_in_a_round_leaves_nothing_of_the_buffer_waiting() {
+        let (_tunnel, inner) = inner();
+        let (closed, open) = (batching(), batching());
+        let one = session(&inner, closed.clone(), Arc::default());
+        let two = session(&inner, open.clone(), Arc::default());
+        let buffer = b"ab".to_vec();
+        let kept = Cell::new(false);
+
+        let round = BatchRound::begin(&inner);
+        send(&inner, &one, read_in(&buffer, 0..1, &kept), &target());
+        send(&inner, &two, read_in(&buffer, 1..2, &kept), &target());
+        one.registration.tracked().record.close();
+        round.finish(&buffer);
+
+        assert!(payloads(&closed).is_empty() && one.overflow.idle());
+        assert_eq!(payloads(&open), [vec![b"b".to_vec()]]);
+        assert_eq!(held(), (0, 0, 0));
+    }
+
     #[tokio::test]
     async fn outside_a_round_each_datagram_leaves_at_once() {
         let (_tunnel, inner) = inner();
@@ -1498,7 +1615,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_past_the_batch_limit_sends_early_in_order() {
+    async fn a_session_past_the_batch_limit_sends_twice_in_order() {
         let (_tunnel, inner) = inner();
         let wire = batching();
         let session = session(&inner, wire.clone(), Arc::default());
@@ -1510,7 +1627,6 @@ pub(crate) mod tests {
         for payload in &all {
             send(&inner, &session, UdpPayload::Borrowed(payload), &target());
         }
-        assert_eq!(payloads(&wire).len(), 1);
         drop(round);
 
         let calls = payloads(&wire);

@@ -6,8 +6,8 @@ use super::*;
 pub(super) const BATCH_DATAGRAMS: usize = 64;
 
 /// One receive round's datagrams for sessions that send in batches, and the round's last flow.
-/// The datagrams are copied in from the reader's buffer: into `bytes`, so a round holds only
-/// their bytes, or into packet buffers for a session that frames them in place.
+/// They stay in the reader's buffer, except those a session frames in place, which are copied
+/// into packet buffers, and those that came from no round buffer, which are copied into `bytes`.
 /// It is per thread, so a round lives inside one synchronous call: see [`BatchRound`].
 #[derive(Default)]
 pub(super) struct Batch {
@@ -16,7 +16,7 @@ pub(super) struct Batch {
     pub(super) bytes: Vec<u8>,
     pub(super) staged: Vec<Staged>,
     pub(super) sessions: Vec<Held>,
-    /// How many of `staged` are in packet buffers: past [`BATCH_DATAGRAMS`] they wait in `bytes`.
+    /// How many of `staged` are in packet buffers, at most [`BATCH_DATAGRAMS`].
     packed: usize,
     packets: Vec<HeldDatagram>,
     /// A session's index in `sessions`, keyed by its address.
@@ -29,15 +29,18 @@ pub(super) struct Batch {
 
 pub(super) struct Held {
     session: Arc<Session>,
-    count: usize,
     first: usize,
     last: usize,
 }
 
+enum Kept {
+    Round(Range<usize>),
+    Bytes(Range<usize>),
+    Packet(PacketBuf),
+}
+
 pub(super) struct Staged {
-    start: usize,
-    end: usize,
-    packet: Option<PacketBuf>,
+    kept: Kept,
     dst: SocketAddr,
     /// The session's next datagram in `staged`.
     next: Option<usize>,
@@ -81,6 +84,7 @@ thread_local! {
 /// on the thread that began it and cannot be held across an await in a spawned task.
 pub(crate) struct BatchRound<'a> {
     inner: &'a Arc<Inner>,
+    buffer: &'a [u8],
     _thread: PhantomData<*const ()>,
 }
 
@@ -97,8 +101,15 @@ impl<'a> BatchRound<'a> {
         });
         BatchRound {
             inner,
+            buffer: &[],
             _thread: PhantomData,
         }
+    }
+
+    /// Sends what waits, from `buffer` where it was read. A round dropped without this one
+    /// loses the datagrams it left there.
+    pub(crate) fn finish(mut self, buffer: &'a [u8]) {
+        self.buffer = buffer;
     }
 }
 
@@ -110,7 +121,7 @@ impl Drop for BatchRound<'_> {
             batch.flow.take()
         });
         drop(flow);
-        flush_batch(self.inner);
+        flush_batch(self.inner, self.buffer);
     }
 }
 
@@ -177,69 +188,52 @@ fn packed(room: usize, payload: &[u8]) -> PacketBuf {
 }
 
 /// True when the datagram now waits for the end of the round.
-pub(super) fn stage(
-    inner: &Arc<Inner>,
-    session: &Arc<Session>,
-    payload: &[u8],
-    dst: SocketAddr,
-) -> bool {
+pub(super) fn stage(session: &Arc<Session>, payload: &UdpPayload<'_>, dst: SocketAddr) -> bool {
     let room = session.inner.batch_room();
-    loop {
-        let staged = BATCH.try_with(|batch| {
-            let mut batch = batch.borrow_mut();
-            let batch = &mut *batch;
-            if batch.open.is_none() {
-                return Some(false);
-            }
-            let held_at = batch.held_at.get(&address(session)).copied();
-            let count = held_at
-                .and_then(|index| batch.sessions.get(index))
-                .map_or(0, |held| held.count);
-            if count >= BATCH_DATAGRAMS {
-                return None;
-            }
-            let index = batch.staged.len();
-            let start = batch.bytes.len();
-            let packet = room
-                .filter(|_| batch.packed < BATCH_DATAGRAMS)
-                .map(|room| packed(room, payload));
-            match packet {
-                Some(_) => batch.packed += 1,
-                None => batch.bytes.extend_from_slice(payload),
-            }
-            batch.staged.push(Staged {
-                start,
-                end: batch.bytes.len(),
-                packet,
-                dst,
-                next: None,
-            });
-            match held_at.and_then(|at| batch.sessions.get_mut(at)) {
-                Some(held) => {
-                    if let Some(last) = batch.staged.get_mut(held.last) {
-                        last.next = Some(index);
-                    }
-                    held.last = index;
-                    held.count += 1;
-                }
-                None => {
-                    batch.held_at.insert(address(session), batch.sessions.len());
-                    batch.sessions.push(Held {
-                        session: session.clone(),
-                        count: 1,
-                        first: index,
-                        last: index,
-                    });
-                }
-            }
-            Some(true)
-        });
-        match staged {
-            Ok(Some(staged)) => return staged,
-            Ok(None) => flush_batch(inner),
-            Err(_) => return false,
+    let staged = BATCH.try_with(|batch| {
+        let mut batch = batch.borrow_mut();
+        let batch = &mut *batch;
+        if batch.open.is_none() {
+            return false;
         }
-    }
+        let kept = match (room, payload) {
+            (Some(room), _) if batch.packed < BATCH_DATAGRAMS => {
+                batch.packed += 1;
+                Kept::Packet(packed(room, payload.as_slice()))
+            }
+            (_, UdpPayload::Round(payload)) => Kept::Round(payload.keep()),
+            _ => {
+                let start = batch.bytes.len();
+                batch.bytes.extend_from_slice(payload.as_slice());
+                Kept::Bytes(start..batch.bytes.len())
+            }
+        };
+        let index = batch.staged.len();
+        batch.staged.push(Staged {
+            kept,
+            dst,
+            next: None,
+        });
+        let held_at = batch.held_at.get(&address(session)).copied();
+        match held_at.and_then(|at| batch.sessions.get_mut(at)) {
+            Some(held) => {
+                if let Some(last) = batch.staged.get_mut(held.last) {
+                    last.next = Some(index);
+                }
+                held.last = index;
+            }
+            None => {
+                batch.held_at.insert(address(session), batch.sessions.len());
+                batch.sessions.push(Held {
+                    session: session.clone(),
+                    first: index,
+                    last: index,
+                });
+            }
+        }
+        true
+    });
+    staged.unwrap_or(false)
 }
 
 pub(super) fn is_staged(session: &Arc<Session>) -> bool {
@@ -250,8 +244,8 @@ pub(super) fn is_staged(session: &Arc<Session>) -> bool {
 
 /// The batch is taken out while it is sent, so a session that calls back into the tunnel
 /// finds an empty one rather than a borrowed one.
-pub(super) fn flush_batch(inner: &Arc<Inner>) {
-    let Ok((bytes, mut staged, sessions, mut packets)) = BATCH.try_with(|batch| {
+fn flush_batch(inner: &Arc<Inner>, buffer: &[u8]) {
+    let Ok((mut bytes, mut staged, mut sessions, mut packets)) = BATCH.try_with(|batch| {
         let mut batch = batch.borrow_mut();
         batch.held_at.clear();
         batch.packed = 0;
@@ -265,19 +259,13 @@ pub(super) fn flush_batch(inner: &Arc<Inner>) {
         return;
     };
     if !sessions.is_empty() {
-        send_held(inner, &bytes, &mut staged, &sessions, &mut packets);
+        send_held(inner, buffer, &bytes, &mut staged, &sessions, &mut packets);
     }
+    bytes.clear();
+    staged.clear();
+    sessions.clear();
     let _ = BATCH.try_with(|batch| {
         let mut batch = batch.borrow_mut();
-        // A session that staged into the open round while these were sent keeps its datagrams;
-        // the emptied buffers only replace an empty batch.
-        if !batch.staged.is_empty() {
-            return;
-        }
-        let (mut bytes, mut staged, mut sessions) = (bytes, staged, sessions);
-        bytes.clear();
-        staged.clear();
-        sessions.clear();
         batch.bytes = bytes;
         batch.staged = staged;
         batch.sessions = sessions;
@@ -287,6 +275,7 @@ pub(super) fn flush_batch(inner: &Arc<Inner>) {
 
 fn send_held(
     inner: &Arc<Inner>,
+    buffer: &[u8],
     bytes: &[u8],
     staged: &mut [Staged],
     sessions: &[Held],
@@ -299,43 +288,51 @@ fn send_held(
     let mut datagrams = [unsent; BATCH_DATAGRAMS];
     for held in sessions {
         let room = held.session.inner.batch_room();
-        let mut count = 0;
         let mut next = Some(held.first);
-        while let Some(index) = next
-            && let Some(one) = staged.get_mut(index)
-            && let Some(slot) = datagrams.get_mut(count)
-        {
-            next = one.next;
-            count += 1;
-            let payload = bytes.get(one.start..one.end);
-            debug_assert!(
-                payload.is_some(),
-                "a staged datagram lies outside the batch"
-            );
-            let payload = payload.unwrap_or_default();
-            let packet = one.packet.take();
-            match packet.or_else(|| room.map(|room| packed(room, payload))) {
-                Some(packet) => packets.push(HeldDatagram {
-                    payload_len: packet.len(),
-                    packet,
-                    dst: one.dst,
-                    framed: false,
-                }),
-                None => {
-                    *slot = Datagram {
-                        payload,
-                        dst: one.dst,
-                    };
+        while next.is_some() {
+            let mut count = 0;
+            while count + packets.len() < BATCH_DATAGRAMS
+                && let Some(one) = next.take().and_then(|index| staged.get_mut(index))
+            {
+                next = one.next;
+                let dst = one.dst;
+                let payload = match std::mem::replace(&mut one.kept, Kept::Bytes(0..0)) {
+                    Kept::Round(range) => buffer.get(range),
+                    Kept::Bytes(range) => bytes.get(range),
+                    Kept::Packet(packet) => {
+                        packets.push(held_datagram(packet, dst));
+                        continue;
+                    }
+                };
+                debug_assert!(
+                    payload.is_some() || std::thread::panicking(),
+                    "a staged datagram lies outside its buffer"
+                );
+                let Some(payload) = payload else { continue };
+                if let Some(room) = room {
+                    packets.push(held_datagram(packed(room, payload), dst));
+                } else if let Some(slot) = datagrams.get_mut(count) {
+                    *slot = Datagram { payload, dst };
+                    count += 1;
                 }
             }
+            if packets.is_empty() {
+                let datagrams = datagrams.get_mut(..count).unwrap_or_default();
+                send_batch(inner, &held.session, datagrams);
+            } else {
+                send_batch(inner, &held.session, packets);
+                packets.clear();
+            }
         }
-        if packets.is_empty() {
-            let datagrams = datagrams.get_mut(..count).unwrap_or_default();
-            send_batch(inner, &held.session, datagrams);
-        } else {
-            send_batch(inner, &held.session, packets);
-            packets.clear();
-        }
+    }
+}
+
+fn held_datagram(packet: PacketBuf, dst: SocketAddr) -> HeldDatagram {
+    HeldDatagram {
+        payload_len: packet.len(),
+        packet,
+        dst,
+        framed: false,
     }
 }
 

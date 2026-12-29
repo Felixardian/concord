@@ -169,6 +169,10 @@ impl Encoder for Socks5Udp {
         3 + crate::addr_codec::MAX_ADDR_LEN
     }
 
+    fn headroom_to(&self, dst: &Address) -> usize {
+        3 + SOCKS.len(dst)
+    }
+
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
         write_udp_header(dst, pkt.prepend(3 + SOCKS.len(dst)))?;
         Ok(())
@@ -255,6 +259,18 @@ mod tests {
     #[tokio::test]
     async fn a_datagram_the_socket_refuses_is_framed_again_in_place() {
         crate::dgram::assert_sealed_anew_in_place(Socks5Udp, 0).await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shadowsocks_datagrams_through_a_socks5_node_keep_their_order_in_one_buffer() {
+        use shadowsocks::crypto::CipherKind;
+
+        let shadowsocks = [(); 2].map(|()| {
+            let clock = Arc::new(std::time::SystemTime::now);
+            crate::ss::udp::SsUdp::new(CipherKind::AES_128_GCM, &[7; 16], &[], clock).unwrap()
+        });
+        crate::dgram::assert_two_layers_keep_order(shadowsocks, [Socks5Udp, Socks5Udp]);
     }
 
     async fn fake_server(mut io: tokio::io::DuplexStream, expect_auth: bool) -> Vec<u8> {

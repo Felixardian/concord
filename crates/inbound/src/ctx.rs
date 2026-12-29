@@ -9,7 +9,7 @@ pub(crate) use concord_common::serve::{HANDSHAKE_TIMEOUT, Peer};
 use concord_common::sync;
 use concord_common::{
     Address, Answer, BoxStream, FlowHandler, FlowKey, FlowMeta, IcmpAnswer, InboundInfo,
-    InboundKind, Network, Special, UdpAssoc, UdpFlow, UdpPayload, UdpReply,
+    InboundKind, Network, Special, UdpAssoc, UdpFlow, UdpPayload, UdpReply, UdpRound,
 };
 use concord_platform::Platform;
 use tokio_util::sync::CancellationToken;
@@ -91,7 +91,7 @@ impl FlowHandler for Admitted {
         self.handler.handle_icmp(dst, message, answer)
     }
 
-    fn udp_round(&self, round: &mut dyn FnMut()) {
+    fn udp_round(&self, round: &mut dyn UdpRound) {
         self.handler.udp_round(round);
     }
 

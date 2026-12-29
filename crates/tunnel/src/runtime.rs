@@ -15,7 +15,7 @@ use concord_common::scripts::ScriptHooks;
 use concord_common::{
     Address, Answer, BoxStream, DialEnv, FindProcessMode, FlowHandler, FlowKey, FlowMeta,
     HostResolver, InboundInfo, InboundKind, Initiator, IpVersion, LookupIps, Network, ProcessInfo,
-    Tasks, TunnelMode, UdpFlow, UdpPayload, UdpReply,
+    Tasks, TunnelMode, UdpFlow, UdpPayload, UdpReply, UdpRound,
 };
 use concord_dns::Resolver;
 use concord_group::{Outbounds, Touch};
@@ -574,9 +574,10 @@ impl FlowHandler for Tunnel {
         crate::udp::handle(&self.inner, flow, payload, reply);
     }
 
-    fn udp_round(&self, round: &mut dyn FnMut()) {
-        let _round = crate::udp::BatchRound::begin(&self.inner);
-        round();
+    fn udp_round(&self, round: &mut dyn UdpRound) {
+        let batch = crate::udp::BatchRound::begin(&self.inner);
+        round.read();
+        batch.finish(round.buffer());
     }
 
     fn open_udp_assoc(&self) -> Option<Arc<dyn concord_common::UdpAssoc>> {

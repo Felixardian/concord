@@ -612,7 +612,13 @@ mod tests {
     impl FlowSink for Null {
         fn tcp(&self, _flow: FlowKey, _stream: BoxStream) {}
 
-        fn udp(&self, _flow: FlowKey, _payload: &[u8], _reply: &Arc<dyn UdpReply>) {}
+        fn udp(
+            &self,
+            _flow: FlowKey,
+            _payload: concord_common::UdpPayload<'_>,
+            _reply: &Arc<dyn UdpReply>,
+        ) {
+        }
     }
 
     fn options() -> TunOptions {

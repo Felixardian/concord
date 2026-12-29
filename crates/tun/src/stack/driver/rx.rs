@@ -1,7 +1,9 @@
+use std::cell::Cell;
 use std::io;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 
+use concord_common::UdpRound;
 use concord_netstack::Gather;
 use concord_netstack::wire::DropReason;
 use concord_platform::SparseBuf;
@@ -18,6 +20,40 @@ struct ReadRound {
 impl ReadRound {
     fn has_room(&self) -> bool {
         self.packets < RX_BATCH && self.bytes < ROUND_READ_BYTES
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct InRound<'a> {
+    pub(super) start: usize,
+    pub(super) kept: &'a Cell<bool>,
+}
+
+pub(super) struct RxRound<'a, 'c, D: Device> {
+    driver: &'a mut Driver<D>,
+    cx: &'a mut Context<'c>,
+    pub(super) drained: io::Result<bool>,
+}
+
+impl<'a, 'c, D: Device> RxRound<'a, 'c, D> {
+    pub(super) fn new(driver: &'a mut Driver<D>, cx: &'a mut Context<'c>) -> Self {
+        let drained = Ok(false);
+        RxRound {
+            driver,
+            cx,
+            drained,
+        }
+    }
+}
+
+impl<D: Device> UdpRound for RxRound<'_, '_, D> {
+    fn read(&mut self) {
+        let read = self.driver.drain_rx(self.cx);
+        self.drained = read.map(|read| self.driver.drain_handoffs() | read);
+    }
+
+    fn buffer(&self) -> &[u8] {
+        &self.driver.rx_buf
     }
 }
 
@@ -39,9 +75,10 @@ impl<D: Device> Driver<D> {
         let mut buf = std::mem::take(&mut self.rx_buf);
         let mut round = ReadRound::default();
         let mut outcome = Ok(());
+        let kept = Cell::new(false);
         loop {
             let mut gather = Gather::default();
-            let again = self.read_into(cx, &mut buf, &mut round, &mut outcome, &mut gather);
+            let again = self.read_into(cx, &mut buf, &mut round, &mut outcome, &mut gather, &kept);
             self.tcp.flush(&mut gather);
             if !again {
                 break;
@@ -56,7 +93,7 @@ impl<D: Device> Driver<D> {
     }
 
     /// Reads packets into `buf`, each right after the last; true when `gather` holds none of
-    /// them and the batch goes on, so the next read can start over at the front.
+    /// them, nor does `kept`, and the batch goes on, so the next read can start over at the front.
     fn read_into<'a>(
         &mut self,
         cx: &mut Context<'_>,
@@ -64,6 +101,7 @@ impl<D: Device> Driver<D> {
         round: &mut ReadRound,
         outcome: &mut io::Result<()>,
         gather: &mut Gather<'a>,
+        kept: &Cell<bool>,
     ) -> bool {
         let device_batch = D::BATCH.clamp(1, MAX_BATCH);
         let stride = self.rx_stride;
@@ -106,6 +144,7 @@ impl<D: Device> Driver<D> {
                 Some(last) => last * stride + offset + lens.get(last).copied().unwrap_or(0),
                 None => 0,
             };
+            let base = capacity - free.len();
             let rest = std::mem::take(&mut free);
             let (filled, rest) = rest.split_at_mut(used.min(rest.len()));
             free = rest;
@@ -117,11 +156,14 @@ impl<D: Device> Driver<D> {
                     .get(start..start + len)
                     .filter(|packet| !packet.is_empty())
                 {
-                    Some(packet) => self.handle_packet(packet, gather),
+                    Some(packet) => {
+                        let start = base + start;
+                        self.handle_packet(packet, Some(InRound { start, kept }), gather);
+                    }
                     None => self.pool.stats.count_drop(DropReason::Malformed),
                 }
             }
-            if gather.is_empty() && round.has_room() {
+            if gather.is_empty() && !kept.get() && round.has_room() {
                 return true;
             }
         }

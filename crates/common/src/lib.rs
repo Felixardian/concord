@@ -119,7 +119,7 @@ pub use event::{
 #[cfg(feature = "io")]
 pub use flow::{
     Answer, FlowHandler, IcmpAnswer, Replies, ReplyOut, ReplySource, SocketWatch, SocketWatcher,
-    UdpAssoc, UdpReply, open_udp_assoc,
+    UdpAssoc, UdpReply, UdpRound, open_udp_assoc,
 };
 #[cfg(feature = "io")]
 pub use outbound::{
@@ -131,8 +131,8 @@ pub use outbound_kind::OutboundKind;
 pub use owned_tcp::{Guarded, OwnedTcp, TcpRead};
 #[cfg(feature = "io")]
 pub use packet::{
-    Datagram, PacketBuf, PacketSession, PacketSessionExt, RecvBatch, SendFuture, UdpIp, UdpPayload,
-    recv_packet, send_packet,
+    Datagram, PacketBuf, PacketSession, PacketSessionExt, RecvBatch, RoundPayload, SendFuture,
+    UdpIp, UdpPayload, recv_packet, send_packet,
 };
 #[cfg(feature = "io")]
 pub use stream::{

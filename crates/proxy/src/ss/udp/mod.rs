@@ -153,19 +153,20 @@ impl SsUdp {
         &self,
         pkt: &mut PacketBuf,
         dst: &Address,
+        payload: &[u8],
         session: &Session2022,
     ) -> io::Result<()> {
-        if pkt.spare_mut().len() < self.kind.tag_len() {
+        if pkt.spare_mut().len() < payload.len() + self.kind.tag_len() {
             return Err(invalid_data("udp packet too large"));
         }
         let packet = session.packet.fetch_add(1, Ordering::Relaxed);
-        let padding = dns_padding(dst, pkt.len());
+        let padding = dns_padding(dst, pkt.len() + payload.len());
         write_2022_header(pkt, dst, self.now(), Header2022::Client, padding)?;
         let ids = PacketIds {
             session: session.id,
             packet,
         };
-        seal_2022_envelope(ids, &session.seal, pkt, &[])
+        seal_2022_envelope(ids, &session.seal, pkt, payload)
     }
 
     fn unframe_2022(&self, pkt: &mut PacketBuf, session: &Session2022) -> io::Result<()> {
@@ -229,10 +230,18 @@ impl Encoder for SsUdp {
         envelope + 11 + MAX_ADDR_LEN + MAX_SALT
     }
 
+    fn headroom_to(&self, dst: &Address) -> usize {
+        self.headroom() - MAX_ADDR_LEN + SOCKS.len(dst)
+    }
+
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
+        self.encode_from(pkt, dst, &[])
+    }
+
+    fn encode_from(&self, pkt: &mut PacketBuf, dst: &Address, payload: &[u8]) -> io::Result<()> {
         match &self.mode {
-            Mode::Legacy(scheme) => seal_legacy(self.kind, *scheme, &self.key, pkt, dst, &[]),
-            Mode::Session(session) => self.seal_2022(pkt, dst, session),
+            Mode::Legacy(scheme) => seal_legacy(self.kind, *scheme, &self.key, pkt, dst, payload),
+            Mode::Session(session) => self.seal_2022(pkt, dst, payload, session),
         }
     }
 
@@ -353,6 +362,15 @@ mod tests {
                 .collect();
             let codec = SsUdp::new(kind, &key_for(kind), &keys, clock()).unwrap();
             crate::dgram::assert_sealed_anew_in_place(codec, nonce).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn datagrams_through_two_shadowsocks_nodes_keep_their_order_in_one_buffer() {
+        for kind in [CipherKind::AES_128_GCM, CipherKind::CHACHA20_POLY1305] {
+            let pair = || [(); 2].map(|()| SsUdp::new(kind, &key_for(kind), &[], clock()).unwrap());
+            crate::dgram::assert_two_layers_keep_order(pair(), pair());
         }
     }
 

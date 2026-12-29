@@ -48,10 +48,10 @@ pub trait FlowHandler: Send + Sync + 'static {
         false
     }
 
-    /// Runs `round`, whose `handle_udp` calls on this thread may hold datagrams back so they
-    /// leave together when it returns. Rounds do not nest.
-    fn udp_round(&self, round: &mut dyn FnMut()) {
-        round();
+    /// Reads `round`, whose `handle_udp` calls on this thread may hold datagrams back so they
+    /// leave together once it is read. Rounds do not nest.
+    fn udp_round(&self, round: &mut dyn UdpRound) {
+        round.read();
     }
 
     /// Opens an explicit UDP association handle whose flows and sessions end on
@@ -71,6 +71,14 @@ pub trait FlowHandler: Send + Sync + 'static {
     fn open_udp_assoc_fixed(&self) -> Option<Arc<dyn UdpAssoc>> {
         None
     }
+}
+
+/// One receive round of a reader that hands over many datagrams at once.
+pub trait UdpRound {
+    fn read(&mut self);
+
+    /// What the ranges of [`RoundPayload::keep`](crate::packet::RoundPayload::keep) point into.
+    fn buffer(&self) -> &[u8];
 }
 
 /// Dedicated UDP association handle bound to one inbound association (such as SOCKS5 UDP
