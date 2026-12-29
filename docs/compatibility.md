@@ -535,7 +535,8 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   (excluded from `include-all`, included in `GLOBAL`, and rejected as a user proxy or group name). The node is tsnet
   from the sagernet/tailscale module sing-box 1.15 uses, a newer Tailscale than mihomo's: its WireGuard handshakes with
   peers that support it are hybrid post-quantum (X25519 with ML-KEM-768), with no setting, and classic with the rest.
-  It is built as a separate library (`libconcord_tsnet.so`, `libconcord_tsnet.dylib` or `concord_tsnet.dll`) that
+  It is built as a separate library (`libconcord_tsnet.so`, `libconcord_tsnet.dylib`, `concord_tsnet.dll` or, on iOS,
+  `ConcordTSNet.framework`) that
   Concord loads only when `mesh.tailscale` runs, so a profile without one never loads it; without the library, startup
   records the failure and dials through `TAILSCALE` fail and say why. Its connections run on Concord's own IP stack,
   as WireGuard's do, which answers a peer's ping of the node.

@@ -149,6 +149,22 @@ async fn a_pinned_fallback_member_is_dropped_once_it_dies() {
     assert!(rig.moved.count() > before);
 }
 
+#[tokio::test]
+async fn peeking_steers_around_a_dead_pin_and_leaves_dropping_it_to_a_connection() {
+    let rig = Rig::new(&config(&format!(
+        "  - {{name: f, type: fallback, proxies: [a, b], url: '{TEST_URL}'}}\n"
+    )));
+    rig.out.select("f", "b").await.unwrap();
+    rig.book.get("b").fail.store(true, Ordering::SeqCst);
+    rig.test("b").await;
+    let before = rig.moved.count();
+    assert_eq!(rig.peek("f", "example.com"), "a");
+    assert_eq!(rig.store.get("f").as_deref(), Some("b"));
+    assert_eq!(rig.moved.count(), before);
+    assert_eq!(rig.leaf("f"), "a");
+    assert_eq!(rig.store.get("f"), None);
+}
+
 struct Carried(concord_common::OutboundInfo, &'static str);
 
 #[async_trait::async_trait]

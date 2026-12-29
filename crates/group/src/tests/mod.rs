@@ -686,7 +686,15 @@ impl Rig {
     }
 
     pub fn leaf_at(&self, name: &str, host: &str) -> String {
-        match self.out.resolve(name, &Rig::flow(host), None, Touch::Yes) {
+        self.leaf_touching(name, host, Touch::Yes)
+    }
+
+    pub fn peek(&self, name: &str, host: &str) -> String {
+        self.leaf_touching(name, host, Touch::Peek)
+    }
+
+    fn leaf_touching(&self, name: &str, host: &str, touch: Touch) -> String {
+        match self.out.resolve(name, &Rig::flow(host), None, touch) {
             Resolved::Route(route) | Resolved::Rematch(route) => route.leaf.info().name.to_string(),
             Resolved::Pass => "<pass>".into(),
             Resolved::PassRule => "<pass-rule>".into(),

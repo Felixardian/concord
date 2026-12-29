@@ -9,7 +9,7 @@ use concord_common::{
     HttpFacts, InboundKind, Initiator, ProcessInfo, RouteState,
 };
 use concord_dns::{Hosted, Resolver};
-use concord_rules::Observed;
+use concord_rules::{Observed, Undecided};
 use tokio::time::Instant;
 
 use crate::intercept::{FlowName, InterceptFlow};
@@ -65,6 +65,8 @@ pub(crate) struct FlowState {
     pub dns_queries: Vec<u64>,
     /// The walk may ask nobody: what it would have to ask for fails it.
     pub cached_only: bool,
+    /// Set when no connection is behind the flow, to the rules left undecided for want of one.
+    pub trial: Option<Box<[Undecided]>>,
 }
 
 /// `netip.ParseAddr`: an IPv6 literal may carry a `%zone`, which the address drops.
@@ -148,6 +150,7 @@ impl FlowState {
             timing: ConnTiming::start(),
             dns_queries: Vec::new(),
             cached_only: false,
+            trial: None,
         }
     }
 

@@ -34,13 +34,17 @@ fn each_platform_concord_ships_has_a_go_target() {
         ("android", "aarch64", "android", "arm64", None),
         ("android", "x86_64", "android", "amd64", None),
         ("android", "arm", "android", "arm", Some("7")),
+        ("ios", "aarch64", "ios", "arm64", None),
     ] {
         let found = target(os, arch);
         assert_eq!((found.os, found.arch, found.arm), (go_os, go_arch, arm));
     }
-    assert_eq!(build_plan::go_target("ios", "", "aarch64"), None);
+    assert_eq!(build_plan::go_target("ios", "", "x86_64"), None);
     assert_eq!(build_plan::go_target("linux", "", "arm"), None);
-    assert_eq!(build_plan::go_target("linux", "ohos", "aarch64"), None);
+    assert_eq!(build_plan::go_target("linux", "ohos", "x86_64"), None);
+    let harmony = build_plan::go_target("linux", "ohos", "aarch64").unwrap();
+    assert_eq!((harmony.os, harmony.ohos), ("linux", true));
+    assert!(!target("linux", "aarch64").ohos);
 }
 
 /// Programs a build looks for, each a file made to be run, in a directory on a `PATH`.
@@ -351,7 +355,7 @@ fn go_sees_the_listed_variables_and_no_others() {
         Path::new("/work"),
     );
     let expected: BTreeSet<&str> = "SDKROOT DEVELOPER_DIR MACOSX_DEPLOYMENT_TARGET \
-        HOME XDG_CONFIG_HOME APPDATA \
+        IPHONEOS_DEPLOYMENT_TARGET HOME XDG_CONFIG_HOME APPDATA \
         GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_SSH GIT_SSH_COMMAND \
         GIT_SSH_VARIANT GIT_ASKPASS GIT_TERMINAL_PROMPT GIT_SSL_CAINFO GIT_SSL_CAPATH \
         GIT_PROXY_COMMAND GIT_ALLOW_PROTOCOL SSH_AUTH_SOCK SSH_ASKPASS NETRC \
@@ -480,6 +484,7 @@ fn the_script_declares_what_changes_the_library() {
             "SDKROOT",
             "DEVELOPER_DIR",
             "MACOSX_DEPLOYMENT_TARGET",
+            "IPHONEOS_DEPLOYMENT_TARGET",
         ]
     );
 }
@@ -612,11 +617,14 @@ fn a_path_cargo_cannot_carry_on_one_line_is_refused() {
 }
 
 #[test]
-fn only_a_required_build_outside_android_pins() {
-    assert!(build_plan::pins(true, "macos"));
-    assert!(build_plan::pins(true, "windows"));
-    assert!(!build_plan::pins(true, "android"));
-    assert!(!build_plan::pins(false, "linux"));
+fn only_a_required_build_outside_a_phone_pins() {
+    assert!(build_plan::pins(true, "macos", ""));
+    assert!(build_plan::pins(true, "windows", "msvc"));
+    assert!(build_plan::pins(true, "linux", "gnu"));
+    for (os, env) in [("android", ""), ("ios", ""), ("linux", "ohos")] {
+        assert!(!build_plan::pins(true, os, env));
+    }
+    assert!(!build_plan::pins(false, "linux", "gnu"));
 }
 
 #[test]
@@ -644,4 +652,39 @@ fn only_a_build_that_pins_nothing_takes_a_pin_from_its_caller() {
             .contains("set but empty")
     );
     assert!(host(true, Some("")).is_ok());
+}
+
+#[test]
+fn an_iphones_compiler_names_its_platform_to_cgo_and_the_link() {
+    let tools = Tools::with(&["clang"]);
+    for (simulator, minimum, target) in [
+        (false, Some("15.0"), "arm64-apple-ios15.0"),
+        (true, Some("15.0"), "arm64-apple-ios15.0-simulator"),
+        (true, None, "arm64-apple-ios-simulator"),
+    ] {
+        let (compiler, flags) =
+            build_plan::ios_compiler(simulator, "/the sdk", minimum, Some(&tools.path)).unwrap();
+        assert_eq!(flags, ["-target", target, "-isysroot", "/the sdk"]);
+        assert!(
+            compiler
+                .command
+                .ends_with(&format!("-target {target} -isysroot '/the sdk'"))
+        );
+    }
+    let (folder, binary) = build_plan::IOS_FRAMEWORK.split_once('/').unwrap();
+    assert_eq!(folder, format!("{binary}.framework"));
+}
+
+#[test]
+fn a_runtime_file_is_changed_only_when_it_is_the_one_checked() {
+    for (file, _, old, new) in build_plan::OHOS_OVERLAY {
+        let source = format!("before\n{old}after\n");
+        let checked = build_plan::sha256(source.as_bytes());
+        assert_eq!(
+            build_plan::overlaid(file, &source, &checked, old, new).unwrap(),
+            format!("before\n{new}after\n")
+        );
+        let changed_elsewhere = format!("changed\n{old}after\n");
+        assert!(build_plan::overlaid(file, &changed_elsewhere, &checked, old, new).is_err());
+    }
 }

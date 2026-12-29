@@ -7,6 +7,7 @@ use concord_common::sync::lock;
 use concord_common::{Address, FlowMeta};
 use tokio::time::{Duration, Instant};
 
+use crate::group::Touch;
 use crate::node::Node;
 use crate::public_suffix;
 
@@ -51,6 +52,11 @@ impl Sticky {
         Some(index)
     }
 
+    fn peek(&self, key: u64) -> Option<usize> {
+        let (index, at, _) = *self.entries.get(&key)?;
+        (at.elapsed() < STICKY_TTL).then_some(index)
+    }
+
     fn set(&mut self, key: u64, index: usize) {
         let old = self.entries.get(&key).map(|entry| entry.2);
         if old.is_none()
@@ -72,7 +78,7 @@ impl Strategy {
         flow: &FlowMeta,
         host: Option<&str>,
         url: &concord_common::TestUrl,
-        touch: bool,
+        touch: Touch,
     ) -> usize {
         let alive = |index: usize| nodes.get(index).is_some_and(|n| n.health().alive_for(url));
         let length = nodes.len();
@@ -83,7 +89,7 @@ impl Strategy {
                 for step in 0..length {
                     let index = (start + step) % length;
                     if alive(index) {
-                        if touch {
+                        if touch == Touch::Yes {
                             *cursor = (start + step + 1) % length;
                         }
                         return index;
@@ -105,19 +111,27 @@ impl Strategy {
             Strategy::StickySessions { in_user, cache } => {
                 let key = map_hash(&route_key_with_source(flow, host, *in_user));
                 let mut cache = lock(cache);
-                let cached = cache.get(key).filter(|index| *index < length);
+                let keep = touch != Touch::Peek;
+                let cached = if keep {
+                    cache.get(key)
+                } else {
+                    cache.peek(key)
+                };
+                let cached = cached.filter(|index| *index < length);
                 let first = cached.unwrap_or_else(|| jump_hash(key.wrapping_add(nanos()), length));
                 let mut index = first;
                 for _ in 1..MAX_RETRY {
                     if alive(index) {
-                        if cached.is_none() || index != first {
+                        if keep && (cached.is_none() || index != first) {
                             cache.set(key, index);
                         }
                         return index;
                     }
                     index = jump_hash(key.wrapping_add(nanos()), length);
                 }
-                cache.set(key, 0);
+                if keep {
+                    cache.set(key, 0);
+                }
                 0
             }
         }
@@ -322,6 +336,25 @@ mod tests {
         assert!(!cache.entries.contains_key(&key));
         assert_eq!(cache.entries, entries);
         assert_eq!(cache.order, order);
+    }
+
+    #[tokio::test]
+    async fn peeking_follows_a_sticky_session_without_settling_or_renewing_one() {
+        let rig = crate::tests::Rig::new(
+            "proxy-groups: [{name: lb, type: load-balance, strategy: sticky-sessions, proxies: [DIRECT, COMPATIBLE]}]",
+        );
+        let lb = rig.out.group("lb").unwrap();
+        let crate::Policy::LoadBalance(Strategy::StickySessions { cache, .. }) = lb.policy() else {
+            panic!("expected sticky sessions");
+        };
+        rig.peek("lb", "new.test");
+        assert!(lock(cache).entries.is_empty());
+        let held = rig.leaf_at("lb", "held.test");
+        let order = lock(cache).order.clone();
+        for _ in 0..16 {
+            assert_eq!(rig.peek("lb", "held.test"), held);
+        }
+        assert_eq!(lock(cache).order, order);
     }
 
     #[test]

@@ -62,10 +62,14 @@ pub const LIBRARY_NAME: &str = "libconcord_tsnet.so";
 pub const LIBRARY_NAME: &str = "libconcord_tsnet.dylib";
 #[cfg(windows)]
 pub const LIBRARY_NAME: &str = "concord_tsnet.dll";
+/// iOS takes a dynamic library only as a framework; `build_plan::IOS_FRAMEWORK`.
+#[cfg(target_os = "ios")]
+pub const LIBRARY_NAME: &str = "ConcordTSNet.framework/ConcordTSNet";
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
+    target_os = "ios",
     windows
 )))]
 pub const LIBRARY_NAME: &str = "libconcord_tsnet.so";
@@ -130,7 +134,14 @@ static LOADED: OnceLock<Result<Library, LoadError>> = OnceLock::new();
 /// `build.rs` refuses. Unset in development, where the library loads unchecked.
 const PINNED: Option<&str> = dylib::pin(option_env!("CONCORD_TSNET_SHA256"));
 
+/// The app's `Frameworks` alone, on the rpaths of the app and of its tunnel extension.
+#[cfg(target_os = "ios")]
+fn candidates(_elevated: bool) -> Vec<PathBuf> {
+    vec![PathBuf::from("@rpath").join(LIBRARY_NAME)]
+}
+
 /// Elevated, only paths beside the core remain, which on macOS its caller can still redirect.
+#[cfg(not(target_os = "ios"))]
 fn candidates(elevated: bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(path) = std::env::var_os("CONCORD_TSNET_LIB").filter(|_| !elevated) {
@@ -751,6 +762,14 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "ios")]
+    #[test]
+    fn an_iphone_looks_for_the_library_only_in_the_apps_frameworks() {
+        let framework = PathBuf::from("@rpath/ConcordTSNet.framework/ConcordTSNet");
+        assert_eq!(candidates(false), [framework]);
+    }
+
+    #[cfg(not(target_os = "ios"))]
     #[test]
     fn an_elevated_core_looks_for_the_library_only_beside_itself() {
         let elevated = candidates(true);

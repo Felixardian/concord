@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -13,23 +14,23 @@ use concord_common::packet::PacketSession;
 use concord_common::scripts::ScriptHooks;
 use concord_common::{
     Address, Answer, BoxStream, DialEnv, FindProcessMode, FlowHandler, FlowKey, FlowMeta,
-    HostResolver, InboundKind, Initiator, IpVersion, LookupIps, ProcessInfo, Tasks, TunnelMode,
-    UdpFlow, UdpPayload, UdpReply,
+    HostResolver, InboundInfo, InboundKind, Initiator, IpVersion, LookupIps, Network, ProcessInfo,
+    Tasks, TunnelMode, UdpFlow, UdpPayload, UdpReply,
 };
 use concord_dns::Resolver;
 use concord_group::{Outbounds, Touch};
 use concord_net::LoopbackGuard;
 use concord_platform::Platform;
-use concord_rules::RouteProgram;
 use concord_rules::geo::GeoStore;
+use concord_rules::{Need, RouteProgram};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::dns_upstream::DnsUpstreams;
-use crate::flow::{FlowState, MeshUse};
+use crate::flow::{FlowState, MeshUse, pre_handle};
 use crate::inner;
 use crate::intercept::{ConnInterceptor, UpstreamDialer};
-use crate::route::route;
+use crate::route::{MatchedRule, matched_rule, route};
 use crate::sniff::Dispatcher;
 use crate::table::ConnTable;
 use crate::tcp;
@@ -265,6 +266,15 @@ pub enum TunnelStatus {
     Running = 2,
 }
 
+#[derive(Debug)]
+pub struct RouteMatch {
+    pub mode: TunnelMode,
+    pub rule: Option<MatchedRule>,
+    pub chains: Box<[Arc<str>]>,
+    pub ip: Option<IpAddr>,
+    pub undecided: Vec<(MatchedRule, Vec<Need>)>,
+}
+
 /// `ArcSwap` holds thin pointers only.
 pub(crate) struct InterceptorSlot(pub Arc<dyn ConnInterceptor>);
 
@@ -463,6 +473,34 @@ impl Tunnel {
             .await
             .ok()?;
         decision.reuse_key(&runtime, &flow)
+    }
+
+    /// The route a client's connection to `target` would take now, which is neither dialled nor
+    /// counted. The rules' lookup is a connection's own and may dial a DNS upstream.
+    pub async fn match_route(&self, target: Address, network: Network) -> io::Result<RouteMatch> {
+        let (runtime, _) = self.inner.enter_own()?;
+        let live = runtime.live();
+        let mut flow = FlowState::new(FlowMeta {
+            dscp: 0,
+            network,
+            inbound: InboundInfo::new(InboundKind::Socks5),
+            src: SocketAddr::from(([0, 0, 0, 0], 0)),
+            dst: target,
+        });
+        flow.trial = Some(Box::default());
+        pre_handle(&mut flow, &runtime.dns).map_err(concord_common::io_error)?;
+        let decision = route(&mut flow, &runtime, &live, Touch::Peek).await?;
+        let undecided = flow.trial.take().unwrap_or_default();
+        Ok(RouteMatch {
+            mode: live.mode,
+            ip: decision.claimed_ip().or(flow.dst_ip),
+            rule: decision.rule,
+            chains: decision.chain,
+            undecided: undecided
+                .into_iter()
+                .map(|left| (matched_rule(&runtime.program, left.rule), left.needs))
+                .collect(),
+        })
     }
 
     pub async fn associate_inner(

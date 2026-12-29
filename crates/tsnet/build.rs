@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use build_plan::Refusal;
-use sha2::{Digest, Sha256};
 
 struct Cargo {
     target: String,
@@ -115,7 +114,11 @@ fn build(cargo: &Cargo, required: bool) -> Result<Built, Refusal> {
     let go = build_plan::find(Path::new(&go_name), env::var_os("PATH").as_deref())
         .ok_or_else(|| Refusal("no Go toolchain (go on PATH, or GO)".to_string()))?;
     watch_file(&go);
-    let compiler = compiler(cargo, &target)?;
+    let (compiler, link) = if target.os == "ios" {
+        ios_compiler(cargo, &work)?
+    } else {
+        (compiler(cargo, &target)?, Vec::new())
+    };
 
     let environment = build_plan::go_environment(
         |name| env::var_os(name),
@@ -151,19 +154,29 @@ fn build(cargo: &Cargo, required: bool) -> Result<Built, Refusal> {
     let tags = fs::read_to_string(cargo.sources.join("omit-tags.txt"))?;
     let tags = tags.split_whitespace().collect::<Vec<_>>().join(" ");
     let staged = work.join(name);
+    // Go links no c-shared library for iOS, so the C compiler links its c-archive.
+    let (mode, built) = if target.os == "ios" {
+        ("-buildmode=c-archive", work.join("libconcord_tsnet.a"))
+    } else {
+        ("-buildmode=c-shared", staged.clone())
+    };
+    let mut command = build_plan::go_command(&go, &cargo.sources, &environment);
+    command.args(["build", mode, "-trimpath", "-buildvcs=false"]);
+    if target.ohos {
+        command
+            .arg("-overlay")
+            .arg(ohos_overlay(&go, cargo, &environment, &work)?);
+    }
     run(
         "go build",
-        build_plan::go_command(&go, &cargo.sources, &environment)
-            .args([
-                "build",
-                "-buildmode=c-shared",
-                "-trimpath",
-                "-buildvcs=false",
-            ])
+        command
             .args(["-tags", &tags, "-ldflags", "-s -w -buildid=", "-o"])
-            .arg(&staged)
+            .arg(&built)
             .arg("."),
     )?;
+    if target.os == "ios" {
+        link_framework(&compiler, &link, &built, &staged, &work)?;
+    }
     // The Core pins these bytes, so a host copies them without signing again.
     if target.os == "darwin" {
         run(
@@ -174,13 +187,8 @@ fn build(cargo: &Cargo, required: bool) -> Result<Built, Refusal> {
                 .envs(build_plan::TEMPORARY.iter().map(|name| (name, &work))),
         )?;
     }
-    let pin = if build_plan::pins(required, &cargo.os) {
-        Some(
-            Sha256::digest(fs::read(&staged)?)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-        )
+    let pin = if build_plan::pins(required, &cargo.os, &cargo.env) {
+        Some(build_plan::sha256(&fs::read(&staged)?))
     } else {
         None
     };
@@ -209,6 +217,96 @@ fn compiler(cargo: &Cargo, target: &build_plan::GoTarget) -> Result<build_plan::
     .map_err(|why| Refusal(format!("{variable}: {why}")))?;
     watch_file(&compiler.program);
     Ok(compiler)
+}
+
+/// The compiler of an iPhone's or a simulator's library, with the SDK `xcrun` names.
+fn ios_compiler(
+    cargo: &Cargo,
+    work: &Path,
+) -> Result<(build_plan::Compiler, Vec<String>), Refusal> {
+    let simulator = var("CARGO_CFG_TARGET_ABI") == "sim";
+    let sdk = run(
+        "xcrun",
+        Command::new("xcrun")
+            .args(["--sdk"])
+            .arg(if simulator {
+                "iphonesimulator"
+            } else {
+                "iphoneos"
+            })
+            .arg("--show-sdk-path")
+            .envs(build_plan::TEMPORARY.iter().map(|name| (name, work))),
+    )?;
+    let minimum = env::var("IPHONEOS_DEPLOYMENT_TARGET").ok();
+    let (compiler, flags) = build_plan::ios_compiler(
+        simulator,
+        sdk.trim(),
+        minimum.as_deref(),
+        env::var_os("PATH").as_deref(),
+    )
+    .map_err(|why| Refusal(format!("{}: {why}", cargo.target)))?;
+    watch_file(&compiler.program);
+    Ok((compiler, flags))
+}
+
+fn link_framework(
+    compiler: &build_plan::Compiler,
+    flags: &[String],
+    archive: &Path,
+    out: &Path,
+    work: &Path,
+) -> Result<(), Refusal> {
+    run(
+        "clang",
+        Command::new(&compiler.program)
+            .args(flags)
+            .args(["-dynamiclib", "-Wl,-all_load"])
+            .arg(archive)
+            .args(["-framework", "CoreFoundation", "-framework", "Security"])
+            .arg("-lresolv")
+            .args(["-install_name"])
+            .arg(format!("@rpath/{}", build_plan::IOS_FRAMEWORK))
+            .arg("-o")
+            .arg(out)
+            .envs(build_plan::TEMPORARY.iter().map(|name| (name, work))),
+    )?;
+    Ok(())
+}
+
+/// Writes the changed runtime files of `OHOS_OVERLAY` and names the file `go build` reads them
+/// from.
+fn ohos_overlay(
+    go: &Path,
+    cargo: &Cargo,
+    environment: &[(String, std::ffi::OsString)],
+    work: &Path,
+) -> Result<PathBuf, Refusal> {
+    let goroot = run(
+        "go env",
+        build_plan::go_command(go, &cargo.sources, environment).args(["env", "GOROOT"]),
+    )?;
+    let runtime = Path::new(goroot.trim()).join("src").join("runtime");
+    let mut replace = serde_json::Map::new();
+    for (file, checked, old, new) in build_plan::OHOS_OVERLAY {
+        let original = runtime.join(file);
+        watch_file(&original);
+        let changed = work.join(file);
+        let source = fs::read_to_string(&original)?;
+        fs::write(
+            &changed,
+            build_plan::overlaid(file, &source, checked, old, new)?,
+        )?;
+        replace.insert(
+            build_plan::cargo_path(&original)?.to_string(),
+            build_plan::cargo_path(&changed)?.into(),
+        );
+    }
+    let overlay = work.join("overlay.json");
+    fs::write(
+        &overlay,
+        serde_json::json!({ "Replace": replace }).to_string(),
+    )?;
+    Ok(overlay)
 }
 
 fn fetch_settings(

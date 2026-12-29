@@ -1,3 +1,4 @@
+use concord_common::Address;
 use concord_engine::{DelayTarget, NodeStateView, NodeView, ops};
 use concord_proto::ApiError;
 use concord_proto::types::*;
@@ -98,6 +99,17 @@ impl Control {
                 })
                 .collect(),
         })
+    }
+
+    pub(super) async fn rule_match(&self, params: RuleMatchParams) -> Result<RuleMatch, ApiError> {
+        self.require_configured()?;
+        if params.host.is_empty() {
+            return Err(ApiError::invalid_field("host", "host is empty"));
+        }
+        let target = Address::new(&params.host, params.port.unwrap_or(443));
+        let network = convert::engine_network(params.network.unwrap_or(Network::Tcp));
+        let found = self.engine.match_route(target, network).await;
+        found.map(convert::rule_match).map_err(core_error)
     }
 
     pub(super) async fn rule_set_dump(

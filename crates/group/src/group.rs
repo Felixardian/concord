@@ -29,7 +29,10 @@ use crate::strategy::Strategy;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Touch {
     Yes,
+    /// Starts no health check, but drops a dead pin and settles a sticky session.
     No,
+    /// Leaves the user's pins and the sticky sessions as they are.
+    Peek,
 }
 
 pub enum Policy {
@@ -494,7 +497,8 @@ impl Group {
                         return Pick::Node(node.clone());
                     }
                     let selections = &self.parts.shared.selections;
-                    if !selections.is_probing(&self.parts.name)
+                    if touch != Touch::Peek
+                        && !selections.is_probing(&self.parts.name)
                         && selections.revoke(&self.parts.name)
                     {
                         self.parts.shared.route.moved();
@@ -507,7 +511,7 @@ impl Group {
                 Pick::Node(node.clone())
             }
             Policy::LoadBalance(strategy) => {
-                let index = strategy.pick(nodes, flow, host, &self.parts.url, touch == Touch::Yes);
+                let index = strategy.pick(nodes, flow, host, &self.parts.url, touch);
                 Pick::Node(nodes.get(index).unwrap_or(first).clone())
             }
         }

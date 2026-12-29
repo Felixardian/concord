@@ -8,7 +8,9 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use concord_common::mesh::{MeshClaims, MeshControl};
 use concord_common::sync::lock;
-use concord_common::{ClockOffset, CoreOptions, EventSink, Origin, RouteView, Tasks};
+use concord_common::{
+    Address, ClockOffset, CoreOptions, EventSink, Network, Origin, RouteView, Tasks,
+};
 use concord_config::Profile;
 use concord_dns::{QueryError, QueryView};
 use concord_group::{Outbounds, SelectionStore};
@@ -17,7 +19,7 @@ use concord_platform::{CallerScope, HomeDir, Platform};
 use concord_rules::geo::GeoStore;
 use concord_tls::TrustStore;
 use concord_tun::{StackStats, StatsSnapshot};
-use concord_tunnel::{ConnTable, Tunnel, TunnelStatus};
+use concord_tunnel::{ConnTable, RouteMatch, Tunnel, TunnelStatus};
 use tokio::sync::watch;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
@@ -525,6 +527,15 @@ impl Engine {
                 QueryError::Exchange(err) => Failure::Io(err),
                 other => Failure::InvalidQuery(other),
             })
+    }
+
+    pub async fn match_route(
+        &self,
+        target: Address,
+        network: Network,
+    ) -> Result<RouteMatch, Failure> {
+        let found = self.env.tunnel.match_route(target, network).await;
+        found.map_err(Failure::Io)
     }
 
     pub fn flush_fake_ip(&self) {

@@ -3,7 +3,7 @@
     reason = "the peers here stand for the outside world, not the core's own sockets"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -2573,6 +2573,69 @@ async fn a_connection_names_the_position_of_the_rule_that_decided_it() {
         "the index points into rule.list"
     );
     drop((watch, streams));
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_rule_match_answers_for_a_connection_nobody_made() {
+    let rig = Rig::new().await;
+    let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dns_port = dns.local_addr().unwrap().port();
+    let answering = tokio::spawn(answer_names(dns));
+    // Never answered, so the health check leaves both of its members alive.
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let silent_port = silent.local_addr().unwrap().port();
+    rig.write_config(&format!(
+        "find-process-mode: always\ndns: {{enable: true, nameserver: ['127.0.0.1:{dns_port}']}}\nproxies:\n  - {{name: a, type: direct}}\n  - {{name: b, type: direct}}\nproxy-groups:\n  - {{name: inner, type: select, proxies: [DIRECT, REJECT]}}\n  - {{name: outer, type: select, proxies: [inner]}}\n  - {{name: sticky, type: load-balance, strategy: sticky-sessions, proxies: [a, b], url: 'http://127.0.0.1:{silent_port}/'}}\nrule-providers:\n  set: {{type: inline, behavior: domain, payload: ['+.set.test']}}\nrules:\n  - DOMAIN,name.test,outer\n  - IP-CIDR,192.0.2.0/24,REJECT,no-resolve\n  - RULE-SET,set,inner\n  - DOMAIN,sticky.test,sticky\n  - PROCESS-NAME,curl,REJECT\n  - NOT,((IN-PORT,1)),REJECT\n  - IP-CIDR,127.0.0.1/32,inner\n"
+    ));
+    rig.apply().await.unwrap();
+    rig.engine.set_rule_stats_enabled(true);
+    let ask = async |host: &str| {
+        let params = serde_json::from_value(json!({ "host": host })).unwrap();
+        let got = rig.control.rule_match(params).await.unwrap();
+        let unknown: Vec<_> = got
+            .unknown
+            .iter()
+            .map(|rule| (rule.index, rule.needs[0]))
+            .collect();
+        let (index, ip) = (got.index, got.ip.unwrap_or_default());
+        let chains = got.chains.join("<");
+        format!("{:?} {index:?} {chains} {ip} {unknown:?}", got.rule)
+    };
+    for (host, answer) in [
+        ("name.test", r#""Domain" Some(0) DIRECT<inner<outer  []"#),
+        ("192.0.2.1", r#""IPCIDR" Some(1) REJECT 192.0.2.1 []"#),
+        ("a.set.test", r#""RuleSet" Some(2) DIRECT<inner  []"#),
+        (
+            "looked-up.test",
+            r#""IPCIDR" Some(6) DIRECT<inner 127.0.0.1 [(Some(4), Process), (Some(5), Inbound)]"#,
+        ),
+        (
+            "mapped.test",
+            r#""" None DIRECT 198.51.100.7 [(Some(4), Process), (Some(5), Inbound)]"#,
+        ),
+    ] {
+        assert_eq!(ask(host).await, answer, "{host}");
+    }
+    let mut spread = BTreeSet::new();
+    for _ in 0..64 {
+        spread.insert(ask("sticky.test").await);
+    }
+    assert_eq!(spread.len(), 2, "{spread:?}");
+    let rules = rig.engine.rules();
+    assert!(rules.iter().all(|r| r.hit_count + r.miss_count == 0));
+    for (mode, answer) in [
+        (TunnelMode::Direct, r#""" None DIRECT  []"#),
+        (TunnelMode::Global, r#""" None DIRECT<GLOBAL  []"#),
+    ] {
+        let patch = ConfigPatchParams {
+            mode: Some(mode),
+            ..Default::default()
+        };
+        rig.control.config_patch(patch).await.unwrap();
+        assert_eq!(ask("name.test").await, answer);
+    }
+    answering.abort();
     rig.finish().await;
 }
 

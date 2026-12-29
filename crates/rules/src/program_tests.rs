@@ -1,11 +1,13 @@
-use concord_common::Network;
+use concord_common::{Network, RouteState};
 use indexmap::IndexMap;
 
 use crate::geo::GeoFile;
 use crate::geo::dat::testing::site;
 use crate::geo::test_mmdb::{Value, build};
 use crate::testkit::{Flow, Kit, defs, drive};
-use crate::{Behavior, CompileError, Cond, Demands, GeoFault, RouteProgram, RuleDef, RuleSet};
+use crate::{
+    Behavior, CompileError, Cond, Demands, GeoFault, MatchCtx, RouteProgram, RuleDef, RuleSet, Step,
+};
 
 const MERGES: [usize; 2] = [2, 1000];
 
@@ -2316,4 +2318,32 @@ fn chunked_url_run_preserves_rule_order_across_buckets_and_fancy() {
     assert_eq!(slot_err.section, "sub-rules[s]");
     assert_eq!(slot_err.index, 7);
     assert_eq!(slot_err.line, "URL-REGEX,(,B");
+}
+
+#[test]
+fn a_trial_takes_what_it_cannot_decide_not_to_match_and_says_what_it_lacked() {
+    let kit = Kit::new();
+    let meta = Flow::domain("a.test").meta();
+    let state = RouteState::seed(&meta.dst);
+    for (condition, answer) in [
+        ("PROCESS-NAME,x", "F [Process]"),
+        ("URL-REGEX,/ad", "F [Http]"),
+        ("NOT,((PROCESS-NAME,x))", "F [Process]"),
+        ("NOT,((OR,((PROCESS-NAME,x),(DOMAIN,b))))", "F [Process]"),
+        ("NOT,((AND,((PROCESS-NAME,x),(DOMAIN,b))))", "A []"),
+        ("AND,((DOMAIN,a.test),(IN-PORT,1))", "F [Inbound]"),
+        ("AND,((PROCESS-NAME,x),(DOMAIN,b))", "F []"),
+        ("OR,((PROCESS-NAME,x),(SRC-PORT,1))", "F [Process, Source]"),
+        ("OR,((PROCESS-NAME,x),(DOMAIN,a.test))", "A []"),
+    ] {
+        let program = kit.compile(&[&format!("{condition},A"), "MATCH,F"], 8);
+        let mut run = program.start_trial();
+        let Step::Candidate { target, .. } = run.step(&meta, &state, &MatchCtx::new(&kit.geo))
+        else {
+            panic!("{condition} asked for something");
+        };
+        let undecided = run.undecided();
+        let needs: Vec<_> = undecided.iter().flat_map(|rule| &rule.needs).collect();
+        assert_eq!(format!("{target} {needs:?}"), answer, "{condition}");
+    }
 }

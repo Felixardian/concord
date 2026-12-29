@@ -4,9 +4,16 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use sha2::{Digest, Sha256};
+
 /// The caller's variables go reads as the caller set them. The first three shape the library, so
 /// the script also declares them to cargo.
-const OUTPUT: &[&str] = &["SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET"];
+const OUTPUT: &[&str] = &[
+    "SDKROOT",
+    "DEVELOPER_DIR",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "IPHONEOS_DEPLOYMENT_TARGET",
+];
 const INHERITED: &[&str] = &[
     // Where go finds the user's telemetry mode, and git its configuration.
     "HOME",
@@ -115,30 +122,120 @@ pub fn library_name(os: &str) -> &'static str {
     }
 }
 
+pub const IOS_FRAMEWORK: &str = "ConcordTSNet.framework/ConcordTSNet";
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct GoTarget {
     pub os: &'static str,
     pub arch: &'static str,
     pub arm: Option<&'static str>,
+    pub ohos: bool,
 }
 
 pub fn go_target(os: &str, env: &str, arch: &str) -> Option<GoTarget> {
+    let ohos = env == "ohos";
     let os = match os {
-        // Go has no HarmonyOS port, and its Linux one assumes glibc or musl's ABI.
-        _ if env == "ohos" => return None,
         "macos" => "darwin",
         "windows" => "windows",
         "linux" => "linux",
         "android" => "android",
+        "ios" => "ios",
         _ => return None,
     };
     let (arch, arm) = match (arch, os) {
         ("aarch64", _) => ("arm64", None),
+        _ if ohos || os == "ios" => return None,
         ("x86_64", _) => ("amd64", None),
         ("arm", "android") => ("arm", Some("7")),
         _ => return None,
     };
-    Some(GoTarget { os, arch, arm })
+    Some(GoTarget {
+        os,
+        arch,
+        arm,
+        ohos,
+    })
+}
+
+/// Why, and what a new Go release rechecks: `.agents/commands.md`, The Tailscale Library.
+/// Drop these once golang/go#75048 or an equivalent ships.
+pub const OHOS_OVERLAY: &[(&str, &str, &str, &str)] = &[
+    (
+        "tls_arm64.s",
+        "b710ccbed6a02b80cd44a6289fedc6adced85b91ca67fb7893bcfa57a99b4b0e",
+        "#else\nGLOBL runtime\u{b7}tls_g+0(SB), TLSBSS, $8\n",
+        "#else\nDATA runtime\u{b7}tls_g+0(SB)/8, $8\nGLOBL runtime\u{b7}tls_g+0(SB), NOPTR, $8\n",
+    ),
+    (
+        "rt0_linux_arm64.s",
+        "0a25385a273553caac35617f06e62ae6c33dd9f2cdf579af3be666022137edfc",
+        "\tJMP\t_rt0_arm64_lib(SB)\n",
+        concat!(
+            "\tMOVD\t$1, R0\n",
+            "\tMOVD\t$concord_argv<>(SB), R1\n",
+            "\tJMP\t_rt0_arm64_lib(SB)\n",
+            // argv[0], the NULLs that end argv and envp, and AT_NULL.
+            "DATA concord_arg0<>+0(SB)/8, $\"tsnet\\x00\\x00\\x00\"\n",
+            "GLOBL concord_arg0<>(SB), RODATA, $8\n",
+            "DATA concord_argv<>+0(SB)/8, $concord_arg0<>(SB)\n",
+            "GLOBL concord_argv<>(SB), NOPTR, $48\n",
+        ),
+    ),
+];
+
+pub fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub fn overlaid(
+    file: &str,
+    source: &str,
+    checked: &str,
+    old: &str,
+    new: &str,
+) -> Result<String, Refusal> {
+    if sha256(source.as_bytes()) == checked && source.contains(old) {
+        Ok(source.replacen(old, new, 1))
+    } else {
+        Err(Refusal(format!(
+            "Go's runtime/{file} is not the one the HarmonyOS build changes: recheck it, as \
+             .agents/commands.md, The Tailscale Library, says"
+        )))
+    }
+}
+
+pub fn ios_compiler(
+    simulator: bool,
+    sdk: &str,
+    minimum: Option<&str>,
+    path: Option<&OsStr>,
+) -> Result<(Compiler, Vec<String>), Refusal> {
+    let program = find(Path::new("clang"), path).ok_or("cgo needs the C compiler clang")?;
+    let text = program
+        .to_str()
+        .ok_or("the C compiler's path is not UTF-8, which cgo's CC cannot carry")?;
+    let version = minimum.unwrap_or_default();
+    let suffix = if simulator { "-simulator" } else { "" };
+    let flags = vec![
+        "-target".to_string(),
+        format!("arm64-apple-ios{version}{suffix}"),
+        "-isysroot".to_string(),
+        sdk.to_string(),
+    ];
+    let words: Vec<String> = std::iter::once(text.to_string())
+        .chain(flags.iter().cloned())
+        .collect();
+    Ok((
+        Compiler {
+            command: join_command(&words)?,
+            program,
+            link_flags: None,
+        },
+        flags,
+    ))
 }
 
 /// `command` and `link_flags` are what cgo reads, in Go's own quoting.
@@ -416,8 +513,8 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// A release build pins the library it ships beside. Android's is inside the signed package,
+/// A release build pins the library it ships beside. A phone's is inside the signed package,
 /// where nothing can be swapped beside it.
-pub fn pins(required: bool, os: &str) -> bool {
-    required && os != "android"
+pub fn pins(required: bool, os: &str, env: &str) -> bool {
+    required && !matches!(os, "android" | "ios") && env != "ohos"
 }

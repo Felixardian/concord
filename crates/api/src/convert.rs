@@ -4,12 +4,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_common::{
     Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, DnsRecord, EndReason,
-    FailureKind, FindProcessMode as EngineLookup, LogLevel as EngineLevel, Origin, StateChange,
-    TunnelMode as EngineMode,
+    FailureKind, FindProcessMode as EngineLookup, LogLevel as EngineLevel,
+    Network as EngineNetwork, Origin, StateChange, TunnelMode as EngineMode,
 };
 use concord_engine::{
-    DelayRecord as EngineDelay, Failure, GeneralView, NodeStateView, ProviderHolds, ProviderView,
-    QueryError, QueryView, RecordView, Service,
+    DelayRecord as EngineDelay, Failure, GeneralView, MatchedRule, Need, NodeStateView,
+    ProviderHolds, ProviderView, QueryError, QueryView, RecordView, RouteMatch, Service,
 };
 use concord_proto::ApiError;
 use concord_proto::types::{
@@ -17,8 +17,8 @@ use concord_proto::types::{
     ConnectionFailureKind, ConnectionInfo, ConnectionTiming, CoreEvent, DelayRecord, DnsEntry,
     DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
     FindProcessMode, GeneralState, LogLevel, Network, ProviderInfo, ProviderKind, ProxyState,
-    ServiceFault, StateChangeKind, TunState, TunnelMode, UrlHealth, UsageBatch, UsageEntry,
-    Warning, WarningSubject,
+    RuleMatch, RuleNeed, ServiceFault, StateChangeKind, TunState, TunnelMode, UnknownRule,
+    UrlHealth, UsageBatch, UsageEntry, Warning, WarningSubject,
 };
 use serde_json::Value;
 
@@ -191,6 +191,49 @@ pub fn engine_mode(mode: TunnelMode) -> EngineMode {
     }
 }
 
+pub fn engine_network(network: Network) -> EngineNetwork {
+    match network {
+        Network::Tcp => EngineNetwork::Tcp,
+        Network::Udp => EngineNetwork::Udp,
+    }
+}
+
+fn rule_need(need: Need) -> RuleNeed {
+    match need {
+        Need::Process => RuleNeed::Process,
+        Need::Source => RuleNeed::Source,
+        Need::Inbound => RuleNeed::Inbound,
+        Need::Http => RuleNeed::Http,
+        Need::Script => RuleNeed::Script,
+    }
+}
+
+pub fn rule_match(found: RouteMatch) -> RuleMatch {
+    let named = |rule: &MatchedRule| (rule.type_name.to_string(), rule.payload.to_string());
+    let (rule, payload) = found.rule.as_ref().map(named).unwrap_or_default();
+    RuleMatch {
+        mode: tunnel_mode(found.mode),
+        rule,
+        payload,
+        index: found.rule.and_then(|rule| rule.index),
+        chains: found.chains.iter().map(ToString::to_string).collect(),
+        ip: found.ip.map(|ip| ip.to_string()),
+        unknown: found
+            .undecided
+            .into_iter()
+            .map(|(left, needs)| {
+                let (rule, payload) = named(&left);
+                UnknownRule {
+                    rule,
+                    payload,
+                    index: left.index,
+                    needs: needs.into_iter().map(rule_need).collect(),
+                }
+            })
+            .collect(),
+    }
+}
+
 fn tunnel_mode(mode: EngineMode) -> TunnelMode {
     match mode {
         EngineMode::Rule => TunnelMode::Rule,
@@ -247,8 +290,8 @@ pub fn connection_info(record: &ConnRecord) -> ConnectionInfo {
         id: record.seq,
         start: unix_millis(record.start),
         network: match meta.network {
-            concord_common::Network::Tcp => Network::Tcp,
-            concord_common::Network::Udp => Network::Udp,
+            EngineNetwork::Tcp => Network::Tcp,
+            EngineNetwork::Udp => Network::Udp,
         },
         source_ip: meta.src.ip().to_string(),
         source_port: meta.src.port(),

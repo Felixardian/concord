@@ -285,6 +285,12 @@ impl RouteProgram {
         Run::new(self, SmallVec::from_elem(Frame::default(), 1), false)
     }
 
+    /// As `start_uncounted`, for a flow no connection is behind: a condition on what only a
+    /// connection carries is undecided, and [`Run::undecided`] lists the rules left so.
+    pub fn start_trial(&self) -> Run<'_> {
+        self.start_uncounted().on_trial()
+    }
+
     /// Allocates or releases per-rule counters and disable flags. Returns `true` if
     /// disabling stats cleared any currently disabled rule.
     pub fn set_stats_enabled(&self, enabled: bool) -> bool {

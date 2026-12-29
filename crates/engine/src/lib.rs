@@ -42,6 +42,8 @@ pub use concord_group::{
 };
 pub use concord_net::file_server::ServedDir;
 pub use concord_platform::{CallerScope, HomeDir};
+pub use concord_rules::Need;
+pub use concord_tunnel::{MatchedRule, RouteMatch};
 pub use engine::ListedProxyProvider;
 pub use engine::{
     ControllerPatch, Engine, EngineConfig, GeneralPatch, GeoPatch, Installed, Legacy, LifeTicket,

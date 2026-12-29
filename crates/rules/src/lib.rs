@@ -9,6 +9,7 @@ pub mod geo;
 mod index;
 mod kind;
 pub mod mrs;
+mod need;
 mod observed;
 mod payload;
 mod prog;
@@ -21,6 +22,7 @@ mod table;
 mod text;
 
 pub use kind::RuleKind;
+pub use need::{Need, Undecided};
 pub use observed::Observed;
 pub use program::{
     CompileEnv, CompileError, Cond, Demands, MatchCtx, RouteProgram, RuleDef, RuleInfo, RuleRef,

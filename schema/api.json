@@ -374,6 +374,17 @@
       }
     },
     {
+      "name": "rule.match",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/RuleMatchParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RuleMatch"
+      }
+    },
+    {
       "name": "ruleSet.dump",
       "kind": "unary",
       "exec": "concurrent",
@@ -3874,6 +3885,129 @@
       ],
       "description": "One rule of the main list in force, in match order."
     },
+    "RuleMatchParams": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "network": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Network"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "host"
+      ],
+      "description": "`host` is not dialled; the rules' lookup of it is a connection's own."
+    },
+    "Network": {
+      "type": "string",
+      "enum": [
+        "tcp",
+        "udp"
+      ]
+    },
+    "RuleMatch": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/TunnelMode"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "string"
+        },
+        "index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "chains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ip": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unknown": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnknownRule"
+          },
+          "description": "Rules taken not to match, whose condition only a real connection can decide."
+        }
+      },
+      "required": [
+        "mode",
+        "rule",
+        "chains"
+      ]
+    },
+    "UnknownRule": {
+      "type": "object",
+      "properties": {
+        "rule": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "string"
+        },
+        "index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "needs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RuleNeed"
+          }
+        }
+      },
+      "required": [
+        "rule",
+        "needs"
+      ]
+    },
+    "RuleNeed": {
+      "type": "string",
+      "enum": [
+        "process",
+        "source",
+        "inbound",
+        "http",
+        "script"
+      ]
+    },
     "RuleSetDumpParams": {
       "type": "object",
       "properties": {
@@ -4404,13 +4538,6 @@
         "rule",
         "upload",
         "download"
-      ]
-    },
-    "Network": {
-      "type": "string",
-      "enum": [
-        "tcp",
-        "udp"
       ]
     },
     "ConnectionFailure": {

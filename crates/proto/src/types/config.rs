@@ -1,8 +1,22 @@
 use std::collections::BTreeMap;
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
 use super::{
-    EngineStatus, FindProcessMode, Issue, Json, LogLevel, Output, ProfileRef, TunnelMode, Warning,
+    EngineStatus, FindProcessMode, Issue, Json, LogLevel, Network, Output, ProfileRef, TunnelMode,
+    Warning,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleNeed {
+    Process,
+    Source,
+    Inbound,
+    Http,
+    Script,
+}
 
 dto! {
     pub struct ClientInfo {
@@ -203,6 +217,39 @@ dto! {
 
     pub struct RuleList {
         pub rules: Vec<RuleEntry>,
+    }
+
+    /// `host` is not dialled; the rules' lookup of it is a connection's own.
+    pub struct RuleMatchParams {
+        pub host: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub network: Option<Network>,
+    }
+
+    pub struct RuleMatch {
+        pub mode: TunnelMode,
+        pub rule: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub payload: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub index: Option<u32>,
+        pub chains: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ip: Option<String>,
+        /// Rules taken not to match, whose condition only a real connection can decide.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub unknown: Vec<UnknownRule>,
+    }
+
+    pub struct UnknownRule {
+        pub rule: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub payload: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub index: Option<u32>,
+        pub needs: Vec<RuleNeed>,
     }
 
     pub struct ConfigApplyResult {
