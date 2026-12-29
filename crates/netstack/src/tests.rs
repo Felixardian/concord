@@ -187,6 +187,8 @@ pub(crate) struct Wire {
     max_seen_segments: usize,
     /// Takes payloads in place and completes checksums as an offloading device does.
     in_place: bool,
+    /// Takes payloads in place too, but leaves checksums to the stack.
+    sums: bool,
     placed: usize,
     mtu: Option<usize>,
 }
@@ -220,8 +222,14 @@ impl Egress for Wire {
         }
     }
 
+    fn sums_in_place(&self, _: usize) -> bool {
+        self.sums
+    }
+
     fn send_in_place(&mut self, segment: u16, head: &[u8], payload: &[IoSlice<'_>]) -> bool {
-        if !self.in_place || self.limit.is_some_and(|limit| self.packets.len() >= limit) {
+        if !(self.in_place || self.sums)
+            || self.limit.is_some_and(|limit| self.packets.len() >= limit)
+        {
             return false;
         }
         self.placed += 1;
@@ -233,7 +241,8 @@ impl Egress for Wire {
             self.segmented += 1;
             self.packets.extend(segments(&frame, usize::from(segment)));
         } else {
-            self.packets.push(complete(frame));
+            self.packets
+                .push(if self.sums { frame } else { complete(frame) });
         }
         true
     }
@@ -614,6 +623,17 @@ async fn payloads_handed_over_in_place_survive_loss_and_reordering() {
         assert!(link.to_server.placed > 0 && link.to_client.placed > 0);
         assert_eq!(link.to_server.segmented > 0, segment_limit > 0);
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn payloads_summed_across_queue_chunks_arrive_intact() {
+    let mut link = Link::new(0, 0);
+    let mut odd = StackConfig::default();
+    odd.tcp.mtu = 1441; // an odd MSS, so segments meet chunk ends at odd offsets
+    link.server = TcpStack::new(odd);
+    link.to_server.sums = true;
+    let link = transfer_with(link, 1 << 20).await;
+    assert!(link.to_server.placed > 0);
 }
 
 #[tokio::test(flavor = "current_thread")]

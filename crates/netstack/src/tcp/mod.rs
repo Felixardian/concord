@@ -86,7 +86,13 @@ pub trait Egress {
         self.send(build)
     }
 
-    /// Sends `head`, with checksums left to the device, followed by `payload` where it lies.
+    /// Whether `send_in_place` is worth summing a packet of `len` bytes for, which `checksum()`
+    /// calls for when it is `Full`.
+    fn sums_in_place(&self, _len: usize) -> bool {
+        false
+    }
+
+    /// Sends `head`, checksummed as `checksum()` says, followed by `payload` where it lies.
     /// False when the packet has to be built with `send` instead.
     fn send_in_place(&mut self, _segment: u16, _head: &[u8], _payload: &[IoSlice<'_>]) -> bool {
         false

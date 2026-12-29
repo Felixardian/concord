@@ -125,15 +125,19 @@ impl Tcb {
         let mut slices = [IoSlice::new(&[]); PAYLOAD_SLICES];
         let mut encoded = false;
         let direct = if payload > 0
-            && checksum == L4Checksum::Pseudo
+            && (checksum == L4Checksum::Pseudo
+                || egress.sums_in_place(
+                    ip_header_len(self.remote.ip()) + TCP_HEADER + options_len(&options) + payload,
+                ))
             && let Some(count) = state.send.slices_at(offset, payload, &mut slices)
-            && let Some(head_len) = emit_tcp_head(&mut head, &header, &options, payload)
+            && let Some(parts) = slices.get(..count)
+            && let Some(head_len) = emit_tcp_head(&mut head, &header, &options, parts, checksum)
         {
             encoded = true;
             egress.send_in_place(
                 segment.unwrap_or(0),
                 head.get(..head_len).unwrap_or_default(),
-                slices.get(..count).unwrap_or_default(),
+                parts,
             )
         } else {
             false

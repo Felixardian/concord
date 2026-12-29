@@ -207,6 +207,11 @@ mod tests {
         a_closed_session_still_delivers(MuxProtocol::Yamux).await;
     }
 
+    #[tokio::test]
+    async fn h2mux_streams_outlive_their_session() {
+        a_closed_session_still_delivers(MuxProtocol::H2Mux).await;
+    }
+
     /// Where the HEADERS of the first request in an HTTP/2 client's bytes end.
     fn past_headers(sent: &[u8]) -> usize {
         let magic = b"SM\r\n\r\n";

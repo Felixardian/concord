@@ -19,6 +19,14 @@ impl Device for TunDevice {
         budget.made_progress();
         Poll::Ready(sent)
     }
+
+    fn sends_parts(&self, _len: usize) -> bool {
+        true
+    }
+
+    fn try_send_parts(&self, parts: &[IoSlice<'_>], _segment: u16) -> io::Result<usize> {
+        self.inner.try_send_parts(parts)
+    }
 }
 
 pub(super) fn in_step(step: &str, err: io::Error) -> io::Error {

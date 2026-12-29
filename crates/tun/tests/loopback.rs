@@ -217,6 +217,49 @@ async fn a_device_with_checksum_offload_takes_payloads_in_place() {
     h.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_device_that_fills_up_gets_each_segment_once_and_in_order() {
+    // Fewer slots than the initial window has segments, so the device refuses some.
+    let (device, net) = fake_device(4, 2048);
+    let (device, placed) = device.gathering();
+    let mut h = start_with(
+        StackOptions::new(concord_common::Tasks::current(
+            Default::default(),
+            Default::default(),
+        )),
+        device,
+        net,
+    );
+    let mut peer = TcpPeer::new("10.0.0.2:40000", "93.184.216.34:443");
+    handshake(&h.net, &mut peer).await;
+    net_data(&h.net, &mut peer, b"hello");
+    let (_, mut stream) = h.tcp.recv().await.unwrap();
+    let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let sent = big.clone();
+    let sender = tokio::spawn(async move {
+        stream.write_all(&sent).await.unwrap();
+        stream
+    });
+
+    let (mut got, mut segments) = (Vec::new(), 0);
+    while got.len() < big.len() {
+        let seg = next_seg(&h.net, &peer).await;
+        if !seg.payload.is_empty() {
+            assert_eq!(seg.seq, peer.ack, "a segment was lost, repeated or moved");
+            peer.absorb(&seg);
+            got.extend_from_slice(&seg.payload);
+            segments += 1;
+            h.net.inject(&peer.ack());
+        }
+    }
+
+    assert!(got == big);
+    let placed = placed.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(0 < placed && placed < segments, "{placed} of {segments}");
+    drop(sender.await.unwrap());
+    h.shutdown().await;
+}
+
 fn net_data(net: &FakeNet, peer: &mut TcpPeer, payload: &[u8]) {
     assert!(net.inject(&peer.data(payload)));
 }

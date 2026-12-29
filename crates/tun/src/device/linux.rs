@@ -25,13 +25,6 @@ impl DeviceIo {
             Self::Queued { ready, .. } => ready.poll_write_ready(cx),
         }
     }
-
-    fn try_send_vectored(&self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
-        match self {
-            Self::Tokio(device) => device.try_send_vectored(parts),
-            Self::Queued { device, ready, .. } => ready.try_write(|| device.send_vectored(parts)),
-        }
-    }
 }
 
 pub(super) struct Offload {
@@ -177,12 +170,16 @@ impl Device for TunDevice {
         self.poll_send_vnet(cx, packet, segment)
     }
 
+    fn sends_parts(&self, _len: usize) -> bool {
+        !self.offload.vnet
+    }
+
     fn try_send_parts(&self, parts: &[IoSlice<'_>], segment: u16) -> io::Result<usize> {
         const MAX_PARTS: usize = PAYLOAD_SLICES + 2;
-        let Some(head) = parts
-            .first()
-            .filter(|_| self.offload.vnet && parts.len() < MAX_PARTS)
-        else {
+        if !self.offload.vnet {
+            return self.inner.try_send_parts(parts);
+        }
+        let Some(head) = parts.first().filter(|_| parts.len() < MAX_PARTS) else {
             return Err(io::ErrorKind::Unsupported.into());
         };
         let header = crate::vnet::header_for(head, segment);

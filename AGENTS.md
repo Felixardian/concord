@@ -20,7 +20,7 @@ Also on demand:
 
 - [.agents/architecture.md](.agents/architecture.md): crate layers, the data path, and the control plane.
 - [.agents/performance.md](.agents/performance.md): the reference core and the bar against it, the landing gate,
-  deferring a gap, how to measure, and measurement pitfalls. Required before any change to the data path.
+  gaps left open, how to measure, and measurement pitfalls. Required before any change to the data path.
 - [.agents/reference-choices.md](.agents/reference-choices.md): what sing-box, sing and mihomo chose for sizes, flush
   points, windows and timers, and where Concord still deviates. It links the entries by area and the tunables by crate.
 - [.agents/embedding.md](.agents/embedding.md): how a host runs Concord, the session handshake, the C ABI, and the

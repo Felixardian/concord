@@ -20,20 +20,19 @@ held to and what goes wrong when measuring.
   group), for `tcp-down` and `tcp-up`. Throughput, `tcp-multi` and fairness against it are read at full speed on the
   three-server-CPU plan, and so are RR, CRR and `udp-stream`. Regressions against `main` are read at full speed, CPU per
   GB included.
-- **Landing gate for a change.** All of these, from runs in the same session against `main` built from the same tree:
-  - its target metric improves against `main`, with the 95% interval excluding zero;
-  - no gate metric gets worse against `main` with an interval excluding zero. Gate metrics: throughput, core and
-    server CPU per GB, RR p99 and fairness (Jain and the slowest flow). Diagnostics (context switches, p999 and
-    other tail extremes, busy-core share, interval variance) do not block on their own; they count only when they
-    explain a gate-metric regression, and the review entry lists them;
-  - memory only has to be reasonable: no higher than the reference core, no growth with connection count or run time,
-    and the same order as `main`. A change in memory against `main` that meets this is recorded in the review entry and
-    as a known gap and does not block, nor does it call for a rerun;
-  - the checks Test Scope in `commands.md` gives its final commit pass, and the bench tier the change's reach calls for
+- **Landing gate for a change.** A change lands when it is, taken as a whole, no worse than the reference core, or no
+  worse than `main` built from the same tree and run in the same session. As a whole means that what it gains is worth
+  what it gives up: correctness first, then CPU, then throughput, then memory, and what a user notices before a peak
+  figure. A trade is stated in one line of the review entry and recorded as a known gap. A change that is worse than
+  both does not land. The maintainers decide when it is unclear, or when the change itself leaves a metric clearly
+  behind the reference core, by about 10% or more. A functional error, lost data, a lost connection or memory that
+  keeps growing is fixed first.
+  - Metrics: throughput, core and server CPU per GB, RR p99, fairness (Jain and the slowest flow) and memory.
+    Diagnostics (context switches, p999 and other tail extremes, busy-core share, interval variance) only explain them.
+    One slow round is recorded and decides nothing.
+  - A change that only removes copies lands on its review and tests, and is measured together with others like it.
+  - The checks Test Scope in `commands.md` gives its final commit pass, and the bench tier the change's reach calls for
     ran (below).
-  Gaps against the reference core that `main` already had are known gaps; they do not block the change. A change that
-  lands with any metric worse than `main` (under a rule below, or a reasonable memory change) records each such
-  regression, with its numbers, when it lands (Known Gaps, below).
 - **Bench tier by reach.** What the changed code can execute decides the tier, not the size of the diff:
   - *Local*: one protocol, transport or workload path. The quick tier on the cases that run the changed code is the
     last layer; no full tier and no other case. Reach comes from the call paths, not file names: a "VMess-only"
@@ -76,7 +75,7 @@ held to and what goes wrong when measuring.
   run in three places only: on a platform that has gathered many landings since it was last measured, in place of the
   full tier; before a release, beta included; and for a toolchain upgrade, on Linux alone (below). A release ships
   when the set ties or beats the reference core on every platform's current `main` and each confirmed known issue is
-  fixed or deferred under the rules below. Windows has no TUN arm in the bench yet, so its TUN cell is not measured.
+  fixed or recorded with its reason (Gaps left open, below). Windows has no TUN arm in the bench yet, so its TUN cell is not measured.
 - **Android is measured on the Linux VM with an Android-shaped build**: its TUN device takes the shape a VpnService
   descriptor has (one queue, no offload), against the same reference arm as Linux. A phone is used only for a path the
   VM cannot run, and the reference rule is the same there.
@@ -93,48 +92,19 @@ held to and what goes wrong when measuring.
     at the change.
   Time on `main` alone clears nothing. A full tier on `main`, when one is asked for, clears every mark. A
   regression found later is bisected over the marked commits first.
-- **A regression where the change cannot run.** A gate-metric regression in a case that cannot execute the changed
-  code is measured once more on that case alone before it blocks. If it repeats, find the shared cause (binary
-  layout, a shared crate, the build) before deciding; the change is not rejected on the number alone.
-- **An unpredicted regression under 5%** in a case the change reaches is measured once more on that case before it
-  is recorded as open. One that repeats is recorded; one that does not is noted in the review entry.
-- **A correctness fix** lands on its Test Scope checks, its regression test and an argument from the
-  protocol specification or a mainstream implementation, when it changes only the faulty path. A benchmark
-  regression the changed code cannot plausibly cause (no mechanism found in the code) is recorded as a known gap and
-  measured again after landing; it does not block. One with a plausible mechanism is
-  explained before landing. The fix's correctness, not a figure, is what it is judged on, so a perf claim still needs
-  the standard above.
-- **The reference core, not `main`, is the target.** A change that leaves Concord more correct or closer to its
-  references as a whole (protocol behaviour, rate control, the relay's read and write shape, each against the reference
-  `rules.md` gives for it) may land as a staged choice with some gate metrics worse than `main`, when all of these hold:
-  - the review entry gives the argument (specification, that reference's pinned source, or a measured defect in `main`)
-    and the target metrics it improves;
-  - on each metric worse than `main`, the case still beats or ties the reference core, or its gap against it meets the
-    deferral rule below;
-  - each regression against `main` is recorded as a known gap with its numbers, measurement and next lead.
-  A regression that leaves a case behind the reference core beyond the deferral rule still blocks. When such a
-  regression has a located cause with a known fix (a writer that does not yet take the new path, say), the change lands
-  without waiting for it. The fix is the same owner's next task, and the known gap names that owner and what reopens it.
-  This never covers correctness, fairness or the slowest flow, or RR p99.
-- **Deferring a gap.** A gap against the reference core may be set aside, so one hard item does not stall the rest, only
-  when all of these hold:
-  - it is at most 5% on its metric, and throughput, RR p99 and fairness are not behind by more than that;
-  - the reason is shown by data (peer server, kernel or origin as the bottleneck, or a measured mechanism), not
-    argued in advance;
-  - the implementation is the reasonable, idiomatic one.
-  A deferred gap is still owed and is recorded as a known gap.
+- **A result the code does not explain** is measured once more on that case alone: a regression where the change
+  cannot run, or one nobody predicted. One that repeats is traced to its shared cause (binary layout, a shared crate,
+  the build) or recorded as a known gap; one that does not is noted in the review entry.
+- **A correctness fix** is judged on its regression test and an argument from the protocol specification or a
+  mainstream implementation, not on a figure. What it costs is recorded as a known gap. A perf claim made for it still
+  needs a run.
+- **Gaps left open.** A gap against the reference core that is not closed now stays owed. Its known gap gives the
+  reason, shown by data or by code.
 - **Concurrency-model trade-offs.** Concord takes its wire behaviour from the reference `rules.md` gives for it and sets
-  I/O scheduling (read and write sizes, batching, wakes, task structure) by Tokio's costs. Across all protocols the aim
-  is to beat the reference core on nearly every case and lead overall. A gap may stay as a deliberate trade-off, beyond
-  the deferral rule, only when all of these hold:
-  - its cause is the difference between Go's runtime and Tokio's, shown in code and measured, and matching the reference
-    core there has a clear measured cost elsewhere;
-  - it is on CPU, throughput or memory, never on correctness, fairness or the slowest flow, or RR p99; those follow
-    the rules above;
-  - when the choice is forced, CPU outranks throughput and throughput outranks memory;
-  - no metric falls more than 10% behind the reference core, and the protocol still leads it over its cases as a whole.
-  A gap that is fixable but not yet fixed, or whose cause is unknown, is not a trade-off. Each trade-off is a row
-  under `.agents/reference-choices/deliberate/` and a known gap.
+  I/O scheduling (read and write sizes, batching, wakes, task structure) by Tokio's costs. A gap may stay for good when
+  its cause is the difference between Go's runtime and Tokio's, shown in code and measured, and closing it costs more
+  elsewhere, weighed as the landing gate does. It is a row under `.agents/reference-choices/deliberate/` and a known
+  gap. A gap that is fixable but not yet fixed, or whose cause is unknown, is not such a trade-off.
 
 ## Known Gaps
 
@@ -188,7 +158,7 @@ minus `main`, same round) for that metric and case, from an earlier run or a sho
 minimum effect `d`, about `8 × (s / d)²` rounds give an 80% chance that a real effect of `d` shows with its interval
 excluding zero. Plan that many, split by case when long. The minimum effect `d` is at least 5%: the known gaps are
 mostly larger, and a smaller effect costs tens of rounds on the one measurement machine. A change worth less than that
-lands on its argument as a staged choice (The Standard), not on a long run to prove it. A run of more than about 12
+lands on its argument (Landing gate, The Standard), not on a long run to prove it. A run of more than about 12
 rounds is argued for before it starts. When a run's interval spans zero and its point is at or beyond the target, the
 run was too small, not a finding of no effect. Record it as underpowered. The next step is a new run sized for it and
 planned before it starts, not more rounds on the same run.

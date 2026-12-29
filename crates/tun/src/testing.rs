@@ -135,20 +135,29 @@ impl FakeDevice {
     }
 
     /// Also returns how many packets the stack handed over in place.
-    pub fn offloading(self) -> (OffloadFakeDevice, Arc<AtomicUsize>) {
+    pub fn offloading(self) -> (PartsFakeDevice, Arc<AtomicUsize>) {
+        self.in_parts(true)
+    }
+
+    pub fn gathering(self) -> (PartsFakeDevice, Arc<AtomicUsize>) {
+        self.in_parts(false)
+    }
+
+    fn in_parts(self, checksums: bool) -> (PartsFakeDevice, Arc<AtomicUsize>) {
         let placed = Arc::new(AtomicUsize::new(0));
-        let device = OffloadFakeDevice {
+        let device = PartsFakeDevice {
             device: self,
+            checksums,
             placed: Arc::clone(&placed),
         };
         (device, placed)
     }
 }
 
-/// Completes transport checksums and takes payloads in place, as a Linux TUN with a
-/// virtio-net header does.
-pub struct OffloadFakeDevice {
+/// Takes payloads in place; with `checksums`, as a Linux TUN with a virtio-net header does.
+pub struct PartsFakeDevice {
     device: FakeDevice,
+    checksums: bool,
     placed: Arc<AtomicUsize>,
 }
 
@@ -174,24 +183,32 @@ fn complete_checksum(packet: &mut [u8]) {
     }
 }
 
-impl Device for OffloadFakeDevice {
+impl Device for PartsFakeDevice {
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         self.device.poll_recv(cx, buf)
     }
 
     fn poll_send(&self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<usize>> {
         let mut packet = packet.to_vec();
-        complete_checksum(&mut packet);
+        if self.checksums {
+            complete_checksum(&mut packet);
+        }
         self.device.poll_send(cx, &packet)
     }
 
     fn checksum_offload(&self) -> bool {
-        true
+        self.checksums
+    }
+
+    fn sends_parts(&self, _len: usize) -> bool {
+        !self.checksums
     }
 
     fn try_send_parts(&self, parts: &[IoSlice<'_>], _segment: u16) -> io::Result<usize> {
         let mut packet: Vec<u8> = parts.iter().flat_map(|part| part.iter().copied()).collect();
-        complete_checksum(&mut packet);
+        if self.checksums {
+            complete_checksum(&mut packet);
+        }
         let inner = &self.device.inner;
         if !lock(&inner.from_stack).push(&packet) {
             return Err(io::ErrorKind::WouldBlock.into());

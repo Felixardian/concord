@@ -1298,6 +1298,13 @@ where
 // ===== impl StreamRef =====
 
 impl<B> StreamRef<B> {
+    // Concord: see `SendResponse::unanswerable`.
+    pub fn is_closed_in_full(&self) -> bool {
+        let me = self.opaque.inner.lock().unwrap();
+        let state = &me.store[self.opaque.key].state;
+        state.is_closed() && state.is_recv_end_stream()
+    }
+
     pub fn send_data(&mut self, data: B, end_stream: bool) -> Result<(), UserError>
     where
         B: Buf,

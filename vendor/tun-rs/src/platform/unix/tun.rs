@@ -213,10 +213,17 @@ impl Tun {
                 .map_or(&[][..], |b| &**b);
             let ipv6 = is_ipv6(buf)?;
             let head = generate_packet_information(ipv6);
-            let mut iov_block = Vec::with_capacity(bufs.len() + 1);
-            iov_block.push(IoSlice::new(&head));
-            iov_block.extend(bufs.iter().copied());
-            let len = self.fd.writev(&iov_block)?;
+            // Concord: a packet in up to seven parts is gathered without an allocation.
+            let mut short = [IoSlice::new(&head); 8];
+            let mut long = Vec::new();
+            let iov_block = if bufs.len() < short.len() {
+                &mut short[..=bufs.len()]
+            } else {
+                long.resize(bufs.len() + 1, IoSlice::new(&head));
+                &mut long[..]
+            };
+            iov_block[1..].copy_from_slice(bufs);
+            let len = self.fd.writev(iov_block)?;
             strip_packet_info_write_len(len)
         } else {
             self.fd.writev(bufs)

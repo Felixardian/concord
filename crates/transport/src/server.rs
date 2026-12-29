@@ -578,6 +578,18 @@ pub(crate) fn count_stream(count: &OpenStreams) -> Counted {
     Counted(Arc::clone(count))
 }
 
+/// Answers a request and gives its stream. A client may send all of it and be gone before the
+/// answer, as Go's server lets it: the stream then still reads to its end, and writes fail.
+pub(crate) fn answer(
+    mut respond: SendResponse<Bytes>,
+    response: http::Response<()>,
+    body: h2::RecvStream,
+) -> Option<H2Body> {
+    let send = respond.send_response(response, false).ok();
+    let send = send.or_else(|| respond.unanswerable())?;
+    Some(H2Body::new(send, Incoming::Body(body)))
+}
+
 /// Accepts the streams of an HTTP/2 server connection until it fails, a write stalls, or no
 /// stream has been open for `idle_limit`.
 pub(crate) async fn serve_h2_streams(
@@ -660,11 +672,10 @@ async fn serve_h2(
             let grpc = HeaderValue::from_static("application/grpc");
             headers.insert(http::header::CONTENT_TYPE, grpc);
             headers.insert(http::header::TE, HeaderValue::from_static("trailers"));
-            let Ok(send) = respond.send_response(response, false) else {
-                return;
-            };
-            let body = H2Body::new(send, Incoming::Body(body)).holding(count_stream(count));
-            on_stream(gun_framed(body), AuthHandle::noop());
+            if let Some(body) = answer(respond, response, body) {
+                let body = body.holding(count_stream(count));
+                on_stream(gun_framed(body), AuthHandle::noop());
+            }
         };
     serve_h2_streams(
         server_builder(),
@@ -1392,5 +1403,109 @@ mod tests {
         assert_eq!(*count.borrow(), 1);
         drop(counted);
         assert_eq!(*count.borrow(), 0);
+    }
+
+    const SENT: &[u8] = &[7; 32 * 1024];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Ends {
+        Closed,
+        ResetWhenDone,
+        ResetHalfway,
+    }
+
+    /// All a client writes for one request, which it does not wait to be answered.
+    async fn one_request(uri: &str, body: Bytes, ends: Ends) -> Vec<u8> {
+        let (near, mut far) = tokio::io::duplex(1 << 20);
+        let (mut requests, conn) = h2::client::handshake(near).await.unwrap();
+        let mut conn = Box::pin(conn);
+        let request = http::Request::post(uri)
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .header("referer", "http://x/xh/?x_padding=XXXXXXXXXXXX")
+            .body(())
+            .unwrap();
+        let (_answer, mut up) = requests.send_request(request, false).unwrap();
+        up.send_data(body, !matches!(ends, Ends::ResetHalfway))
+            .unwrap();
+        assert!(futures_util::poll!(&mut conn).is_pending());
+        if !matches!(ends, Ends::Closed) {
+            up.send_reset(h2::Reason::CANCEL);
+            assert!(futures_util::poll!(&mut conn).is_pending());
+        }
+        drop(conn);
+        let mut sent = Vec::new();
+        far.read_to_end(&mut sent).await.unwrap();
+        sent
+    }
+
+    async fn read_of_a_gone_client(sent: &[u8]) -> Option<(usize, io::Result<usize>)> {
+        let mut xhttp = concord_common::xhttp::XhttpServerOptions {
+            path: "/xh".into(),
+            ..Default::default()
+        };
+        xhttp.x_padding_bytes = concord_common::xhttp::Range::new(10, 20);
+        let carriers = HttpCarriers {
+            ws_path: None,
+            grpc_service_name: Some("svc".to_owned()),
+            xhttp: Some(XhttpServer::new(xhttp)),
+        };
+        let (mut near, far) = tokio::io::duplex(1 << 20);
+        near.write_all(sent).await.unwrap();
+        near.shutdown().await.unwrap();
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let (tx, mut streams) = tokio::sync::mpsc::unbounded_channel();
+        let on_stream: OnStream = Arc::new(move |stream, _| drop(tx.send(stream)));
+        accept(Box::new(far), &carriers, &tasks, on_stream)
+            .await
+            .unwrap();
+        let mut stream = timeout(Duration::from_secs(5), streams.recv())
+            .await
+            .expect("the connection was never let go")?;
+        let mut data = Vec::new();
+        let end = timeout(Duration::from_secs(5), stream.read_to_end(&mut data));
+        let end = end.await.expect("the stream never ended");
+        let answer = timeout(Duration::from_secs(5), async {
+            stream.write_all(b"late").await?;
+            stream.flush().await
+        });
+        assert!(answer.await.expect("the answer never ended").is_err());
+        Some((data.len(), end))
+    }
+
+    fn gun_frame(data: &[u8]) -> Bytes {
+        let mut message = vec![0x0a];
+        let mut len = data.len();
+        while len >= 0x80 {
+            message.push(len as u8 | 0x80);
+            len >>= 7;
+        }
+        message.push(len as u8);
+        message.extend_from_slice(data);
+        let mut frame = vec![0];
+        frame.extend_from_slice(&(message.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&message);
+        frame.into()
+    }
+
+    async fn a_gone_client_is_still_heard(uri: &str, body: Bytes) {
+        for ends in [Ends::Closed, Ends::ResetWhenDone] {
+            let sent = one_request(uri, body.clone(), ends).await;
+            let heard = read_of_a_gone_client(&sent).await;
+            let (len, end) = heard.unwrap_or_else(|| panic!("{ends:?}: the stream was dropped"));
+            assert_eq!(len, SENT.len(), "{ends:?}");
+            assert_eq!(end.ok(), Some(SENT.len()), "{ends:?}");
+        }
+        let sent = one_request(uri, body, Ends::ResetHalfway).await;
+        assert!(read_of_a_gone_client(&sent).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_grpc_stream_outlives_its_connection() {
+        a_gone_client_is_still_heard("http://x/svc/Tun", gun_frame(SENT)).await;
+    }
+
+    #[tokio::test]
+    async fn an_xhttp_stream_one_outlives_its_connection() {
+        a_gone_client_is_still_heard("http://x/xh/", Bytes::from_static(SENT)).await;
     }
 }

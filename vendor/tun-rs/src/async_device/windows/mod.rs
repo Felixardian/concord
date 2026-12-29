@@ -371,6 +371,11 @@ impl AsyncDevice {
     pub fn try_send(&self, buf: &[u8]) -> io::Result<usize> {
         self.inner.try_send(buf)
     }
+    /// Attempts to write a packet in parts without blocking; TAP answers `Unsupported`.
+    // Concord: as the Unix `try_send_vectored`.
+    pub fn try_send_vectored(&self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.inner.try_send_vectored(bufs)
+    }
 }
 
 struct ExitSignalGuard {

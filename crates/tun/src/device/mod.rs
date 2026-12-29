@@ -1,5 +1,5 @@
 use std::io::{self, IoSlice};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll, Waker, ready};
 
 #[cfg(any(target_os = "android", target_env = "ohos"))]
 mod android;
@@ -119,6 +119,11 @@ pub trait Device: Send + Sync + 'static {
         self.poll_send(cx, packet)
     }
 
+    /// Whether to give `try_send_parts` a fully summed packet that no batch would have carried.
+    fn sends_parts(&self, _len: usize) -> bool {
+        false
+    }
+
     /// Like `poll_send_segmented` for a packet in `parts`, without waiting.
     fn try_send_parts(&self, _parts: &[IoSlice<'_>], _segment: u16) -> io::Result<usize> {
         Err(io::ErrorKind::Unsupported.into())
@@ -220,6 +225,22 @@ impl DeviceIo {
                 }
             },
         }
+    }
+
+    fn try_send_vectored(&self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+        match self {
+            Self::Tokio(device) => device.try_send_vectored(parts),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Self::Queued { device, ready, .. } => ready.try_write(|| device.send_vectored(parts)),
+        }
+    }
+
+    fn try_send_parts(&self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Poll::Ready(budget) = tokio::task::coop::poll_proceed(&mut cx) {
+            budget.made_progress();
+        }
+        self.try_send_vectored(parts)
     }
 }
 

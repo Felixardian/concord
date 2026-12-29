@@ -19,9 +19,9 @@ use super::dispatch::{
 };
 use super::parse::{Headers, RequestView};
 use super::{HttpSession, XhttpServer, XhttpServerStream};
-use crate::h2io::{H2Body, H2Reader, H2Writer, Incoming};
+use crate::h2io::{H2Reader, H2Writer, Incoming};
 use crate::http1::{RequestPath, SimpleResponse};
-use crate::server::{AuthHandle, Counted, OnStream, Target, Version};
+use crate::server::{AuthHandle, Counted, OnStream, Target, Version, answer};
 
 pub(crate) struct H2Request {
     request: http::Request<RecvStream>,
@@ -146,10 +146,9 @@ pub(crate) async fn handle_h2_request(
         Route::StreamOne => {
             let response = build_h2_response(200, &stream_one_headers(classified.resp_headers));
             if let Ok(response) = response
-                && let Ok(send) = respond.send_response(response, false)
+                && let Some(stream) = answer(respond, response, body)
             {
-                let h2_body = H2Body::new(send, Incoming::Body(body)).holding(counted);
-                (ctx.on_stream)(Box::new(h2_body), AuthHandle::noop());
+                (ctx.on_stream)(Box::new(stream.holding(counted)), AuthHandle::noop());
             }
         }
         Route::Download { session_id } => {
