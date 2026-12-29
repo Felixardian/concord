@@ -53,7 +53,7 @@ pub(crate) struct Finished {
 
 impl Finished {
     pub(crate) fn into_stream(
-        self,
+        mut self,
         client: BoxStream,
         suite: Suite,
         alpn: Option<Vec<u8>>,
@@ -65,8 +65,8 @@ impl Finished {
             self.server_key.next_sequence(),
             0,
         )?;
-        let records =
-            RecordStream::new(RecordIo::new(client), keys, alpn, self.leftover, Vec::new());
+        let io = RecordIo::resume(client, &mut self.leftover);
+        let records = RecordStream::new(io, keys, alpn, self.leftover, Vec::new());
         Ok(Tls13Stream::new(records.serving()))
     }
 }
@@ -302,7 +302,7 @@ mod tests {
 
     use super::super::flight::{ServerFlight, ServerSigner};
     use super::*;
-    use crate::tls13::schedule::Suite;
+    use crate::tls13::schedule::{Suite, finished_verify_data};
 
     const TEST_MAX_USELESS: usize = 32;
 
@@ -383,6 +383,78 @@ mod tests {
                 body[1]
             })
             .collect()
+    }
+
+    /// The Finished and what follows it up to `cut` come together, the rest after the handshake.
+    async fn heard_after_finished(
+        records: &[&[u8]],
+        tail: &[u8],
+        cut: impl Fn(usize) -> Option<usize>,
+    ) -> Option<(Vec<u8>, io::Result<usize>)> {
+        const SUITE: Suite = Suite::Aes128Gcm;
+        let flight = ServerFlight::new(SUITE, &[5; 32], b"hello", b"server");
+        let secret = flight.handshake_secrets().0.to_vec();
+        let client_key = flight.client_key().unwrap();
+        let mut finished_key = flight.client_key().unwrap();
+        let (messages, awaiting) = flight.messages(&[], &[0x30, 0x00], &DummySigner).unwrap();
+        let transcript = [&b"helloserver"[..], &messages.concat()].concat();
+        let verify = finished_verify_data(awaiting.hash(), &secret, &transcript);
+        let length = u8::try_from(verify.len()).unwrap();
+        let message = [&[HS_FINISHED, 0, 0, length][..], &verify].concat();
+        let finished = finished_key.seal(CT_HANDSHAKE, &message).unwrap();
+        let mut key = RecordKey::new(SUITE, &awaiting.application_secrets().client).unwrap();
+        let mut after: Vec<u8> = records
+            .iter()
+            .flat_map(|data| key.seal(CT_APPLICATION_DATA, data).unwrap())
+            .collect();
+        after.extend_from_slice(tail);
+        let (together, later) = after.split_at(cut(after.len())?);
+
+        let due = FinishedDue {
+            client_key,
+            server_key: awaiting.server_application_key().unwrap(),
+            awaiting,
+        };
+        let (mut client, mut far_client) = duplex(1 << 16);
+        far_client
+            .write_all(&[&finished, together].concat())
+            .await
+            .unwrap();
+        let done = client_finished_direct(&mut client, Vec::new(), due, TEST_MAX_USELESS)
+            .await
+            .unwrap();
+        let mut stream = done.into_stream(Box::new(client), SUITE, None).unwrap();
+        far_client.write_all(later).await.unwrap();
+        far_client.shutdown().await.unwrap();
+        let mut heard = Vec::new();
+        let ended = stream.read_to_end(&mut heard).await;
+        Some((heard, ended))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_follows_the_finished_is_read_whole_wherever_it_was_cut() {
+        let records: [&[u8]; 3] = [&[1; 40], &[2; 90], &[3; 7]];
+        let mut cut = 0;
+        while let Some((heard, ended)) =
+            heard_after_finished(&records, &[], |len| (cut <= len).then_some(cut)).await
+        {
+            assert!(ended.is_ok(), "cut at {cut}: {ended:?}");
+            assert_eq!(heard, records.concat(), "cut at {cut}");
+            cut += 1;
+        }
+        assert!(cut > records.concat().len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn records_before_a_bad_header_are_still_read() {
+        let bad = [CT_APPLICATION_DATA, 9, 9, 0, 1, 0];
+        for late in 0..=bad.len() {
+            let (heard, ended) = heard_after_finished(&[&[1; 40]], &bad, |len| Some(len - late))
+                .await
+                .unwrap();
+            assert_eq!(heard, [1; 40], "{late} bytes late");
+            assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[tokio::test(start_paused = true)]

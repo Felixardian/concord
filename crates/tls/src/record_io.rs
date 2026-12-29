@@ -54,6 +54,34 @@ impl<S> RecordIo<S> {
         }
     }
 
+    /// A header cut short moves out of `taken`: it is handed out whole once the rest is read.
+    pub(crate) fn resume(inner: S, taken: &mut Vec<u8>) -> Self {
+        let mut io = Self::new(inner);
+        let mut at = 0;
+        while let Some(rest) = taken.get(at..).filter(|rest| !rest.is_empty()) {
+            let Some(header) = rest.first_chunk() else {
+                let have = rest.len();
+                for (to, from) in io.header.iter_mut().zip(taken.drain(at..)) {
+                    *to = from;
+                }
+                io.state = State::Header { have };
+                break;
+            };
+            let Ok(body) = record_body_len(*header) else {
+                break;
+            };
+            let len = RECORD_HEADER_LEN + body;
+            if rest.len() < len {
+                io.state = State::Body {
+                    left: len - rest.len(),
+                };
+                break;
+            }
+            at += len;
+        }
+        io
+    }
+
     /// Reads straight through, as many bytes per call as the reader asks for.
     /// `at_record_boundary` means nothing on it.
     pub fn unaligned(inner: S) -> Self {

@@ -1007,7 +1007,7 @@ fn start_mihomo(
     cases: &[Case],
     ports: &[(u16, u16)],
     ech_config: &str,
-    ready_port: Option<u16>,
+    ready_port: u16,
 ) -> Mihomo {
     let mut config = format!(
         "log-level: {}\nipv6: false\nproxies:\n",
@@ -1030,9 +1030,7 @@ fn start_mihomo(
         );
     }
     config.push_str("rules:\n  - MATCH,DIRECT\n");
-    if let Some(port) = ready_port {
-        writeln!(config, "mixed-port: {port}").unwrap();
-    }
+    writeln!(config, "mixed-port: {ready_port}").unwrap();
     std::fs::write(dir.join("config.yaml"), config).unwrap();
     let log = dir.join("mihomo.log");
     let out = std::fs::File::create(&log).unwrap();
@@ -1072,6 +1070,24 @@ async fn wait_listening(mihomo: &mut Mihomo, ports: impl Iterator<Item = u16>) {
             mihomo.log()
         );
     }
+}
+
+/// mihomo closes what its listeners accept before it runs. DIRECT touches no case's proxy.
+async fn wait_running(mihomo: &mut Mihomo, ready_port: u16, tcp: SocketAddr) {
+    wait_listening(mihomo, std::iter::once(ready_port)).await;
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    timeout(PATIENCE, async {
+        loop {
+            tick.tick().await;
+            match socks_tcp(ready_port, tcp, 1).await {
+                Ok(_) => break,
+                Err(e) if closed(&e) => continue,
+                Err(e) => panic!("DIRECT readiness failed: {e}\n{}", mihomo.log()),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("DIRECT readiness timed out\n{}", mihomo.log()));
 }
 
 /// What the engine logs at warning level and above: a listener that cannot be built or
@@ -1235,7 +1251,11 @@ fn x25519_only() -> rustls::crypto::CryptoProvider {
 async fn tls13_echo_over(
     provider: rustls::crypto::CryptoProvider,
 ) -> (SocketAddr, rustls_pki_types::CertificateDer<'static>, Seen) {
-    let made = rcgen::generate_simple_self_signed(vec!["inner.test".to_owned()]).unwrap();
+    let made = rcgen::generate_simple_self_signed(vec![
+        "inner.test".to_owned(),
+        "keeps-the-flight-past-the-512-bytes-reality-merges.test".to_owned(),
+    ])
+    .unwrap();
     let key = rustls_pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -1514,18 +1534,20 @@ async fn mihomo_clients_reach_every_concord_server() {
             dials.push((*server, *client));
         }
     }
+    let ready_port = port_to_bind_later();
     let mut mihomo = start_mihomo(
         &binary,
         client_dir.path(),
         &cases,
         &dials,
         &ech_config,
-        None,
+        ready_port,
     );
     wait_listening(&mut mihomo, ports.iter().map(|(_, client)| *client)).await;
+    let tcp = tcp_echo().await;
+    wait_running(&mut mihomo, ready_port, tcp).await;
     let (inner, trusted, echoed) = tls13_echo().await;
 
-    let tcp = tcp_echo().await;
     let udp = udp_echo().await;
     let other_udp = udp_echo().await;
     let mut failures = Vec::new();
@@ -2727,30 +2749,9 @@ async fn vless_decryption_negative_and_restart_recovery() {
     let ports = vec![(server_port, good_port), (wrong.port(), bad_port)];
     let client_dir = tempfile::tempdir().unwrap();
     let ready_port = port_to_bind_later();
-    let mut mihomo = start_mihomo(
-        &binary,
-        client_dir.path(),
-        &cases,
-        &ports,
-        "",
-        Some(ready_port),
-    );
-    wait_listening(&mut mihomo, [good_port, bad_port, ready_port].into_iter()).await;
-
-    // mihomo opens listeners before Running. A DIRECT echo leaves the first VLESS ticket untouched.
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
-    timeout(PATIENCE, async {
-        loop {
-            tick.tick().await;
-            match socks_tcp(ready_port, tcp, 1).await {
-                Ok(_) => break,
-                Err(e) if closed(&e) => continue,
-                Err(e) => panic!("DIRECT readiness failed: {e}\n{}", mihomo.log()),
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("DIRECT readiness timed out\n{}", mihomo.log()));
+    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &ports, "", ready_port);
+    wait_listening(&mut mihomo, [good_port, bad_port].into_iter()).await;
+    wait_running(&mut mihomo, ready_port, tcp).await;
 
     // 1) Negative control: wrong key must fail.
     expect_closed_after_connect(bad_port, tcp, "wrong key", &mihomo).await;
@@ -3249,9 +3250,11 @@ async fn mihomo_generated_ech_keypair_and_negative_control() {
         [handshake, handshake, handshake],
     )
     .await;
-    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &ports, "", None);
+    let ready_port = port_to_bind_later();
+    let mut mihomo = start_mihomo(&binary, client_dir.path(), &cases, &ports, "", ready_port);
     wait_listening(&mut mihomo, ports.iter().map(|(_, c)| *c)).await;
     let tcp = tcp_echo().await;
+    wait_running(&mut mihomo, ready_port, tcp).await;
 
     timeout(PATIENCE, socks_tcp(ports[0].1, tcp, 16 * 1024))
         .await

@@ -177,6 +177,8 @@
 - On Windows, Concord finds the index of an adapter that has only IPv6, and prefers an interface with an IPv4 default
   route when it picks the default interface.
 - An HTTP message whose `Connection` header names thousands of headers no longer takes long to forward.
+- REALITY and JLS listeners no longer drop a connection when part of its first data arrives with the end of the
+  handshake.
 
 ## 0.1.1
 

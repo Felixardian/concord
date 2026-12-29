@@ -203,7 +203,11 @@ fn write_certificates(home: &Path) {
 
 /// A TLS 1.3 server for `inner.test` that echoes: the site REALITY borrows its handshake from.
 async fn tls13_echo() -> SocketAddr {
-    let made = rcgen::generate_simple_self_signed(vec!["inner.test".to_owned()]).unwrap();
+    let made = rcgen::generate_simple_self_signed(vec![
+        "inner.test".to_owned(),
+        "keeps-the-flight-past-the-512-bytes-reality-merges.test".to_owned(),
+    ])
+    .unwrap();
     let key = rustls_pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
