@@ -157,7 +157,7 @@
       "kind": "unary",
       "exec": "concurrent",
       "params": {
-        "$ref": "#/$defs/ListParams"
+        "$ref": "#/$defs/ProxyGroupsParams"
       },
       "result": {
         "$ref": "#/$defs/ProxyGroups"
@@ -2934,9 +2934,16 @@
         }
       }
     },
-    "ListParams": {
+    "ProxyGroupsParams": {
       "type": "object",
       "properties": {
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The only group in `groups`, by its whole name; `order` still names every one."
+        },
         "search": {
           "type": [
             "string",
@@ -2952,7 +2959,7 @@
           "minimum": 0
         }
       },
-      "description": "`search` keeps the rows with this text in any case and `limit` that many of them, with the\nrest counted in `more`. Without either the answer is whole."
+      "description": "`search` and `limit` cut each group's `all` by itself."
     },
     "ProxyGroups": {
       "type": "object",
@@ -2981,7 +2988,7 @@
         "groups",
         "nodes"
       ],
-      "description": "Group names in display order with `GLOBAL` first, the groups, and every\nnode a group can name. `ListParams` cut each group's `all` by itself, and leave the\nnodes that are still in one."
+      "description": "Group names in display order with `GLOBAL` first, the groups, and every\nnode a group can name. With any of `ProxyGroupsParams`, only the nodes that are still\nin an `all`."
     },
     "GroupInfo": {
       "type": "object",
@@ -3623,6 +3630,26 @@
         "data"
       ]
     },
+    "ListParams": {
+      "type": "object",
+      "properties": {
+        "search": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "description": "`search` keeps the rows with this text in any case and `limit` that many of them, with the\nrest counted in `more`. Without either the answer is whole."
+    },
     "RuleList": {
       "type": "object",
       "properties": {
@@ -4033,6 +4060,15 @@
           ],
           "description": "Send the running `counters` in the deltas. Default true; a client\nthat shows no traffic figures turns them off and the stream carries\nonly opens and closes, each close still with its final totals."
         },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "List only this many in the snapshot, the newest. Absent lists every one."
+        },
         "credit": {
           "type": [
             "integer",
@@ -4071,6 +4107,15 @@
           "items": {
             "$ref": "#/$defs/ConnectionInfo"
           }
+        },
+        "more": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "How many older open connections the `limit` left out. The deltas never have them in\n`opened`, only in `counters` and `closed`, by an id the client was not given."
         }
       },
       "required": [

@@ -103,7 +103,7 @@ impl Rig {
 
     async fn groups(&self) -> ProxyGroups {
         self.control
-            .proxy_groups(ListParams::default())
+            .proxy_groups(ProxyGroupsParams::default())
             .await
             .unwrap()
     }
@@ -471,7 +471,10 @@ async fn an_apply_leaves_a_config_that_loads_alone() {
         [("Domain", "first.test"), ("Match", "")],
         "{kinds:?}"
     );
-    let groups = control.proxy_groups(ListParams::default()).await.unwrap();
+    let groups = control
+        .proxy_groups(ProxyGroupsParams::default())
+        .await
+        .unwrap();
     assert!(groups.nodes.iter().any(|node| node.name == "a"));
     control.shutdown().await;
 
@@ -1037,7 +1040,10 @@ async fn a_client_that_asks_for_whole_lists_gets_the_answers_it_always_got() {
         )
     );
 
-    let groups = rig.control.proxy_groups(whole()).await.unwrap();
+    let groups = rig
+        .control
+        .proxy_groups(serde_json::from_str("{}").unwrap());
+    let groups = groups.await.unwrap();
     assert_eq!(
         serde_json::to_string(&groups).unwrap(),
         concat!(
@@ -1080,7 +1086,10 @@ async fn part_of_a_list_says_how_much_more_there_is_and_where_a_rule_stands() {
     );
     assert_eq!(rules(of(None, Some(0))).await, (vec![], Some(5)));
 
-    let list = rig.control.proxy_groups(of(Some("Tokyo"), Some(1)));
+    let list = rig.control.proxy_groups(ProxyGroupsParams {
+        members: of(Some("Tokyo"), Some(1)),
+        ..Default::default()
+    });
     let list = list.await.unwrap();
     assert_eq!(list.order, ["GLOBAL", "S", "O"]);
     let members = |name: &str| {
@@ -1092,6 +1101,40 @@ async fn part_of_a_list_says_how_much_more_there_is_and_where_a_rule_stands() {
     assert_eq!(members("O"), (vec![], None));
     let nodes: Vec<_> = list.nodes.iter().map(|node| &node.name).collect();
     assert_eq!(nodes, ["tokyo-1"], "only those a group still lists");
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_client_that_names_a_group_gets_that_one_alone() {
+    let rig = Rig::new().await;
+    rig.write_config(LISTS);
+    rig.apply().await.unwrap();
+    let listed = async |group: &str, limit| {
+        let members = ListParams {
+            limit,
+            ..Default::default()
+        };
+        let group = Some(group.to_owned());
+        let list = rig
+            .control
+            .proxy_groups(ProxyGroupsParams { group, members });
+        let list = list.await.unwrap();
+        assert_eq!(list.order, ["GLOBAL", "S", "O"]);
+        let nodes: Vec<_> = list.nodes.into_iter().map(|node| node.name).collect();
+        let groups = list.groups.into_iter();
+        let groups = groups.map(|group| (group.name, group.all.unwrap().join(" "), group.more));
+        (groups.collect::<Vec<_>>(), nodes.join(" "))
+    };
+    let of = |name: &str, all: &str, more, nodes: &str| {
+        let group = (name.to_owned(), all.to_owned(), more);
+        (vec![group], nodes.to_owned())
+    };
+    assert_eq!(listed("O", None).await, of("O", "osaka S", None, "osaka"));
+    assert_eq!(
+        listed("S", Some(1)).await,
+        of("S", "tokyo-1", Some(2), "tokyo-1")
+    );
+    assert_eq!(listed("o", None).await, (vec![], String::new()));
     rig.finish().await;
 }
 
@@ -1930,6 +1973,62 @@ async fn connection_close_preserves_empty_unknown_duplicate_and_all_precedence()
     assert_eq!(rig.engine.connection_count(), 0);
 
     drop((s1, s2, s3, watch));
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_of_the_newest_connections_counts_the_others_and_tells_their_close() {
+    let rig = Rig::new().await;
+    let proxy = port_to_bind_later();
+    rig.write_config(&format!("mixed-port: {proxy}\nrules:\n  - MATCH,DIRECT\n"));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Default::default()).await.unwrap();
+    let target_port = echo_target().await;
+    let mut streams = Vec::new();
+    for count in 1..=3 {
+        streams.push(through_the_proxy(proxy, target_port).await);
+        timeout(PATIENCE, async {
+            while rig.engine.connection_count() < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the connection is open");
+    }
+    let of = |limit| ConnectionWatchParams {
+        limit,
+        ..Default::default()
+    };
+    let snapshot = async |limit| {
+        let mut watch = rig.control.connection_watch(of(limit)).await.unwrap();
+        watch.snapshot.take().unwrap()
+    };
+    let ids = |snapshot: &ConnectionSnapshot| {
+        let ids = snapshot.connections.iter().map(|connection| connection.id);
+        ids.collect::<Vec<_>>()
+    };
+
+    for limit in [None, Some(3), Some(4)] {
+        let whole = snapshot(limit).await;
+        assert_eq!((whole.connections.len(), whole.more), (3, None));
+        assert!(!serde_json::to_string(&whole).unwrap().contains("more"));
+    }
+    let mut all = ids(&snapshot(None).await);
+    all.sort_unstable();
+
+    let mut watch = rig.control.connection_watch(of(Some(2))).await.unwrap();
+    let newest = watch.snapshot.take().unwrap();
+    assert_eq!((ids(&newest), newest.more), (all[1..].to_vec(), Some(1)));
+
+    streams.push(through_the_proxy(proxy, target_port).await);
+    let opened = eventually(&mut watch.events, |delta| !delta.opened.is_empty()).await;
+    let opened: Vec<_> = opened.opened.iter().map(|opened| opened.id).collect();
+    assert!(opened.len() == 1 && opened[0] > all[2], "{opened:?}");
+    drop(streams.remove(0));
+    let closed = eventually(&mut watch.events, |delta| !delta.closed.is_empty()).await;
+    assert_eq!(closed.closed, all[..1]);
+    assert_eq!(closed.ended[0].id, all[0]);
+    drop(watch);
     rig.finish().await;
 }
 

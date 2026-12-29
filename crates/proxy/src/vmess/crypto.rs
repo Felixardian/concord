@@ -335,6 +335,7 @@ impl BodyEncoder {
                 } else {
                     0
                 },
+            ..BufferRequirements::default()
         })
     }
 

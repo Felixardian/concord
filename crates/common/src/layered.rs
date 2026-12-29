@@ -1,6 +1,6 @@
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -43,6 +43,88 @@ pub trait WriteLayer: Send + Unpin + 'static {
     fn passes_owned(&self) -> bool {
         false
     }
+
+    /// `None` copies the next write through `poll_write`.
+    fn in_place(&self) -> Option<InPlace> {
+        None
+    }
+
+    fn poll_queued<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        _io: &mut W,
+        _cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    /// Fills `head`, the [`InPlace::head`] bytes before `payload`. Called once for each frame,
+    /// in the order they are sent.
+    fn put_head(&mut self, _head: &mut [u8], _payload: &[u8]) {}
+}
+
+#[derive(Clone, Copy)]
+pub struct InPlace {
+    pub head: usize,
+    pub max_payload: usize,
+}
+
+/// A caller's buffer whose payload a layer has accepted and sends frame by frame. The head of
+/// each frame after the first overwrites the end of the one already sent.
+#[derive(Default)]
+struct OwnedFrames {
+    buffer: StreamBuffer,
+    frame: usize,
+    last: bool,
+}
+
+type WriteOwned<W> = fn(&mut W, &mut Context<'_>, &mut StreamBuffer) -> Poll<io::Result<usize>>;
+
+impl OwnedFrames {
+    /// `write_last` sends a frame that is all the buffer holds, so it may pass the buffer on.
+    fn poll_drain<L: WriteLayer, W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        layer: &mut L,
+        io: &mut W,
+        cx: &mut Context<'_>,
+        write_last: WriteOwned<W>,
+    ) -> Poll<io::Result<()>> {
+        while self.frame > 0 || !self.buffer.is_empty() {
+            if self.frame == 0 {
+                self.next_frame(layer)?;
+            }
+            let written = if self.last {
+                ready!(write_last(io, cx, &mut self.buffer))?
+            } else {
+                let frame = self.buffer.as_slice().get(..self.frame);
+                let written = ready!(Pin::new(&mut *io).poll_write(cx, frame.unwrap_or_default()))?;
+                self.buffer.consume(written)?;
+                written
+            };
+            if written == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            let left = self.frame.checked_sub(written);
+            self.frame = left.ok_or(io::ErrorKind::InvalidData)?;
+        }
+        self.buffer = StreamBuffer::default();
+        Poll::Ready(Ok(()))
+    }
+
+    fn next_frame<L: WriteLayer>(&mut self, layer: &mut L) -> io::Result<()> {
+        let frames = layer.in_place().filter(|_| !self.last);
+        let InPlace { head, max_payload } = frames.ok_or(io::ErrorKind::InvalidData)?;
+        let payload = self.buffer.len().min(max_payload);
+        self.last = payload == self.buffer.len();
+        self.buffer.prepend(head)?;
+        self.frame = head + payload;
+        let (head, rest) = self
+            .buffer
+            .as_mut_slice()
+            .split_at_mut_checked(head)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        layer.put_head(head, rest.get(..payload).unwrap_or_default());
+        Ok(())
+    }
 }
 
 /// A layer whose two directions share nothing but the stream under it, so a split hands
@@ -51,11 +133,24 @@ pub struct Layered<S, R, W> {
     io: S,
     read: R,
     write: W,
+    owned: OwnedFrames,
 }
 
 impl<S: Stream, R: ReadLayer, W: WriteLayer> Layered<S, R, W> {
     pub fn new(io: S, read: R, write: W) -> Self {
-        Layered { io, read, write }
+        Layered {
+            io,
+            read,
+            write,
+            owned: OwnedFrames::default(),
+        }
+    }
+
+    fn poll_owned(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.owned
+            .poll_drain(&mut self.write, &mut self.io, cx, |io, cx, buffer| {
+                io.poll_write_buffer(cx, buffer)
+            })
     }
 }
 
@@ -77,16 +172,19 @@ impl<S: Stream, R: ReadLayer, W: WriteLayer> AsyncWrite for Layered<S, R, W> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        ready!(this.poll_owned(cx))?;
         this.write.poll_write(&mut this.io, cx, data)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        ready!(this.poll_owned(cx))?;
         this.write.poll_flush(&mut this.io, cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        ready!(this.poll_owned(cx))?;
         this.write.poll_shutdown(&mut this.io, cx)
     }
 }
@@ -100,6 +198,9 @@ impl<S: Stream, R: ReadLayer, W: WriteLayer> Stream for Layered<S, R, W> {
     fn write_requirements(&self) -> BufferRequirements {
         if self.write.passes_owned() {
             self.io.write_requirements()
+        } else if let Some(InPlace { head, .. }) = self.write.in_place() {
+            // The stream under it cuts and copies as it would below a layer that copies.
+            BufferRequirements::frame_head(head + self.io.write_requirements().extra)
         } else {
             BufferRequirements::default()
         }
@@ -111,14 +212,33 @@ impl<S: Stream, R: ReadLayer, W: WriteLayer> Stream for Layered<S, R, W> {
         buffer: &mut StreamBuffer,
     ) -> Poll<io::Result<usize>> {
         if self.write.passes_owned() {
-            self.io.poll_write_buffer(cx, buffer)
-        } else {
-            stream_buffer::poll_write_buffer(self, cx, buffer)
+            return self.io.poll_write_buffer(cx, buffer);
         }
+        let requirements = self.write_requirements();
+        if self.write.in_place().is_none()
+            || buffer.is_empty()
+            || buffer.headroom() < requirements.front
+        {
+            return stream_buffer::poll_write_buffer(self, cx, buffer);
+        }
+        ready!(self.poll_owned(cx))?;
+        ready!(self.write.poll_queued(&mut self.io, cx))?;
+        let length = buffer.len();
+        self.owned = OwnedFrames {
+            buffer: buffer.take_owned(),
+            ..OwnedFrames::default()
+        };
+        let _ = self.poll_owned(cx)?;
+        Poll::Ready(Ok(length))
     }
 
     fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
-        let Layered { io, read, write } = *self;
+        let Layered {
+            io,
+            read,
+            write,
+            owned,
+        } = *self;
         let (io_read, io_write) = Box::new(io).into_split();
         (
             Box::new(ReadPart {
@@ -128,6 +248,7 @@ impl<S: Stream, R: ReadLayer, W: WriteLayer> Stream for Layered<S, R, W> {
             Box::new(WritePart {
                 io: io_write,
                 layer: write,
+                owned,
             }),
         )
     }
@@ -152,6 +273,18 @@ impl<R: ReadLayer> AsyncRead for ReadPart<R> {
 struct WritePart<W> {
     io: BoxWrite,
     layer: W,
+    owned: OwnedFrames,
+}
+
+impl<W: WriteLayer> WritePart<W> {
+    fn poll_owned(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.owned.poll_drain(
+            &mut self.layer,
+            &mut self.io,
+            cx,
+            stream_buffer::poll_write_buffer,
+        )
+    }
 }
 
 impl<W: WriteLayer> AsyncWrite for WritePart<W> {
@@ -161,16 +294,19 @@ impl<W: WriteLayer> AsyncWrite for WritePart<W> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        ready!(this.poll_owned(cx))?;
         this.layer.poll_write(&mut this.io, cx, data)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        ready!(this.poll_owned(cx))?;
         this.layer.poll_flush(&mut this.io, cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        ready!(this.poll_owned(cx))?;
         this.layer.poll_shutdown(&mut this.io, cx)
     }
 }
@@ -326,7 +462,9 @@ mod tests {
     /// Counts how writes arrive: as owned buffers or as copied slices.
     #[derive(Default)]
     struct Probe {
+        mtu: usize,
         front: usize,
+        extra: usize,
         pending: bool,
         owned: Vec<Vec<u8>>,
         sliced: Vec<u8>,
@@ -364,8 +502,10 @@ mod tests {
     impl Stream for Probe {
         fn write_requirements(&self) -> BufferRequirements {
             BufferRequirements {
+                mtu: self.mtu,
                 front: self.front,
-                ..BufferRequirements::default()
+                rear: 0,
+                extra: self.extra,
             }
         }
 
@@ -383,8 +523,10 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct Gate {
         open: bool,
+        frame: Option<InPlace>,
     }
 
     impl WriteLayer for Gate {
@@ -415,6 +557,10 @@ mod tests {
 
         fn passes_owned(&self) -> bool {
             self.open
+        }
+
+        fn in_place(&self) -> Option<InPlace> {
+            self.frame
         }
     }
 
@@ -476,7 +622,10 @@ mod tests {
                 ..Probe::default()
             },
             Upper,
-            Gate { open: true },
+            Gate {
+                open: true,
+                ..Gate::default()
+            },
         );
         assert!(write_owned(&mut layered, &mut buffer).is_pending());
         assert_eq!(buffer.as_slice(), b"abc");
@@ -490,7 +639,7 @@ mod tests {
                 ..Probe::default()
             },
             Upper,
-            Gate { open: false },
+            Gate::default(),
         );
         assert_eq!(layered.write_requirements().front, 0);
         let mut buffer = filled(5, b"abc");
@@ -509,6 +658,32 @@ mod tests {
             Poll::Ready(Ok(3))
         ));
         assert_eq!(layered.io.owned, [b"def".to_vec()]);
+    }
+
+    #[test]
+    fn a_frame_head_leaves_the_read_whole_over_a_stream_that_cuts_its_writes() {
+        let under = Probe {
+            mtu: 4096,
+            front: 18 + 14,
+            extra: 14,
+            ..Probe::default()
+        };
+        let gate = Gate {
+            frame: Some(InPlace {
+                head: 9,
+                max_payload: 16384,
+            }),
+            ..Gate::default()
+        };
+        let layered = Layered::new(under, Upper, gate);
+        let mut buffer = stream_buffer::ReadBufferOptions::for_copy(
+            Default::default(),
+            layered.write_requirements(),
+        )
+        .unwrap()
+        .take();
+        assert_eq!(buffer.spare_mut().len(), stream_buffer::COPY_BUFFER_SIZE);
+        assert_eq!(buffer.headroom(), 9 + 14);
     }
 
     #[tokio::test]

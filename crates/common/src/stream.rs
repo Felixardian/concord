@@ -618,6 +618,7 @@ mod tests {
                 mtu: 3,
                 front: 5,
                 rear: 7,
+                ..BufferRequirements::default()
             },
         )
         .unwrap();

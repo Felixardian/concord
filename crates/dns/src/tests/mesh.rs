@@ -12,14 +12,14 @@ use super::*;
 /// A tailnet that holds `tail.example`, answers its names with 100.64.0.2 and keeps what it was
 /// asked. Until `up` it is still coming up and only remembers the suffix.
 #[derive(Default)]
-struct Tailnet {
+pub(super) struct Tailnet {
     up: AtomicBool,
     came_up: Notify,
     asked: Mutex<Vec<(String, RecordType)>>,
 }
 
 impl Tailnet {
-    fn running() -> Arc<Tailnet> {
+    pub(super) fn running() -> Arc<Tailnet> {
         let tailnet = Arc::new(Tailnet::default());
         tailnet.up.store(true, Ordering::SeqCst);
         tailnet

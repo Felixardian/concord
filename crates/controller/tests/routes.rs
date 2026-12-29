@@ -1208,7 +1208,7 @@ rules:
     for _ in 0..200 {
         let groups = rig
             .control
-            .proxy_groups(ListParams::default())
+            .proxy_groups(ProxyGroupsParams::default())
             .await
             .unwrap();
         if provider_nodes(&groups) == ["one"] {
@@ -1245,7 +1245,7 @@ rules:
     assert!(delta.removed.iter().any(|name| name == "one"));
     let groups = rig
         .control
-        .proxy_groups(ListParams::default())
+        .proxy_groups(ProxyGroupsParams::default())
         .await
         .unwrap();
     assert_eq!(provider_nodes(&groups), ["two"]);
@@ -2365,7 +2365,7 @@ rules:
     for _ in 0..200 {
         let groups = rig
             .control
-            .proxy_groups(ListParams::default())
+            .proxy_groups(ProxyGroupsParams::default())
             .await
             .unwrap();
         if provider_nodes(&groups) == ["one"] {

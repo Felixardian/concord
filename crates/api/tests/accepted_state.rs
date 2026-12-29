@@ -75,7 +75,10 @@ async fn replay_with(control: &Control, replay: Value) -> Result<ConfigApplyResu
 }
 
 async fn now(control: &Control, group: &str) -> Option<String> {
-    let groups = control.proxy_groups(ListParams::default()).await.unwrap();
+    let groups = control
+        .proxy_groups(ProxyGroupsParams::default())
+        .await
+        .unwrap();
     groups
         .groups
         .into_iter()

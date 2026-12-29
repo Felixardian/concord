@@ -71,6 +71,7 @@ impl Control {
             &self.engine,
             &self.bus,
             params.counters.unwrap_or(true),
+            params.limit,
         ))
     }
 

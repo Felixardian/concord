@@ -6,7 +6,7 @@ use concord_quic::TrackedRuntime;
 use hickory_proto::op::Message;
 use quinn::crypto::rustls::QuicClientConfig;
 
-use crate::client::{Client, Params, by_deadline, checked, decode, encode, host_port};
+use crate::client::{Client, Params, checked, decode, encode, host_port};
 use crate::dialer::{Connector, Cx};
 use crate::dot::tls_options;
 use crate::shared_dial::SharedDial;
@@ -100,16 +100,16 @@ impl Client for DoqClient {
         let mut query = req.clone();
         query.metadata.id = 0;
         let bytes = encode(&query)?;
-        let mut resp = by_deadline(
-            cx,
-            self.session.exchange(
+        let mut resp = self
+            .session
+            .exchange(
+                cx,
                 |(_, conn)| conn.close_reason().is_none(),
                 || self.dial(cx),
                 async |session| checked(&query, Self::round_trip(&session.1, &bytes).await?),
                 close,
-            ),
-        )
-        .await?;
+            )
+            .await?;
         resp.metadata.id = original;
         Ok(resp)
     }

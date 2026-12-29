@@ -1,4 +1,5 @@
 mod alloc;
+mod deadline;
 mod hardening;
 mod mesh;
 pub(super) mod scripts;

@@ -6,7 +6,7 @@ use std::task::{Context, Poll, ready};
 
 use aws_lc_rs::hmac;
 use concord_common::BoxStream;
-use concord_common::layered::{Layered, ReadLayer, WriteLayer};
+use concord_common::layered::{InPlace, Layered, ReadLayer, WriteLayer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::frames::{ALERT, APPLICATION_DATA, FrameReader, HEADER, MAX_PLAINTEXT};
@@ -147,6 +147,26 @@ impl WriteLayer for V2Write {
         })
     }
 
+    /// The client's first record carries the hash as well and is copied.
+    fn in_place(&self) -> Option<InPlace> {
+        self.prefix.is_none().then_some(InPlace {
+            head: HEADER,
+            max_payload: MAX_PLAINTEXT,
+        })
+    }
+
+    fn poll_queued<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.out.poll_drain(io, cx)
+    }
+
+    fn put_head(&mut self, head: &mut [u8], payload: &[u8]) {
+        head.copy_from_slice(&record_header(payload.len()));
+    }
+
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
         &mut self,
         io: &mut W,
@@ -204,6 +224,18 @@ pub(super) fn v3_conn(
         alert: Some(alert),
     };
     Box::new(Layered::new(inner, read, write))
+}
+
+/// Advances the chain by `payload`, so it runs once for each record, in the order they are sent.
+fn chained_header(add: &mut HmacSha1, payload: &[u8]) -> [u8; HMAC_HEADER] {
+    add.update(payload);
+    let digest = add.tag();
+    add.update(&digest);
+    let mut head = [0; HMAC_HEADER];
+    let (record, tag) = head.split_at_mut(HEADER);
+    record.copy_from_slice(&record_header(HMAC_SIZE + payload.len()));
+    tag.copy_from_slice(&digest);
+    head
 }
 
 impl V3Write {
@@ -327,13 +359,29 @@ impl WriteLayer for V3Write {
         let add = &mut self.add;
         self.out
             .poll_write_record(io, cx, data, MAX_PLAINTEXT, |out, chunk| {
-                out.extend_from_slice(&record_header(HMAC_SIZE + chunk.len()));
-                add.update(chunk);
-                let digest = add.tag();
-                add.update(&digest);
-                out.extend_from_slice(&digest);
+                out.extend_from_slice(&chained_header(add, chunk));
                 out.extend_from_slice(chunk);
             })
+    }
+
+    fn in_place(&self) -> Option<InPlace> {
+        Some(InPlace {
+            head: HMAC_HEADER,
+            max_payload: MAX_PLAINTEXT,
+        })
+    }
+
+    fn poll_queued<W: AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        io: &mut W,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.queue_alert_if_raised();
+        self.out.poll_drain(io, cx)
+    }
+
+    fn put_head(&mut self, head: &mut [u8], payload: &[u8]) {
+        head.copy_from_slice(&chained_header(&mut self.add, payload));
     }
 
     fn poll_flush<W: AsyncWrite + Unpin + ?Sized>(
@@ -363,6 +411,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
+    use crate::wire_gate::{WireGate, flush, payload, relay_buffer, shutdown, write, write_buffer};
 
     #[tokio::test]
     async fn v2_halves_move_data_both_ways_and_shutdown_keeps_reading() {
@@ -866,5 +915,132 @@ mod tests {
             Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::BrokenPipe
         ));
         assert!(deferred_io.written.is_empty());
+    }
+
+    fn v2_records(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for chunk in chunks {
+            wire.extend_from_slice(&record_header(chunk.len()));
+            wire.extend_from_slice(chunk);
+        }
+        wire
+    }
+
+    fn v3_records(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut mac = new_hmac(b"k");
+        let mut wire = Vec::new();
+        for chunk in chunks {
+            mac.update(chunk);
+            let tag = mac.tag();
+            mac.update(&tag);
+            wire.extend_from_slice(&record_header(HMAC_SIZE + chunk.len()));
+            wire.extend_from_slice(&tag);
+            wire.extend_from_slice(chunk);
+        }
+        wire
+    }
+
+    type Records = fn(&[&[u8]]) -> Vec<u8>;
+
+    /// Both versions past the client's first record, with their head and the records expected.
+    fn owned_cases(gate: &WireGate) -> [(BoxStream, usize, Records); 2] {
+        let v3 = v3_conn(Box::new(gate.clone()), new_hmac(b"k"), new_hmac(b"v"), None);
+        [
+            (v2_conn(Box::new(gate.clone()), None), HEADER, v2_records),
+            (v3, HMAC_HEADER, v3_records),
+        ]
+    }
+
+    #[test]
+    fn a_relay_buffer_goes_out_record_by_record_from_where_it_was_read() {
+        for len in [1, MAX_PLAINTEXT, MAX_PLAINTEXT + 33, 32 * 1024] {
+            let gate = WireGate::default();
+            for (mut conn, head, records) in owned_cases(&gate) {
+                *gate.lock() = Default::default();
+                let data = payload(len);
+                let (mut buffer, at) = relay_buffer(&conn, &data);
+                assert!(matches!(
+                    write_buffer(&mut conn, &mut buffer),
+                    Poll::Ready(Ok(n)) if n == len
+                ));
+                let chunks: Vec<&[u8]> = data.chunks(MAX_PLAINTEXT).collect();
+                let wire = gate.lock();
+                assert_eq!(wire.written, records(&chunks));
+                let offered: Vec<_> = wire.writes.iter().map(|w| (w.at, w.offered)).collect();
+                let want: Vec<_> = (at - head..)
+                    .step_by(MAX_PLAINTEXT)
+                    .zip(chunks.iter().map(|chunk| head + chunk.len()))
+                    .collect();
+                assert_eq!(offered, want);
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_cut_short_is_whole_before_the_next_head_overwrites_its_end() {
+        for split in [false, true] {
+            let gate = WireGate::default();
+            for (mut conn, head, records) in owned_cases(&gate) {
+                *gate.lock() = Default::default();
+                let data = payload(32 * 1024);
+                let (first, second) = data.split_at(MAX_PLAINTEXT);
+                gate.turns(&[2, 0, 0, usize::MAX, MAX_PLAINTEXT, 0, head - 1, 0, 1, 2, 0]);
+                assert!(matches!(write(&mut conn, b"copied"), Poll::Ready(Ok(6))));
+                let (mut buffer, _) = relay_buffer(&conn, &data);
+                assert!(write_buffer(&mut conn, &mut buffer).is_pending());
+                assert_eq!(buffer.as_slice(), data);
+                assert!(matches!(
+                    write_buffer(&mut conn, &mut buffer),
+                    Poll::Ready(Ok(n)) if n == data.len()
+                ));
+                if split {
+                    let (_read, mut half) = conn.into_split();
+                    assert!(flush(&mut half).is_pending());
+                    assert!(write(&mut half, b"tail").is_pending());
+                    assert!(matches!(write(&mut half, b"tail"), Poll::Ready(Ok(4))));
+                    assert!(matches!(shutdown(&mut half), Poll::Ready(Ok(()))));
+                } else {
+                    assert!(flush(&mut conn).is_pending());
+                    assert!(write(&mut conn, b"tail").is_pending());
+                    assert!(matches!(write(&mut conn, b"tail"), Poll::Ready(Ok(4))));
+                    assert!(matches!(shutdown(&mut conn), Poll::Ready(Ok(()))));
+                }
+                assert_eq!(
+                    gate.lock().written,
+                    records(&[b"copied", first, second, b"tail"])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_alert_waits_for_the_records_already_accepted() {
+        let gate = WireGate::default();
+        let [_, (mut conn, _, records)] = owned_cases(&gate);
+        gate.turns(&[100, 0]);
+        let data = payload(300);
+        let (mut buffer, _) = relay_buffer(&conn, &data);
+        assert!(matches!(
+            write_buffer(&mut conn, &mut buffer),
+            Poll::Ready(Ok(300))
+        ));
+        gate.lock().input = [APPLICATION_DATA, 3, 3, 0, 5, 0, 0, 0, 0, b'x'].into();
+        let mut storage = [0u8; 8];
+        let mut read = ReadBuf::new(&mut storage);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut conn).poll_read(&mut cx, &mut read),
+            Poll::Ready(Err(_))
+        ));
+        assert!(
+            read.filled().is_empty(),
+            "nothing unverified reaches the reader"
+        );
+        assert!(matches!(flush(&mut conn), Poll::Ready(Ok(()))));
+        let written = &gate.lock().written;
+        let records = records(&[&data]);
+        assert_eq!(written[..records.len()], records);
+        assert_eq!(written[records.len()], ALERT);
+        assert_eq!(written.len(), records.len() + ALERT_RECORD);
     }
 }

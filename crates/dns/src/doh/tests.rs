@@ -88,7 +88,7 @@ fn client_with_pool(h1: Vec<http1::SendRequest<Body>>, h2: Option<H2Sender>) -> 
         )),
         tls: None,
         pool: Mutex::new(SenderPool {
-            h1,
+            h1: h1.into_iter().map(|h1| (Instant::now(), h1)).collect(),
             h2,
             resets: Resets::default(),
         }),
@@ -132,7 +132,7 @@ async fn immediate_http1_reuse_waits_for_the_same_connection() {
         .await
         .unwrap()
         .unwrap();
-    assert!(!lock(&client.pool).h1.last().unwrap().is_ready());
+    assert!(!lock(&client.pool).h1.last().unwrap().1.is_ready());
     let next = client.exchange(&second, cx);
     tokio::pin!(next);
     let waiting = poll!(&mut next);

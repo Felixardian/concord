@@ -383,6 +383,7 @@ fn buffer_requirements(kind: CipherKind) -> BufferRequirements {
         mtu,
         front: 2 + tag,
         rear: tag,
+        ..BufferRequirements::default()
     }
 }
 

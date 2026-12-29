@@ -398,7 +398,7 @@ impl Stream for AnyTlsStream {
         BufferRequirements {
             mtu: MAX_FRAME,
             front: HEADER,
-            rear: 0,
+            ..BufferRequirements::default()
         }
     }
 

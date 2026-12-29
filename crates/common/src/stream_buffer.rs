@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::sync::lock;
 
 pub const COPY_BUFFER_SIZE: usize = 32 * 1024;
+const EXTENDED_COPY_CLASS: usize = COPY_BUFFER_SIZE + 64;
 const FIRST_CLASS: usize = 6;
 const CLASSES: usize = 11;
 /// What one relay write can release at once: `net::relay`'s batch of 8 buffers.
@@ -63,9 +64,20 @@ pub struct BufferRequirements {
     pub mtu: usize,
     pub front: usize,
     pub rear: usize,
+    /// The part of `front` a relay adds to its copy buffer rather than taking it out, so a
+    /// framing layer under the protocol leaves reads and frames the size they would be without it.
+    pub extra: usize,
 }
 
 impl BufferRequirements {
+    pub fn frame_head(front: usize) -> Self {
+        Self {
+            front,
+            extra: front,
+            ..Self::default()
+        }
+    }
+
     pub fn compose_writer(self, upstream: Self) -> Self {
         let mtu = match (self.mtu, upstream.mtu) {
             (0, mtu) | (mtu, 0) => mtu,
@@ -75,6 +87,7 @@ impl BufferRequirements {
             mtu,
             front: self.front.saturating_add(upstream.front),
             rear: self.rear.saturating_add(upstream.rear),
+            extra: self.extra.saturating_add(upstream.extra),
         }
     }
 }
@@ -180,6 +193,8 @@ impl ReadBufferOptions {
                 .ok_or(io::ErrorKind::InvalidInput)?
         } else {
             COPY_BUFFER_SIZE
+                .checked_add(writer.extra)
+                .ok_or(io::ErrorKind::InvalidInput)?
         };
         if writer
             .front
@@ -218,19 +233,17 @@ impl ReadBufferOptions {
     }
 
     pub fn take(self) -> StreamBuffer {
-        let rounded = self
-            .capacity
-            .max(1 << FIRST_CLASS)
-            .checked_next_power_of_two();
-        let class = rounded.and_then(|n| {
-            let class = n.trailing_zeros() as usize - FIRST_CLASS;
-            (class < CLASSES).then_some(class)
-        });
+        let class = if (COPY_BUFFER_SIZE + 1..=EXTENDED_COPY_CLASS).contains(&self.capacity) {
+            Some(EXTENDED_COPY_CLASS)
+        } else {
+            self.capacity
+                .max(1 << FIRST_CLASS)
+                .checked_next_power_of_two()
+                .filter(|size| *size < 1 << (FIRST_CLASS + CLASSES))
+        };
         let storage = class
-            .and_then(|class| cached(1 << (class + FIRST_CLASS)))
-            .unwrap_or_else(|| {
-                vec![0; class.map_or(self.capacity, |n| 1 << (n + FIRST_CLASS))].into_boxed_slice()
-            });
+            .and_then(cached)
+            .unwrap_or_else(|| vec![0; class.unwrap_or(self.capacity)].into_boxed_slice());
         StreamBuffer {
             storage: Some(storage),
             class,
@@ -378,6 +391,7 @@ mod tests {
                 mtu: 200,
                 front: 18,
                 rear: 16,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -528,6 +542,7 @@ mod tests {
                 mtu: 100,
                 front: 18,
                 rear: 16,
+                ..Default::default()
             },
         )
         .unwrap()
@@ -657,6 +672,7 @@ mod tests {
             mtu: 16383,
             front: 18,
             rear: 16,
+            extra: 2,
         };
         assert_eq!(own.compose_writer(Default::default()), own);
         assert_eq!(BufferRequirements::default().compose_writer(own), own);
@@ -664,12 +680,14 @@ mod tests {
             own.compose_writer(BufferRequirements {
                 mtu: 1400,
                 front: 4,
-                rear: 8
+                rear: 8,
+                extra: 4,
             }),
             BufferRequirements {
                 mtu: 1400,
                 front: 22,
-                rear: 24
+                rear: 24,
+                extra: 6,
             }
         );
     }
@@ -707,12 +725,13 @@ mod tests {
             BufferRequirements {
                 mtu: 100,
                 front: 2,
-                rear: 0,
+                ..Default::default()
             },
             BufferRequirements {
                 mtu: 80,
                 front: 18,
                 rear: 16,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -768,5 +787,34 @@ mod tests {
         let mut third = options.take();
         assert_eq!(first_pointer, third.spare_mut().as_ptr());
         assert_eq!(third.len(), 0);
+    }
+
+    #[test]
+    fn a_frame_head_under_the_protocol_leaves_the_read_as_large_as_without_it() {
+        let _pressure = lock(&crate::pressure::TEST_LOCK);
+        let head = BufferRequirements::frame_head(22);
+        let sealed = BufferRequirements {
+            mtu: 0xFFFF,
+            front: 18,
+            rear: 16,
+            ..Default::default()
+        };
+        for writer in [BufferRequirements::default(), sealed] {
+            let room = |writer| {
+                ReadBufferOptions::for_copy(Default::default(), writer)
+                    .unwrap()
+                    .take()
+            };
+            let without = room(writer).spare_mut().len();
+            let mut framed = room(writer.compose_writer(head));
+            assert_eq!(framed.spare_mut().len(), without);
+            assert_eq!(framed.headroom(), writer.front + 22);
+            assert_eq!(framed.class, Some(EXTENDED_COPY_CLASS));
+
+            let at = framed.spare_mut().as_ptr();
+            drop(framed);
+            let mut again = room(writer.compose_writer(head));
+            assert_eq!(again.spare_mut().as_ptr(), at, "the pool takes it back");
+        }
     }
 }

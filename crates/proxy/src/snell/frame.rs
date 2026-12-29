@@ -144,6 +144,7 @@ impl Sealer {
             mtu: MAX_CHUNK,
             front: header + TAG + initial,
             rear: TAG,
+            ..BufferRequirements::default()
         }
     }
 

@@ -53,12 +53,12 @@ impl Engine {
     }
 
     pub fn proxy_views(&self) -> ProxyViews {
-        self.proxy_views_of(&Excerpt::default())
+        self.proxy_views_of(&Excerpt::default(), None)
     }
 
-    pub fn proxy_views_of(&self, of: &Excerpt) -> ProxyViews {
+    pub fn proxy_views_of(&self, of: &Excerpt, only: Option<&str>) -> ProxyViews {
         self.outbounds()
-            .map(|outbounds| outbounds.views(of))
+            .map(|outbounds| outbounds.views(of, only))
             .unwrap_or_default()
     }
 

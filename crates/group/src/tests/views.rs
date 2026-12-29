@@ -23,7 +23,7 @@ proxy-groups:
 fn group(rig: &Rig, name: &str) -> crate::GroupView {
     match rig
         .out
-        .views(&Excerpt::default())
+        .views(&Excerpt::default(), None)
         .proxies
         .into_iter()
         .find(|(key, _)| key.as_ref() == name)
@@ -38,7 +38,7 @@ async fn the_group_list_puts_global_first_and_keeps_config_order() {
     let rig = Rig::new(CONFIG);
     let all: Vec<String> = rig
         .out
-        .views(&Excerpt::default())
+        .views(&Excerpt::default(), None)
         .all
         .iter()
         .map(|name| name.to_string())
@@ -49,7 +49,7 @@ async fn the_group_list_puts_global_first_and_keeps_config_order() {
 #[tokio::test]
 async fn proxies_list_builtins_nodes_provider_nodes_and_groups_without_ghosts() {
     let rig = Rig::new(CONFIG);
-    let views = rig.out.views(&Excerpt::default());
+    let views = rig.out.views(&Excerpt::default(), None);
     let keys: Vec<&str> = views
         .proxies
         .iter()
@@ -67,7 +67,7 @@ async fn proxies_list_builtins_nodes_provider_nodes_and_groups_without_ghosts() 
 #[tokio::test]
 async fn a_provider_node_wins_a_name_it_shares_with_a_config_node() {
     let rig = Rig::new(CONFIG);
-    let views = rig.out.views(&Excerpt::default());
+    let views = rig.out.views(&Excerpt::default(), None);
     let (_, view) = views
         .proxies
         .iter()
@@ -205,7 +205,7 @@ proxy-groups:
     ];
 
     let _ = crate::group::take_listing_calls();
-    let views = rig.out.views(&Excerpt::default());
+    let views = rig.out.views(&Excerpt::default(), None);
     assert!(crate::group::take_listing_calls() > 0);
     let view_names: Vec<&str> = views
         .proxies
@@ -308,7 +308,7 @@ proxy-groups: [{name: g, type: select, use: [p]}]",
     );
     let names: Vec<_> = rig
         .out
-        .views(&Excerpt::default())
+        .views(&Excerpt::default(), None)
         .proxies
         .into_iter()
         .filter(|(name, _)| matches!(&**name, "same" | "between"))
@@ -437,7 +437,7 @@ async fn a_profile_lists_the_same_without_a_core() {
         let loaded = provider.updated_at().is_some() && !is_inline;
         assert_eq!(listed.loaded, loaded, "{}", def.name);
     }
-    let mut views = rig.out.views(&Excerpt::default());
+    let mut views = rig.out.views(&Excerpt::default(), None);
     for (_, view) in &mut views.proxies {
         if let ProxyView::Group(group) = view
             && group.kind != GroupKind::Select

@@ -439,6 +439,18 @@ Concord already takes these from the references; keep them unless the reference 
   closing terminally. Callers switching from writing to reading flush before waiting for a peer response
   (`crates/common/src/stream.rs`).
 
+- [language-neutral] **Framed transport owned writes.** WebSocket, v2ray-plugin's mux and ShadowTLS put the head in
+  front of the payload in the relay's own buffer, as mihomo `3c0d10a5` `transport/vmess/websocket.go:115-153`,
+  sing-vmess `f97239c0f17e` `mux_wrapper.go:80-110` and sing-shadowtls `48a23e99c5db` `v2_conn.go:72-84`,
+  `v3_conn.go:109-122` do. The payload is masked, or added to the HMAC chain, once: the layer takes the buffer before it
+  sends, so a `Pending` or a short write resumes the same bytes. Two differences keep reads and frames the size they
+  were with a copy. The head is room beyond the 32 KiB copy buffer, where sing takes it out of the 32 KiB. A ShadowTLS
+  buffer over one record (16384 bytes) is sent record by record, each head written over the end of the record before it
+  once that one is sent whole; sing sends such a buffer as one vectored write, without a copy when nothing under it asks
+  for room and with one otherwise (`v3_conn.go:214-253`, `appendRecords`). The first frame of a v2ray-plugin or
+  ShadowTLS v2 client, which carries the session or the hash, is still copied, and so is WebSocket early data; an early
+  data stream takes owned writes once its handshake is done (`crates/transport/src/ws/lazy.rs`).
+
 - [language-neutral] **WebSocket control-frame backpressure and error handling** (`crates/transport/src/ws/frame.rs`)
   follow mihomo `v1.19.33` (`3f27ef39`) `transport/vmess/websocket.go:84-93`, `:512-524` and sing-box
   `v1.15.0-alpha.13` (`824dbcf`) `transport/v2raywebsocket/conn.go:31-38`, `:54-65`, `:83-89`: both handle control

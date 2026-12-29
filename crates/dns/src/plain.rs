@@ -9,6 +9,8 @@ use crate::client::{
     Client, by_deadline, decode, encode, exchange_framed, host_port, is_answer_to, with_random_id,
 };
 use crate::dialer::{Connector, Cx, Opened, UdpLink};
+use crate::engine::Resolver;
+use crate::enhance::Origin;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Transport {
@@ -34,18 +36,23 @@ impl PlainClient {
     }
 
     async fn over_udp(&self, req: &Message, cx: Cx) -> io::Result<Message> {
-        match self.connector.udp(&self.server, cx, req).await? {
-            Opened::Link(link) => exchange_datagram(&link, req).await,
-            Opened::Reply(resp) => Ok(resp),
+        match by_deadline(cx, self.connector.udp(&self.server, cx)).await? {
+            Opened::Link(link) => by_deadline(cx, exchange_datagram(&link, req)).await,
+            Opened::Local(resolver) => ask_locally(&resolver, req, cx).await,
         }
     }
 
     async fn over_tcp(&self, req: &Message, cx: Cx) -> io::Result<Message> {
-        match self.connector.plain_tcp(&self.server, cx, req).await? {
-            Opened::Link(mut stream) => exchange_framed(&mut stream, req).await,
-            Opened::Reply(resp) => Ok(resp),
+        match by_deadline(cx, self.connector.plain_tcp(&self.server, cx)).await? {
+            Opened::Link(mut stream) => by_deadline(cx, exchange_framed(&mut stream, req)).await,
+            Opened::Local(resolver) => ask_locally(&resolver, req, cx).await,
         }
     }
+}
+
+/// Sets no timer: one due with the upstreams' own could drop them before they act on theirs.
+async fn ask_locally(resolver: &Resolver, req: &Message, cx: Cx) -> io::Result<Message> {
+    Box::pin(resolver.serve(req, Origin::Upstream(cx))).await
 }
 
 pub(crate) async fn exchange_datagram(link: &UdpLink, req: &Message) -> io::Result<Message> {
@@ -67,16 +74,16 @@ impl Client for PlainClient {
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         let original = req.metadata.id;
         let req = with_random_id(req);
-        let mut resp = by_deadline(cx, async {
-            if self.transport == Transport::Udp {
-                let resp = self.over_udp(&req, cx).await?;
-                if !resp.metadata.truncation {
-                    return Ok(resp);
-                }
+        let whole = match self.transport {
+            Transport::Udp => {
+                Some(self.over_udp(&req, cx).await?).filter(|resp| !resp.metadata.truncation)
             }
-            self.over_tcp(&req, cx).await
-        })
-        .await?;
+            Transport::Tcp => None,
+        };
+        let mut resp = match whole {
+            Some(resp) => resp,
+            None => self.over_tcp(&req, cx).await?,
+        };
         resp.metadata.id = original;
         Ok(resp)
     }

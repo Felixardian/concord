@@ -1186,7 +1186,7 @@ mod tests {
             host: concord_engine::HostProfile::native(),
             platform: Arc::new(concord_platform::NativePlatform::new()),
         });
-        let mut watch = crate::watch::connections(&engine, &bus, false);
+        let mut watch = crate::watch::connections(&engine, &bus, false, None);
         let short = come_and_go(&bus, 100);
         let Some(Delivery::Event { data, dropped }) = watch.events.next().await else {
             panic!("the queue was given up");

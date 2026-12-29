@@ -111,17 +111,22 @@ impl Outbounds {
     /// What `proxy.list` shows: group names in config order with the built-in
     /// `GLOBAL` first, and every routable name, where a provider's node wins a
     /// name it shares with a node of the profile.
-    /// `of` picks from each group's members, and a node in none of them is left out.
-    pub fn views(&self, of: &Excerpt) -> ProxyViews {
+    /// `of` picks from each group's members, `only` leaves out every other group, and a node
+    /// in none of what is left is left out.
+    pub fn views(&self, of: &Excerpt, only: Option<&str>) -> ProxyViews {
         let groups = self.groups().iter().map(|group| group.name());
         let all = ProxyViews::order(groups, self.builtin_global());
 
         let (mut leaves, mut groups) = (Vec::new(), Vec::new());
         self.visit_routable(|item| match item {
             Node::Leaf(leaf) => leaves.push(leaf),
-            Node::Group(group) => groups.push(self.group_view(&group, of)),
+            Node::Group(group) => {
+                if only.is_none_or(|only| only == group.name().as_ref()) {
+                    groups.push(self.group_view(&group, of));
+                }
+            }
         });
-        if !of.is_whole() {
+        if !of.is_whole() || only.is_some() {
             let members = groups.iter().flat_map(|group| group.all.iter().flatten());
             let members: HashSet<_> = members.collect();
             leaves.retain(|leaf| members.contains(leaf.name()));

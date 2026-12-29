@@ -100,7 +100,7 @@ impl Stream for Transport {
         BufferRequirements {
             front: 3,
             rear: 5,
-            mtu: 0,
+            ..BufferRequirements::default()
         }
     }
     fn poll_write_buffer(
@@ -122,7 +122,7 @@ fn options(front: usize, rear: usize) -> ReadBufferOptions {
         BufferRequirements {
             front,
             rear,
-            mtu: 0,
+            ..BufferRequirements::default()
         },
     )
     .unwrap()
@@ -840,7 +840,7 @@ async fn server_none_cipher_keeps_passthrough_and_empty_requirements() {
         BufferRequirements {
             front: 3,
             rear: 5,
-            mtu: 0,
+            ..Default::default()
         }
     );
     assert!(!server.inner.can_encrypt_in_place());

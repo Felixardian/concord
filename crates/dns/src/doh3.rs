@@ -8,7 +8,7 @@ use concord_quic::TrackedRuntime;
 use hickory_proto::op::Message;
 use quinn::crypto::rustls::QuicClientConfig;
 
-use crate::client::{Client, ClientRef, Params, by_deadline, checked_with_id, decode, encode};
+use crate::client::{Client, ClientRef, Params, checked_with_id, decode, encode};
 use crate::dialer::{Connector, Cx};
 use crate::doh::DohTarget;
 use crate::dot::tls_options;
@@ -124,9 +124,10 @@ impl Client for Doh3Client {
         let mut query = req.clone();
         query.metadata.id = 0;
         let bytes = encode(&query)?;
-        let mut resp = by_deadline(
-            cx,
-            self.session.exchange(
+        let mut resp = self
+            .session
+            .exchange(
+                cx,
                 Session::takes_queries,
                 || self.dial(cx),
                 async |session| {
@@ -134,9 +135,8 @@ impl Client for Doh3Client {
                     checked_with_id(&query, answer)
                 },
                 retire,
-            ),
-        )
-        .await?;
+            )
+            .await?;
         resp.metadata.id = original;
         Ok(resp)
     }

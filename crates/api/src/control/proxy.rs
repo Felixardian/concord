@@ -45,8 +45,12 @@ impl Control {
         }
     }
 
-    pub(super) async fn proxy_groups(&self, params: ListParams) -> Result<ProxyGroups, ApiError> {
-        let views = self.engine.proxy_views_of(&convert::excerpt(&params));
+    pub(super) async fn proxy_groups(
+        &self,
+        params: ProxyGroupsParams,
+    ) -> Result<ProxyGroups, ApiError> {
+        let of = convert::excerpt(&params.members);
+        let views = self.engine.proxy_views_of(&of, params.group.as_deref());
         Ok(ProxyGroups::from(&views))
     }
 

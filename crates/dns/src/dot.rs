@@ -7,8 +7,11 @@ use concord_common::resets::{Resets, Ticket};
 use concord_common::sync::lock;
 use concord_tls::{TlsConnector, TlsOptions};
 use hickory_proto::op::Message;
+use tokio::time::{Instant, timeout_at};
 
-use crate::client::{Client, Params, by_deadline, exchange_framed, host_port, with_random_id};
+use crate::client::{
+    Client, Params, by_deadline, exchange_framed, host_port, timed_out, with_random_id,
+};
 use crate::dialer::{Connector, Cx};
 
 const MAX_IDLE: usize = 8;
@@ -45,7 +48,8 @@ pub(crate) struct DotClient {
 
 /// One lock for both, so a ticket is never read apart from the connection taken with it.
 struct IdlePool {
-    conns: Vec<BoxStream>,
+    /// Each with when it last answered.
+    conns: Vec<(Instant, BoxStream)>,
     resets: Resets,
 }
 
@@ -75,7 +79,7 @@ impl DotClient {
         let mut idle = lock(&self.idle);
         let ticket = idle.resets.ticket();
         match idle.conns.pop() {
-            Some(conn) => Ok((conn, ticket)),
+            Some((_, conn)) => Ok((conn, ticket)),
             None => Err(ticket),
         }
     }
@@ -91,7 +95,7 @@ impl DotClient {
         if idle.conns.len() >= MAX_IDLE {
             idle.conns.remove(0);
         }
-        idle.conns.push(conn);
+        idle.conns.push((Instant::now(), conn));
     }
 
     async fn dial(&self, cx: Cx) -> io::Result<BoxStream> {
@@ -106,27 +110,31 @@ impl Client for DotClient {
     async fn exchange(&self, req: &Message, cx: Cx) -> io::Result<Message> {
         let original = req.metadata.id;
         let req = with_random_id(req);
-        by_deadline(cx, async {
-            loop {
-                let (mut conn, ticket, reused) = match self.take_idle() {
-                    Ok((conn, ticket)) => (conn, ticket, true),
-                    Err(ticket) => {
-                        let conn = ticket.dial(self.dial(cx)).await?;
-                        (conn, ticket, false)
-                    }
-                };
-                match exchange_framed(&mut conn, &req).await {
-                    Ok(mut resp) => {
-                        resp.metadata.id = original;
-                        self.put_idle(conn, &ticket);
-                        return Ok(resp);
-                    }
-                    Err(err) if !reused => return Err(err),
-                    Err(_) => {}
+        loop {
+            let (mut conn, ticket, reused) = match self.take_idle() {
+                Ok((conn, ticket)) => (conn, ticket, true),
+                Err(ticket) => {
+                    let conn = by_deadline(cx, ticket.dial(self.dial(cx))).await?;
+                    (conn, ticket, false)
+                }
+            };
+            let sent = Instant::now();
+            match timeout_at(cx.deadline, exchange_framed(&mut conn, &req)).await {
+                Ok(Ok(mut resp)) => {
+                    resp.metadata.id = original;
+                    self.put_idle(conn, &ticket);
+                    return Ok(resp);
+                }
+                Ok(Err(err)) if !reused => return Err(err),
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    lock(&self.idle)
+                        .conns
+                        .retain(|(answered, _)| *answered > sent);
+                    return Err(timed_out());
                 }
             }
-        })
-        .await
+        }
     }
 
     fn address(&self) -> String {

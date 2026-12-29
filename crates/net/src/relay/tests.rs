@@ -1327,6 +1327,7 @@ impl Stream for FramedSink {
             mtu: 8,
             front: 2,
             rear: 1,
+            ..Default::default()
         }
     }
 
@@ -1389,6 +1390,7 @@ async fn tcp_scatter_preserves_default_and_large_mtu_fallback_buffers() {
             mtu: 65535,
             front: 18,
             rear: 16,
+            ..BufferRequirements::default()
         },
     ] {
         let payload: Vec<u8> = (0..COPY_BUFFER_SIZE * 6 + 17)

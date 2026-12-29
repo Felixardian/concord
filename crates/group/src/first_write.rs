@@ -142,11 +142,13 @@ mod tests {
         mtu: 7,
         front: 1,
         rear: 2,
+        extra: 0,
     };
     const WRITE: BufferRequirements = BufferRequirements {
         mtu: 9,
         front: 3,
         rear: 5,
+        extra: 0,
     };
 
     impl AsyncRead for Owned {

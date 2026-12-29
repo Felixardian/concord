@@ -138,7 +138,7 @@ macro_rules! with_methods {
             { kind: unary, fun: config_validate, name: "config.validate", exec: Concurrent, params: $crate::types::ConfigValidateParams, result: $crate::types::ConfigValidateResult, event: (), policy: None, cap: None }
             { kind: unary, fun: config_decrypt, name: "config.decrypt", exec: Concurrent, params: $crate::types::ConfigDecryptParams, result: $crate::types::TextResult, event: (), policy: None, cap: None }
 
-            { kind: unary, fun: proxy_groups, name: "proxy.groups", exec: Concurrent, params: $crate::types::ListParams, result: $crate::types::ProxyGroups, event: (), policy: None, cap: None }
+            { kind: unary, fun: proxy_groups, name: "proxy.groups", exec: Concurrent, params: $crate::types::ProxyGroupsParams, result: $crate::types::ProxyGroups, event: (), policy: None, cap: None }
             { kind: stream, fun: proxy_watch, name: "proxy.watch", exec: Inline, params: $crate::types::ProxyWatchParams, result: $crate::types::ProxyGroups, event: $crate::types::ProxyDelta, policy: Latest, cap: None }
             { kind: unary, fun: proxy_select, name: "proxy.select", exec: Concurrent, params: $crate::types::ProxySelectParams, result: $crate::types::ProxySelectResult, event: (), policy: None, cap: None }
             { kind: unary, fun: proxy_definition, name: "proxy.definition", exec: Concurrent, params: $crate::types::ProxyDefinitionParams, result: $crate::types::ProxyDefinition, event: (), policy: None, cap: None }

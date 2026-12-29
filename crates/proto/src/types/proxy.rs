@@ -1,7 +1,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{IndexedIssue, Json, Output, ProfileRef, WatchOptions};
+use super::{IndexedIssue, Json, ListParams, Output, ProfileRef, WatchOptions};
 
 dto! {
     pub struct NodeInfo {
@@ -34,9 +34,19 @@ dto! {
         pub empty_fallback: String,
     }
 
+    /// `search` and `limit` cut each group's `all` by itself.
+    #[derive(Default)]
+    pub struct ProxyGroupsParams {
+        /// The only group in `groups`, by its whole name; `order` still names every one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub group: Option<String>,
+        #[serde(flatten)]
+        pub members: ListParams,
+    }
+
     /// Group names in display order with `GLOBAL` first, the groups, and every
-    /// node a group can name. `ListParams` cut each group's `all` by itself, and leave the
-    /// nodes that are still in one.
+    /// node a group can name. With any of `ProxyGroupsParams`, only the nodes that are still
+    /// in an `all`.
     pub struct ProxyGroups {
         pub order: Vec<String>,
         pub groups: Vec<GroupInfo>,

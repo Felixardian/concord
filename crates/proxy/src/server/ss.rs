@@ -1430,6 +1430,7 @@ mod tests {
                     front: 18,
                     rear: 16,
                     mtu: 0x3FFF,
+                    ..Default::default()
                 },
             ),
             (
@@ -1439,6 +1440,7 @@ mod tests {
                     front: 18,
                     rear: 16,
                     mtu: 0xFFFF,
+                    ..Default::default()
                 },
             ),
             ("none", "secret", BufferRequirements::default()),

@@ -80,6 +80,9 @@ dto! {
         /// only opens and closes, each close still with its final totals.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub counters: Option<bool>,
+        /// List only this many in the snapshot, the newest. Absent lists every one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub limit: Option<u32>,
         #[serde(flatten)]
         pub watch: WatchOptions,
     }
@@ -206,6 +209,10 @@ dto! {
 
     pub struct ConnectionSnapshot {
         pub connections: Vec<ConnectionInfo>,
+        /// How many older open connections the `limit` left out. The deltas never have them in
+        /// `opened`, only in `counters` and `closed`, by an id the client was not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub more: Option<u32>,
     }
 
     pub struct ConnectionCounter {

@@ -12,7 +12,6 @@ use concord_common::{
     recv_packet, send_packet,
 };
 use concord_quic::SessionSocket;
-use hickory_proto::op::Message;
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime};
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
@@ -120,7 +119,8 @@ pub(crate) type BoundListener = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync
 
 pub(crate) enum Opened<T> {
     Link(T),
-    Reply(Message),
+    /// The upstream is this resolver's own listener, so it is asked directly.
+    Local(Arc<Resolver>),
 }
 
 pub(crate) struct Shared {
@@ -318,7 +318,7 @@ impl Connector {
         }
     }
 
-    async fn local(&self, peer: SocketAddr, req: &Message, cx: Cx) -> Option<io::Result<Message>> {
+    fn local(&self, peer: SocketAddr, cx: Cx) -> Option<io::Result<Arc<Resolver>>> {
         let (bound, resolver) = self.shared.listener.get()?;
         if self.via != Via::Direct {
             return None;
@@ -334,30 +334,26 @@ impl Connector {
         if Instant::now() >= cx.deadline {
             return Some(Err(crate::client::timed_out()));
         }
-        let Some(resolver) = resolver.upgrade() else {
-            return Some(Err(io::ErrorKind::NotConnected.into()));
-        };
-        Some(Box::pin(resolver.serve(req, crate::enhance::Origin::Upstream(cx))).await)
+        Some(
+            resolver
+                .upgrade()
+                .ok_or_else(|| io::ErrorKind::NotConnected.into()),
+        )
     }
 
     pub(crate) async fn tcp(&self, host: &str, port: u16, cx: Cx) -> io::Result<BoxStream> {
         let server = Address::new(host, port);
-        self.tcp_with(&server, cx, std::convert::identity, |_| {
-            std::future::ready(None)
-        })
-        .await
+        self.tcp_with(&server, cx, std::convert::identity, |_| None)
+            .await
     }
 
     pub(crate) async fn plain_tcp(
         &self,
         server: &Address,
         cx: Cx,
-        req: &Message,
     ) -> io::Result<Opened<BoxStream>> {
-        self.tcp_with(server, cx, Opened::Link, |peer| async move {
-            self.local(peer, req, cx)
-                .await
-                .map(|r| r.map(Opened::Reply))
+        self.tcp_with(server, cx, Opened::Link, |peer| {
+            self.local(peer, cx).map(|r| r.map(Opened::Local))
         })
         .await
     }
@@ -380,12 +376,12 @@ impl Connector {
         }
     }
 
-    async fn tcp_with<T, F: Future<Output = Option<io::Result<T>>>>(
+    async fn tcp_with<T>(
         &self,
         server: &Address,
         cx: Cx,
         link: fn(BoxStream) -> T,
-        local: impl Fn(SocketAddr) -> F,
+        local: impl Fn(SocketAddr) -> Option<io::Result<T>>,
     ) -> io::Result<T> {
         let dialer = self.dialer();
         let lookup = self.bootstrap_lookup(cx);
@@ -405,7 +401,7 @@ impl Connector {
                         .map(link)
                 }
                 None => {
-                    if let Some(result) = local(peer).await {
+                    if let Some(result) = local(peer) {
                         return result;
                     }
                     self.shared
@@ -445,12 +441,7 @@ impl Connector {
         Ok((TokioRuntime.wrap_udp_socket(sock.into_std()?)?, peer))
     }
 
-    pub(crate) async fn udp(
-        &self,
-        server: &Address,
-        cx: Cx,
-        req: &Message,
-    ) -> io::Result<Opened<UdpLink>> {
+    pub(crate) async fn udp(&self, server: &Address, cx: Cx) -> io::Result<Opened<UdpLink>> {
         let dialer = self.dialer();
         let peers = self.peers(server, cx).await?;
         let peer = *peers
@@ -461,8 +452,8 @@ impl Connector {
             let session = via_outbound(&name, dialer.bind_udp(&name, &dest)).await?;
             return Ok(Opened::Link(UdpLink::Session { session, peer }));
         }
-        if let Some(result) = self.local(peer, req, cx).await {
-            return result.map(Opened::Reply);
+        if let Some(result) = self.local(peer, cx) {
+            return result.map(Opened::Local);
         }
         let sock = self.shared.sockets.bind_udp(peer.ip(), &self.opts())?;
         // Connected, so a server that is down answers with a refusal at once rather

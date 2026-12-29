@@ -20,6 +20,8 @@ mod simple_obfs;
 mod simple_obfs_server;
 mod singmux;
 mod v2ray_plugin;
+#[cfg(test)]
+mod wire_gate;
 pub mod ws;
 mod xhttp;
 

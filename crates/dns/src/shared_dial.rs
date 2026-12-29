@@ -6,6 +6,10 @@ use concord_common::resets::overtaken;
 use concord_common::shared;
 use concord_common::sync::lock;
 use tokio::sync::watch;
+use tokio::time::timeout_at;
+
+use crate::client::{by_deadline, timed_out};
+use crate::dialer::Cx;
 
 #[derive(Clone)]
 enum Outcome {
@@ -113,6 +117,7 @@ impl<T> SharedDial<T> {
 
     pub(crate) async fn exchange<D, X, R>(
         &self,
+        cx: Cx,
         live: impl Fn(&T) -> bool,
         dial: impl Fn() -> D,
         round_trip: impl Fn(Arc<T>) -> X,
@@ -124,8 +129,14 @@ impl<T> SharedDial<T> {
     {
         let mut may_retry = true;
         loop {
-            let session = self.get(&live, dial()).await?;
-            match round_trip(session.value.clone()).await {
+            let session = by_deadline(cx, self.get(&live, dial())).await?;
+            let answer = timeout_at(cx.deadline, round_trip(session.value.clone()));
+            let Ok(answer) = answer.await else {
+                // Not closed: other queries may be waiting on it, and the last of them closes it.
+                self.take_if_same(&session.value);
+                return Err(timed_out());
+            };
+            match answer {
                 Ok(answer) => return Ok(answer),
                 Err(err) => {
                     close(self.take_if_same(&session.value));

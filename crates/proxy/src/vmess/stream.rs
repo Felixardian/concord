@@ -1126,9 +1126,9 @@ pub(super) mod tests {
     #[tokio::test]
     async fn none_tcp_passes_writes_through_without_chunking_and_keeps_handshake_coalescing() {
         let inner_req = BufferRequirements {
-            mtu: 0,
             front: 16,
             rear: 8,
+            ..BufferRequirements::default()
         };
         let mut inner = RecordingStream::new(inner_req);
         inner.pending_once = true;
