@@ -1,10 +1,10 @@
 # Reference Choices
 
 What mature implementations chose for the tuning values and the architecture Concord also has to choose, so a
-change starts from them instead of searching again (`rules.md`, "Behaviour Against mihomo"). Each row names the
-reference file, path relative to its repository or Go module. Values are pinned to the versions below; re-read the
-reference before relying on a value in a change, and update the row in the same commit when a reference or Concord
-moves.
+change starts from them instead of searching again. `rules.md` says which reference settles what: "Behaviour Against
+mihomo" for configuration, wire and edge behaviour, "Structure And Tuning" for the rest. Each row names the reference
+file, path relative to its repository or Go module. Values are pinned to the versions below; re-read the reference
+before relying on a value in a change, and update the row in the same commit when a reference or Concord moves.
 
 ## Entry Shape
 
@@ -24,8 +24,8 @@ commit. xtask's
 
 - mihomo Alpha `d46a8e8b` with `easytier-go v0.0.0-20261111015056-2abb1676b475` (`go.mod:9`), the EasyTier outbound
   reference, and EasyTier `2abb1676`, the `easytier-core` revision Concord links.
-- mihomo `v1.19.33` (`3f27ef39`), the bench's Go client. Its protocol libraries are the versions pinned in its
-  `go.mod`: `metacubex/sing v0.5.8`, `sing-shadowsocks2 v0.2.8`, `sing-vmess v0.2.5`, `sing-mux v0.3.12`,
+- mihomo `v1.19.33` (`3f27ef39`), the bench's server and its mihomo client. Its protocol libraries are the versions
+  pinned in its `go.mod`: `metacubex/sing v0.5.8`, `sing-shadowsocks2 v0.2.8`, `sing-vmess v0.2.5`, `sing-mux v0.3.12`,
   `smux 20260105030934`, `yamux 20250918083631`, `sing-quic 20260904234848`, `quic-go v0.61.1-0.20260727080200`,
   `sing-tun v0.4.28`, `wireguard-go 20250820062549`, `tailscale 20260821153257` with `tailscale-wireguard-go 20260725073821` (mihomo's; Concord's own Tailscale library
   builds from the pair sing-box `v1.15.0-beta.1` pins, `sagernet/tailscale v1.106.3-sing-box-1.15-mod.1` with
@@ -43,7 +43,7 @@ commit. xtask's
   - **X25519 (`aws-lc-rs 1.19.0`)**: `vless/encryption` and `shadowquic/jls` use `aws-lc-rs 1.19.0` `agreement::PrivateKey::from_private_key(&X25519, &raw)` (`Send + Sync`, `src/agreement.rs:230-231,315-327`), `compute_public_key()` (`:395-421`), and `agree()` (`:861-887`), removing the workspace's direct `x25519-dalek 3.0.0` dependency (it remains transitive via `age` and `gotatun`). Both key import and public-key export are fallible in `aws-lc-rs`, `agree()` returns an error on all-zero shared secrets, and `vless/encryption/server.rs` (`open_relays`) keeps its explicit `raw[31] > 127` high-bit check on inbound static relays prior to `agree()` (locked by `vless::encryption::tests::aws_lc_x25519_matches_rfc7748_and_rejects_low_order_points`, positive/negative control in `vless::encryption::server::tests::relay_x25519_high_bit_set_closes_with_zero_bytes`, and `shadowquic::jls::tests::scripted_x25519_matches_rfc7748_repeats_across_dual_imports_and_rejects_bad_peers`).
 - mihomo Alpha `d46a8e8b` and TrustTunnel/TrustTunnel `5fc89cd5`, the TrustTunnel references for behaviour and for the wire.
 - mihomo Alpha `d46a8e8b`, the server-side TLS ECH reference (`component/ech/key.go` and `listener/{sing_vmess,sing_vless,trojan,anytls,hysteria2_realm}/server.go`).
-- sing-box `v1.15.0-alpha.13` (`824dbcf`), the TUN reference (`performance.md`), with the versions its `go.mod` pins:
+- sing-box `v1.15.0-alpha.13` (`824dbcf`), the reference core (`performance.md`), with the versions its `go.mod` pins:
   sing-tun `611d83b7`, sing `v0.9.7-0.20261023115510` (`03a6cce6`), sing-anytls `580984e4`,
   sing-shadowsocks2 `a69d1086`.
 - naiveproxy `v154.0.8037.49-5` (`d04efe1e`), the NaiveProxy protocol owner and the `naive` outbound's wire reference:
@@ -83,9 +83,12 @@ commit. xtask's
 ### Reference by area
 
 Read the path a reference takes by default; a fallback or an optional variant in the same tree is not its choice.
-Where mihomo and sing-box differ on tuning, architecture or I/O, sing-box leads; wire and configuration behaviour
-follow mihomo (`rules.md`, "Behaviour Against mihomo"). Compare at the same position: where Concord's host supplies
-something, read the reference's path for a host that supplies it.
+Compare at the same position: where Concord's host supplies something, read the reference's path for a host that
+supplies it.
+
+A row or entry, here or in the linked files, that names mihomo alone answers for configuration, wire and edge behaviour.
+For structure or a value, a change that touches the area reads sing-box's counterpart first and adds it to the entry,
+with how mihomo differs, or says that sing-box has none.
 
 | Area | Reference to read | Default path, not to be confused with |
 |---|---|---|

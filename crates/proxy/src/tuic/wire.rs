@@ -313,6 +313,13 @@ pub(crate) fn packet(version: Version, part: &Fragment<'_>) -> io::Result<Vec<u8
     Ok(out)
 }
 
+/// Sets the packet id of a framed [`packet`]. A v4 packet carries none.
+pub(crate) fn set_packet_id(version: Version, frame: &mut [u8], packet: u16) {
+    if let (Version::V5, Some(id)) = (version, frame.get_mut(4..6)) {
+        id.copy_from_slice(&packet.to_be_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

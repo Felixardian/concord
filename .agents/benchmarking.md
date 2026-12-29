@@ -1,6 +1,6 @@
 # Benchmarking
 
-`tools/bench` (`concord-bench`) measures Concord's data path against mihomo and against Concord built from another
+`tools/bench` (`concord-bench`) measures Concord's data path against other cores and against Concord built from another
 commit. Every protocol case runs the same one-node profile with a `MATCH` rule on every core. A mihomo process
 serves its protocol listeners; sing-box serves Hysteria v1.
 
@@ -18,6 +18,12 @@ cargo xtask bench --full --base <ref> --mihomo /path/to/mihomo --sing-box /path/
   `--no-baseline` skips it. A clean tree against its own `HEAD` measures the noise floor.
 - `go`: the mihomo binary as a client, from `--mihomo`, `CONCORD_BENCH_MIHOMO` or `MIHOMO`. Without one only the
   `direct` case runs.
+
+`performance.md` (The Standard) gives the reference core a case is judged against; the `go` arm above is mihomo. A
+sing-box client arm (`NAME=singbox:PATH`) runs the `direct`, `trojan-tls`, plain Shadowsocks (no plugin, no mux) and
+`naive` cases. That the tool cannot run the others on sing-box is a limit of the tool and does not change the reference
+core: where that is sing-box, a mihomo arm is a diagnostic and the comparison stays owed. The labels in a report do not
+know the rule: it calls a mihomo arm through SOCKS a reference.
 
 `--only a,b` picks cases and `--secs S` sets the measurement window. Any other argument goes through to `concord-bench
 run`: `--only hysteria2 --workloads tcp-up` measures one cell, and `--rounds 8` tightens the intervals. `concord-bench
@@ -76,8 +82,8 @@ sysctl, a socket or other object held for the process) applies to every arm whil
 one call reads close to zero. Holding one UDP_GRO socket per process keeps the kernel's UDP encapsulation keys from
 flipping on each per-connection QUIC socket: run against `main` in one call, `main` stopped flipping as well and
 stream-one `tcp-crr` read flat, while separate calls showed -22% CPU per connection. Measure such a change with each
-Concord arm in its own call, every call with the Go reference, the calls alternating order from round to round, and
-check that `main` still shows the gap against Go of its own calls before reading candidate against `main`.
+Concord arm in its own call, every call with the reference arm, the calls alternating order from round to round, and
+check that `main` still shows the gap against that arm of its own calls before reading candidate against `main`.
 
 `--server NAME=concord:PATH --server NAME=mihomo:PATH` compares servers instead of clients. Give exactly one `--core`,
 the client of every arm; `--mihomo` is not needed. Each arm's server runs its binary on the same
@@ -99,21 +105,20 @@ port, because SELinux does not let the shell user create socket files.
 
 On Linux, Android and Windows, the CPUs the harness may use are split between the four roles
 (`--cpus core=0-1,server=2-3,origin=4,client=5-7` sets them explicitly). The fastest CPUs, by `cpuinfo_max_freq`, go to
-the core under test, so on a big.LITTLE phone it gets the big cores. Go's `GOMAXPROCS` and Concord's worker count both
-follow the mask, so both cores get the same number of threads. Windows sets the mask right after spawning and passes
-`GOMAXPROCS` and `TOKIO_WORKER_THREADS` explicitly, because a mask cannot be inherited there and is set only after both
-cores have read their CPU count.
+the core under test, so on a big.LITTLE phone it gets the big cores. A Go core's `GOMAXPROCS` and Concord's worker count
+both follow the mask, so both cores get the same number of threads. Windows sets the mask right after spawning and
+passes `GOMAXPROCS` and `TOKIO_WORKER_THREADS` explicitly, because a mask cannot be inherited there and is set only
+after both cores have read their CPU count.
 
 As root on Linux, `--link` moves the server and origin into a separate network namespace behind a veth pair with netem
 shaping: `veth`, `lan` (0.5 ms, 1 Gbit/s), `wan` (40 ms, 300 Mbit/s), `lossy` (80 ms, 100 Mbit/s, 1% loss), or
 `rtt=..,rate=..,loss=..`. A preset may be followed by settings (`wan,ts=usec`), and `ts=usec` alone is a plain veth
 with them. The harness and the core run in a second namespace whose default route is the veth. `--tun` sends the load
-through the core's TUN device with `auto-route`. Use a disposable container or VM for these modes. A `--tun` result is
-judged against sing-box on its default Go stack, not against a mihomo TUN arm (`performance.md`): give the Go arm as
-`--core go=singbox:/path/to/sing-box`. The harness writes that core a sing-box configuration with a `tun` inbound that
-names no `stack`, which is sing-tun's Go stack, and translates the `direct`, `trojan-tls` and plain Shadowsocks
-cases (no plugin, no mux); the server stays mihomo for every arm. A mihomo core is refused with `--tun` unless
-`--tun-mihomo` is given, and then it is a diagnostic arm: its entry in `cores` of `results.json` has
+through the core's TUN device with `auto-route`. Use a disposable container or VM for these modes. Give the reference
+arm of a `--tun` run as `--core go=singbox:/path/to/sing-box`. The harness writes that core a sing-box configuration
+with a `tun` inbound that names no `stack`, which is sing-tun's Go stack, and translates the `direct`, `trojan-tls` and
+plain Shadowsocks cases (no plugin, no mux); the server stays mihomo for every arm. A mihomo core is refused with
+`--tun` unless `--tun-mihomo` is given, and then it is a diagnostic arm: its entry in `cores` of `results.json` has
 `"role": "diagnostic"` where a reference has `"reference"` and Concord `"subject"`, and the report marks its
 comparison column as not the reference.
 
@@ -122,23 +127,22 @@ comparison column as not the reference.
 `ss-aes128` `tcp-multi`, and for `trojan-tls`, `vless-tls` and `vmess-ws-tls` `tcp-down`, when they decide landing.
 `snell` shows the same
 per-connection regime over loopback, but `ts=usec` does not move it: its server still sends about 59 non-data segments
-per wire MB there against Go's 14, so Snell keeps the loopback reading. Over loopback or a plain veth with millisecond
-timestamps, receive autotuning opens a fast client's window fully; the server then runs app-limited with an empty send
-queue and sends each record as its own segment, which costs it CPU and throughput, while a slightly slower client keeps
-it receive-window limited and its writes coalesce. Each connection settles in one of the two and stays, so the outcome
-measures the client's read speed against the server rather than its cost, and any probe or `tcp_info` polling on the
-core shifts it. With accurate timestamps the window follows the real RTT and most of the effect goes: on the Linux VM,
-`trojan-tls` with four flows had four of six candidate trials at 0.42-0.48 server CPU-s/GB on a plain veth and one of
-six on `ts=usec`, where candidate and `main` tie at 0.37; `ss-aes128` also settles there (12.6-15.3 non-data segments
-per MB, Go 13.8). It is reduced, not gone, so read single high trials with care. One `trojan-tls` flow does the same:
-a candidate whose socket reads took 34 kB against `main`'s 17 kB was in the small state in six of
-nine loopback `tcp-down` trials against none, at `main`'s rate and 0.46-0.51 server CPU-s/GB against 0.36-0.40, and in
-two of six on `ts=usec` against one. `vless-tls` and `vmess-ws-tls` single flows are
-read the same way: the counters show the same state, one record a packet with the server at a full
-CPU and not held by the receive window. `ts=usec` thins it less there: three of six trials each for that candidate
-against one of six on `trojan-tls` and none for `main`; over loopback it was 20 of 30 trials, 10
-of 30 for `main` and none of 30 for mihomo as the client. No other case's single flow is read
-this way.
+per wire MB there against 14 for mihomo as the client, so Snell keeps the loopback reading. Over loopback or a plain
+veth with millisecond timestamps, receive autotuning opens a fast client's window fully; the server then runs
+app-limited with an empty send queue and sends each record as its own segment, which costs it CPU and throughput, while
+a slightly slower client keeps it receive-window limited and its writes coalesce. Each connection settles in one of the
+two and stays, so the outcome measures the client's read speed against the server rather than its cost, and any probe or
+`tcp_info` polling on the core shifts it. With accurate timestamps the window follows the real RTT and most of the
+effect goes: on the Linux VM, `trojan-tls` with four flows had four of six candidate trials at 0.42-0.48 server CPU-s/GB
+on a plain veth and one of six on `ts=usec`, where candidate and `main` tie at 0.37; `ss-aes128` also settles there
+(12.6-15.3 non-data segments per MB, mihomo 13.8). It is reduced, not gone, so read single high trials with care. One
+`trojan-tls` flow does the same: a candidate whose socket reads took 34 kB against `main`'s 17 kB was in the small state
+in six of nine loopback `tcp-down` trials against none, at `main`'s rate and 0.46-0.51 server CPU-s/GB against
+0.36-0.40, and in two of six on `ts=usec` against one. `vless-tls` and `vmess-ws-tls` single flows are read the same
+way: the counters show the same state, one record a packet with the server at a full CPU and not held by the receive
+window. `ts=usec` thins it less there: three of six trials each for that candidate against one of six on `trojan-tls`
+and none for `main`; over loopback it was 20 of 30 trials, 10 of 30 for `main` and none of 30 for mihomo as the client.
+No other case's single flow is read this way.
 
 `tcp-multi` decides landing on `--cpus core=0-1,server=2-4,origin=5,client=6-7`, three CPUs for the server; every
 other workload keeps `core=0-1,server=2-3,origin=4,client=5-7`, and a `tcp-multi` run on that plan is still reported,
@@ -148,10 +152,10 @@ the limit, so the run measures the server in that state and not the core. A slow
 the server waiting on the receive window and gets large packets. `--net-counters` shows which of the two a trial was:
 the limiting side has its CPUs busy, and `server_link_rwnd_held_flows` is all the flows when it is the core. On
 `ts=usec` with 8 flows, AnyTLS with two server CPUs ran at 26.4 Gbit/s
-against Go's 28.4 with the server at 1.96 CPUs, no flow held by the window, 11 KB per packet and Jain 0.675; with three
-it ran at 32.7 against 29.0 with the core at 2.00 CPUs, all eight flows held, 48 KB per packet and Jain 1.000, and Go
-did not move. Fairness and the slowest flow are judged on the three-CPU plan and are not exempt. Snell's server stays
-the limit with three CPUs too.
+against mihomo's 28.4 with the server at 1.96 CPUs, no flow held by the window, 11 KB per packet and Jain 0.675; with
+three it ran at 32.7 against 29.0 with the core at 2.00 CPUs, all eight flows held, 48 KB per packet and Jain 1.000, and
+mihomo did not move. Fairness and the slowest flow are judged on the three-CPU plan and are not exempt. Snell's server
+stays the limit with three CPUs too.
 
 `hysteria-brutal`, `hysteria2-brutal` and `shadowquic-brutal` set 100 Mbit/s in both directions on the client and
 server. Use them with `--link wan`, `--link lossy` or an explicit link; the ordinary `hysteria2` case uses BBR.
@@ -165,7 +169,7 @@ UDP-over-TCP. Their reference is a sing-box client arm (`NAME=singbox:PATH`, a r
 verification, so it trusts the bench server's certificate; Concord skips verification as it does for the other cases.
 
 `vless-h2-tls` is served by sing-box's VLESS inbound over its HTTP transport, since mihomo's VLESS listener has no
-HTTP/2 transport, so it needs `--sing-box` as well; the clients are Concord and mihomo as usual.
+HTTP/2 transport, so it needs `--sing-box` as well; the clients are Concord and mihomo.
 
 A second Linux machine on the same host may take the link-bound runs while the main VM measures: a plan whose
 `--link` sets a rate (`lossy`, `wan`, or `rate=` of at most 300 Mbit/s) and that runs only `tcp-down`, `tcp-up`,
@@ -184,10 +188,10 @@ while the VM measured. So on the second machine:
 
 The RR rule comes from a shadow of a twelve-round Hysteria2 Brutal `lossy` `tcp-rr` series, run on the second machine
 with the main VM's binaries and order while the VM was busy, idle or mixed. RR p50 and transactions per second were as
-steady as on the VM (run-to-run CV at most 1.6% against 1.5%), and their verdicts against `main` and Go agreed with the
-VM's. RR p99 did not hold: one round's Go p99 was 93.6 ms against 202.8-212.6 ms in the other eleven (Go p99 CV 16.0%
-against 1.5%), and the candidate against `main` came out better there, 0.956 [0.787, 1.000], where the VM's interval
-spanned one.
+steady as on the VM (run-to-run CV at most 1.6% against 1.5%), and their verdicts against `main` and mihomo agreed with
+the VM's. RR p99 did not hold: one round's mihomo p99 was 93.6 ms against 202.8-212.6 ms in the other eleven (mihomo p99
+CV 16.0% against 1.5%), and the candidate against `main` came out better there, 0.956 [0.787, 1.000], where the VM's
+interval spanned one.
 
 The two machines differ in kernel, scheduler and CPU count, so never compare numbers across them, and keep a series
 on the machine it started on.
@@ -219,12 +223,12 @@ the harness.
 
 The same accounting shows on the other VMs and in any lightly loaded reading, and it reaches the peer server's CPU as
 much as the core's. Over `--link lossy` and `--link wan` on the Linux VM the loops cut the server's CPU per GB about
-fourfold in both arms, and Concord's excess over Go on TUIC and ShadowQUIC Brutal from 10-12% to 2-6%; they also raised
-both arms' packets to the server per MB by about half, so by the rule above that pass does not judge, and the VM cannot
-settle such a gap within 5%. On the macOS VM at `--origin-rate 1000`, one lowest-priority loop cut both arms' server
-CPU per GB by 70% and moved ss-aes128 from 9% above Go to 2% below. That loop, started by hand as
-`nice -n 20 perl -e 'while (1) { select(undef, undef, undef, 0) }'`, is what `--keep-awake` runs on macOS, one per
-CPU. For Windows see Windows.
+fourfold in both arms, and Concord's excess over mihomo on TUIC and ShadowQUIC Brutal from 10-12% to 2-6%; they also
+raised both arms' packets to the server per MB by about half, so by the rule above that pass does not judge, and the VM
+cannot settle such a gap within 5%. On the macOS VM at `--origin-rate 1000`, one lowest-priority loop cut both arms'
+server CPU per GB by 70% and moved ss-aes128 from 9% above mihomo to 2% below. That loop, started by hand as `nice -n 20
+perl -e 'while (1) { select(undef, undef, undef, 0) }'`, is what `--keep-awake` runs on macOS, one per CPU. For Windows
+see Windows.
 
 The loops are not a control everywhere. They leave connection-rate and request-response gaps standing: TUN
 single-queue `tcp-rr` cost 47% more CPU per transaction than sing-box without them and 56% with them, while both arms'
@@ -234,12 +238,12 @@ and paced runs, run both passes, and report both.
 
 ### The 1 Gbit/s group
 
-CPU efficiency against Go is read with both cores held to the same rate (`performance.md`): `--link rate=1000mbit`
-with no added delay, `tcp-down` and `tcp-up`, `--duration 30`, at least 6 rounds, `--fresh-cores --net-counters`, on
-the main VM, with a same-run Go arm. Read the core's and the server's CPU per GB there. It is a reading of its own, not
-the full-speed one scaled down: through SOCKS the core runs at 0.03 to 0.4 of a CPU and pays per small batch and per
-wakeup. The cap is on the far leg, so the two directions differ too: a download reaches the core packet by packet as
-netem releases it, and an upload is read from an uncapped near leg and written into the capped link.
+CPU efficiency against the reference core is read with both cores held to the same rate (`performance.md`): `--link
+rate=1000mbit` with no added delay, `tcp-down` and `tcp-up`, `--duration 30`, at least 6 rounds, `--fresh-cores
+--net-counters`, on the main VM, with a same-run reference arm. Read the core's and the server's CPU per GB there. It is
+a reading of its own, not the full-speed one scaled down: through SOCKS the core runs at 0.03 to 0.4 of a CPU and pays
+per small batch and per wakeup. The cap is on the far leg, so the two directions differ too: a download reaches the core
+packet by packet as netem releases it, and an upload is read from an uncapped near leg and written into the capped link.
 
 A cell is valid when both arms' on-link rate is at least 95% of the cap and their payload rates differ by under 1%.
 netem counts bytes on the wire, headers and the protocol's framing included, so read the on-link rate from the link
@@ -249,7 +253,7 @@ counters (payload rate × bytes per packet × packets per payload MB, `link_to_c
 
 The window is 30 s because 10 s does not hold a steady reading on a netem cap. Over six rounds of 10 s the core's CPU
 per GB ranged over 16% to 127% of its median in nine of ten cells, mostly one or two rounds 50% to 100% above a tight
-cluster, and on three of five uploads the ratio to Go could not separate 20%. With 30 s the range was 2% to 10% and
+cluster, and on three of five uploads the ratio to mihomo could not separate 20%. With 30 s the range was 2% to 10% and
 the ratio's interval about two points either side (`direct` and `trojan-tls`).
 
 On the VM the group runs twice, without and with `--keep-awake`, and both passes are reported. A capped run is the
@@ -269,26 +273,27 @@ another regime: the origin under-supplies the server, which then writes small bu
 server backlogged. The levels do not transfer (`ss-aes128` download, Concord: 2.79 CPU-s/GB for the core and 3.18 for
 the server under the origin's cap, 1.63 and 0.48 under netem's), so never compare a figure across the two.
 
-## Fixed Go references
+## Fixed references
 
-A fixed reference stands in for the same-run Go arm when Concord is compared against Go. It holds only for the
-bench binary, Go client, server, kernel, plan shape and link it was measured with; a run that differs in any of
-them cannot use it. It is built from at least four runs spanning at least an hour, kept only when every gate
-metric's run medians vary by at most 3% and drift by at most 2% from the first to the last run on a line fitted
-over time (from six runs, also no rank trend), and its value is the best of those medians (highest throughput,
-fairness and slowest flow; lowest CPU and latency), with the range of the medians beside it. The values are collected
-by script from the Go arms of finished runs, one record per group with the runs behind it, and are never typed in.
+A fixed reference stands in for the same-run reference arm (`performance.md`, The Standard). It holds only for the bench
+binary, reference client, server, kernel, plan shape and link it was measured with; a run that differs in any of them
+cannot use it. It is built from at least four runs spanning at least an hour, kept only when every gate metric's run
+medians vary by at most 3% and drift by at most 2% from the first to the last run on a line fitted over time (from six
+runs, also no rank trend), and its value is the best of those medians (highest throughput, fairness and slowest flow;
+lowest CPU and latency), with the range of the medians beside it. The values are collected by script from the reference
+arms of finished runs, one record per group with the runs behind it, and are never typed in.
 
 Read Concord's 95% interval against it: wholly better is not behind, wholly worse is behind, and an interval that
-touches the value or the reference's range needs a same-run Go arm before it decides anything. A run that uses a
-fixed reference still measures Go on one cell; if that cell falls outside the reference's range, the run is read
-against same-run Go instead. `main` is never a fixed reference: it moves with every merge and drifts as much as Go
-across runs.
+touches the value or the reference's range needs a same-run reference arm before it decides anything. A run that uses a
+fixed reference still measures the reference core on one cell; if that cell falls outside the reference's range, the run
+is read against a same-run arm instead. `main` is never a fixed reference: it moves with every merge and drifts as much
+as another core across runs.
 
-The first usable group is Hysteria2 Brutal `tcp-rr` on `lossy`, on the main VM (one bench build, mihomo `v1.19.33` as
-client and server, kernel 7.0.0-42, the RR series' plan shape), from six runs over 244 minutes: p99 209.78 ms, p50
-86.70 ms, 11.191 transactions per second, 949.4 us of CPU per transaction, each with a run-to-run CV of at most 2.45%
-and a drift of at most 1.61%. The same case on the second machine is a separate group and is not usable.
+No group of sing-box has been collected. The one group there is comes from mihomo arms, and sing-box has Hysteria2, so
+it is a diagnostic and decides nothing: Hysteria2 Brutal `tcp-rr` on `lossy`, on the main VM (one bench build, mihomo
+`v1.19.33` as client and server, kernel 7.0.0-42, the RR series' plan shape), from six runs over 244 minutes: p99 209.78
+ms, p50 86.70 ms, 11.191 transactions per second, 949.4 us of CPU per transaction, each with a run-to-run CV of at most
+2.45% and a drift of at most 1.61%. The same case on the second machine is a separate group and is not usable.
 
 ## Workloads
 
@@ -329,16 +334,16 @@ probing a broken core or case that accepts connections without moving payload by
 warmup trial) waits up to `--first-byte-timeout`; lower the flag or pass `0` to keep full runs short. Background
 loads under `--background` run with `first_byte_timeout = 0` so a stalled background load still fails the trial.
 
-The `mitm-*` cases are tiers of Concord's MITM, all DIRECT, for Concord cores only (mihomo has no MITM): `mitm-off`
-(no section), `mitm-pass` (on, the origin not listed), `mitm` (the origin decrypted, no rule acting on requests),
-`mitm-route` and `mitm-rewrite` (`--mitm-rules N`, default 100, URL-REGEX routing rules or url-rewrite lines that never
-match), `mitm-script` (an http-request script that changes nothing on every request) and `mitm-modules` (every module
-of the corpus `CONCORD_MODULE_CORPUS` names at build time on, or of the samples in `crates/config/tests/data/modules`
-without it (`commands.md`), the remote files each reads served by the origin, `--mitm-resource-bytes N`
-each, default 16384, as scripts and jq filters the core compiles; every other connection is rejected, so nothing leaves
-the machine, and with 0 the files fail at once). The origin makes a CA per run and signs its own certificate with it; the core reads it
-from `<home>/mitm`, and the client trusts only it. On these cases `idle` holds HTTPS connections after one exchange.
-Neither tier lists them; name them with `--cases`.
+The `mitm-*` cases are tiers of Concord's MITM, all DIRECT, for Concord cores only (neither sing-box nor mihomo has
+MITM): `mitm-off` (no section), `mitm-pass` (on, the origin not listed), `mitm` (the origin decrypted, no rule acting on
+requests), `mitm-route` and `mitm-rewrite` (`--mitm-rules N`, default 100, URL-REGEX routing rules or url-rewrite lines
+that never match), `mitm-script` (an http-request script that changes nothing on every request) and `mitm-modules`
+(every module of the corpus `CONCORD_MODULE_CORPUS` names at build time on, or of the samples in
+`crates/config/tests/data/modules` without it (`commands.md`), the remote files each reads served by the origin,
+`--mitm-resource-bytes N` each, default 16384, as scripts and jq filters the core compiles; every other connection is
+rejected, so nothing leaves the machine, and with 0 the files fail at once). The origin makes a CA per run and signs its
+own certificate with it; the core reads it from `<home>/mitm`, and the client trusts only it. On these cases `idle`
+holds HTTPS connections after one exchange. Neither tier lists them; name them with `--cases`.
 
 The `quick` tier is the SOCKS part of the representative set (`performance.md` has the rest).
 The origin paces `--origin-rate` and the client `--client-rate` in bursts of about a millisecond; without
@@ -374,8 +379,8 @@ Two counters on Linux serve the mechanism-count and targeted-signal layers of `p
 
 - `vfs_reads_per_mb`, `vfs_writes_per_mb` and the bytes per call, from `/proc/<pid>/io`. They count the read and write
   families that pass through the VFS (`read`, `readv`, `write`, `writev`, `sendfile`); `recv*`, `send*` and `splice`
-  on a socket are not counted. Rust's `TcpStream` reads with `recv` and writes with `write`, while Go reads and writes
-  with `read` and `write`, so compare these only between builds that use the same calls.
+  on a socket are not counted. Rust's `TcpStream` reads with `recv` and writes with `write`, while a Go core reads and
+  writes with `read` and `write`, so compare these only between builds that use the same calls.
 - `far_*` and `near_*`, from the `tcp_info` of the core's own sockets at the two edges of the window. The near leg is
   the connections the core accepted on its mixed port; the far leg is every other TCP socket it holds, to the server or,
   for `direct`, to the origin. `*_rx_segment_bytes` and `*_tx_segment_bytes` are the mean size of the data segments
@@ -389,15 +394,15 @@ Two counters on Linux serve the mechanism-count and targeted-signal layers of `p
 `syscalls:sys_enter_*` and `raw_syscalls:sys_enter` tracepoints with `perf_event_open` in counting mode, so the
 binaries are unchanged: `syscalls_per_mb` (all calls), `sys_<name>_per_mb` for the read, write, recv, send, splice,
 `epoll_pwait`, `epoll_pwait2` and `futex` families (on Linux 5.11+, Concord's timed waits count under
-`sys_epoll_pwait2_*` while untimed waits and Go's poller count under `sys_epoll_pwait_*`, so sum the two when comparing
-total epoll waits across cores), `recv_calls_per_mb` and `send_calls_per_mb`, `socket_bytes_per_recv_call` and
-`socket_bytes_per_send_call` (the core's TCP bytes from the socket counters divided by those calls; left out when
-the core called `splice`, since those bytes pass through neither), and the same with a `server_` prefix. `tcp-rr`
-and `tcp-crr` report the call counts per transaction and per connection instead (`syscalls_per_conn`,
-`sys_<name>_per_conn`, `recv_calls_per_conn`, and `_per_tx` likewise), and `quiet` reports `_per_min`. Threads started
-after a window opens are not counted. While any syscall tracepoint is on, every system call on the machine takes the
-kernel's slow entry path, so CPU and rates from such a run are not comparable with a run without it; use it for the
-counts only.
+`sys_epoll_pwait2_*` while untimed waits and the Go runtime's poller count under `sys_epoll_pwait_*`, so sum the two
+when comparing total epoll waits across cores), `recv_calls_per_mb` and `send_calls_per_mb`,
+`socket_bytes_per_recv_call` and `socket_bytes_per_send_call` (the core's TCP bytes from the socket counters divided by
+those calls; left out when the core called `splice`, since those bytes pass through neither), and the same with a
+`server_` prefix. `tcp-rr` and `tcp-crr` report the call counts per transaction and per connection instead
+(`syscalls_per_conn`, `sys_<name>_per_conn`, `recv_calls_per_conn`, and `_per_tx` likewise), and `quiet` reports
+`_per_min`. Threads started after a window opens are not counted. While any syscall tracepoint is on, every system call
+on the machine takes the kernel's slow entry path, so CPU and rates from such a run are not comparable with a run
+without it; use it for the counts only.
 
 `--net-counters` (Linux) is a diagnostic for the bulk TCP workloads that reads kernel state at the two edges of each
 window and never inside it, at the instants the socket counters above are already read:
@@ -426,8 +431,8 @@ subject (the first `--core`) relative to each other core, with the 95% interval 
 and ≈ that the difference is not significant: the interval spans zero, the exact Mann-Whitney p is at least 0.05, or the
 difference is under 2%. A run that decides anything has at least 5 rounds. With 3 a side the smallest possible p is 0.1,
 so nothing could ever count as significant. With 4 a side it is 0.029, enough only for differences that never overlap:
-read on their first 4 rounds, past runs found about four in five of the cells their full rounds showed behind Go. A
-4-round run is a targeted signal only; for a close call, raise `--rounds`.
+read on their first 4 rounds, past runs found about four in five of the cells their full rounds showed behind the other
+core (which one is unverified). A 4-round run is a targeted signal only; for a close call, raise `--rounds`.
 
 `server_cores`, `origin_cores` and `client_cores` show which process limited a throughput: when one of them uses all
 the CPUs it was given, the core under test was not the limit.
@@ -459,50 +464,51 @@ failure as a change's.
 In a Windows VM, protocols whose mihomo server paces itself with short timers are measured partly on how promptly
 Windows fires the server's timers, and that depends on the other processes, the core under test included. mieru over TCP
 sleeps 100 µs on the server after every 32 KiB it queues, and that sleep sets its per-session rate. The QUIC servers
-(tuic, hysteria2) wait for their pacer's 1 ms timer. A Go client keeps vCPU 0, where Windows expires timers, awake, and
-its own fine-grained timers wake the system more often. A client that parks idle threads does neither, so the same
-server fires the same timers later. In one run, the server's 100 µs sleep averaged 1.1 ms under the Go client and 2.3 ms
-under Concord. For the QUIC cases, the server with a fine clock described further down decides. Before reading a
-Windows gap on mieru as the core's own cost, rerun with an idle-priority busy loop pinned to CPU 0. In our runs that cut
-Concord's deficit on mieru and the QUIC cases from about 50% to 5-20%. What remained still showed up in the server's
-per-chunk sleep and pacer queue, not in the core:
+(tuic, hysteria2) wait for their pacer's 1 ms timer. A client on the Go runtime keeps vCPU 0, where Windows expires
+timers, awake, and its own fine-grained timers wake the system more often. A client that parks idle threads does
+neither, so the same server fires the same timers later. In one run, the server's 100 µs sleep averaged 1.1 ms under
+mihomo as the client and 2.3 ms under Concord. For the QUIC cases, the server with a fine clock described further down
+decides. Before reading a Windows gap on mieru as the core's own cost, rerun with an idle-priority busy loop pinned to
+CPU 0. In our runs that cut Concord's deficit on mieru and the QUIC cases from about 50% to 5-20%. What remained still
+showed up in the server's per-chunk sleep and pacer queue, not in the core:
 
 ```bat
 start /low /affinity 1 powershell -NoProfile -Command "while ($true) {}"
 ```
 
 One busy vCPU matters beyond timer-paced servers. With such a loop pinned to vCPU 5 instead, `vmess-grpc-tls`
-`tcp-up`, whose plain non-blocking writer stalls for a timer tick against Concord, read 26% below Go instead of 79%.
-`tcp-crr` did not move toward Go: ss-aes128 and trojan-tls tied without the loop and trailed by 13% with it, and tuic
-trailed by 22% either way.
+`tcp-up`, whose plain non-blocking writer stalls for a timer tick against Concord, read 26% below mihomo instead of 79%.
+`tcp-crr` did not move toward mihomo: ss-aes128 and trojan-tls tied without the loop and trailed by 13% with it, and
+tuic trailed by 22% either way.
 
 The peer server's CPU in a capped download is the same effect. At `--origin-rate 1000` the mihomo server, the same
-binary in both arms, read 20% (ss-aes128) and 28% (vmess) more CPU per GB under Concord than under Go, in pairs whose
-rates were within 1%. With the loop on vCPU 5 it read 2% less and 3% more, and cost 25-58% as much in both arms. With
-`--keep-awake`, a loop on each of the six vCPUs, it read 12% and 7% less, and every pair's rates were within 1%. A
+binary in both arms, read 20% (ss-aes128) and 28% (vmess) more CPU per GB under Concord than under mihomo, in pairs
+whose rates were within 1%. With the loop on vCPU 5 it read 2% less and 3% more, and cost 25-58% as much in both arms.
+With `--keep-awake`, a loop on each of the six vCPUs, it read 12% and 7% less, and every pair's rates were within 1%. A
 kernel trace of one pair without a loop showed the same work run more slowly: the server made the same system calls
 per MB in both arms (153 `NtDeviceIoControlFile` for ss-aes128), each took 38-50% longer under Concord, and its user
-time was a third longer. Concord's core and the load generator use less CPU than Go's, so the VM is idler in Concord's
-arm; what makes an idler VM slower was not found. In the one pair that carried it, a loop timing 15 000 register
-operations on the server's vCPU ran faster in Concord's arm, so it is not the speed of plain computation. Read a server
-CPU difference from a capped Windows run only in the pass with the loops, and report both passes. The harness has no
-context switch counts on Windows, so the pass with `--keep-awake` was checked only for both arms holding the cap, not
-for the batching the Linux loops can cause.
+time was a third longer. Concord's core and the load generator use less CPU than mihomo's, so the VM is idler in
+Concord's arm; what makes an idler VM slower was not found. In the one pair that carried it, a loop timing 15 000
+register operations on the server's vCPU ran faster in Concord's arm, so it is not the speed of plain computation. Read
+a server CPU difference from a capped Windows run only in the pass with the loops, and report both passes. The harness
+has no context switch counts on Windows, so the pass with `--keep-awake` was checked only for both arms holding the cap,
+not for the batching the Linux loops can cause.
 
 A background process does what the loop does, to whichever arm it lands on: in windows where one used 0.2 to 1 vCPU,
 every role's CPU per GB fell to between a third and a half. The VM therefore has Defender's real-time protection,
 Windows Update, search indexing and telemetry switched off. In one pass before that 10 of 12 pairs missed the 1% rate
 match; in one after it 5 of 6 matched.
 
-Measure `tuic`, `hysteria2` and `hysteria2-brutal` against a server with a fine clock. Go reads time on Windows from
-`InterruptTime`, which advances only at a clock interrupt: with vCPU 0 idle the stock server's clock stepped every
-1.6-2.5 ms beside Concord and every 0.56 ms beside the Go client. mihomo's BBR samples delivery rate and refills its
-pacer on that clock, so beside Concord it estimated far less bandwidth: `tuic` and `hysteria2` `udp-stream` read 43-49%
-below Go, and the `udp-rr` p99 after a bulk transfer 5 ms against 0.4 ms. Against a server whose quic-go reads the
-ARM64 counter, with nothing else changed, none of those three cases trailed by more than 2% in `udp-stream` rate or had
-a longer p99 after the bulk transfer, vCPU 0 idle or busy. `hysteria2-brutal`'s `udp-stream` p99 stayed about twice Go's
-with it busy. These figures are from the Windows 11 ARM64 VM (build 10.0.26300.9974), mihomo `v1.19.33` as server and
-Go client, five alternating rounds of `udp-rr`, `udp-stream`, `udp-rr` for each state of vCPU 0.
+Measure `tuic`, `hysteria2` and `hysteria2-brutal` against a server with a fine clock. The Go runtime reads time on
+Windows from `InterruptTime`, which advances only at a clock interrupt: with vCPU 0 idle the stock server's clock
+stepped every 1.6-2.5 ms beside Concord and every 0.56 ms beside mihomo as the client. mihomo's BBR samples delivery
+rate and refills its pacer on that clock, so beside Concord it estimated far less bandwidth: `tuic` and `hysteria2`
+`udp-stream` read 43-49% below mihomo, and the `udp-rr` p99 after a bulk transfer 5 ms against 0.4 ms. Against a server
+whose quic-go reads the ARM64 counter, with nothing else changed, none of those three cases trailed by more than 2% in
+`udp-stream` rate or had a longer p99 after the bulk transfer, vCPU 0 idle or busy. `hysteria2-brutal`'s `udp-stream`
+p99 stayed about twice mihomo's with it busy. These figures are from the Windows 11 ARM64 VM (build 10.0.26300.9974),
+mihomo `v1.19.33` as server and as the other client, five alternating rounds of `udp-rr`, `udp-stream`, `udp-rr` for
+each state of vCPU 0.
 
 That server is mihomo `v1.19.33` with `tools/bench/patches/quic-go-fine-clock.patch` applied to its quic-go, for
 Windows on ARM64 only. Build it on any host:
@@ -525,7 +531,7 @@ target\release\concord-bench.exe run --mihomo mihomo-fine-clock.exe --core conco
 ```
 
 Its results do not compare with ones taken against a stock server, which holds both arms back: with vCPU 0 idle `tuic`
-`udp-stream` read 34 Mbit/s for Concord and 70 for Go, against 230 and 192 in the same setup with the fine clock.
+`udp-stream` read 34 Mbit/s for Concord and 70 for mihomo, against 230 and 192 in the same setup with the fine clock.
 
 Connection-rate cases exhaust the VM's ephemeral ports on Windows defaults: 16 384 dynamic ports from 49152, TIME_WAIT
 held 120 s, and no loopback reuse such as Linux's `tcp_tw_reuse=2` (the Linux VM has 28 232 ports, 32768-60999, and a
@@ -581,8 +587,8 @@ CPUs it was given means the server was the limit.
 **Inside an app.** `--attach` measures a core that is already running in an app's process instead of starting one.
 That process may also do the app's UI work, so leave the app in the background while it measures. Only the workloads
 that leave the core as they found it run in this mode. Two apps cannot hold the VPN at the same time, so to compare an
-app built on Concord with one built on mihomo, measure each in its own run and compare them with
-`concord-bench compare go/results.json rs/results.json --base-core go --new-core rs`.
+app built on Concord with one built on another core (for the reference, SFA, sing-box's own app), measure each in its
+own run and compare them with `concord-bench compare go/results.json rs/results.json --base-core go --new-core rs`.
 
 Through the app's mixed port, with the origin on the device, as the shell user (`<package>` is the app's package
 name):

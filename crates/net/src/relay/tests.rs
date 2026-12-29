@@ -1359,7 +1359,7 @@ impl Stream for FramedSink {
     }
 }
 
-async fn wait_queued(socket: &tokio::net::TcpStream, bytes: usize) {
+pub(super) async fn wait_queued(socket: &tokio::net::TcpStream, bytes: usize) {
     let mut peeked = vec![std::mem::MaybeUninit::<u8>::uninit(); bytes];
     loop {
         socket.readable().await.unwrap();

@@ -1,6 +1,6 @@
 # Behaviour checklist
 
-An embedding host relies on behaviour that no method signature shows. This file lists such items and the test that holds each one. The first items were drawn up when Concord was checked against the Go core's control protocol, so many method and field names in the Behaviour column are that protocol's; `schema/api.json` is Concord's protocol, where `config.setup` is `config.apply`, `listener.start` is `engine.start`, `proxy.list` is `proxy.groups` and the event queue is `events.watch`. Tests are named as `crate::path::name`; a name without a crate prefix lives in the same file as the row above it.
+An embedding host relies on behaviour that no method signature shows. This file lists such items and the test that holds each one. The first items were drawn up when Concord was checked against the control protocol of FlClash's Go core, a mihomo fork ("the Go protocol" below), so many method and field names in the Behaviour column are that protocol's; `schema/api.json` is Concord's protocol, where `config.setup` is `config.apply`, `listener.start` is `engine.start`, `proxy.list` is `proxy.groups` and the event queue is `events.watch`. Tests are named as `crate::path::name`; a name without a crate prefix lives in the same file as the row above it.
 
 Status values:
 

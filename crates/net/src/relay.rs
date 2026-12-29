@@ -7,14 +7,16 @@ use std::time::Duration;
 
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
 use concord_common::{Attached, BoxStream, Stream};
-use concord_platform::{SEND_TCP_VECTORED, SplicePipe};
+use concord_platform::{BATCH_TCP_COPY, SEND_TCP_VECTORED, SplicePipe};
 use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tokio::task::coop::poll_proceed;
 use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::sync::CancellationToken;
 
+mod gather;
 mod stack;
+use gather::Gather;
 use stack::{Attach, attach};
 
 // Matches the kernel's UIO_FASTIOV: a bounded batch keeps imported iovecs on its stack.
@@ -187,6 +189,7 @@ struct Half {
     total: u64,
     need_flush: bool,
     bulk: Bulk,
+    gather: Gather,
 }
 
 impl Half {
@@ -201,6 +204,7 @@ impl Half {
             total: 0,
             need_flush: false,
             bulk: Bulk::Unused,
+            gather: Gather::default(),
         }
     }
 
@@ -421,6 +425,15 @@ impl Half {
                     Moved::Eof => Poll::Ready(Ok(DirectStep::Continue)),
                     Moved::Unavailable => Poll::Ready(Ok(DirectStep::Fallthrough)),
                 };
+            }
+            if BATCH_TCP_COPY
+                && self.total >= gather::AFTER
+                && let Some(dst) = writer.tcp()
+            {
+                return Poll::Ready(Ok(match ready!(self.gather.poll_copy(cx, src, dst))? {
+                    Some(moved) => self.record_direct_io(moved, meter),
+                    None => DirectStep::Fallthrough,
+                }));
             }
             if let Some(direct) = writer.direct() {
                 let moved = ready!(direct.poll_recv_from(cx, src))?;

@@ -231,9 +231,10 @@ The quick tier is the SOCKS part of the representative set (`direct`, `ss-aes128
 `hysteria2`; `performance.md` has the rest); the full tier covers every case and workload. The tier lists live in
 `tools/bench/src/plan.rs` so a tier always measures the same thing. `--only`, `--workloads`, `--rounds` and `--secs`
 narrow or tighten a run; `concord-bench list` prints cases, workloads and tiers;
-`concord-bench compare <base.json> <new.json>` compares two runs. Use an upstream mihomo build; a fork that leaves listeners to its host app cannot serve.
-Running it, Windows and Android: `.agents/benchmarking.md`. What a result must show and the pitfalls:
-`.agents/performance.md`.
+`concord-bench compare <base.json> <new.json>` compares two runs. `--mihomo` gives the server, and a mihomo arm beside
+Concord. Use an upstream build; a fork that leaves listeners to its host app cannot serve. Running it, Windows and
+Android, and which cases the tool can run on sing-box: `.agents/benchmarking.md`. The core a result is judged against,
+what it must show and the pitfalls: `.agents/performance.md`.
 
 Run nothing else on the machine while a bench measures, and a full run only on a quiet host.
 

@@ -11,7 +11,7 @@ use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
-use super::{Encoder, Opener, ReadHeader};
+use super::{Encoder, Opener, ReadHeader, Unframe};
 use crate::node::Egress;
 
 pub(crate) struct Watch {
@@ -47,17 +47,22 @@ fn retiring(err: io::Error) -> io::Error {
     }
 }
 
-fn poll_send_connected(
+fn poll_send_connected<T>(
     cx: &mut Context<'_>,
     socket: &UdpSocket,
-    wire: &[u8],
-) -> Poll<io::Result<()>> {
-    let mut sent = ready!(socket.poll_send(cx, wire));
-    // A pending ICMP error fails the next send, which sends nothing and clears it.
-    if matches!(&sent, Err(err) if concord_platform::is_icmp_report(err)) {
-        sent = ready!(socket.poll_send(cx, wire));
+    mut send: impl FnMut() -> io::Result<T>,
+) -> Poll<io::Result<T>> {
+    let mut cleared = false;
+    loop {
+        match send() {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                ready!(socket.poll_send_ready(cx))?;
+            }
+            // A pending ICMP error fails the next send, which sends nothing and clears it.
+            Err(err) if !cleared && concord_platform::is_icmp_report(&err) => cleared = true,
+            sent => return Poll::Ready(sent.map_err(retiring)),
+        }
     }
-    Poll::Ready(sent.map(drop).map_err(retiring))
 }
 
 /// Talks to one relay, whose packets carry the real destination, over a connected socket.
@@ -124,6 +129,18 @@ impl<C: Encoder + Opener> UdpRelay<C> {
         Ok(wire)
     }
 
+    fn poll_send_copied(
+        &self,
+        cx: &mut Context<'_>,
+        socket: &UdpSocket,
+        payload: &[u8],
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        ready!(socket.poll_send_ready(cx))?;
+        let wire = self.frame(payload, dst, 0)?;
+        poll_send_connected(cx, socket, || socket.try_send(wire.as_slice())).map_ok(drop)
+    }
+
     /// Frames `batch` and sends it with one call. A payload the codec leaves unchanged is sent
     /// from where the caller holds it.
     fn poll_send_framed(
@@ -167,18 +184,24 @@ impl<C: Encoder + Opener> UdpRelay<C> {
             start = end;
         }
         let wire = wire.get(..count).unwrap_or_default();
-        let mut cleared = false;
-        loop {
-            match gso.send_connected(socket, wire) {
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                Err(err) if !cleared && concord_platform::is_icmp_report(&err) => {
-                    cleared = true;
-                    continue;
-                }
-                sent => return Poll::Ready(sent.map_err(retiring)),
-            }
-            ready!(socket.poll_send_ready(cx))?;
+        poll_send_connected(cx, socket, || gso.send_connected(socket, wire))
+    }
+
+    fn poll_send_in_place(
+        &self,
+        cx: &mut Context<'_>,
+        socket: &UdpSocket,
+        unframe: Unframe<C>,
+        pkt: &mut PacketBuf,
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        ready!(socket.poll_send_ready(cx))?;
+        self.codec.encode(pkt, dst)?;
+        let sent = poll_send_connected(cx, socket, || socket.try_send(pkt.as_slice()));
+        if sent.is_pending() {
+            unframe(&self.codec, pkt)?;
         }
+        sent.map_ok(drop)
     }
 }
 
@@ -193,14 +216,18 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
         if self.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let below = match &self.carrier {
-            Carrier::Socket(..) => 0,
-            Carrier::Session(session) => session.headroom(),
-        };
-        let mut wire = self.frame(pkt.as_slice(), dst, below)?;
         match &self.carrier {
-            Carrier::Socket(socket, _) => poll_send_connected(cx, socket, wire.as_slice()),
+            Carrier::Socket(socket, _) => {
+                let front = self.codec.headroom().min(PacketBuf::DEFAULT_HEADROOM);
+                match self.codec.unframe() {
+                    Some(unframe) if pkt.headroom() >= front => {
+                        self.poll_send_in_place(cx, socket, unframe, pkt, dst)
+                    }
+                    _ => self.poll_send_copied(cx, socket, pkt.as_slice(), dst),
+                }
+            }
             Carrier::Session(session) => {
+                let mut wire = self.frame(pkt.as_slice(), dst, session.headroom())?;
                 session.poll_send_with(cx, ticket, &mut wire, &self.relay_addr)
             }
         }
@@ -310,8 +337,10 @@ impl<C: Encoder + Opener> PacketSession for UdpRelay<C> {
             return Poll::Ready(Err(io::ErrorKind::Unsupported.into()));
         };
         if let [one] = batch {
-            let wire = self.frame(one.payload, &Address::Socket(one.dst), 0)?;
-            return poll_send_connected(cx, socket, wire.as_slice()).map_ok(|()| 1);
+            let dst = Address::Socket(one.dst);
+            return self
+                .poll_send_copied(cx, socket, one.payload, &dst)
+                .map_ok(|()| 1);
         }
         self.poll_send_framed(cx, socket, gso, batch)
     }

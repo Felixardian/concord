@@ -929,7 +929,7 @@ The package archive checksum is `e2065b026dbe4f47048eca384adf07f693bf901050d80ab
   streams over independently owned transport halves. The reader preserves response authentication and the sent
   request nonce; the writer retains its handshake and cipher state. Mutable transport access lets ciphertext
   already accepted from a caller-owned buffer drain before a subsequent encrypted write after splitting.
-- `src/relay/tcprelay/aead.rs`, `src/relay/tcprelay/aead_2022.rs`, `src/relay/tcprelay/crypto_io.rs`, `proxy_stream/client.rs`:
+- `src/relay/tcprelay/aead.rs`, `src/relay/tcprelay/aead_2022.rs`, `src/relay/tcprelay/crypto_io.rs`, `proxy_stream/client.rs`, `proxy_stream/server.rs`:
   an opt-in owned write.
   Once a writer's startup bytes have drained (the classic AEAD salt and address; the AEAD-2022 authenticated header
   and EIH), `EncryptedWriter::encrypt_in_place` seals one normal record in caller-owned length/payload/tag space.

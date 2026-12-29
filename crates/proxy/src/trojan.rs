@@ -174,10 +174,19 @@ impl Encoder for TrojanFrames {
             out.extend_from_slice(pkt.as_slice());
             return Ok(());
         }
+        self.encode_slice_into(pkt.as_slice(), dst, out)
+    }
+
+    fn encode_slice_into(
+        &self,
+        payload: &[u8],
+        dst: &Address,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
         let mark = out.len();
-        let framed = pkt
-            .as_slice()
+        let framed = payload
             .chunks(MAX_PACKET)
+            .chain(payload.is_empty().then_some(payload))
             .try_for_each(|chunk| -> io::Result<()> {
                 let len =
                     u16::try_from(chunk.len()).map_err(|_| io::Error::other("chunk too long"))?;

@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use concord_common::serve::{InboundCx, Peer, ServeFuture};
-use concord_common::{Address, InboundKind, PacketBuf};
+use concord_common::{Address, InboundKind};
 use concord_config::listener::{Hysteria2Obfs, Hysteria2Server};
 use concord_quic::{Brutal, ObfsSpec, QuicStream, Sessions, SwitchFactory, bbr_window};
 use concord_transport::server::stamp_date;
@@ -35,7 +35,7 @@ use super::mux::Mux;
 use super::packets::{IdleSession, IdleTimer, UdpSender};
 use super::quic::{self, BoundSocket, QuicServer};
 use super::{ServerEnv, ServerError, TlsSetup, bounded, flows, packets, user};
-use crate::hysteria2::udp::{HEADROOM, Sender};
+use crate::hysteria2::udp::Sender;
 use crate::hysteria2::wire::{
     MAX_UDP, UdpMessage, padding, parse_udp, read_tcp_request, tcp_response,
 };
@@ -475,21 +475,17 @@ impl Conn {
 pub(super) struct TimedSender(pub(super) Sender, pub(super) IdleTimer);
 
 impl UdpSender for TimedSender {
-    fn poll_send_with(
+    fn poll_send(
         &self,
         _cx: &mut Context<'_>,
         _ticket: Option<&mut concord_common::waiters::Ticket>,
-        pkt: &mut PacketBuf,
+        payload: &[u8],
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        let res = Sender::send(&self.0, pkt, dst);
+        let res = Sender::send(&self.0, payload, dst);
         if res.is_ok() {
             self.1.touch();
         }
         Poll::Ready(res)
-    }
-
-    fn headroom(&self) -> usize {
-        HEADROOM
     }
 }

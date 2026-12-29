@@ -18,7 +18,7 @@ const SLAB_LIMIT: usize = 64;
 
 /// Tokio worker threads, read once from the runtime that first returns a buffer. Each worker
 /// can release a full batch, so the shared overflow holds one batch per worker.
-pub(crate) fn workers() -> usize {
+pub fn workers() -> usize {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     match WORKERS.get() {
         Some(workers) => *workers,
@@ -272,6 +272,25 @@ pub trait PacketSession: Send + Sync {
         target: UdpTarget,
     ) -> Poll<io::Result<()>> {
         self.poll_send_with(cx, ticket, pkt, &Address::Socket(target.addr))
+    }
+
+    /// [`poll_send_with`](Self::poll_send_with) for a payload the caller keeps. A session that
+    /// frames into a buffer of its own reads `payload` from where it is; any other keeps what it
+    /// copied in `copy`, which the caller passes again with the same payload after `Pending`.
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        let pkt = copy.get_or_insert_with(|| {
+            let mut pkt = PacketBuf::with_headroom(self.headroom());
+            pkt.extend_from_slice(payload);
+            pkt
+        });
+        self.poll_send_with(cx, ticket, pkt, dst)
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>>;

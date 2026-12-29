@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::serve::{InboundCx, Peer, ServeFuture};
-use concord_common::{Address, InboundKind, PacketBuf};
+use concord_common::{Address, InboundKind};
 use concord_config::listener::TuicServer;
 use concord_quic::{CONN_WINDOW, ObfsSpec, SERVER_STREAMS, STREAM_WINDOW, Sessions, Transport};
 use quinn::{AsyncUdpSocket, Incoming, VarInt};
@@ -474,14 +474,14 @@ fn tuic_session(
 }
 
 impl UdpSender for Sender {
-    fn poll_send_with(
+    fn poll_send(
         &self,
         cx: &mut std::task::Context<'_>,
         ticket: Option<&mut concord_common::waiters::Ticket>,
-        pkt: &mut PacketBuf,
+        payload: &[u8],
         dst: &Address,
     ) -> std::task::Poll<io::Result<()>> {
-        Sender::poll_send_with(self, cx, ticket, pkt.as_slice(), dst)
+        Sender::poll_send_with(self, cx, ticket, payload, dst)
     }
 
     fn close(&self) {
@@ -494,7 +494,7 @@ mod tests {
     use std::sync::Mutex;
 
     use bytes::Bytes;
-    use concord_common::{PacketSession, PacketSessionExt, Tasks};
+    use concord_common::{PacketBuf, PacketSession, PacketSessionExt, Tasks};
     use concord_config::congestion::{BbrProfile, Congestion};
     use concord_config::listener::TuicServer;
     use indexmap::IndexMap;

@@ -341,10 +341,20 @@ impl PacketSession for ShadowPackets {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
+        self.poll_send_slice(cx, ticket, &mut None, pkt.as_slice(), dst)
+    }
+
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
         if self.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let payload = pkt.as_slice();
         if payload.len() > usize::from(u16::MAX) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

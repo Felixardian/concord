@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll};
@@ -13,7 +13,8 @@ use concord_common::{
     next_conn, open_udp_assoc,
 };
 use futures_util::FutureExt;
-use tokio::io::AsyncReadExt;
+use socket2::SockRef;
+use tokio::io::{AsyncReadExt, Interest};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::coop::consume_budget;
@@ -129,7 +130,8 @@ impl RelayOut {
         &self,
         cx: &mut Context<'_>,
         ticket: Option<&mut Ticket>,
-        data: &[u8],
+        header: &[u8],
+        payload: &[u8],
     ) -> Poll<io::Result<()>> {
         let Some(mut active) = self.active() else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -141,7 +143,11 @@ impl RelayOut {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
         let mut notify_writer = false;
-        let poll = poll_try_send(socket.try_send_to(data, target), || {
+        let sent = socket.try_io(Interest::WRITABLE, || {
+            let parts = [IoSlice::new(header), IoSlice::new(payload)];
+            SockRef::from(&*socket).send_to_vectored(&parts, &target.into())
+        });
+        let poll = poll_try_send(sent, || {
             notify_writer = self.waiters.register(ticket, cx.waker());
         });
         if matches!(poll, Poll::Ready(Ok(()))) {
@@ -197,16 +203,16 @@ impl SocksUdpReply {
         let Some(out) = self.out.upgrade() else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
-        let header = match addr_len(from) {
+        let len = match addr_len(from) {
             Ok(len) => 3 + len,
             Err(err) => return Poll::Ready(Err(err)),
         };
-        let mut packet = PacketBuf::with_headroom(header.min(MAX_UDP_HEADER));
-        packet.extend_from_slice(payload);
-        let mut writer = Writer::new(packet.prepend(header));
+        let mut header = [0; MAX_UDP_HEADER];
+        let header = header.get_mut(..len).unwrap_or_default();
+        let mut writer = Writer::new(header);
         writer.put(&[0, 0, 0]);
         write_addr(&mut writer, from);
-        out.poll_send(cx, ticket, packet.as_slice())
+        out.poll_send(cx, ticket, header, payload)
     }
 }
 
@@ -898,7 +904,7 @@ mod tests {
                 let cx = &mut Context::from_waker(Waker::noop());
                 lock(&out.active).client = Some("127.0.0.1:53".parse().unwrap());
                 assert!(matches!(
-                    out.poll_send(cx, None, b"late"),
+                    out.poll_send(cx, None, b"", b"late"),
                     Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe
                 ));
             }

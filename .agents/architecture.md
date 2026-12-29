@@ -80,7 +80,8 @@ The control crates take what they need below `api` from the crate that owns it: 
 7. Relay: `net/src/relay.rs` drives both directions in one task. Each ordinary read borrows a pooled buffer with a
    32 KiB fallback, reader/writer MTU sizing and writer headroom; the owner returns after the write. A bare TCP sink
    can batch eight owned reads without copying their payloads, draining on source Pending, EOF or error. Two bare
-   TCP sockets use `splice` from the first byte on Linux; a netstack connection to a direct socket is attached so the
+   TCP sockets use `splice` from the first byte on Linux, and on Windows move batches of up to 512 KiB once a
+   direction has carried 512,000 bytes (`net/src/relay/gather.rs`); a netstack connection to a direct socket is attached so the
    stack moves bytes itself with no relay task. After one side's EOF the relay shuts the other's write side and runs
    until the open direction ends on its own, with no timer.
 
@@ -191,8 +192,8 @@ What the engine runs has one of three lifetimes, and a new service picks one:
   MITM's scheduled scripts. An apply opens them only while the core runs. Android's TUN comes and
   goes with `tun.start` and `tun.stop` instead, and its stop ends the run.
 
-A stop leaves established connections relaying. A new service starts and stops where the Go core's counterpart does;
-a departure needs a reason the Go behaviour is wrong for the host and an entry in `reference-choices.md`, as
+A stop leaves established connections relaying. A new service starts and stops where mihomo's counterpart does; a
+departure needs a reason mihomo's behaviour is wrong for the host and an entry in `reference-choices.md`, as
 `dns.listen` has. `engine::lifecycle_tests` walks apply, start, stop and start again and fails when a port or a
 task begun by a start outlives the stop.
 

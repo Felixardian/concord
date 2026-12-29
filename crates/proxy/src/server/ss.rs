@@ -4,19 +4,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use concord_common::serve::{
     DatagramSeal, DatagramService, InboundCx, Opened, Peer, ServeFuture, StreamService,
 };
-use concord_common::{
-    Address, BoxStream, ClockOffset, InboundKind, PacketBuf, PeekedStream, Stream,
-};
+use concord_common::{Address, BoxStream, ClockOffset, InboundKind, PacketBuf, PeekedStream};
 use concord_config::listener::SsServer;
 use concord_transport::{ObfsMode, wrap_simple_obfs_server};
 use shadowsocks::config::{ServerType, ServerUser, ServerUserManager};
@@ -24,13 +20,13 @@ use shadowsocks::context::{Context as SsContext, SharedContext};
 use shadowsocks::crypto::{CipherCategory, CipherKind};
 use shadowsocks::relay::socks5::Address as SsAddress;
 use shadowsocks::relay::tcprelay::proxy_stream::server::ProxyServerStream;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 use super::front::AuthFront;
 use super::mux::{Mux, MuxServe};
 use super::{ServerError, bounded, flows, obfs_mode, user};
-use crate::ss::crypto::{SsKey, parse_method};
+use crate::ss::crypto::{ServerStream, SsKey, parse_method};
 use crate::ss::udp::wire::{
     self as udp, Cipher2022, EcbKey, Header2022, Legacy, Open2022, PacketIds, Scheme, Seal2022,
 };
@@ -205,7 +201,7 @@ impl Ss {
     async fn handshake(
         &self,
         mut stream: BoxStream,
-    ) -> Option<(SsStream, Address, Option<Arc<str>>)> {
+    ) -> Option<(ServerStream<BoxStream>, Address, Option<Arc<str>>)> {
         let (mut server, named) = match &self.keys {
             Keys::One { key, .. } => (
                 ProxyServerStream::from_stream(self.context.clone(), stream, self.kind, key),
@@ -237,7 +233,11 @@ impl Ss {
                 .and_then(|candidate| user(candidate.name())),
             _ => named,
         };
-        Some((SsStream(server), from_ss(dst), named))
+        Some((
+            ServerStream::from_inner(server, self.kind),
+            from_ss(dst),
+            named,
+        ))
     }
 }
 
@@ -292,41 +292,6 @@ impl StreamService for Shadowed {
                 ss.serve_stream(stream, signed, peer, cx, mux)
             })
     }
-}
-
-struct SsStream(ProxyServerStream<BoxStream>);
-
-impl AsyncRead for SsStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for SsStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
-
-/// The cipher hides what the stream beneath could hand out.
-impl Stream for SsStream {
-    concord_common::stream_policy!(default: all);
 }
 
 /// A client's AEAD-2022 session as the server answers it: the server's own session id and
@@ -1447,5 +1412,94 @@ mod tests {
         assert_ne!(renewed.conn, old_conn);
         assert_eq!(renewed.dst, dst);
         assert_eq!(lock(&kept.sessions).by_id.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tcp_handshake_returns_in_place_requirements_for_aead_and_passthrough_for_none() {
+        use concord_common::Stream;
+        use concord_common::stream_buffer::{BufferRequirements, ReadBufferOptions};
+        use tokio::io::AsyncWriteExt;
+
+        use crate::ss::crypto::{ClientStream, new_context};
+
+        for (cipher, password, expected_req) in [
+            (
+                "aes-128-gcm",
+                "secret",
+                BufferRequirements {
+                    front: 18,
+                    rear: 16,
+                    mtu: 0x3FFF,
+                },
+            ),
+            (
+                CIPHER,
+                IPSK,
+                BufferRequirements {
+                    front: 18,
+                    rear: 16,
+                    mtu: 0xFFFF,
+                },
+            ),
+            ("none", "secret", BufferRequirements::default()),
+        ] {
+            let def = SsServer {
+                cipher: cipher.into(),
+                password: password.into(),
+                users: Default::default(),
+                udp: false,
+                simple_obfs: None,
+                security: None,
+                mux: Default::default(),
+            };
+            let ss = build(&def, &Arc::default(), &Arc::default()).unwrap();
+            let kind = parse_method(cipher).unwrap();
+            let key = SsKey::new(kind, password).unwrap();
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let mut client = ClientStream::new(
+                near,
+                new_context(),
+                &key,
+                &Address::new("example.test", 443),
+            );
+            let payload: Vec<u8> = (0..65_536).map(|i| (i & 0xFF) as u8).collect();
+            let client_task = async {
+                client.write_all(b"go").await.unwrap();
+                client.flush().await.unwrap();
+                let mut got = Vec::new();
+                client.read_to_end(&mut got).await.unwrap();
+                got
+            };
+            let server_task = async {
+                let (mut stream, dst, user) = ss.handshake(Box::new(far)).await.unwrap();
+                assert_eq!(dst, Address::new("example.test", 443), "{cipher}");
+                assert!(user.is_none(), "{cipher}");
+                assert_eq!(stream.write_requirements(), expected_req, "{cipher}");
+                let mut req = [0u8; 2];
+                stream.read_exact(&mut req).await.unwrap();
+                assert_eq!(&req, b"go");
+
+                let opts =
+                    ReadBufferOptions::for_copy(Default::default(), stream.write_requirements())
+                        .unwrap();
+                let mut rest = payload.as_slice();
+                while !rest.is_empty() {
+                    let mut buf = opts.take_for_read(32_768, 0).unwrap();
+                    let take = rest.len().min(buf.spare_mut().len());
+                    buf.spare_mut()[..take].copy_from_slice(&rest[..take]);
+                    buf.advance(take).unwrap();
+                    rest = &rest[take..];
+                    while !buf.is_empty() {
+                        let n = std::future::poll_fn(|cx| stream.poll_write_buffer(cx, &mut buf))
+                            .await
+                            .unwrap();
+                        assert!(n > 0);
+                    }
+                }
+                stream.shutdown().await.unwrap();
+            };
+            let (got, ()) = tokio::join!(client_task, server_task);
+            assert_eq!(got, payload, "{cipher}");
+        }
     }
 }

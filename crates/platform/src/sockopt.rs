@@ -9,6 +9,10 @@ use socket2::{Protocol, Socket};
 /// own: on Linux std's vectored TCP write uses writev, unlike its signal-safe scalar send.
 pub const SEND_TCP_VECTORED: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
+/// Whether a long copy between two TCP sockets moves batches of buffers: Windows has no splice, and
+/// fewer, larger calls cost it less CPU per byte.
+pub const BATCH_TCP_COPY: bool = cfg!(windows);
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn send_tcp_vectored(
     stream: &tokio::net::TcpStream,

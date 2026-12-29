@@ -10,9 +10,6 @@ use concord_quic::{DatagramHub, Inbox, Sessions};
 use super::wire::{MAX_UDP, UdpHeader, parse_udp, put_udp_header, udp_header_len};
 use crate::quic::InboxSlot;
 
-/// A domain of 255 bytes with `:65535`, a two-byte length and the fixed header.
-pub(crate) const HEADROOM: usize = 8 + 2 + 255 + 6;
-
 /// Hands the datagrams of one connection to the session they belong to.
 #[derive(Default)]
 pub(crate) struct Hub {
@@ -61,34 +58,17 @@ impl Sender {
         }
     }
 
-    pub(crate) fn send(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
-        if pkt.len() > MAX_UDP {
+    pub(crate) fn send(&self, payload: &[u8], dst: &Address) -> io::Result<()> {
+        if payload.len() > MAX_UDP {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "datagram too large",
             ));
         }
         let addr = dst.to_string();
-        let header = udp_header_len(&addr);
-        if pkt.len() + header <= self.udp_mtu {
+        if payload.len() + udp_header_len(&addr) <= self.udp_mtu {
             let packet = self.packet_id.fetch_add(1, Ordering::Relaxed);
-            let mut head = Vec::with_capacity(header);
-            put_udp_header(
-                &mut head,
-                &UdpHeader {
-                    session: self.id,
-                    packet,
-                    fragment: 0,
-                    fragments: 1,
-                    addr: &addr,
-                },
-            );
-            pkt.prepend(head.len()).copy_from_slice(&head);
-            let sent = self
-                .conn
-                .send_datagram(Bytes::copy_from_slice(pkt.as_slice()));
-            pkt.consume(head.len());
-            match sent {
+            match self.send_piece(payload, &addr, packet, (0, 1)) {
                 Ok(()) => return Ok(()),
                 Err(quinn::SendDatagramError::TooLarge) => {}
                 Err(err) => return Err(send_error(err)),
@@ -98,7 +78,29 @@ impl Sender {
             .conn
             .max_datagram_size()
             .map_or(self.udp_mtu, |size| size.min(self.udp_mtu));
-        self.send_pieces(pkt.as_slice(), &addr, limit)
+        self.send_pieces(payload, &addr, limit)
+    }
+
+    fn send_piece(
+        &self,
+        piece: &[u8],
+        addr: &str,
+        packet: u16,
+        (fragment, fragments): (u8, u8),
+    ) -> Result<(), quinn::SendDatagramError> {
+        let mut out = Vec::with_capacity(udp_header_len(addr) + piece.len());
+        put_udp_header(
+            &mut out,
+            &UdpHeader {
+                session: self.id,
+                packet,
+                fragment,
+                fragments,
+                addr,
+            },
+        );
+        out.extend_from_slice(piece);
+        self.conn.send_datagram(Bytes::from(out))
     }
 
     fn send_pieces(&self, payload: &[u8], addr: &str, limit: usize) -> io::Result<()> {
@@ -112,20 +114,7 @@ impl Sender {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "datagram too large"))?;
         let packet = self.packet_id.fetch_add(1, Ordering::Relaxed);
         for (index, piece) in pieces.into_iter().enumerate() {
-            let mut out = Vec::with_capacity(udp_header_len(addr) + piece.len());
-            put_udp_header(
-                &mut out,
-                &UdpHeader {
-                    session: self.id,
-                    packet,
-                    fragment: index as u8,
-                    fragments: total,
-                    addr,
-                },
-            );
-            out.extend_from_slice(piece);
-            self.conn
-                .send_datagram(Bytes::from(out))
+            self.send_piece(piece, addr, packet, (index as u8, total))
                 .map_err(send_error)?;
         }
         Ok(())
@@ -177,15 +166,11 @@ impl PacketSession for Hy2Packets {
         if self.incoming.is_closed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        Poll::Ready(self.sender.send(pkt, dst))
+        Poll::Ready(self.sender.send(pkt.as_slice(), dst))
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
         self.incoming.poll_recv(cx, buf)
-    }
-
-    fn headroom(&self) -> usize {
-        HEADROOM
     }
 
     fn close(&self) {

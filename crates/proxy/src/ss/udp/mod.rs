@@ -21,7 +21,7 @@ use self::wire::{TYPE_CLIENT, TYPE_SERVER};
 use super::window::SlidingWindow;
 use crate::addr_codec::{MAX_ADDR_LEN, SOCKS};
 use crate::ctx::Clock;
-use crate::dgram::{Encoder, Opener};
+use crate::dgram::{Encoder, Opener, Unframe};
 use crate::util::{invalid_data, unix_secs};
 
 /// A new server session replaces the current one only once the previous has been silent this long.
@@ -165,6 +165,26 @@ impl SsUdp {
         seal_2022_envelope(ids, &session.seal, pkt)
     }
 
+    fn unframe_2022(&self, pkt: &mut PacketBuf, session: &Session2022) -> io::Result<()> {
+        let params = Open2022 {
+            kind: self.kind,
+            now: self.now(),
+            expected: Header2022::Client,
+        };
+        match &session.seal {
+            Seal2022::Aes {
+                header, identity, ..
+            } => {
+                let skip = 16 * identity.len();
+                pkt.as_mut_slice().copy_within(..16, skip);
+                pkt.consume(skip);
+                let first = identity.first().map_or(header, |(key, _)| key);
+                open_2022_aes(&params, first, pkt, |_| Ok((&self.key, None))).map(drop)
+            }
+            Seal2022::Chacha(cipher) => open_2022_chacha(&params, cipher, pkt).map(drop),
+        }
+    }
+
     fn open_2022(&self, pkt: &mut PacketBuf, session: &Session2022) -> io::Result<Address> {
         let now = self.now();
         let params = Open2022 {
@@ -215,6 +235,13 @@ impl Encoder for SsUdp {
 
     fn prefix(&self, dst: &Address, head: &mut [u8]) -> Option<io::Result<usize>> {
         matches!(self.mode, Mode::Legacy(Legacy::Plain)).then(|| SOCKS.write_into(dst, head))
+    }
+
+    fn unframe(&self) -> Option<Unframe<Self>> {
+        Some(|codec, pkt| match &codec.mode {
+            Mode::Legacy(_) => codec.open(pkt).map(drop),
+            Mode::Session(session) => codec.unframe_2022(pkt, session),
+        })
     }
 }
 

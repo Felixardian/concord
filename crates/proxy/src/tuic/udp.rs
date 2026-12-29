@@ -15,6 +15,7 @@ use crate::quic::{InboxSlot, poll_enqueue};
 
 const WRITER_QUEUE: usize = 64;
 
+/// A packet framed whole but for the id its turn in the queue gives it, and where it goes.
 type Outbound = (Vec<u8>, Address);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -34,6 +35,7 @@ pub(crate) struct Relay {
 /// task owns the unique channel receiver and writes either QUIC datagrams (via
 /// `send_datagram_wait`) or one unidirectional stream per packet.
 pub(crate) struct Sender {
+    assoc: u32,
     relay: Relay,
     queue: mpsc::Sender<Outbound>,
     closed: CancellationToken,
@@ -42,7 +44,7 @@ pub(crate) struct Sender {
 impl Sender {
     pub(crate) fn new(assoc: u32, relay: Relay, conn: &quinn::Connection, tasks: &Tasks) -> Self {
         let conn = conn.clone();
-        Self::start(relay, tasks, |jobs, closed| async move {
+        Self::start(assoc, relay, tasks, |jobs, closed| async move {
             let written = write_queue(jobs, &conn, assoc, relay, &closed, || {}).await;
             if written.is_ok()
                 && let Ok(mut stream) = conn.open_uni().await
@@ -66,13 +68,14 @@ impl Sender {
         on_sent: impl Fn() + Send + 'static,
     ) -> Self {
         let conn = conn.clone();
-        Self::start(relay, tasks, |jobs, closed| async move {
+        Self::start(assoc, relay, tasks, |jobs, closed| async move {
             let write = write_queue(jobs, &conn, assoc, relay, &closed, on_sent);
             let _ = closed.run_until_cancelled(write).await;
         })
     }
 
     fn start<F: Future<Output = ()> + Send + 'static>(
+        assoc: u32,
         relay: Relay,
         tasks: &Tasks,
         writer: impl FnOnce(mpsc::Receiver<Outbound>, CancellationToken) -> F,
@@ -81,6 +84,7 @@ impl Sender {
         let closed = CancellationToken::new();
         tasks.spawn(writer(jobs, closed.clone()));
         Sender {
+            assoc,
             relay,
             queue,
             closed,
@@ -103,7 +107,17 @@ impl Sender {
                 "datagram larger than max-udp-relay-packet-size",
             )));
         }
-        poll_enqueue(&self.queue, cx, ticket, || Ok((data.to_vec(), dst.clone())))
+        poll_enqueue(&self.queue, cx, ticket, || {
+            let whole = Fragment {
+                assoc: self.assoc,
+                packet: 0,
+                total: 1,
+                id: 0,
+                addr: Some(dst),
+                data,
+            };
+            Ok((wire::packet(self.relay.version, &whole)?, dst.clone()))
+        })
     }
 
     /// Refuses further packets and wakes parked senders.
@@ -140,12 +154,13 @@ async fn write_queue(
                 continue;
             }
         };
-        let Some((data, dst)) = job else {
+        let Some((mut frame, dst)) = job else {
             return Ok(());
         };
         let packet = packet_id;
+        wire::set_packet_id(relay.version, &mut frame, packet);
         packet_id = packet_id.wrapping_add(1);
-        let mut write = pin!(write_packet(conn, assoc, relay, packet, &data, &dst));
+        let mut write = pin!(write_packet(conn, assoc, relay, packet, frame.into(), &dst));
         let wrote = loop {
             tokio::select! {
                 biased;
@@ -168,25 +183,12 @@ async fn write_packet(
     assoc: u32,
     relay: Relay,
     packet: u16,
-    data: &[u8],
+    frame: Bytes,
     dst: &Address,
 ) -> Result<usize, ()> {
     if relay.mode == UdpMode::Datagram {
-        return send_native(conn, assoc, relay, packet, data, dst).await;
+        return send_native(conn, assoc, relay, packet, frame, dst).await;
     }
-    let Ok(frame) = wire::packet(
-        relay.version,
-        &Fragment {
-            assoc,
-            packet,
-            total: 1,
-            id: 0,
-            addr: Some(dst),
-            data,
-        },
-    ) else {
-        return Ok(0);
-    };
     let mut stream = conn.open_uni().await.map_err(|_| ())?;
     match stream.write_all(&frame).await {
         Ok(()) => {
@@ -203,45 +205,26 @@ async fn send_native(
     assoc: u32,
     relay: Relay,
     packet: u16,
-    data: &[u8],
+    frame: Bytes,
     dst: &Address,
 ) -> Result<usize, ()> {
-    let whole = |addr: Option<&Address>| {
-        wire::packet(
-            relay.version,
-            &Fragment {
-                assoc,
-                packet,
-                total: 1,
-                id: 0,
-                addr,
-                data,
-            },
-        )
-    };
+    let len = frame.len();
     if relay.version == Version::V4 {
-        let Ok(frame) = whole(Some(dst)) else {
-            return Ok(0);
-        };
-        let len = frame.len();
-        return match conn.send_datagram_wait(Bytes::from(frame)).await {
+        return match conn.send_datagram_wait(frame).await {
             Ok(()) => Ok(len),
             Err(quinn::SendDatagramError::TooLarge) => Ok(0),
             Err(_) => Err(()),
         };
     }
+    let overhead = wire::v5_first_overhead(dst);
+    let data = frame.get(overhead..).unwrap_or_default();
     if data.len() <= relay.max_packet {
-        let Ok(frame) = whole(Some(dst)) else {
-            return Ok(0);
-        };
-        let len = frame.len();
-        match conn.send_datagram_wait(Bytes::from(frame)).await {
+        match conn.send_datagram_wait(frame.clone()).await {
             Ok(()) => return Ok(len),
             Err(quinn::SendDatagramError::TooLarge) => {}
             Err(_) => return Err(()),
         }
     }
-    let overhead = wire::v5_first_overhead(dst);
     let room = conn
         .max_datagram_size()
         .map_or(relay.max_packet, |size| size.saturating_sub(overhead))
@@ -480,6 +463,7 @@ mod tests {
 
     fn on_queue(queue: mpsc::Sender<Outbound>) -> Sender {
         Sender {
+            assoc: 1,
             relay: Relay {
                 version: Version::V5,
                 mode: UdpMode::UniStream,

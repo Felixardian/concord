@@ -352,6 +352,15 @@ impl PacketProtocol {
         }
     }
 
+    /// What [`seal`](Self::seal) adds behind a packet; `None` when its length is random.
+    pub(super) fn sealed_tail(&self) -> Option<usize> {
+        match self {
+            PacketProtocol::Plain => Some(0),
+            PacketProtocol::Aes { .. } => Some(8),
+            PacketProtocol::Chain { .. } => None,
+        }
+    }
+
     pub(super) fn open(&self, pkt: &mut PacketBuf) -> io::Result<()> {
         match self {
             PacketProtocol::Plain => Ok(()),

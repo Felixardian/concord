@@ -5,31 +5,35 @@ held to and what goes wrong when measuring.
 
 ## The Standard
 
-- **End goal.** Every bench item beats or ties Go (upstream mihomo as the client). A tie needs a reason shown by data,
-  such as the peer server, the origin or the kernel being the limit.
-- **TUN is compared with sing-box's Go stack.** On the TUN path, Go means sing-box as the client
-  with sing-tun's default stack (`""` or `"go"`), at the version `reference-choices.md` pins. mihomo's TUN, on any
-  stack, is not a reference: a TUN gate against Go, a TUN figure in a known gap and a TUN review entry use the
-  sing-box arm, and a figure from a mihomo TUN arm is labelled as such and decides nothing.
-- **CPU efficiency against Go is read at 1 Gbit/s.** Whether Concord's core or the server costs
-  more CPU per GB than Go is decided with both arms held to the same rate (`benchmarking.md`, The 1 Gbit/s group),
-  for `tcp-down` and `tcp-up`. Throughput, `tcp-multi` and fairness against Go are read at full speed on the
-  three-server-CPU plan, and so are RR, CRR and `udp-stream`. Regressions against `main` are read at full speed,
-  CPU per GB included.
+- **The reference core.** Performance (throughput, CPU per GB, latency, memory and wakeups) is compared with sing-box as
+  the client, alike through SOCKS and over TUN, for inbounds and for outbounds. On TUN it runs sing-tun's default stack
+  (`""` or `"go"`). mihomo takes its place in two cases only: sing-box does not have the feature, or Concord's and
+  sing-box's models of the item differ so far that their figures do not compare. A comparison with mihomo says which of
+  the two it is and shows it with `file:line`; trailing sing-box is not a reason. A mihomo figure may stand beside
+  sing-box's, labelled as mihomo's, and decides nothing. An item neither has is compared with `main` alone. In these
+  documents "the reference core" is the core this rule gives for the item, at the version `reference-choices.md` pins,
+  and "the reference arm" is that core's arm in a run.
+- **End goal.** Every bench item beats or ties the reference core. A tie needs a reason shown by data, such as the peer
+  server, the origin or the kernel being the limit.
+- **CPU efficiency against the reference core is read at 1 Gbit/s.** Whether Concord's core or the server costs more CPU
+  per GB than with the reference core is decided with both arms held to the same rate (`benchmarking.md`, The 1 Gbit/s
+  group), for `tcp-down` and `tcp-up`. Throughput, `tcp-multi` and fairness against it are read at full speed on the
+  three-server-CPU plan, and so are RR, CRR and `udp-stream`. Regressions against `main` are read at full speed, CPU per
+  GB included.
 - **Landing gate for a change.** All of these, from runs in the same session against `main` built from the same tree:
   - its target metric improves against `main`, with the 95% interval excluding zero;
   - no gate metric gets worse against `main` with an interval excluding zero. Gate metrics: throughput, core and
     server CPU per GB, RR p99 and fairness (Jain and the slowest flow). Diagnostics (context switches, p999 and
     other tail extremes, busy-core share, interval variance) do not block on their own; they count only when they
     explain a gate-metric regression, and the review entry lists them;
-  - memory only has to be reasonable: no higher than Go, no growth with connection count or run time, and the same
-    order as `main`. A change in memory against `main` that meets this is recorded in the review entry and as a known
-    gap and does not block, nor does it call for a rerun;
+  - memory only has to be reasonable: no higher than the reference core, no growth with connection count or run time,
+    and the same order as `main`. A change in memory against `main` that meets this is recorded in the review entry and
+    as a known gap and does not block, nor does it call for a rerun;
   - the checks Test Scope in `commands.md` gives its final commit pass, and the bench tier the change's reach calls for
     ran (below).
-  Gaps against Go that `main` already had are known gaps; they do not block the change. A change that lands with any
-  metric worse than `main` (under a rule below, or a reasonable memory change) records each such regression, with its
-  numbers, when it lands (Known Gaps, below).
+  Gaps against the reference core that `main` already had are known gaps; they do not block the change. A change that
+  lands with any metric worse than `main` (under a rule below, or a reasonable memory change) records each such
+  regression, with its numbers, when it lands (Known Gaps, below).
 - **Bench tier by reach.** What the changed code can execute decides the tier, not the size of the diff:
   - *Local*: one protocol, transport or workload path. The quick tier on the cases that run the changed code is the
     last layer; no full tier and no other case. Reach comes from the call paths, not file names: a "VMess-only"
@@ -42,10 +46,10 @@ held to and what goes wrong when measuring.
   - *Global*: code or settings every case runs through, such as the runtime, relay, engine, buffers, allocator, a
     dependency or a build setting all protocols link. Write the predicted side effects (which cases, which metrics,
     which direction) before measuring. When each is predictable, sound in theory and in line with mainstream
-    practice (argued in the review entry; matching mihomo alone is not the test), the quick workloads on the cases
-    the predictions name are enough; otherwise the standard quick tier as well. When those runs have no
-    unexplained regression, the change lands before the full tier, marked as such: the mark names the change, what it
-    reaches, the runs, and the side effects it could still have.
+    practice (argued in the review entry; matching one reference is not the test), the quick workloads on the cases the
+    predictions name are enough; otherwise the standard quick tier as well. When those runs have no unexplained
+    regression, the change lands before the full tier, marked as such: the mark names the change, what it reaches, the
+    runs, and the side effects it could still have.
 - **Heaviest cell first, widen on a surprise.** Within its reach, a plan first measures, for each code path the change
   reaches, the one workload that loads that path hardest (full rate, the most bytes or operations through the changed
   code), plus one control case that does not run it. Other load modes (rate-limited, keep-awake), other cases on the
@@ -71,12 +75,11 @@ held to and what goes wrong when measuring.
   their own (Brutal's loss and tail latency, mieru's download and multi-flow), which the five do not show. The set is
   run in three places only: on a platform that has gathered many landings since it was last measured, in place of the
   full tier; before a release, beta included; and for a toolchain upgrade, on Linux alone (below). A release ships
-  when the set ties or beats Go on every platform's current `main` and each confirmed known issue is fixed or deferred
-  under the rules below. Go is upstream mihomo through SOCKS and sing-box over TUN. Windows has no TUN arm in the
-  bench yet, so its TUN cell is not measured.
+  when the set ties or beats the reference core on every platform's current `main` and each confirmed known issue is
+  fixed or deferred under the rules below. Windows has no TUN arm in the bench yet, so its TUN cell is not measured.
 - **Android is measured on the Linux VM with an Android-shaped build**: its TUN device takes the shape a VpnService
-  descriptor has (one queue, no offload), against the same Go arms as Linux. A phone is
-  used only for a path the VM cannot run.
+  descriptor has (one queue, no offload), against the same reference arm as Linux. A phone is used only for a path the
+  VM cannot run, and the reference rule is the same there.
 - **A toolchain upgrade** (`rust-toolchain.toml` and `rust-version`) is Global and measures the representative set on
   Linux only: one job builds the same commit with the old and the new toolchain as two arms and runs them in the same
   rounds. Windows, macOS and Android are not measured for it; the full gate still runs everywhere it runs for any
@@ -101,45 +104,48 @@ held to and what goes wrong when measuring.
   measured again after landing; it does not block. One with a plausible mechanism is
   explained before landing. The fix's correctness, not a figure, is what it is judged on, so a perf claim still needs
   the standard above.
-- **Go, not `main`, is the target.** A change that leaves Concord more correct or closer to the
-  reference as a whole (protocol behaviour, rate control, the relay's read and write shape as mihomo and sing have
-  it) may land as a staged choice with some gate metrics worse than `main`, when all of these hold:
-  - the review entry gives the argument (specification, the pinned mihomo or sing source, or a measured defect in
-    `main`) and the target metrics it improves;
-  - on each metric worse than `main`, the case still beats or ties Go, or its gap against Go meets the deferral
-    rule below;
+- **The reference core, not `main`, is the target.** A change that leaves Concord more correct or closer to its
+  references as a whole (protocol behaviour, rate control, the relay's read and write shape, each against the reference
+  `rules.md` gives for it) may land as a staged choice with some gate metrics worse than `main`, when all of these hold:
+  - the review entry gives the argument (specification, that reference's pinned source, or a measured defect in `main`)
+    and the target metrics it improves;
+  - on each metric worse than `main`, the case still beats or ties the reference core, or its gap against it meets the
+    deferral rule below;
   - each regression against `main` is recorded as a known gap with its numbers, measurement and next lead.
-  A regression that leaves a case behind Go beyond the deferral rule still blocks.
-  When such a regression has a located cause with a known fix (a writer that does not yet take the new path, say),
-  the change lands without waiting for it. The fix is the same owner's next task, and the known gap names that owner
-  and what reopens it. This never covers correctness, fairness or
-  the slowest flow, or RR p99.
-- **Deferring a gap.** A gap against Go may be set aside, so one hard item does not stall the rest, only when all of
-  these hold:
+  A regression that leaves a case behind the reference core beyond the deferral rule still blocks. When such a
+  regression has a located cause with a known fix (a writer that does not yet take the new path, say), the change lands
+  without waiting for it. The fix is the same owner's next task, and the known gap names that owner and what reopens it.
+  This never covers correctness, fairness or the slowest flow, or RR p99.
+- **Deferring a gap.** A gap against the reference core may be set aside, so one hard item does not stall the rest, only
+  when all of these hold:
   - it is at most 5% on its metric, and throughput, RR p99 and fairness are not behind by more than that;
   - the reason is shown by data (peer server, kernel or origin as the bottleneck, or a measured mechanism), not
     argued in advance;
   - the implementation is the reasonable, idiomatic one.
   A deferred gap is still owed and is recorded as a known gap.
-- **Concurrency-model trade-offs.** Concord aligns wire behaviour with Go and sets I/O scheduling
-  (read and write sizes, batching, wakes, task structure) by Tokio's costs. Across all protocols the aim is to beat
-  Go on nearly every case and lead overall. A gap may stay as a deliberate trade-off, beyond the deferral rule, only
-  when all of these hold:
-  - its cause is the difference between Go's runtime and Tokio's, shown in code and measured, and matching Go there
-    has a clear measured cost elsewhere;
+- **Concurrency-model trade-offs.** Concord takes its wire behaviour from the reference `rules.md` gives for it and sets
+  I/O scheduling (read and write sizes, batching, wakes, task structure) by Tokio's costs. Across all protocols the aim
+  is to beat the reference core on nearly every case and lead overall. A gap may stay as a deliberate trade-off, beyond
+  the deferral rule, only when all of these hold:
+  - its cause is the difference between Go's runtime and Tokio's, shown in code and measured, and matching the reference
+    core there has a clear measured cost elsewhere;
   - it is on CPU, throughput or memory, never on correctness, fairness or the slowest flow, or RR p99; those follow
     the rules above;
   - when the choice is forced, CPU outranks throughput and throughput outranks memory;
-  - no metric falls more than 10% behind Go, and the protocol still leads Go over its cases as a whole.
+  - no metric falls more than 10% behind the reference core, and the protocol still leads it over its cases as a whole.
   A gap that is fixable but not yet fixed, or whose cause is unknown, is not a trade-off. Each trade-off is a row
   under `.agents/reference-choices/deliberate/` and a known gap.
 
 ## Known Gaps
 
-A known gap is a gap against Go, or a regression against `main` accepted at landing, that is still owed. Its record
-gives the numbers, the platform, case and workload that measured them, the reason and the evidence for it, the next
-lead to try, and what would make it urgent. A change that adds or edits a known gap gives that text in its review
-entry. A figure measured on an earlier `main` is measured again before it is read as a gap.
+A known gap is a gap against the reference core, or a regression against `main` accepted at landing, that is still owed.
+Its record gives the numbers, the core, platform, case and workload that measured them, the reason and the evidence for
+it, the next lead to try, and what would make it urgent. A change that adds or edits a known gap gives that text in its
+review entry. A figure measured on an earlier `main` is measured again before it is read as a gap.
+
+A recorded figure, here or in `reference-choices.md`, stays with the core it was measured against. Where that is not the
+reference core for the item, the item is measured against the reference core when it is next worked on, or before the
+next release if that comes first.
 
 ## Iterating On A Change
 
@@ -180,20 +186,20 @@ run agrees is not a stopping rule.
 Size the rounds from the effect sought, not by habit. Take the per-round spread `s` of the paired difference (candidate
 minus `main`, same round) for that metric and case, from an earlier run or a short run of `main` against itself. With
 minimum effect `d`, about `8 × (s / d)²` rounds give an 80% chance that a real effect of `d` shows with its interval
-excluding zero. Plan that many, split by case when long. The minimum effect `d` is at least 5%: the gaps to Go are
+excluding zero. Plan that many, split by case when long. The minimum effect `d` is at least 5%: the known gaps are
 mostly larger, and a smaller effect costs tens of rounds on the one measurement machine. A change worth less than that
-lands on its argument under the Go-target rule above, not on a long run to prove it. A run of more than about 12 rounds
-is argued for before it starts. When a run's interval spans zero and its point is at or beyond the target, the run was
-too small, not a finding of no effect. Record it as underpowered. The next step is a new run sized for it and planned
-before it starts, not more rounds on the same run.
+lands on its argument as a staged choice (The Standard), not on a long run to prove it. A run of more than about 12
+rounds is argued for before it starts. When a run's interval spans zero and its point is at or beyond the target, the
+run was too small, not a finding of no effect. Record it as underpowered. The next step is a new run sized for it and
+planned before it starts, not more rounds on the same run.
 
 ## Evidence
 
 - Compare only within one run: the harness rotates cores per round, so drift hits each alike. Absolute numbers from
   different runs, windows or machines are not comparable.
-- A difference counts when its 95% interval excludes zero. A run that decides landing or a verdict against Go has
-  at least 5 rounds; 4 rounds is a targeted signal only (`benchmarking.md`, Reading the report). For a close call,
-  raise `--rounds` (6 to 12) rather than repeating until one run agrees.
+- A difference counts when its 95% interval excludes zero. A run that decides landing or a verdict against the reference
+  core has at least 5 rounds; 4 rounds is a targeted signal only (`benchmarking.md`, Reading the report). For a close
+  call, raise `--rounds` (6 to 12) rather than repeating until one run agrees.
 - Two release builds of the same commit can differ by about 1.5% in CPU per GB. A change smaller than that is not a
   result on its own.
 - Use `server_cores`, `origin_cores` and `client_cores` before blaming Concord: a role at its CPU limit is the limit.
@@ -219,16 +225,16 @@ before it starts, not more rounds on the same run.
   it crosses 2 MiB. Compare peaks as a median over several processes; a single 2 MiB step is not a regression. The
   harness samples a core by its executable path, since it copies the binary it measures.
 - A VM's numbers drift between runs, and the host's other load (another VM, a build) moves them a lot. Run on a quiet
-  host and compare Concord with `main` only within one run. The Go arm may be left out only for a case listed under
-  "Fixed Go references" in `benchmarking.md`, read as that section says; everywhere else trust same-run ratios only.
+  host and compare Concord with `main` only within one run. The reference arm may be left out only for a case listed
+  under "Fixed references" in `benchmarking.md`, read as that section says; everywhere else trust same-run ratios only.
   A link-bound run on a second machine (`benchmarking.md`) is not such load: in the calibration it moved neither the
   VM's arm ratios nor its single arms. A build on the host is: at nice 19 with two jobs it moved both arms by about
   4%, so builds never overlap a measurement.
 
-- WAN `tuic` `tcp-up`: when the Go arm runs after a Concord arm in the round, its throughput falls to about
-  0.035 Gbit/s and the server's CPU per GB to about 45, in all eleven such rounds over three runs on the Linux VM;
-  run first, Go held 0.285 Gbit/s in six of seven. Cause not examined.
-  Read this cell on the rounds where Go runs first, and add rounds when they are too few.
+- WAN `tuic` `tcp-up`: when a mihomo arm runs after a Concord arm in the round, its throughput falls to about 0.035
+  Gbit/s and the server's CPU per GB to about 45, in all eleven such rounds over three runs on the Linux VM; run first,
+  mihomo held 0.285 Gbit/s in six of seven. Cause not examined. Read a mihomo arm in this cell on the rounds where it
+  runs first, and add rounds when they are too few.
 - `hysteria2` `tcp-crr`: the arm run second in a round costs 7.6% to 8.9% more CPU per connection, whichever arm it
   is (two runs of 12 and 20 fresh 10 s rounds on the Linux VM). A per-round ratio carries that on top of the arm
   effect: twenty rounds read +2.2% [-3.8%, +9.9%]. Alternate the order and take the mean log ratio of each pair of
@@ -254,13 +260,14 @@ before it starts, not more rounds on the same run.
 
 **Android.**
 
-- Bench the core with an upstream mihomo built for the device; a fork that leaves listeners to its host app cannot serve as a bench client.
+- Run the bench's server from an upstream mihomo built for the device; a fork that leaves listeners to its host app can
+  be neither the server nor a client arm.
 - `tcp-crr` depends on `netd` state: the same binary moves between two plateaus. Compare only interleaved results.
 - Throughput on a phone often measures the origin, pinned to a little core, not the proxy. Compare `cycles_per_byte`;
   `cpu_s_per_gb` is masked by frequency scaling (a lightly loaded core is clocked down), unless the policy is set to
-  `performance` for the run. Under `schedutil` Concord was clocked near 0.83 GHz while Go, spinning, stayed near
-  1.4 GHz, so CPU per GB favoured Go; Concord's `cycles_per_byte` was 30-44% lower, and with the policy at
-  `performance` Concord used about 26% less CPU per GB.
+  `performance` for the run. Under `schedutil` a core that sleeps between packets was clocked near 0.83 GHz while one
+  that spins stayed near 1.4 GHz, so CPU per GB favoured the one that spins. Read `cycles_per_byte` beside it, or fix
+  the policy, before comparing two cores on a phone.
 - `core_ctl` can isolate big cores, and binding only to isolated cores fails with `EINVAL`; pick cores that stay
   online (on a Snapdragon 888, `--cpus core=4-5,server=6-7,origin=0,client=1-3`).
 - `libconcord.so` is a `cdylib`, so SIGPIPE is not ignored by a Rust runtime; `concord_start` ignores it, and splice is

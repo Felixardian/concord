@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::addr_codec::SOCKS;
 use crate::ctx::{BuildCtx, BuildError};
-use crate::dgram::{Encoder, Opener, ReadHeader, UdpRelay, Watch};
+use crate::dgram::{Encoder, Opener, ReadHeader, UdpRelay, Unframe, Watch};
 use crate::link::simple_link;
 use crate::node::Link;
 
@@ -176,6 +176,10 @@ impl Encoder for Socks5Udp {
 
     fn prefix(&self, dst: &Address, head: &mut [u8]) -> Option<io::Result<usize>> {
         Some(write_udp_header(dst, head))
+    }
+
+    fn unframe(&self) -> Option<Unframe<Self>> {
+        Some(|codec, pkt| codec.open(pkt).map(drop))
     }
 }
 

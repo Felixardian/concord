@@ -225,6 +225,19 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
         })
     }
 
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.outbox.poll_enqueue(cx, ticket, |encoder, frames| {
+            encoder.encode_slice_into(payload, dst, frames)
+        })
+    }
+
     fn poll_recv(&self, cx: &mut Context<'_>, out: &mut PacketBuf) -> Poll<io::Result<Address>> {
         if self.closed.load(Ordering::Relaxed) {
             return Poll::Ready(Err(closed_error()));

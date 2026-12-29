@@ -33,13 +33,45 @@ pub(crate) trait Encoder: Send + 'static {
         None
     }
 
+    fn unframe(&self) -> Option<Unframe<Self>> {
+        None
+    }
+
     /// Appends the framed datagram to `out`; a protocol that splits one overrides this.
     fn encode_into(&self, pkt: &mut PacketBuf, dst: &Address, out: &mut Vec<u8>) -> io::Result<()> {
         self.encode(pkt, dst)?;
         out.extend_from_slice(pkt.as_slice());
         Ok(())
     }
+
+    /// For an `encode` that leaves the payload as it is and reads only its length.
+    fn encode_slice_into(
+        &self,
+        payload: &[u8],
+        dst: &Address,
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        let mut around = PacketBuf::with_headroom(self.headroom());
+        let front = around.headroom();
+        around.advance(payload.len());
+        self.encode(&mut around, dst)?;
+        let head = front.saturating_sub(around.headroom());
+        let frame = around.as_slice();
+        let (Some(head), Some(tail)) = (frame.get(..head), frame.get(head + payload.len()..))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "datagram too long",
+            ));
+        };
+        out.extend_from_slice(head);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(tail);
+        Ok(())
+    }
 }
+
+pub(crate) type Unframe<C> = fn(&C, &mut PacketBuf) -> io::Result<()>;
 
 pub(crate) trait Decoder: Send + 'static {
     fn decode(&mut self, input: &mut [u8]) -> io::Result<Decoded>;

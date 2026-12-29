@@ -5,7 +5,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use concord_common::serve::{ReloadOutcome, UdpEndpointService};
-use concord_common::{ClockOffset, PacketSession, Tasks};
+use concord_common::{ClockOffset, PacketBuf, PacketSession, Tasks};
 use concord_config::congestion::BbrProfile;
 use concord_platform::HomeDir;
 use indexmap::IndexMap;
@@ -298,10 +298,8 @@ async fn an_empty_reply_is_sent_when_its_header_alone_exceeds_the_udp_mtu() {
     let running = Running::start(server(&[("alice", "secret")]));
     let conn = running.connect(b"h3").await;
     let before = conn.datagram_send_buffer_space();
-    let mut empty = PacketBuf::take();
-    empty.clear();
     Sender::new(7, conn.clone(), 8)
-        .send(&mut empty, &Address::new("1.2.3.4", 53))
+        .send(&[], &Address::new("1.2.3.4", 53))
         .unwrap();
     assert!(
         conn.datagram_send_buffer_space() < before,

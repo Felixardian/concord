@@ -144,6 +144,26 @@ impl VmessPackets {
             closed: AtomicBool::new(false),
         }
     }
+
+    /// The length of the address in front of `payload` bytes to `dst`.
+    fn address_len(&self, dst: &Address, payload: usize) -> io::Result<usize> {
+        let addr_len = match &self.mode {
+            VmessPacketMode::PacketAddr => PACKET_ADDR.len(dst),
+            VmessPacketMode::Fixed(remote) if dst != remote => {
+                return Err(io::Error::other(
+                    "udp packet dropped due to mismatched remote address",
+                ));
+            }
+            VmessPacketMode::Fixed(_) => 0,
+        };
+        if payload + addr_len > CHUNK {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "datagram larger than a vmess chunk",
+            ));
+        }
+        Ok(addr_len)
+    }
 }
 
 impl PacketSession for VmessPackets {
@@ -155,24 +175,30 @@ impl PacketSession for VmessPackets {
         dst: &Address,
     ) -> Poll<io::Result<()>> {
         self.outbox.poll_enqueue(cx, ticket, |writer, frames| {
-            let addr_len = match &self.mode {
-                VmessPacketMode::PacketAddr => PACKET_ADDR.len(dst),
-                VmessPacketMode::Fixed(remote) if dst != remote => {
-                    return Err(io::Error::other(
-                        "udp packet dropped due to mismatched remote address",
-                    ));
-                }
-                VmessPacketMode::Fixed(_) => 0,
-            };
-            if pkt.len() + addr_len > CHUNK {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "datagram larger than a vmess chunk",
-                ));
-            }
+            let addr_len = self.address_len(dst, pkt.len())?;
             if addr_len > 0 {
                 PACKET_ADDR.write_into(dst, pkt.prepend(addr_len))?;
             }
+            writer.seal_datagram(pkt.as_slice(), frames)
+        })
+    }
+
+    fn poll_send_slice(
+        &self,
+        cx: &mut Context<'_>,
+        ticket: Option<&mut Ticket>,
+        _copy: &mut Option<PacketBuf>,
+        payload: &[u8],
+        dst: &Address,
+    ) -> Poll<io::Result<()>> {
+        self.outbox.poll_enqueue(cx, ticket, |writer, frames| {
+            let addr_len = self.address_len(dst, payload.len())?;
+            if addr_len == 0 {
+                return writer.seal_datagram(payload, frames);
+            }
+            let mut pkt = PacketBuf::with_headroom(addr_len);
+            pkt.extend_from_slice(payload);
+            PACKET_ADDR.write_into(dst, pkt.prepend(addr_len))?;
             writer.seal_datagram(pkt.as_slice(), frames)
         })
     }
