@@ -191,6 +191,7 @@ impl Engine {
                 built.trust.clone(),
                 pins,
                 self.env.proxy_tasks.tasks(),
+                built.applied.general.etag_support,
             )
             .await?;
 

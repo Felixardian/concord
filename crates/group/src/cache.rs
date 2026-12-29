@@ -130,6 +130,26 @@ pub enum Response {
     Body { body: Spilled, etag: Option<String> },
 }
 
+pub fn ask_unless(etag: &str, headers: &mut Vec<(String, String)>) {
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("if-none-match"));
+    headers.push(("If-None-Match".to_string(), etag.to_string()));
+}
+
+/// `Err` carries a status that is neither a body nor the 304 a `conditional` download asked for.
+pub fn read_response(conditional: bool, head: &FetchHead, body: Spilled) -> Result<Response, u16> {
+    if conditional && head.status == 304 {
+        return Ok(Response::NotModified);
+    }
+    if !head.is_success() {
+        return Err(head.status);
+    }
+    let etag = head.header("etag").filter(|etag| !etag.is_empty());
+    Ok(Response::Body {
+        body,
+        etag: etag.map(str::to_string),
+    })
+}
+
 /// mihomo's `HTTPVehicle.Read` asks with `If-None-Match` only while the body its ETag was given for
 /// is the one held; here that is the body in the file, not the one published.
 #[derive(Clone)]
@@ -182,23 +202,12 @@ impl Revalidation {
 
     pub fn condition(&self, headers: &mut Vec<(String, String)>) {
         if let Some((etag, _)) = &self.sent {
-            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("if-none-match"));
-            headers.push(("If-None-Match".to_string(), etag.clone()));
+            ask_unless(etag, headers);
         }
     }
 
-    /// `Err` carries a status that is neither a body nor the 304 this download asked for.
     pub fn answer(&self, head: &FetchHead, body: Spilled) -> Result<Response, u16> {
-        if self.sent.is_some() && head.status == 304 {
-            return Ok(Response::NotModified);
-        }
-        if !head.is_success() {
-            return Err(head.status);
-        }
-        Ok(Response::Body {
-            body,
-            etag: head.header("etag").map(str::to_string),
-        })
+        read_response(self.sent.is_some(), head, body)
     }
 
     async fn held(&self, home: &Arc<HomeDir>) -> Option<[u8; 32]> {
@@ -278,18 +287,17 @@ impl Revalidation {
             return;
         };
         let home = home.clone();
-        let kept =
-            tokio::task::spawn_blocking(move || match etag.filter(|etag| !etag.is_empty()) {
-                Some(etag) => {
-                    let text = json!({ "sha256": hex::encode(sha256), "etag": etag }).to_string();
-                    home.write_private(&record, text.as_bytes())
-                }
-                None => match home.remove_file(&record) {
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                    removed => removed,
-                },
-            })
-            .await;
+        let kept = tokio::task::spawn_blocking(move || match etag {
+            Some(etag) => {
+                let text = json!({ "sha256": hex::encode(sha256), "etag": etag }).to_string();
+                home.write_private(&record, text.as_bytes())
+            }
+            None => match home.remove_file(&record) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                removed => removed,
+            },
+        })
+        .await;
         if let Ok(Err(err)) = kept {
             tracing::debug!("[Provider] ETag not kept: {err}");
         }

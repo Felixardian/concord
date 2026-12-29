@@ -117,6 +117,9 @@ pub(super) struct Entry {
     /// Bytes of `file`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) size: Option<u64>,
+    /// What the server named the content of `file` by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) etag: Option<String>,
 }
 
 /// On-disk v2 index of content-addressed managed module resources (inline scripts live only in

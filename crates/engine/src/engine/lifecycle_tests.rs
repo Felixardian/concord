@@ -978,7 +978,10 @@ rules:
         async move { engine.mitm().run_script("Slow").await }
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
-    engine.mitm().fetch_module(Some("m2".to_string())).unwrap();
+    engine
+        .mitm()
+        .fetch_module(Some("m2".to_string()), None)
+        .unwrap();
     let _ = hold_slot.await.unwrap().unwrap();
     let m2_v2 = timeout(PATIENCE, async {
         loop {
@@ -994,7 +997,10 @@ rules:
     .expect("refetched module installed automatically after busy slot released");
     assert_eq!(m2_v2.result, r#"{"from":"mod-v2"}"#);
 
-    engine.mitm().fetch_module(Some("m2".to_string())).unwrap();
+    engine
+        .mitm()
+        .fetch_module(Some("m2".to_string()), None)
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(
         engine.mitm().run_script("M2").await.unwrap().result,
@@ -1209,7 +1215,7 @@ async fn superseded_module_download_cancels_cleanly_and_leaves_no_side_effects()
     // Repeated refetch of identical content reports Unchanged and keeps SharedNew active.
     engine
         .mitm()
-        .fetch_module(Some("mod-new".to_string()))
+        .fetch_module(Some("mod-new".to_string()), None)
         .unwrap();
     timeout(PATIENCE, async {
         while phases_of("mod-new").len() < 4 {
@@ -1337,6 +1343,7 @@ async fn mitm_old_gen_download_finishing_inside_a_setup_never_reaches_the_new_pr
             trust_b,
             Default::default(),
             engine.env.proxy_tasks.tasks(),
+            true,
         )
         .await
         .unwrap();
@@ -1470,7 +1477,10 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
 
     // 1. A refresh installs its new content.
     *concord_common::sync::lock(&body) = b"$done({ v: 2 });".to_vec();
-    engine.mitm().fetch_module(Some("mod-ver".into())).unwrap();
+    engine
+        .mitm()
+        .fetch_module(Some("mod-ver".into()), None)
+        .unwrap();
     wait_settled(Arc::clone(&engine)).await;
     assert_eq!(
         engine.mitm().run_script("Ver").await.unwrap().result,
@@ -1481,7 +1491,10 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
     let index_file = home.path().join(MITM_DIR).join("module-resources.json");
     let index_aside = block_index(&index_file);
     *concord_common::sync::lock(&body) = b"$done({ v: 3 });".to_vec();
-    engine.mitm().fetch_module(Some("mod-ver".into())).unwrap();
+    engine
+        .mitm()
+        .fetch_module(Some("mod-ver".into()), None)
+        .unwrap();
     wait_settled(Arc::clone(&engine)).await;
     assert_eq!(
         engine.mitm().run_script("Ver").await.unwrap().result,
@@ -1511,7 +1524,10 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
     for broken in ["$done({ v: ", "const a = 1; const a = 2;"] {
         *concord_common::sync::lock(&body) = broken.into();
         for attempt in 0..2 {
-            engine.mitm().fetch_module(Some("mod-ver".into())).unwrap();
+            engine
+                .mitm()
+                .fetch_module(Some("mod-ver".into()), None)
+                .unwrap();
             wait_settled(Arc::clone(&engine)).await;
             assert_eq!(
                 engine.mitm().run_script("Ver").await.unwrap().result,
@@ -1551,7 +1567,10 @@ async fn mitm_refresh_installs_new_content_and_refuses_content_that_does_not_com
     )
     .unwrap();
     engine.host_setup(empty_setup()).await.unwrap();
-    engine.mitm().fetch_module(Some("mod-ver".into())).unwrap();
+    engine
+        .mitm()
+        .fetch_module(Some("mod-ver".into()), None)
+        .unwrap();
     wait_settled(Arc::clone(&engine)).await;
     std::fs::write(home.path().join("config.yaml"), &cfg).unwrap();
     engine.host_setup(empty_setup()).await.unwrap();
@@ -2116,6 +2135,7 @@ rules:
             engine.mitm().current_mitm().unwrap().current_trust(),
             Default::default(),
             engine.env.proxy_tasks.tasks(),
+            true,
         )
         .await
         .unwrap();

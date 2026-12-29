@@ -162,6 +162,7 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
             trust,
             Default::default(),
             tasks.clone(),
+            true,
         )
         .await
         .unwrap();
@@ -182,7 +183,7 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
     assert_eq!(std::fs::read(&stored_path).unwrap(), b"kept-module-script");
 
     fetcher.0.store(true, Ordering::SeqCst);
-    service.fetch_module(None).unwrap();
+    service.fetch_module(None, None).unwrap();
     wait_idle().await;
     assert_eq!(store.stored(URL).as_deref(), Some(stored_name.as_str()));
     assert_eq!(std::fs::read(&stored_path).unwrap(), b"kept-module-script");

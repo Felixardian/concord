@@ -270,6 +270,7 @@ impl MitmService {
         trust: Arc<TrustStore>,
         pins: Arc<concord_mitm::Pins>,
         tasks: Tasks,
+        etag_support: bool,
     ) -> Result<PreparedApply, Failure> {
         let active = term.0;
         let applied = Arc::new(Applied {
@@ -279,6 +280,7 @@ impl MitmService {
             trust,
             pins,
             tasks,
+            etag_support,
         });
         active
             .store
@@ -315,10 +317,19 @@ impl MitmService {
             .collect())
     }
 
-    /// Fetches again the remote files of the module `name`, or of every module.
-    pub fn fetch_module(&self, name: Option<String>) -> Result<(), Failure> {
+    /// Fetches again the remote files of the module `name`, or only the one at `url`, or those of
+    /// every module.
+    pub fn fetch_module(&self, name: Option<String>, url: Option<String>) -> Result<(), Failure> {
         let active = self.active()?;
-        let which = name.map_or(Refetch::All, Refetch::Module);
+        let which = match (name, url) {
+            (None, None) => Refetch::All,
+            (Some(name), None) => Refetch::Module(name),
+            (Some(name), Some(url)) => Refetch::File(name, url),
+            (None, Some(_)) => {
+                let detail = "a url needs the name of its module";
+                return Err(Failure::InvalidArguments(detail.to_string()));
+            }
+        };
         active.store.fill(active.mitm.clone(), which)
     }
 

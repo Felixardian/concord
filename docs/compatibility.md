@@ -923,8 +923,10 @@ cannot be read starts empty, a file that is missing or of another length is fetc
 length for it, only when it is empty), and an apply whose index cannot be written still takes effect.
 `mitm.moduleStatus` answers whether each module is on, how it and each of its files stand, with why a fetch failed (`http` with its
 status, `dns`, `tls`, `timeout`, `connection` or `other`), and `mitm.fetchModule` fetches one module's files
-again, or every module's; each module's fetch is a `resourceUpdate` of kind `mitmModule`. Nothing fetches them
-again on a timer.
+again, or the one at `url`, or every module's; each fetch is a `resourceUpdate` of kind `mitmModule` that names the
+module. A fetch of one file runs beside the module's others, and is left out when one of them is already downloading
+that URL; a fetch of the whole module replaces them. With `etag-support`, a file is asked for with the ETag it came
+with while its content is intact, and a 304 leaves it as it is. Nothing fetches them again on a timer.
 
 Shadowsocks supports `gost-plugin` in WebSocket mode, including TLS and its default per-connection smux v1 stream.
 Gost relay supports TCP, destination-bound UDP, forward mode, TLS, WebSocket (`ws`, `ws-opts`) and per-connection smux v1.

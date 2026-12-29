@@ -8,6 +8,9 @@ dto! {
         /// The module whose remote files are fetched again; absent, every module's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub name: Option<String>,
+        /// The one file of `name` to fetch again; absent, all of them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub url: Option<String>,
     }
 
     /// The modules the `mitm` section of the profile in force names, in its order.

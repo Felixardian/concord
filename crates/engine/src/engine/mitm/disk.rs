@@ -18,6 +18,7 @@ pub(super) fn read(home: &HomeDir) -> Index {
             entry.file = None;
             entry.fetched_at = None;
             entry.size = None;
+            entry.etag = None;
         }
     }
     index

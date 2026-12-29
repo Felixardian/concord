@@ -27,8 +27,8 @@ mod tests;
 
 pub use bridge::ProxyFactory;
 pub use cache::{
-    CacheGate, CacheGuard, Payload, Response, Revalidation, commit_cache, confine_source, is_stale,
-    warn_unusable_cache, with_cache_gate,
+    CacheGate, CacheGuard, Payload, Response, Revalidation, ask_unless, commit_cache,
+    confine_source, is_stale, read_response, warn_unusable_cache, with_cache_gate,
 };
 pub use check::Check;
 pub use concord_common::{DEFAULT_TEST_URL, TestUrl};

@@ -3444,13 +3444,17 @@ rules:
     ));
 
     rig.control
-        .mitm_fetch_module(MitmFetchModuleParams { name: None })
+        .mitm_fetch_module(MitmFetchModuleParams {
+            name: None,
+            url: None,
+        })
         .await
         .unwrap();
     let unknown = rig
         .control
         .mitm_fetch_module(MitmFetchModuleParams {
             name: Some("nope".to_string()),
+            url: None,
         })
         .await
         .unwrap_err();
@@ -3458,6 +3462,17 @@ rules:
         unknown.message.contains("no module named nope"),
         "{unknown:?}"
     );
+    for (name, refused) in [
+        (Some("sample"), "module sample reads no file at"),
+        (None, "a url needs the name of its module"),
+    ] {
+        let params = MitmFetchModuleParams {
+            name: name.map(str::to_string),
+            url: Some("http://127.0.0.1:1/other.js".to_string()),
+        };
+        let unknown = rig.control.mitm_fetch_module(params).await.unwrap_err();
+        assert!(unknown.message.contains(refused), "{unknown:?}");
+    }
     rig.finish().await;
 }
 

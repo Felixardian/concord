@@ -80,7 +80,7 @@ impl Control {
     ) -> Result<Empty, ApiError> {
         self.engine
             .mitm()
-            .fetch_module(params.name)
+            .fetch_module(params.name, params.url)
             .map_err(core_error)?;
         Ok(Empty {})
     }

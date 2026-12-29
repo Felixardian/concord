@@ -7830,6 +7830,13 @@
             "null"
           ],
           "description": "The module whose remote files are fetched again; absent, every module's."
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The one file of `name` to fetch again; absent, all of them."
         }
       }
     },
