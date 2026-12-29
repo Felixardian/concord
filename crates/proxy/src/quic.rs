@@ -1,9 +1,10 @@
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use concord_common::addr::unmap_socket;
 use concord_common::packet::Take;
 use concord_common::session_slot::SessionSlot;
 use concord_common::waiters::Ticket;
@@ -283,11 +284,15 @@ fn rustls_crypto(tls: Arc<rustls::ClientConfig>) -> io::Result<QuicClientConfig>
 
 fn bind_udp_socket(
     sockets: &Arc<dyn SocketFactory>,
-    peer: IpAddr,
+    remote: SocketAddr,
     opts: &SockOpts,
+    connect: bool,
 ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-    let socket = sockets.bind_udp(peer, opts)?;
-    TokioRuntime.wrap_udp_socket(socket.into_std()?)
+    let socket = sockets.bind_udp(remote.ip(), opts)?.into_std()?;
+    if connect {
+        socket.connect(unmap_socket(remote))?;
+    }
+    TokioRuntime.wrap_udp_socket(socket)
 }
 
 impl QuicLink {
@@ -303,11 +308,13 @@ impl QuicLink {
             tunnel_udp_buffers: true,
             ..self.egress.sock_opts(cx.env)
         };
-        let peer = remote.ip();
-        let raw = bind_udp_socket(&cx.env.sockets, peer, &opts)?;
+        // A hop changes the server's port under the socket.
+        let connect = cfg!(target_vendor = "apple") && self.hop.is_none();
+        let raw = bind_udp_socket(&cx.env.sockets, remote, &opts, connect)?;
         let opener = self.hop.as_ref().map(|_| {
             let sockets = Arc::clone(&cx.env.sockets);
-            let opener: SocketOpener = Arc::new(move || bind_udp_socket(&sockets, peer, &opts));
+            let opener: SocketOpener =
+                Arc::new(move || bind_udp_socket(&sockets, remote, &opts, false));
             opener
         });
         Ok((raw, opener))
@@ -536,6 +543,89 @@ mod tests {
     use super::*;
     use crate::testing::quic_server;
 
+    fn loopback_link(port: u16, hop: Option<Hop>, tasks: Tasks) -> QuicLink {
+        let options = TlsOptions {
+            server_name: Some("localhost".to_string()),
+            alpn: vec!["h3".to_string()],
+            skip_cert_verify: true,
+            ..TlsOptions::default()
+        };
+        let trust = TrustStore::new(b"", Vec::new());
+        QuicLink {
+            egress: crate::node::Egress::new("q", &Default::default()),
+            server: Address::new("127.0.0.1", port),
+            server_name: Some("localhost".to_string()),
+            crypto: Crypto::Rustls(
+                concord_tls::quic_client_config(&options, trust, &["h3"]).unwrap(),
+            ),
+            transport: LinkTransport::Fixed(Arc::new(transport_config())),
+            obfs: ObfsSpec::None,
+            hop,
+            tasks,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_fixed_port_on_apple_systems_connects_the_socket() {
+        let peer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let (ports, hour) = (vec![port], Duration::from_secs(3600));
+        let (min, max) = (hour, hour);
+        let hop = Hop { ports, min, max };
+        let mapped = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+        let env = crate::testing::test_env();
+        let cx = DialCx::new(&env, Initiator::Other, None);
+        for (ip, hop) in [
+            (Ipv4Addr::LOCALHOST.into(), None),
+            (mapped.into(), None),
+            (Ipv4Addr::LOCALHOST.into(), Some(hop)),
+        ] {
+            let connects = hop.is_none() && cfg!(target_vendor = "apple");
+            let link = loopback_link(port, hop, crate::testing::test_tasks());
+            let remote = SocketAddr::new(ip, port);
+            let (socket, _) = link.open_socket(&cx, remote).await.unwrap();
+            let from = socket.local_addr().unwrap();
+            assert_eq!(!from.ip().is_unspecified(), connects, "{remote}");
+            let mut poller = socket.clone().create_io_poller();
+            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                .await
+                .unwrap();
+            socket
+                .try_send(&quinn::udp::Transmit {
+                    destination: unmap_socket(remote),
+                    ecn: None,
+                    contents: b"hello",
+                    segment_size: None,
+                    src_ip: None,
+                })
+                .unwrap();
+            let mut got = [0; 16];
+            let (len, sender) =
+                tokio::time::timeout(Duration::from_secs(5), peer.recv_from(&mut got))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!((&got[..len], sender.port()), (&b"hello"[..], from.port()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_port_fails_the_dial_by_its_deadline() {
+        let port = concord_test_support::port_to_bind_later();
+        let link = loopback_link(port, None, crate::testing::test_tasks());
+        let env = crate::testing::test_env();
+        let limit = Duration::from_millis(700);
+        let start = tokio::time::Instant::now();
+        let cx = DialCx::new(&env, Initiator::Other, Some(start + limit));
+        let Err(err) = link.connect(&cx).await else {
+            panic!("nothing listens there");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(start.elapsed() < limit * 4, "{:?}", start.elapsed());
+    }
+
     fn initial_source_cid_length(config: EndpointConfig) -> usize {
         let options = TlsOptions {
             skip_cert_verify: true,
@@ -629,29 +719,7 @@ mod tests {
             conn.closed().await
         });
         let tracked = crate::testing::Tracked::new();
-        let options = TlsOptions {
-            server_name: Some("localhost".to_string()),
-            alpn: vec!["h3".to_string()],
-            skip_cert_verify: true,
-            ..TlsOptions::default()
-        };
-        let link = QuicLink {
-            egress: crate::node::Egress::new("q", &Default::default()),
-            server: Address::new("127.0.0.1", port),
-            server_name: Some("localhost".to_string()),
-            crypto: Crypto::Rustls(
-                concord_tls::quic_client_config(
-                    &options,
-                    TrustStore::new(b"", Vec::new()),
-                    &["h3"],
-                )
-                .unwrap(),
-            ),
-            transport: LinkTransport::Fixed(Arc::new(transport_config())),
-            obfs: ObfsSpec::None,
-            hop: None,
-            tasks: tracked.tasks.clone(),
-        };
+        let link = loopback_link(port, None, tracked.tasks.clone());
         let env = crate::testing::test_env();
         let conn = link
             .connect(&DialCx::new(&env, Initiator::Other, None))

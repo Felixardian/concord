@@ -50,7 +50,15 @@ const SUITES: &[Suite] = &[
         name: "h3",
         // Its own tests reach the shared connection state this feature exposes.
         features: "i-implement-a-third-party-backend-and-opt-into-breaking-changes",
-        patched: &["h3", "mio", "quinn", "quinn-proto", "rustls", "tokio"],
+        patched: &[
+            "h3",
+            "mio",
+            "quinn",
+            "quinn-proto",
+            "quinn-udp",
+            "rustls",
+            "tokio",
+        ],
         siblings: &["h3-quinn"],
         // vendor/PATCHES.md, h3: the DATA drain hands out the truncated byte before the end.
         skips: &["frame::tests::poll_data_unexpected_end"],

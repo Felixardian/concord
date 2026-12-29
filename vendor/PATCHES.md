@@ -85,6 +85,8 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | quinn | `SendStream::poll_acked` | None | Propose to quinn-rs/quinn with the quinn-proto change and the `quinn_pto.rs` contracts |
 | quinn | Public `RecvStream::poll_read_chunk` | None | Propose with the h3-quinn change; quinn's `read_chunk` future already wraps it |
 | quinn | Read-only `Incoming::initial_src_cid` | None as of 0.11.12 (`quinn/src/incoming.rs:98-100` exposes only `orig_dst_cid`) | Propose with the `quinn-proto` `Incoming::initial_src_cid` accessor |
+| quinn | A socket error that is not about one datagram ends the connection | quinn-rs/quinn#2721 describes the spin; closed unmerged | Reopen the case of #2721 with the shut-socket test |
+| quinn | A connection whose driver fails to send tells its handles | None | Bug-fix PR to quinn-rs/quinn |
 | quinn-proto | `send_quantum`, `on_packet_lost`, `min_pacing_delay` and explicit-rate pacing | quinn-rs/quinn#2481; merged as noq#611 | Follow #2481. `min_pacing_delay` is Concord's own addition and needs its own proposal; the pacer changes cannot move into `quic/src/congestion.rs` while the controller API lacks these hooks |
 | quinn-proto | Requeue unacknowledged STREAM data on a PTO; withdraw acknowledged copies | None; quinn `main` `765abecf` requeues only control frames | PR with the recovery contracts of `crates/proxy/tests/quinn_pto.rs` |
 | quinn-proto | `SendStream::wait_acked` and `StreamEvent::Acked` | None | With the quinn change |
@@ -108,6 +110,8 @@ crate's directory, its `[patch.crates-io]` entry and its lines in `UPSTREAM.sha2
 | quinn-proto | Take the assembler's unique-byte bound in `u64` before narrowing | None | Small bug-fix PR for 32-bit targets |
 | quinn-proto | Read-only `Incoming::initial_src_cid` | None as of 0.11.19 (`quinn-proto/src/endpoint.rs:1224-1228` exposes only `orig_dst_cid`) | Propose to quinn-rs/quinn alongside `quinn::Incoming::initial_src_cid` |
 | quinn-proto | Handshake error hook on the client config | None | PR keeping the TLS backend's error as the source of the crypto `TransportError`; withdraw the hook with it |
+| quinn-udp | A connected socket sends without an address | None as of 0.5.16 | Propose to quinn-rs/quinn: on Apple systems a connected socket cannot send at all without it |
+| quinn-udp | A read of a shut socket is an error on Apple systems | None as of 0.5.16 | Bug-fix PR to quinn-rs/quinn with the shut-socket test |
 | rustls | Check that a buffered client can be exported to the record engine | None | PR adding the eligibility check next to rustls's kernel-TLS export |
 | rustls | Verifier entry for the handshake of a rejected ECH offer | None | PR adding the defaulted method to `ServerCertVerifier` |
 | rustls | Test-only server option that answers an ECH offer with `retry_configs` | None | Dropped once rustls servers support ECH; a test fixture is not proposed on its own |
@@ -214,6 +218,8 @@ and a row that holds several fixes says which fix each revert or mutation took a
 | quinn | `SendStream::poll_acked` | The NaiveProxy outbound could not reset a stream after its written bytes were acknowledged without giving up bytes in flight | A NaiveProxy tunnel over HTTP/3 ends with RESET_STREAM as naiveproxy's does without losing its last upload | none | API: `crates/proxy/src/naive/h3_tests.rs::a_wait_for_acknowledgements_ends_when_the_peer_stops_the_stream`, `crates/proxy/src/naive/h3_tests.rs::a_wait_for_acknowledgements_ends_when_the_connection_closes` |
 | quinn | Public `RecvStream::poll_read_chunk` | h3-quinn needs to poll a chunk read without moving the stream into a future | As the h3-quinn `RecvStream` row | none | API: `crates/proxy/src/naive/h3_tests.rs::a_quic_tunnel_ended_while_its_reader_waits_stops_the_stream_cancelled` |
 | quinn | Read-only `Incoming::initial_src_cid` | The ShadowQUIC server must bind each accepted connection to the client Initial's source connection id Quinn already parsed | A ShadowQUIC client claims only the capture its own Initial started | none | none: a type-level accessor; its only caller, `crates/proxy/src/server/shadowquic/mod.rs`, does not compile without it |
+| quinn | A socket error that is not about one datagram ends the connection | `poll_recv` read again after every error while tokio kept the socket readable, so an error that stayed held a worker at full CPU; send errors were dropped, so a connected socket whose source address had gone waited for the idle timeout | A QUIC node whose network went away is dialled again by the next flow. A listener goes on reading, as before (`crates/quic/src/release.rs` `Held`) | The errors that pass are quic-go's: `send_queue.go` `Run` for a send, on a connected socket only, and `transport.go` `listen` for a receive, on any (B), except that a received reset passes too, in quinn's endpoint and in the port hopping. Windows reads on after every error, as upstream | Reverted, fix by fix: without reporting a receive error `crates/proxy/tests/quinn_socket_errors.rs::a_shut_socket_reports_its_end_with_and_without_a_peer` and `crates/proxy/src/hysteria2/mod.rs::a_session_whose_socket_fails_is_dialed_again_by_the_next_flow`; without the errors that pass `crates/proxy/tests/quinn_socket_errors.rs::a_refusal_ends_neither_sending_nor_receiving` |
+| quinn | A connection whose driver fails to send tells its handles | The driver returned the error and left `State::error` empty, so with more than one handle alive streams and `closed()` waited for ever; with one, quinn closed the connection as the driver went. quinn-udp drops send errors, so only a custom socket could reach it before | As the row above | none | Reverted, fix by fix (the termination, and the closed event queue): `crates/proxy/tests/quinn_socket_errors.rs::a_connection_that_cannot_send_ends_and_keeps_no_more_packets` |
 | quinn-proto | `send_quantum`, `on_packet_lost`, `min_pacing_delay` and explicit-rate pacing | Quinn's pacer derives its rate from the window and RTT, so a fixed-rate controller could not pace at its configured rate: Hysteria 2 Brutal on `main` sent 0.106 Gbit/s against a 100 Mbit/s budget. No finding number | Hysteria 2 Brutal upload holds its configured rate: WAN 97.10 against Go's 97.39 Mbit/s (−0.17%), core CPU −41.88% (`clgpq_linux_hy2_wan_1`); `main`'s overshoot is in `cxe_brutal_upload_formal_2` | No new constant: the refill reuses Quinn's own 2 ms burst interval with the controller's `min_pacing_delay` as headroom; Brutal's 4 ms burst and 1 ms delay are `crates/quic`'s | Reverted, in part: explicit-rate pacing (the rate dropped) turned `vendor/quinn-proto/src/connection/pacing.rs::explicit_rate_is_independent_of_window_and_rtt`, run by `crates/proxy/tests/quinn_pacing.rs`, red. send_quantum, on_packet_lost and min_pacing_delay are hooks the controllers implement, not reverted on their own |
 | quinn-proto | Requeue unacknowledged STREAM data on a PTO; withdraw acknowledged copies | A PTO with no new STREAM data sent only control frames, so lost STREAM bytes waited for loss detection where quic-go probes with the oldest packet's frames. No finding number | Tail recovery of a lossy QUIC tunnel matches quic-go's. No measured gain | none | Reverted, in part: requeueing STREAM data on a PTO turned `crates/proxy/tests/quinn_pto.rs::pto_probe_retransmits_before_new_ack` red; withdrawing acknowledged copies was not reverted on its own |
 | quinn-proto | `SendStream::wait_acked` and `StreamEvent::Acked` | A client could not reset a stream after its written bytes were acknowledged without giving up bytes in flight | As the quinn `SendStream::poll_acked` row | none | API: `crates/proxy/tests/quinn_pto.rs::a_waited_stream_is_acknowledged_only_once_its_bytes_are`, `crates/proxy/tests/quinn_pto.rs::a_waited_stream_whose_packet_is_lost_is_acknowledged_after_the_retransmission` |
@@ -237,6 +243,8 @@ and a row that holds several fixes says which fix each revert or mutation took a
 | quinn-proto | Take the assembler's unique-byte bound in `u64` before narrowing | On a 32-bit target with a window above 4 GiB the span was narrowed before the minimum, defragmenting early | Nothing on 64-bit targets | none | none: only a 32-bit target with a stream or connection window above 4 GiB can tell the two orders apart, and Concord's windows are far smaller |
 | quinn-proto | Read-only `Incoming::initial_src_cid` | The quinn accessor of the same name needs it | As the quinn `Incoming::initial_src_cid` row | none | none: a type-level accessor; the quinn accessor and its caller, `crates/proxy/src/server/shadowquic/mod.rs`, do not compile without it |
 | quinn-proto | Handshake error hook on the client config | A failed handshake reaches the caller as a `TransportError` holding only the text of the rustls error, so the `retry_configs` of an ECH rejection are lost. No finding number | A QUIC node whose server rotated its ECH keys connects with the server's list instead of failing until its HTTPS record or configuration changes | none | API: `crates/proxy/src/quic/ech_retry_tests.rs::a_rejected_offer_is_retried_once_with_the_servers_list`, `crates/proxy/src/quic/ech_retry_tests.rs::later_dials_offer_the_servers_list` |
+| quinn-udp | A connected socket sends without an address | `sendmsg` always got the destination, which XNU refuses with `EISCONN` on a connected socket, so Concord had to leave its client sockets unconnected and the kernel set up the route and source address again for every datagram | QUIC uploads on macOS: with the dial connecting its socket, MASQUE over HTTP/3 went from 987 to 1845 Mbit/s and core CPU from 13.3 to 5.7 s per GB (medians of three rounds each, Mac loopback only; no real network card, iPhone or iPad was measured) | none | Reverted: `crates/proxy/tests/quinn_socket_errors.rs::a_connected_socket_sends_and_receives`, `crates/proxy/src/quic.rs::only_a_fixed_port_on_apple_systems_connects_the_socket`; on macOS, as Linux accepts an address on a connected socket |
+| quinn-udp | A read of a shut socket is an error on Apple systems | The read returns no bytes and no source address, and `decode_recv` read the address from uninitialised memory and reached `unreachable!()`, so the endpoint's task panicked | A QUIC client whose socket the system shut ends its connection instead of panicking. Reproduced on macOS by shutting a socket; no device was seen to do it | none | Reverted: `crates/proxy/tests/quinn_socket_errors.rs::a_shut_socket_reports_its_end_with_and_without_a_peer` |
 | rustls | Check that a buffered client can be exported to the record engine | A buffered client handed to the record engine could drop retained data, a partial handshake message, pending output or a queued KeyUpdate answer; the last sent the first native record under the new key at sequence zero | TLS nodes on the record engine do not fail after a server KeyUpdate | none | Reverted, in part: refusing a handoff with a queued KeyUpdate answer turned `crates/tls/src/tests/split.rs::a_queued_key_update_answer_rules_out_a_handoff` red; the checks for retained data, a partial handshake message and pending output were not reverted on their own |
 | rustls | Verifier entry for the handshake of a rejected ECH offer | A verifier that accepts a server by a pin, another name or no check at all for ordinary handshakes also accepted the server of a rejected ECH offer, whose `retry_configs` then became the node's ECH list. No finding number | A node takes retry configs only from a server verified for the ECH config's public name | none | Reverted: `crates/proxy/src/quic/ech_retry_tests.rs::skip_cert_verify_does_not_admit_a_retry_list`, `crates/proxy/src/quic/ech_retry_tests.rs::name_cert_verify_does_not_admit_a_retry_list`, `crates/proxy/src/quic/ech_retry_tests.rs::a_certificate_pin_does_not_admit_a_retry_list`, `crates/tls/src/tests/ech_retry.rs::rustls_takes_no_retry_list_from_a_server_skip_cert_verify_let_through` |
 | rustls | Test-only server option that answers an ECH offer with `retry_configs` | rustls servers never send `retry_configs`, so nothing in process could reject a QUIC client's ECH offer with a new list | Nothing in a shipped build: the feature is enabled only by a dev-dependency | none | API: `crates/proxy/src/quic/ech_retry_tests.rs::a_rejected_offer_is_retried_once_with_the_servers_list` |
@@ -692,6 +700,15 @@ The package archive checksum is `4051e23e9185c255a7e33ef59cdbca87a22d359052eecd2
   closed runs until the destination closes. Until then a listener stopped by a reload could not free its port for
   the listener built in its place. The endpoint itself is released by `crates/quic/src/release.rs`; its contract
   `a_drained_connection_kept_by_a_handle_frees_the_port` holds a server handle past the drain.
+- `src/runtime/tokio.rs`: a receive error is reported unless it is temporary, a refusal or about an oversized
+  datagram, whether or not the socket has a peer, as quic-go's `Transport.listen` does; upstream reads again after
+  every error, and so does Windows here still. The endpoint then ends, and its connections with it, except on a reset,
+  which upstream's endpoint and the port hopping in `crates/quic/src/socket.rs` read past. A listener reads on after a
+  system error (`Held` in `crates/quic/src/release.rs`). A send error ends the connection only on a socket with a peer,
+  as in `sendQueue.Run`: refused, too big and out of buffers pass. Without a peer it is dropped, as upstream does.
+- `src/connection.rs`: a driver that ends on a send error terminates the connection with that error, so handles and
+  streams end with it and a pool dials again, and closes its event queue, which the endpoint would otherwise go on
+  filling with the peer's packets while a handle lives.
 - `src/send_stream.rs`, `src/connection.rs`: `SendStream::poll_acked` completes once every byte written is
   acknowledged, with the peer's code if it stopped the stream first; a reset or forgotten stream has nothing to wait
   for, while a finished one waits for its FIN to be acknowledged too. It registers a waker in `State::acked`, woken
@@ -708,10 +725,10 @@ The `src/incoming.rs` accessor forwards `proto::Incoming::initial_src_cid` next 
 (`quinn/src/incoming.rs:98-100`). ShadowQUIC uses it to claim only the authenticating capture the client's own Initial
 started, without altering QUIC endpoint behavior.
 - `Cargo.toml`, `benches/`, `examples/`, `tests/`: the `[[example]]`, `[[test]]` and `[[bench]]` targets are removed
-  with their sources.
+  with their sources, and Unix targets depend on `libc` for the two error numbers `src/runtime/tokio.rs` names.
 - `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
 
-`quinn-udp` is not vendored; an upgrade moves all three crates together.
+An upgrade moves `quinn`, `quinn-proto` and `quinn-udp` together.
 
 ## quinn-proto 0.11.19
 
@@ -942,6 +959,21 @@ purpose; `tests::blackhole_after_mtu_change_repairs_itself` expects at least thr
 PTO requeue above (`b8b24977`), which does not report probes as congestion loss, lowers the count (inferred, not
 checked by withdrawing that change alone); `tests::datagram_recv_buffer_overflow` expects the whole receive window as the
 peer's datagram limit, which the DATAGRAM limit change above clamps to what the window can hold.
+
+## quinn-udp 0.5.16
+
+The package archive checksum is `af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016`.
+
+- `src/unix.rs`: `UdpSocketState::new` records whether the socket has a peer, and `sendmsg` gets no address when it
+  does; `is_connected` lets quinn read the same fact. XNU answers an address on a connected socket with `EISCONN`
+  (`bsd/netinet/udp_usrreq.c`), and without a connection it sets up the route and the source address for each
+  datagram. A socket without a peer sends as before. quic-go does the same by calling `Write` on the connected
+  socket sing-box dials. Apple's kernel answers a read of a socket shut for reading with no bytes and no
+  source, which upstream decodes from memory nothing wrote and panics on; that read is now an `UnexpectedEof`.
+- `Cargo.toml`, `benches/`, `tests/`: the `[[test]]` and `[[bench]]` targets are removed with their sources.
+- `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`: crates.io packaging metadata, omitted.
+
+Upgrade it together with `quinn` and `quinn-proto`.
 
 ## rustls 0.23.46
 

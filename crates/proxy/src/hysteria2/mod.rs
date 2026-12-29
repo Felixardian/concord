@@ -880,6 +880,43 @@ mod tests {
             .expect("test channel closed")
     }
 
+    #[cfg(target_vendor = "apple")]
+    #[tokio::test]
+    async fn a_session_whose_socket_fails_is_dialed_again_by_the_next_flow() {
+        use std::net::{Shutdown, TcpStream};
+        use std::os::fd::OwnedFd;
+        use std::sync::atomic::Ordering;
+
+        let (port, accepted, _server) = accepting_server(|_| {});
+        let built = loopback_hy2(port, serde_json::json!({}));
+        let (sockets, env) = crate::testing::WatchedSockets::env();
+        let cx = DialCx::new(&env, Initiator::Other, None);
+
+        let dead = built.offer(&cx).await.unwrap();
+        let socket = concord_common::sync::lock(&sockets.udp).remove(0);
+        let broken = std::time::Instant::now();
+        TcpStream::from(OwnedFd::from(socket))
+            .shutdown(Shutdown::Read)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), dead.shared.quic.conn.closed())
+            .await
+            .expect("the session outlived its socket");
+
+        sockets.offline.store(true, Ordering::SeqCst);
+        assert!(built.offer(&cx).await.is_err());
+        assert_eq!(
+            sockets.binds.load(Ordering::SeqCst),
+            2,
+            "one dial for one flow"
+        );
+
+        sockets.offline.store(false, Ordering::SeqCst);
+        let fresh = built.offer(&cx).await.unwrap();
+        assert!(!Arc::ptr_eq(&dead, &fresh));
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert!(broken.elapsed() < Duration::from_secs(5));
+    }
+
     #[tokio::test]
     async fn connect_retries_once_when_cached_session_closes_before_open_bi() {
         use std::sync::atomic::Ordering;

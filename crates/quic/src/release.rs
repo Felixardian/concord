@@ -2,7 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use concord_common::sync::lock;
@@ -81,7 +81,13 @@ impl AsyncUdpSocket for Held {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        self.inner.poll_recv(cx, bufs, meta)
+        // Nothing reopens a listener. An error without an OS code, as of a gone runtime, never passes.
+        loop {
+            match ready!(self.inner.poll_recv(cx, bufs, meta)) {
+                Err(err) if err.raw_os_error().is_some() => {}
+                received => return Poll::Ready(received),
+            }
+        }
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -226,6 +232,45 @@ mod tests {
         served.endpoint.wait_idle().await;
         let _held = served.server;
         releases_at_once(served.endpoint, served.released, served.addr).await;
+    }
+
+    #[derive(Debug)]
+    struct FailsOnce(Mutex<Option<io::Error>>);
+
+    impl AsyncUdpSocket for FailsOnce {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(Writable)
+        }
+
+        fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _bufs: &mut [io::IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(lock(&self.0).take().map_or(Ok(1), Err))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    #[test]
+    fn a_listener_receives_after_an_error_of_the_system_only() {
+        for (err, goes_on) in [
+            (io::Error::from_raw_os_error(1), true),
+            (io::Error::other("the runtime is going"), false),
+        ] {
+            let (socket, _gone) = hold(Arc::new(FailsOnce(Mutex::new(Some(err)))));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let received = socket.poll_recv(&mut cx, &mut [], &mut []);
+            assert_eq!(received.map(|r| r.is_ok()), Poll::Ready(goes_on));
+        }
     }
 
     fn tls() -> (quinn::ServerConfig, quinn::ClientConfig) {

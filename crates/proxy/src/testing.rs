@@ -15,7 +15,7 @@ use concord_common::PacketSessionExt as _;
 use concord_common::sync::lock;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps,
-    NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts, UdpPayload,
+    NodeDialer, NullSink, PacketBuf, PacketSession, SockOpts, SocketFactory, UdpPayload,
 };
 use concord_net::Sockets;
 use concord_platform::NativePlatform;
@@ -442,6 +442,49 @@ pub(crate) fn test_env_with(nodes: Arc<dyn NodeDialer>) -> DialEnv {
         tcp_concurrent: false,
         ipv6: true,
         mesh: None,
+    }
+}
+
+/// The machine's sockets, with a second handle on every UDP one and a network that can go away.
+pub(crate) struct WatchedSockets {
+    inner: Arc<dyn SocketFactory>,
+    pub(crate) offline: AtomicBool,
+    pub(crate) binds: AtomicUsize,
+    pub(crate) udp: Mutex<Vec<std::net::UdpSocket>>,
+}
+
+impl WatchedSockets {
+    pub(crate) fn env() -> (Arc<Self>, DialEnv) {
+        let env = test_env();
+        let watched = Arc::new(WatchedSockets {
+            inner: env.sockets.clone(),
+            offline: AtomicBool::new(false),
+            binds: AtomicUsize::new(0),
+            udp: Mutex::default(),
+        });
+        let sockets = watched.clone();
+        (watched, DialEnv { sockets, ..env })
+    }
+}
+
+#[async_trait]
+impl SocketFactory for WatchedSockets {
+    async fn connect_tcp(
+        &self,
+        target: SocketAddr,
+        opts: &SockOpts,
+    ) -> io::Result<tokio::net::TcpStream> {
+        self.inner.connect_tcp(target, opts).await
+    }
+
+    fn bind_udp(&self, peer: IpAddr, opts: &SockOpts) -> io::Result<tokio::net::UdpSocket> {
+        self.binds.fetch_add(1, Ordering::SeqCst);
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::NetworkUnreachable.into());
+        }
+        let socket = self.inner.bind_udp(peer, opts)?.into_std()?;
+        lock(&self.udp).push(socket.try_clone()?);
+        tokio::net::UdpSocket::from_std(socket)
     }
 }
 

@@ -82,6 +82,26 @@ struct UdpSocket {
     inner: udp::UdpSocketState,
 }
 
+impl UdpSocket {
+    // Concord: a connected socket serves one peer, so only its send errors end anything.
+    fn is_connected(&self) -> bool {
+        #[cfg(unix)]
+        return self.inner.is_connected();
+        #[cfg(not(unix))]
+        false
+    }
+}
+
+/// Whether an error is about one datagram sent before, as quic-go's `sendQueue.Run` and
+/// `Transport.listen` both have it.
+fn is_passing(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::EMSGSIZE) {
+        return true;
+    }
+    err.kind() == io::ErrorKind::ConnectionRefused
+}
+
 impl AsyncUdpSocket for UdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn super::UdpPoller>> {
         Box::pin(UdpPollHelper::new(move || {
@@ -92,7 +112,15 @@ impl AsyncUdpSocket for UdpSocket {
 
     fn try_send(&self, transmit: &udp::Transmit) -> io::Result<()> {
         self.io.try_io(Interest::WRITABLE, || {
-            self.inner.send((&self.io).into(), transmit)
+            if !self.is_connected() {
+                return self.inner.send((&self.io).into(), transmit);
+            }
+            match self.inner.try_send((&self.io).into(), transmit) {
+                Err(err) if is_passing(&err) => Ok(()),
+                #[cfg(unix)]
+                Err(err) if err.raw_os_error() == Some(libc::ENOBUFS) => Ok(()),
+                sent => sent,
+            }
         })
     }
 
@@ -102,12 +130,27 @@ impl AsyncUdpSocket for UdpSocket {
         bufs: &mut [std::io::IoSliceMut<'_>],
         meta: &mut [udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        // Concord: upstream reads again after every error; as quic-go's `Transport.listen`, one that is
+        // neither passing nor temporary is reported.
         loop {
             ready!(self.io.poll_recv_ready(cx))?;
-            if let Ok(res) = self.io.try_io(Interest::READABLE, || {
+            match self.io.try_io(Interest::READABLE, || {
                 self.inner.recv((&self.io).into(), bufs, meta)
             }) {
-                return Poll::Ready(Ok(res));
+                Ok(res) => return Poll::Ready(Ok(res)),
+                Err(err)
+                    if cfg!(unix)
+                        && !is_passing(&err)
+                        && !matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::Interrupted
+                                | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    return Poll::Ready(Err(err));
+                }
+                Err(_) => {}
             }
         }
     }

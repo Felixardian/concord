@@ -546,8 +546,8 @@ impl AsyncUdpSocket for WrappedSocket {
                 for (index, datagram) in datagrams.iter().enumerate() {
                     match Self::send_raw(&*socket, transmit, to, datagram, None) {
                         Ok(()) => {}
-                        Err(err) if index == 0 => return Err(err),
-                        Err(_) => break,
+                        Err(err) if index > 0 && err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err) => return Err(err),
                     }
                 }
                 Ok(())
@@ -1307,6 +1307,58 @@ mod tests {
         far.send_to(&sealed, from).await.unwrap();
         let (data, _) = receive_within(&socket, REAL_RECV_LIMIT).await;
         assert_eq!(data, b"reply");
+    }
+
+    /// Takes one datagram, then fails with `0`.
+    #[derive(Debug)]
+    struct OneThenFails(io::ErrorKind, AtomicUsize);
+
+    impl AsyncUdpSocket for OneThenFails {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(ReadyPoller)
+        }
+
+        fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
+            match self.1.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(()),
+                _ => Err(self.0.into()),
+            }
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 1)))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_packet_cut_short_reports_every_error_but_a_full_buffer() {
+        let send = |kind| {
+            let socket = WrappedSocket::new(
+                Arc::new(OneThenFails(kind, AtomicUsize::new(0))),
+                Obfs::Gecko(Mutex::new(Gecko::new(b"pw", 0, 0).unwrap())),
+                None,
+                &concord_common::Tasks::current(Default::default(), Default::default()),
+            );
+            socket.try_send(&Transmit {
+                destination: SocketAddr::from(([127, 0, 0, 1], 2)),
+                ecn: None,
+                contents: &[0xc0; 1200],
+                segment_size: None,
+                src_ip: None,
+            })
+        };
+        assert!(send(io::ErrorKind::WouldBlock).is_ok());
+        let gone = send(io::ErrorKind::AddrNotAvailable).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::AddrNotAvailable);
     }
 
     #[tokio::test]
