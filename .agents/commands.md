@@ -157,7 +157,7 @@ platform whose code the change touches.
 - A change to config parsing that changes output: `CONCORD_BLESS=1 cargo test -p concord-config --test golden`
   rewrites the golden files, and the diff is reviewed like code.
 - The MITM module tests read the samples in `crates/config/tests/data/modules`, written for the test on reserved
-  hosts. Published third-party modules stay out of the repository in a private corpus: a directory of modules, each
+  hosts. Published third-party modules stay out of the repository in a corpus of their own: a directory of modules, each
   with its `<module>.expect.json`, and a `remote.json` of `{name, url, sha256}` for the ones fetched on demand.
   `CONCORD_MODULE_CORPUS=<dir> cargo test -p concord-config --test module_corpus` reads it as well (without the variable
   the test reads the samples alone and says so), `cargo xtask module-corpus` fetches its `remote.json` entries into it,

@@ -38,6 +38,9 @@ pub enum ErrorData {
         /// A stable subcode, such as `rule_set_empty`, for clients that word the failure themselves.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// The status of the HTTP answer that was refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
     },
     Conflict {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,7 +99,7 @@ pub const ERROR_KINDS: &[(&str, i32, &str)] = &[
     ("invalid_params", INVALID_PARAMS, "path"),
     ("unsupported", METHOD_NOT_FOUND, "method | capability"),
     ("not_found", -32010, "entity, name"),
-    ("rejected", -32011, "issues, fellBack, reason"),
+    ("rejected", -32011, "issues, fellBack, reason, status"),
     ("conflict", -32012, "state"),
     ("cancelled", -32014, ""),
     ("timeout", -32015, "after"),
@@ -198,6 +201,7 @@ impl ApiError {
                 issues: vec![Issue::message(message.clone())],
                 fell_back: fell_back.then_some(true),
                 reason: None,
+                status: None,
             },
             message,
         )
@@ -210,6 +214,7 @@ impl ApiError {
                 issues: vec![Issue::message(message.clone())],
                 fell_back: None,
                 reason: Some(reason.to_string()),
+                status: None,
             },
             message,
         )

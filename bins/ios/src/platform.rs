@@ -1,15 +1,19 @@
+use std::net::IpAddr;
+
 use async_trait::async_trait;
 use concord_common::{FlowKey, ProcessInfo, RawSocket};
-use concord_platform::{FdPressure, Platform, Protection};
+use concord_platform::{FdPressure, InterfaceInfo, NativePlatform, Platform, Protection};
 
 pub struct IosPlatform {
     pressure: FdPressure,
+    native: NativePlatform,
 }
 
 impl IosPlatform {
     pub fn new() -> Self {
         IosPlatform {
             pressure: FdPressure::new(),
+            native: NativePlatform::new(),
         }
     }
 }
@@ -25,7 +29,26 @@ impl Platform for IosPlatform {
         None
     }
 
+    fn loopback_interface(&self, dest: IpAddr) -> Option<InterfaceInfo> {
+        self.native.interface_for(dest)
+    }
+
     fn fd_pressure(&self) -> bool {
         self.pressure.should_block()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_loopback_address_is_dialled_through_the_loopback_interface() {
+        let platform = IosPlatform::new();
+        for dest in ["127.0.0.1", "::1"] {
+            let dest = dest.parse().unwrap();
+            let found = platform.loopback_interface(dest).unwrap();
+            assert!(found.addrs.contains(&dest), "{found:?}");
+        }
     }
 }

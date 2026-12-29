@@ -147,7 +147,7 @@ fn scenarios() -> Vec<Scenario> {
                 steady(at, 50, 75)
             }
         },
-        ..scenario("S1 间歇尾延 20%")
+        ..scenario("S1 slow tail on 20%")
     });
     all.push(Scenario {
         dial: |at| {
@@ -157,12 +157,12 @@ fn scenarios() -> Vec<Scenario> {
                 steady(at, 50, 75)
             }
         },
-        ..scenario("S1c 间歇尾延 20%，低于重拨预算")
+        ..scenario("S1c slow tail on 20%, under the redial budget")
     });
     all.push(Scenario {
         probe: |node, _, _| Some(two(node, 40, 55) as u16),
         dial: |at| steady(at, 110, 60),
-        ..scenario("S2 温和虚快 2.75R")
+        ..scenario("S2 tests 2.75 times too fast")
     });
     all.push(Scenario {
         probe: |node, _, _| Some(two(node, 30, 80) as u16),
@@ -173,7 +173,7 @@ fn scenarios() -> Vec<Scenario> {
                 steady(at, 50, 80)
             }
         },
-        ..scenario("S3 初始站点错配")
+        ..scenario("S3 first site misleads")
     });
     all.push(Scenario {
         nodes: 20,
@@ -193,7 +193,7 @@ fn scenarios() -> Vec<Scenario> {
             };
             Dial::After(jitter(ms, at.u))
         },
-        ..scenario("S4 前二同劣化")
+        ..scenario("S4 the first two degrade together")
     });
     all.push(Scenario {
         probe: |node, t, u| {
@@ -215,14 +215,14 @@ fn scenarios() -> Vec<Scenario> {
             }
         },
         hours: 8,
-        ..scenario("S5 晚高峰")
+        ..scenario("S5 evening peak")
     });
     all.push(Scenario {
         nodes: 3,
         site: long_tail,
         probe: |node, _, _| Some(50 + node as u16 * 10),
         dial: |at| Dial::After(jitter(55 + at.node as u64 * 10, at.u)),
-        ..scenario("S6 长尾 8000 站")
+        ..scenario("S6 long tail of 8000 sites")
     });
     all.push(Scenario {
         probe: |node, _, _| Some(two(node, 60, 110) as u16),
@@ -235,13 +235,13 @@ fn scenarios() -> Vec<Scenario> {
             };
             Reply::After(jitter(ms, at.v))
         },
-        ..scenario("S7 懒握手出口劣化")
+        ..scenario("S7 lazy handshake, exit degrades")
     });
     all.push(Scenario {
         probe: |node, _, _| Some(two(node, 60, 110) as u16),
         dial: |at| steady(at, 5, 10),
         reply: |at| Reply::After(jitter(two(at.node, 700, 110), at.v)),
-        ..scenario("S7b 懒握手出口自始慢")
+        ..scenario("S7b lazy handshake, exit slow from the start")
     });
     all.push(Scenario {
         reply: |at| {
@@ -251,7 +251,7 @@ fn scenarios() -> Vec<Scenario> {
                 plain_reply(at)
             }
         },
-        ..scenario("S8 首响前断连 30%")
+        ..scenario("S8 30% cut before the first reply")
     });
     all.push(Scenario {
         udp_share: 0.4,
@@ -262,7 +262,7 @@ fn scenarios() -> Vec<Scenario> {
                 udp_ok(at)
             }
         },
-        ..scenario("S9 UDP 关联失败")
+        ..scenario("S9 UDP association fails")
     });
     all.push(Scenario {
         dial: |at| {
@@ -272,21 +272,21 @@ fn scenarios() -> Vec<Scenario> {
                 steady(at, 45, 75)
             }
         },
-        ..scenario("S10a 每小时单次尖峰")
+        ..scenario("S10a one spike an hour")
     });
     all.push(Scenario {
         dial: |at| {
             let drift = if at.t >= HOUR { 2 } else { 1 };
             steady(at, 45 * drift, 75 * drift)
         },
-        ..scenario("S10b 全网 2 倍漂移")
+        ..scenario("S10b everything drifts to twice as slow")
     });
     all.push(Scenario {
         dial: |at| {
             let base = if far_site(at.site) { 300 } else { 0 };
             steady(at, base + 45, base + 75)
         },
-        ..scenario("S10c 30% 远站，各节点同远")
+        ..scenario("S10c 30% far sites, as far from every node")
     });
     all.push(Scenario {
         probe: |node, t, _| {
@@ -300,7 +300,7 @@ fn scenarios() -> Vec<Scenario> {
             }
         },
         outage: |t| (2 * HOUR..2 * HOUR + 120_000).contains(&t),
-        ..scenario("S10d 本地断网 2 分钟")
+        ..scenario("S10d local network down for 2 minutes")
     });
     all.push(Scenario {
         probe: |node, _, u| {
@@ -310,7 +310,7 @@ fn scenarios() -> Vec<Scenario> {
                 Some(two(node, 40, 75) as u16)
             }
         },
-        ..scenario("S10e 探测 10% 尖峰、实拨稳")
+        ..scenario("S10e 10% of tests spike, dials are steady")
     });
     all.push(Scenario {
         probe: |node, _, u| {
@@ -327,19 +327,19 @@ fn scenarios() -> Vec<Scenario> {
                 steady(at, 45, 75)
             }
         },
-        ..scenario("S1b 探测与实拨同有 30% 尾")
+        ..scenario("S1b tests and dials share a 30% tail")
     });
     all.push(Scenario {
         reply: |at| {
             let far = if far_site(at.site) { 400 } else { 0 };
             Reply::After(jitter(60 + far + if at.v > 0.93 { 500 } else { 0 }, at.u))
         },
-        ..scenario("S10f 远站首响、偶发源站慢")
+        ..scenario("S10f far first replies, origin slow at times")
     });
     all.push(Scenario {
         probe: |node, _, _| Some(two(node, 20, 60) as u16),
         dial: |at| steady(at, 600, 60),
-        ..scenario("T1 探测虚快")
+        ..scenario("T1 tests too fast")
     });
     all.push(Scenario {
         probe: |node, _, _| Some(two(node, 20, 60) as u16),
@@ -352,7 +352,7 @@ fn scenarios() -> Vec<Scenario> {
             };
             Reply::After(jitter(ms, at.v))
         },
-        ..scenario("T2 部分站点持续慢")
+        ..scenario("T2 some sites stay slow")
     });
     all.push(Scenario {
         dial: |at| {
@@ -362,7 +362,7 @@ fn scenarios() -> Vec<Scenario> {
                 steady(at, 45, 75)
             }
         },
-        ..scenario("T4 剔除与恢复")
+        ..scenario("T4 removed and back")
     });
     all.push(Scenario {
         probe: |node, t, _| {
@@ -376,7 +376,7 @@ fn scenarios() -> Vec<Scenario> {
             }
         },
         outage: |t| (2 * HOUR..2 * HOUR + 600_000).contains(&t),
-        ..scenario("T6 全部差 10 分钟")
+        ..scenario("T6 all bad for 10 minutes")
     });
     all
 }

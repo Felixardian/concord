@@ -951,7 +951,7 @@
     {
       "kind": "rejected",
       "code": -32011,
-      "fields": "issues, fellBack, reason"
+      "fields": "issues, fellBack, reason, status"
     },
     {
       "kind": "conflict",
@@ -8729,6 +8729,16 @@
                 "null"
               ],
               "description": "A stable subcode, such as `rule_set_empty`, for clients that word the failure themselves."
+            },
+            "status": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint16",
+              "minimum": 0,
+              "maximum": 65535,
+              "description": "The status of the HTTP answer that was refused."
             }
           },
           "required": [

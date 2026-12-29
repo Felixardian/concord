@@ -212,11 +212,37 @@ impl Sockets {
         }
     }
 
-    fn route(&self, socket: &Socket, opts: &SockOpts, dest: IpAddr) -> io::Result<()> {
+    fn dial_interface(&self, opts: &SockOpts, peer: IpAddr) -> io::Result<Option<(Arc<str>, u32)>> {
+        if unmap(peer).is_loopback()
+            && let Some(info) = self.platform.loopback_interface(peer)
+        {
+            return Ok(Some((info.name, info.index)));
+        }
+        self.resolve_interface(opts, peer)
+    }
+
+    /// Routes a socket that dials `peer`.
+    fn route(&self, socket: &Socket, opts: &SockOpts, peer: IpAddr) -> io::Result<()> {
+        self.route_through(socket, opts, peer, || self.dial_interface(opts, peer))
+    }
+
+    /// Routes a socket that others reach at `local`.
+    fn route_bound(&self, socket: &Socket, opts: &SockOpts, local: SocketAddr) -> io::Result<()> {
+        let dest = route_as(local);
+        self.route_through(socket, opts, dest, || self.resolve_interface(opts, dest))
+    }
+
+    fn route_through(
+        &self,
+        socket: &Socket,
+        opts: &SockOpts,
+        dest: IpAddr,
+        interface: impl FnOnce() -> io::Result<Option<(Arc<str>, u32)>>,
+    ) -> io::Result<()> {
         if self.held.guard(&*self.platform, raw_socket_of(socket)) == Protection::Refused {
             return Err(io_error("the host did not keep the socket out of its VPN"));
         }
-        if let Some((name, index)) = self.resolve_interface(opts, dest)? {
+        if let Some((name, index)) = interface()? {
             bind_to_interface(socket, &name, index, dest.is_ipv6())?;
         }
         if let Some(mark) = self.mark_for(opts, dest) {
@@ -387,7 +413,7 @@ impl SocketFactory for Sockets {
         let local = unmap_socket(local);
         self.check_pressure()?;
         let socket = Socket::new(domain_of(local.ip()), Type::DGRAM, Some(Protocol::UDP))?;
-        self.route(&socket, opts, route_as(local))?;
+        self.route_bound(&socket, opts, local)?;
         prepare_udp_socket(&socket)?;
         if opts.tunnel_udp_buffers {
             grow_udp_buffers(&socket, self.udp_buffer);
@@ -406,7 +432,7 @@ impl SocketFactory for Sockets {
         let local = unmap_socket(local);
         self.check_pressure()?;
         let socket = Socket::new(domain_of(local.ip()), Type::STREAM, Some(Protocol::TCP))?;
-        self.route(&socket, opts, route_as(local))?;
+        self.route_bound(&socket, opts, local)?;
         // On Windows SO_REUSEADDR lets another socket take a port that is in use.
         #[cfg(unix)]
         {
@@ -981,6 +1007,65 @@ mod tests {
                 .is_err()
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    #[tokio::test]
+    async fn a_host_that_names_a_loopback_interface_has_loopback_dials_bound_to_it() {
+        let platform = Arc::new(FakePlatform::default());
+        let factory = sockets(&platform);
+        let named = |interface: Option<&str>| SockOpts {
+            interface: interface.map(Into::into),
+            ..SockOpts::default()
+        };
+        let bound = |opts: &SockOpts, peer: &str| {
+            factory
+                .dial_interface(opts, peer.parse().unwrap())
+                .map(|found| found.map(|(name, _)| name.to_string()))
+        };
+        let loopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"];
+        for peer in &loopback[..2] {
+            assert_eq!(bound(&named(Some("no-such-if0")), peer).unwrap(), None);
+        }
+        *lock(&platform.loopback_if) = Some(concord_platform::InterfaceInfo {
+            name: "lo9".into(),
+            index: 9,
+            addrs: vec![],
+        });
+        for peer in loopback {
+            for opts in [named(None), named(Some("no-such-if0"))] {
+                assert_eq!(bound(&opts, peer).unwrap().as_deref(), Some("lo9"));
+            }
+        }
+        for peer in ["8.8.8.8", "192.168.1.2", "169.254.3.4", "0.0.0.0"] {
+            assert_eq!(bound(&named(None), peer).unwrap(), None, "{peer}");
+        }
+        assert!(bound(&named(Some("no-such-if0")), "8.8.8.8").is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[tokio::test]
+    async fn only_the_dialling_side_is_bound_to_the_loopback_interface() {
+        let platform = Arc::new(FakePlatform::default());
+        let lo0 = concord_platform::interface_by_name("lo0").unwrap();
+        let index = std::num::NonZeroU32::new(lo0.index);
+        *lock(&platform.loopback_if) = Some(lo0);
+        let factory = sockets(&platform);
+        let opts = SockOpts::default();
+        let local = "127.0.0.1:0".parse().unwrap();
+        let listener = factory.listen_tcp(local, false, &opts).unwrap();
+        let port = factory.bind_udp_at(local, &opts).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcp = factory.connect_tcp(addr, &opts).await.unwrap();
+        let udp = factory.bind_udp(addr.ip(), &opts).unwrap();
+        let bound_to = |socket: socket2::SockRef<'_>| socket.device_index_v4().unwrap();
+        assert_eq!(bound_to((&tcp).into()), index);
+        assert_eq!(bound_to((&udp).into()), index);
+        assert_eq!(bound_to((&listener).into()), None);
+        assert_eq!(bound_to((&port).into()), None);
+        udp.connect(port.local_addr().unwrap()).await.unwrap();
+        udp.send(b"ping").await.unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(port.recv(&mut buf).await.unwrap(), 4);
     }
 
     #[tokio::test]

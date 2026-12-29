@@ -137,6 +137,12 @@ pub trait Platform: Send + Sync + 'static {
         self.default_interface()
     }
 
+    /// What a socket that dials the loopback address `dest` is bound to, whatever interface its
+    /// options name. `None` leaves it unbound, as mihomo does.
+    fn loopback_interface(&self, _dest: IpAddr) -> Option<InterfaceInfo> {
+        None
+    }
+
     fn interface_by_name(&self, name: &str) -> Option<InterfaceInfo> {
         interface_by_name(name)
     }

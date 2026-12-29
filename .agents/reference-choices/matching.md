@@ -747,12 +747,12 @@ Concord already takes these from the references; keep them unless the reference 
   `rejected_zero_length_request_allows_keep_alive_retry_while_http10_and_chunked_close`, and
   `invalid_utf8_credentials_do_not_match_replacement_char` hold it.
 
-- [language-neutral] **SOCKS5 UDP ASSOCIATE per-association relay and lifecycle** follow the approved
+- [language-neutral] **SOCKS5 UDP ASSOCIATE per-association relay and lifecycle** follow a
   dedicated-socket design over mihomo's shared UDP port (`listener/socks/tcp.go:180-194` delegating the
   handshake and holding the TCP control connection, `listener/socks/udp.go:49,62-75,82-98` serving datagrams
   on the shared listener UDP port; full deviation registered in `.agents/reference-choices/deliberate/inbound.md`), with
   sing-box `v1.15.0-alpha.13` `protocol/socks/inbound.go:40-51` selecting and storing its default UDP timeout
-  when unset (the 300 s value is adopted by Lead-approved analogy) and `sing` `03a6cce6`
+  when unset (the 300 s value is adopted by analogy) and `sing` `03a6cce6`
   `common/canceler/packet_timeout.go:32-59` refreshing activity on successful reads and writes: each
   association binds a dedicated ephemeral UDP relay socket, replies with `BND.ADDR:BND.PORT`, enforces a 300 s
   inbound idle timeout refreshed by accepted uplink datagrams and successful downlink write-backs

@@ -122,6 +122,7 @@ fn every_error_kind_has_its_own_code_and_a_row_in_the_table() {
             issues: vec![],
             fell_back: None,
             reason: None,
+            status: None,
         },
         ErrorData::Conflict { state: None },
         ErrorData::Cancelled,
