@@ -107,6 +107,7 @@ type PeerApiFn = unsafe extern "C" fn(i64, i64, *const c_char, usize, *const c_c
 type LinkFn = unsafe extern "C" fn(i64);
 type StopFn = unsafe extern "C" fn(i64);
 type RuntimeBytesFn = extern "C" fn() -> i64;
+type ReleaseMemoryFn = extern "C" fn();
 type ReadyFn = unsafe extern "C" fn(i64, i32);
 
 /// The loaded library. A Go runtime cannot be unloaded, so it stays for the life of the process
@@ -124,6 +125,7 @@ pub struct Library {
     stop: StopFn,
     conn_ready: ReadyFn,
     runtime_bytes: Option<RuntimeBytesFn>,
+    release_memory: Option<ReleaseMemoryFn>,
     _lib: Option<dylib::Dylib>,
 }
 
@@ -167,6 +169,16 @@ fn candidates(elevated: bool) -> Vec<PathBuf> {
 pub fn runtime_bytes() -> Option<u64> {
     let read = Library::loaded()?.ok()?.runtime_bytes?;
     read().try_into().ok()
+}
+
+/// Collects the library's garbage and returns what is free to the system, blocking for as long as
+/// that takes. Does nothing before a node loaded the library.
+pub fn release_memory() {
+    if let Some(Ok(lib)) = Library::loaded()
+        && let Some(release) = lib.release_memory
+    {
+        release();
+    }
 }
 
 impl Library {
@@ -274,6 +286,9 @@ impl Library {
                 runtime_bytes: get_ptr("cts_runtime_bytes")
                     .ok()
                     .map(|ptr| std::mem::transmute::<*const c_void, RuntimeBytesFn>(ptr)),
+                release_memory: get_ptr("cts_release_memory")
+                    .ok()
+                    .map(|ptr| std::mem::transmute::<*const c_void, ReleaseMemoryFn>(ptr)),
                 start: std::mem::transmute::<*const c_void, StartFn>(start_ptr),
                 rx_ring_acquire: std::mem::transmute::<*const c_void, RxRingAcquireFn>(acquire_ptr),
                 rx_ring_release: std::mem::transmute::<*const c_void, RxRingReleaseFn>(release_ptr),

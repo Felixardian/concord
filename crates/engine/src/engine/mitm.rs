@@ -9,8 +9,8 @@ use concord_config::mitm::modules::AppliedModule;
 use concord_download::Fetcher;
 use concord_mitm::{
     Body, CaError, CertificateInfo, EVENT_NETWORK_CHANGED, Exchange, ExchangeList, ExchangeQuery,
-    Limits, LocalClock, Mitm, MitmEnv, ModuleView, QueryAnswer, RawConfig as MitmConfig,
-    ScriptOutput, Validation,
+    Limits, LocalClock, MemoryLine, Mitm, MitmEnv, ModuleView, QueryAnswer,
+    RawConfig as MitmConfig, ScriptOutput, Validation,
 };
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -120,7 +120,7 @@ impl MitmService {
         home: &Arc<HomeDir>,
         tunnel: &Tunnel,
         tasks: Tasks,
-        pressure: &crate::oom::PressureArbiter,
+        pressure: &Arc<crate::oom::PressureArbiter>,
         resources: &crate::ResourceProfile,
         running: bool,
     ) {
@@ -134,13 +134,21 @@ impl MitmService {
         };
         let new_store = ResourceStore::open(handles);
 
+        let arbiter = Arc::downgrade(pressure);
         let mitm = Arc::new(Mitm::new(MitmEnv {
             home: home.clone(),
             trust: TrustStore::from_parts(Vec::new(), &[], Vec::new()),
             dialer: tunnel.upstream_dialer(),
             clock: Arc::new(DeviceClock),
             ceilings: resources.mitm,
-            memory: resources.mitm_memory(),
+            memory: resources.mitm_memory().map(|below| MemoryLine {
+                below,
+                reached: Box::new(move || {
+                    if let Some(pressure) = arbiter.upgrade() {
+                        pressure.line_reached();
+                    }
+                }),
+            }),
             events: self.events.sink().clone(),
             tasks,
         }));

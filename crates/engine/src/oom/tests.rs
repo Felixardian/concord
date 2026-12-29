@@ -179,9 +179,13 @@ struct EngineFixture {
 
 impl EngineFixture {
     async fn new_async() -> Self {
+        Self::on(crate::HostProfile::native()).await
+    }
+
+    async fn on(host: crate::HostProfile) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::new(EngineConfig {
-            host: crate::HostProfile::native(),
+            host,
             platform: Arc::new(concord_platform::NativePlatform::default()) as Arc<dyn Platform>,
             sink: Arc::new(QuietSink) as Arc<dyn EventSink>,
         });
@@ -193,12 +197,21 @@ impl EngineFixture {
     }
 
     fn watchdog(&self, source: Arc<dyn MemorySource>) -> (Memory, TaskTracker) {
+        self.watchdog_releasing(source, None)
+    }
+
+    fn watchdog_releasing(
+        &self,
+        source: Arc<dyn MemorySource>,
+        release_tailscale: Option<fn()>,
+    ) -> (Memory, TaskTracker) {
         let tracker = TaskTracker::new();
         let host = EngineWatchdogHost {
             table: self.engine.table.clone(),
             tunnel: self.engine.env.tunnel.clone(),
             pressure: self.engine.memory.pressure().clone(),
             tasks: Tasks::current(tracker.clone(), CancellationToken::new()),
+            release_tailscale,
         };
         (Memory::new(host, source), tracker)
     }

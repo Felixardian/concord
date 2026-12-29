@@ -60,6 +60,10 @@ impl Port {
     fn listening(&self) -> bool {
         self.handles.iter().any(|task| !task.is_finished())
     }
+
+    fn stopped(&self) -> bool {
+        self.handles.is_empty()
+    }
 }
 
 struct ListenerExit {
@@ -96,9 +100,21 @@ impl Drop for ListenerExit {
     }
 }
 
-async fn drain_stops(ports: Vec<Port>) {
-    // Drop every endpoint and cancellation guard before waiting for any port.
-    let draining: Vec<_> = ports.into_iter().map(|p| (p.handles, p.released)).collect();
+async fn drop_ports(mut ports: Vec<Port>) {
+    ports.iter().for_each(|port| port.slot.cut_off());
+    drain_stops(ports.iter_mut()).await;
+}
+
+/// Ends what `ports` run and frees their sockets; the clients they let in stay.
+async fn drain_stops(ports: impl Iterator<Item = &mut Port>) {
+    // Signal every port before waiting for any.
+    let draining: Vec<_> = ports
+        .map(|port| {
+            port.slot.retire();
+            port.endpoint = None;
+            (std::mem::take(&mut port.handles), port.released.take())
+        })
+        .collect();
     for (handles, released) in draining {
         for task in handles {
             let _ = task.await;
@@ -155,8 +171,9 @@ struct ListenerRuntime {
     handshake_quota: Arc<Quota>,
 }
 
-/// Owns the accept tasks and the connections they took. Those end when their port closes or a
-/// reload changes its [`Terms`], and otherwise run on under the policy they came in with.
+/// Owns the accept tasks and the connections they took. Those end when a reload drops their port
+/// or changes its [`Terms`], and otherwise run on, past a stop as well, under the policy they came
+/// in with.
 pub struct Listeners {
     runtime: Arc<ListenerRuntime>,
     running: Arc<Mutex<HashMap<ListenerId, Vec<Port>>>>,
@@ -242,11 +259,9 @@ impl Listeners {
         if running.is_empty() {
             return;
         }
-        let ports: Vec<Port> = running.drain().flat_map(|(_, ports)| ports).collect();
         if let Err(err) = owner
             .spawn_to_end_join(async move {
-                drain_stops(ports).await;
-                drop(running);
+                drain_stops(running.values_mut().flatten()).await;
             })
             .await
         {
@@ -321,24 +336,29 @@ impl ListenerRuntime {
                     sockets,
                     speaks,
                 };
-                match previous.iter().position(|port| {
-                    port.key == key && !port.handles.iter().any(JoinHandle::is_finished)
-                }) {
-                    Some(at) => {
-                        let port = previous.swap_remove(at);
-                        let admission = port.slot.admission(&want.terms);
+                let found = previous.iter().position(|port| {
+                    port.key == key
+                        && !port.handles.iter().any(JoinHandle::is_finished)
+                        && (!port.stopped() || port.slot.admission(&want.terms).is_some())
+                });
+                match found.map(|at| previous.swap_remove(at)) {
+                    Some(port) if port.stopped() => pending.push((want.clone(), key, Some(port))),
+                    Some(port) => {
+                        let admission = (port.slot.admission(&want.terms)).unwrap_or_else(|| {
+                            Admission::new(&want.terms, port.tasks.child_token())
+                        });
                         let live =
                             self.live(&want, key.bind.mark, &port.tasks, &snapshot, admission);
                         kept.push((want.clone(), port, live));
                     }
-                    None => pending.push((want.clone(), key)),
+                    None => pending.push((want.clone(), key, None)),
                 }
             }
             dropped.extend(previous);
         }
         dropped.extend(old.into_values().flatten());
 
-        drain_stops(dropped).await;
+        drop_ports(dropped).await;
 
         let mut rebinds = Vec::new();
         let mut remaining = Vec::with_capacity(kept.len());
@@ -350,17 +370,18 @@ impl ListenerRuntime {
                 _ => false,
             };
             if restart {
-                pending.push((want, port.key));
+                pending.push((want, port.key, None));
                 rebinds.push(port);
             } else {
                 remaining.push((port.slot.clone(), live));
                 running.entry(want.id.clone()).or_default().push(port);
             }
         }
-        drain_stops(rebinds).await;
+        drop_ports(rebinds).await;
 
-        for (want, key) in pending {
-            match self.start(&want, key, tasks, &snapshot) {
+        for (want, key, stopped) in pending {
+            let resumed = (stopped.as_ref()).and_then(|port| port.slot.admission(&want.terms));
+            match self.start(&want, key, tasks, &snapshot, resumed) {
                 Ok(port) => {
                     tracing::info!("{} proxy listening at: {}", want.label, port.local);
                     running.entry(want.id.clone()).or_default().push(port);
@@ -372,6 +393,9 @@ impl ListenerRuntime {
                         describe(&key.bind),
                         err,
                     ));
+                    if let Some(port) = stopped {
+                        running.entry(want.id.clone()).or_default().push(port);
+                    }
                 }
             }
         }
@@ -429,6 +453,7 @@ impl ListenerRuntime {
         key: PortKey,
         tasks: &Tasks,
         snapshot: &Arc<Snapshot>,
+        resumed: Option<Arc<Admission>>,
     ) -> io::Result<Port> {
         let PortKey { bind, sockets, .. } = key;
         let tcp = match sockets.tcp {
@@ -454,7 +479,7 @@ impl ListenerRuntime {
             });
 
         let cancel = tasks.child_token();
-        let admission = Admission::new(&want.terms, &cancel);
+        let admission = resumed.unwrap_or_else(|| Admission::new(&want.terms, tasks.child_token()));
         let live = self.live(want, bind.mark, tasks, snapshot, admission);
         let slot = Arc::new(Slot::new(live.clone(), cancel.clone()));
         let mut handles = Vec::new();
@@ -466,7 +491,8 @@ impl ListenerRuntime {
             }
             (Some(socket), None) => {
                 let (socket, released) = HeldUdp::new(socket);
-                let run = crate::udp::run(slot.clone(), Arc::new(socket), tasks.clone());
+                let port = tasks.with_stop(cancel.clone());
+                let run = crate::udp::run(slot.clone(), Arc::new(socket), port);
                 (None, Some(UdpServe::with_release(Box::pin(run), released)))
             }
             (None, _) => (None, None),

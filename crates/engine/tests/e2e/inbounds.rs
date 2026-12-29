@@ -504,6 +504,8 @@ async fn ends_with_its_listener(listener: &str, client: &str, tcp: SocketAddr, u
 
     let changed = listener.replacen("name: in,", "name: in, proxy: DIRECT,", 1);
     server.apply(&served(&changed)).await.unwrap();
+    // An idle client over UDP hears that its session is gone only as it sends.
+    let _ = stream.write_all(b"ping").await;
     let ended = timeout(PATIENCE, stream.read(&mut [0])).await;
     assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{listener}: {ended:?}");
     // Shadowsocks' own UDP stays in the NAT until it idles out.
@@ -519,6 +521,32 @@ async fn ends_with_its_listener(listener: &str, client: &str, tcp: SocketAddr, u
     assert!(eventually(|| left() == 0).await, "{listener}: flows remain");
     dialer.engine.shutdown().await;
     server.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_outlives_a_stop_until_the_users_it_came_in_by_change() {
+    const USERS: &str = "authentication: ['u:p']\nrules:\n  - MATCH,DIRECT\n";
+    let echo = tcp_echo().await;
+    for stopped_as_they_change in [false, true] {
+        let rig = Rig::new();
+        rig.apply("rules:\n  - MATCH,DIRECT\n").await.unwrap();
+        rig.engine.start_listeners().await;
+        let mut client = socks_connect(rig.mixed, echo).await.unwrap();
+        rig.engine.stop_listeners().await;
+        round_trip(&mut client).await;
+        rig.engine.start_listeners().await;
+        round_trip(&mut client).await;
+        if stopped_as_they_change {
+            rig.engine.stop_listeners().await;
+        }
+        rig.apply(USERS).await.unwrap();
+        if stopped_as_they_change {
+            rig.engine.start_listeners().await;
+        }
+        let ended = timeout(PATIENCE, client.read(&mut [0])).await;
+        assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
+        rig.engine.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

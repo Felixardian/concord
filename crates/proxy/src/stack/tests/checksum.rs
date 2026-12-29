@@ -168,6 +168,7 @@ async fn a_direct_receive_stack_drops_a_segment_with_a_bad_checksum() {
     let feed = Feed::default();
     let wired = Stack::start_with_rx(
         &config(),
+        None,
         &crate::testing::test_tasks(),
         Some(Box::new(feed.clone())),
     );

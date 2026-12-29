@@ -26,7 +26,7 @@ use crate::module_view::{ModuleView, view_module};
 use crate::regexes::RegexPool;
 use crate::rules::{Pins, PreparedResources};
 use crate::script::{EVENT_ENGINE_STARTED, EVENT_PROFILE_RELOADED, ScriptHost, ScriptRuntime};
-use crate::shortage::Room;
+use crate::shortage::{MemoryLine, Room};
 use crate::task::{ScriptOutput, ScriptRunError};
 
 /// Input to the single [`Mitm::prepare`] transition path. Construct via [`PrepareTarget::from_def`]
@@ -70,8 +70,7 @@ pub struct MitmEnv {
     pub dialer: Arc<dyn UpstreamDialer>,
     pub clock: Arc<dyn LocalClock>,
     pub ceilings: Option<HostCeilings>,
-    /// Scripts and body rewrites run only where what they need keeps the process below this.
-    pub memory: Option<u64>,
+    pub memory: Option<MemoryLine>,
     /// Where scripts' notifications go.
     pub events: Arc<dyn EventSink>,
     /// Where the engines of the sections committed before the next `commit` run.

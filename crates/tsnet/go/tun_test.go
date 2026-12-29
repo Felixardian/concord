@@ -502,3 +502,119 @@ func TestARingSlotLargerThanTheReadSlabIsDrainedInOrder(t *testing.T) {
 		t.Fatalf("writable called %d times, want 1", calls.Load())
 	}
 }
+
+// singlePacketSlab is wireguard-go's slab where the device's batch is one packet.
+const singlePacketSlab = 1700 + 2*tun.ReadPacketSpacing
+
+func limitedTun(writable func(), limits nodeLimits) *packetTun {
+	pt := newTun(writable)
+	pt.limit(limits)
+	return pt
+}
+
+func TestAReadBatchOfOneTakesAFrameSegmentBySegment(t *testing.T) {
+	var calls atomic.Int32
+	pt := limitedTun(func() { calls.Add(1) }, nodeLimits{ReadBatch: 1, SendSlots: 2})
+	if got := pt.BatchSize(); got != 1 {
+		t.Fatalf("BatchSize = %d, want 1", got)
+	}
+	payload := make([]byte, 5*1200+300)
+	for i := range payload {
+		payload[i] = byte(i / 7)
+	}
+	frame := buildTCPv4Pseudo(1000, 0x18, payload)
+
+	slab, entries := make([]byte, singlePacketSlab), make([]tun.ReadPacket, 1)
+	first := make(chan error, 1)
+	go func() {
+		n, err := pt.Read(slab, entries)
+		if err == nil && n != 1 {
+			err = errors.New("the waiting Read got no packet")
+		}
+		first <- err
+	}()
+	waitReader(t, pt)
+	for i := range 2 {
+		if took := pt.push([][]byte{frame}, []uint16{1200}); took != 1 {
+			t.Fatalf("frame %d: took %d, want 1", i, took)
+		}
+	}
+	if took := pt.push([][]byte{frame}, []uint16{1200}); took != 0 {
+		t.Fatalf("took %d with both slots full, want 0", took)
+	}
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		var got []byte
+		for seg := range 6 {
+			if i+seg > 0 {
+				if n, err := pt.Read(slab, entries); err != nil || n != 1 {
+					t.Fatalf("frame %d segment %d: Read = (%d, %v)", i, seg, n, err)
+				}
+			}
+			pkt := slab[entries[0].Offset : entries[0].Offset+entries[0].Size]
+			if seq := binary.BigEndian.Uint32(pkt[24:]); seq != uint32(1000+seg*1200) {
+				t.Fatalf("frame %d segment %d has sequence %d", i, seg, seq)
+			}
+			got = append(got, pkt[40:]...)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("frame %d came out damaged", i)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("writable called %d times, want 1", calls.Load())
+	}
+}
+
+func TestAPacketNoSlabHoldsIsDroppedAndTheNextIsRead(t *testing.T) {
+	for _, waiting := range []bool{false, true} {
+		pt := limitedTun(func() {}, nodeLimits{ReadBatch: 1, SendSlots: 2})
+		var reported []string
+		pt.onLog = func(msg string) { reported = append(reported, msg) }
+		slab, entries := make([]byte, singlePacketSlab), make([]tun.ReadPacket, 1)
+		done := make(chan error, 1)
+		read := func() {
+			n, err := pt.Read(slab, entries)
+			if err == nil && n != 1 {
+				err = errors.New("read returned nothing")
+			}
+			done <- err
+		}
+		if waiting {
+			go read()
+			waitReader(t, pt)
+		}
+		if took := pt.push([][]byte{make([]byte, 1800)}, nil); took != 1 {
+			t.Fatalf("took %d of the long packet, want 1", took)
+		}
+		if took := pt.push([][]byte{{4, 2}}, nil); took != 1 {
+			t.Fatalf("took %d of the next packet, want 1", took)
+		}
+		if !waiting {
+			go read()
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Read did not get past the long packet")
+		}
+		if entries[0].Size != 2 || slab[entries[0].Offset] != 4 {
+			t.Fatalf("waiting %v: read %+v", waiting, entries[0])
+		}
+		if len(reported) != 1 || !strings.Contains(reported[0], "exceeds the read slab") {
+			t.Fatalf("waiting %v: reported %q", waiting, reported)
+		}
+	}
+}
+
+func TestADeviceWithoutLimitsKeepsItsBatchAndSlots(t *testing.T) {
+	pt := limitedTun(func() {}, nodeLimits{})
+	if pt.BatchSize() != tunBatch || len(pt.ring) != txRingSlots {
+		t.Fatalf("batch %d and %d slots, want %d and %d", pt.BatchSize(), len(pt.ring), tunBatch, txRingSlots)
+	}
+}

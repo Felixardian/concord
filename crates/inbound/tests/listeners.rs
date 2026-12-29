@@ -70,6 +70,31 @@ async fn a_changed_port_is_rebound_and_its_connections_end() {
 }
 
 #[tokio::test]
+async fn a_start_that_cannot_bind_leaves_the_connections_to_the_next_to_compare() {
+    let port = port_to_bind_later();
+    let spec = |users: &[(&str, &str)]| ListenSpec {
+        mixed_port: Some(port),
+        authentication: (users.iter())
+            .map(|(name, pass)| (name.to_string(), pass.to_string()))
+            .collect(),
+        ..mixed()
+    };
+    let run = start(spec(&[]), Fake::echo()).await;
+    let addr = run.addr(ListenerKind::Mixed).await;
+    let mut live = socks5_session(addr, "live.test", 80).await;
+    stop_listeners(&run.listeners).await;
+
+    let taken = StdListener::bind(addr).unwrap();
+    assert_eq!(reconcile(&run, &spec(&[])).await.len(), 1);
+    drop(taken);
+    live.write_all(b"still").await.unwrap();
+    assert_eq!(read_exact(&mut live, 5).await, b"still");
+
+    assert!(reconcile(&run, &spec(&[("u", "p")])).await.is_empty());
+    assert!(read_to_close(&mut live).await.is_empty());
+}
+
+#[tokio::test]
 async fn a_connection_ends_when_its_tasks_stop() {
     let listeners = listeners();
     let tracker = tokio_util::task::TaskTracker::new();

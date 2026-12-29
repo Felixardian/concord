@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use arc_swap::ArcSwap;
 use concord_common::mesh::{MeshLogin, MeshState, NameClaim};
 use concord_common::{DialEnv, SockOpts};
-use concord_proxy::stack::Retired;
+use concord_proxy::stack::{Retired, TcpBufferCeilings};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -299,6 +299,8 @@ pub(crate) fn bump_watch(events: &watch::Sender<u64>) {
 pub(crate) struct GenerationEnv {
     pub(crate) env: Arc<ArcSwap<DialEnv>>,
     pub(crate) opts: Arc<ArcSwap<SockOpts>>,
+    /// What the host lets one TCP connection through the node buffer.
+    pub(crate) tcp_buffers: Option<TcpBufferCeilings>,
 }
 
 impl GenerationEnv {
@@ -306,6 +308,14 @@ impl GenerationEnv {
         Self {
             env: Arc::new(ArcSwap::from_pointee(env)),
             opts: Arc::new(ArcSwap::from_pointee(opts)),
+            tcp_buffers: None,
+        }
+    }
+
+    pub(crate) fn within(self, tcp_buffers: Option<TcpBufferCeilings>) -> Self {
+        Self {
+            tcp_buffers,
+            ..self
         }
     }
 

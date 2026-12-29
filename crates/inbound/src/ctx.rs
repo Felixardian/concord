@@ -41,7 +41,8 @@ pub(crate) struct Terms {
 }
 
 /// The clients a port let in under the same terms, which a reload that leaves those as they are
-/// keeps. `until` ends them once the terms change or the port closes.
+/// keeps. `until` ends them once the terms change or a reload drops the port; those of a port
+/// that only stopped listening stay until the next start compares its terms.
 #[derive(Default)]
 pub(crate) struct Admission {
     terms: Terms,
@@ -49,10 +50,10 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
-    pub(crate) fn new(terms: &Terms, port: &CancellationToken) -> Arc<Self> {
+    pub(crate) fn new(terms: &Terms, until: CancellationToken) -> Arc<Self> {
         Arc::new(Admission {
             terms: terms.clone(),
-            until: port.child_token(),
+            until,
         })
     }
 }
@@ -243,13 +244,18 @@ impl Slot {
         (!self.retired.is_cancelled()).then_some(live)
     }
 
-    pub(crate) fn admission(&self, terms: &Terms) -> Arc<Admission> {
+    /// The admission in force, unless `terms` are others or its clients were ended.
+    pub(crate) fn admission(&self, terms: &Terms) -> Option<Arc<Admission>> {
         let current = &self.load().tcp.admission;
-        if current.terms == *terms {
-            current.clone()
-        } else {
-            Admission::new(terms, &self.retired)
-        }
+        (current.terms == *terms && !current.until.is_cancelled()).then(|| current.clone())
+    }
+
+    pub(crate) fn cut_off(&self) {
+        self.load().tcp.admission.until.cancel();
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.cancel();
     }
 
     /// Cuts off the clients an admission `live` does not keep let in, with `live` in force first

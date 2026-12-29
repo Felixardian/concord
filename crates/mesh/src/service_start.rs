@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::io;
+use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +12,7 @@ use concord_common::{DialEnv, Outbound, SockOpts, Tasks};
 use concord_config::mesh::TailscaleMesh;
 use concord_platform::Platform;
 use concord_tsnet::Library;
+use serde::Serialize;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -116,6 +118,15 @@ pub enum Committed {
     AppliedWithFault(&'static str),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct NodeLimits {
+    pub read_batch: NonZeroU8,
+    /// Batches of 128 packets.
+    pub send_slots: NonZeroU8,
+    pub gc_percent: NonZeroU8,
+    pub processors: NonZeroU8,
+}
+
 pub(crate) struct StartTask {
     pub(crate) attempt: Attempt,
     pub(crate) spec: TailscaleSpec,
@@ -125,6 +136,7 @@ pub(crate) struct StartTask {
     pub(crate) platform: Arc<dyn Platform>,
     pub(crate) node_tasks: Tasks,
     pub(crate) starter: NodeStarter,
+    pub(crate) limits: Option<NodeLimits>,
     pub(crate) receipts: DirReceipts,
 }
 
@@ -158,7 +170,7 @@ pub(crate) async fn run_start(task: StartTask) {
     }
     let start = Start {
         name: Arc::from(TAILSCALE),
-        config: node_config(&task.spec),
+        config: node_config(&task.spec, task.limits),
         gen_env: task.gen_env,
         slot: task.spec.slot().clone(),
         attempt: task.attempt.clone(),
@@ -235,9 +247,9 @@ pub(crate) fn tsnet_starter() -> NodeStarter {
     })
 }
 
-pub(crate) fn node_config(spec: &TailscaleSpec) -> String {
+pub(crate) fn node_config(spec: &TailscaleSpec, limits: Option<NodeLimits>) -> String {
     let ts = spec.mesh_config();
-    json!({
+    let mut config = json!({
         "hostname": ts.hostname,
         "auth_key": ts.auth_key,
         "control_url": ts.control_url,
@@ -253,8 +265,11 @@ pub(crate) fn node_config(spec: &TailscaleSpec) -> String {
             .iter()
             .map(|der| BASE64_STANDARD.encode(der))
             .collect::<Vec<_>>(),
-    })
-    .to_string()
+    });
+    if let Some(limits) = limits {
+        config["limits"] = json!(limits);
+    }
+    config.to_string()
 }
 
 /// Runs `work` on the node's tasks and waits for it on the calling Go thread, which is off the

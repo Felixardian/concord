@@ -231,7 +231,13 @@ pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 impl Engine {
     /// Call inside the runtime that should carry the flows.
     pub fn new(config: EngineConfig) -> Arc<Self> {
-        Self::build_with(config, None, concord_mesh::Mesh::new)
+        let limits = concord_mesh::MeshLimits {
+            node: config.host.resources.tailscale,
+            tcp_buffers: config.host.resources.tcp_buffers,
+        };
+        Self::build_with(config, None, |platform, tasks| {
+            concord_mesh::Mesh::with_limits(platform, tasks, limits)
+        })
     }
 
     /// The device's mesh controller for `mesh.*` status, watch, and runtime controls.
@@ -288,7 +294,7 @@ impl Engine {
             mitm.clone(),
             own.clone(),
             life.clone(),
-            config.host.resources.startup_options(),
+            &config.host.resources,
         );
         let trust = TrustCache::new(clock.clone());
         let geo = GeoUpdater::new(geo_store, events.clone(), route.clone(), tasks.clone());

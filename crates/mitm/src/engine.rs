@@ -312,6 +312,7 @@ impl Core {
                 .tell(Shortage::Sessions, "decryption", host);
             return None;
         }
+        self.shared.room.check();
         Some(SessionSlot { core: self.clone() })
     }
 

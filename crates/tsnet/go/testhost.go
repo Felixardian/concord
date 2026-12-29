@@ -421,7 +421,7 @@ func testLastReply() (uint64, string, string) {
 
 func testLastReplyTimedOut() bool { return C.cts_test_last_reply_result() == C.CTS_CONTROL_TIMEOUT }
 
-func testTun() *packetTun { return newPacketTun(C.cts_test_callbacks(), newGate(), nil) }
+func testTun() *packetTun { return newPacketTun(C.cts_test_callbacks(), newGate(), nil, nodeLimits{}) }
 
 func testABIVersion() int32 { return int32(cts_abi_version()) }
 

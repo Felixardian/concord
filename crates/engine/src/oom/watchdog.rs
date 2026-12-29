@@ -5,7 +5,6 @@ use concord_common::sync::lock;
 use concord_common::{CoreOptions, Tasks};
 use concord_config::general::General;
 use concord_tunnel::{ConnTable, Tunnel};
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::arbiter::PressureArbiter;
@@ -13,11 +12,11 @@ use super::host::{EngineWatchdogHost, release_shared_pools};
 use super::sampler::{RunArgs, run_loop};
 use super::{ActivePolicy, MemorySource, PlatformMemory, PolicyResolution, WatchdogConfig};
 use crate::engine::{Lifecycle, MitmService};
+use crate::host::ResourceProfile;
 
 struct Running {
     config: WatchdogConfig,
     stop: CancellationToken,
-    wake: Arc<Notify>,
 }
 
 /// What a configuration asks of the watchdog, decided before the commit that installs it.
@@ -43,16 +42,19 @@ impl Memory {
         mitm: Arc<MitmService>,
         tasks: Tasks,
         life: Arc<Lifecycle>,
-        startup: CoreOptions,
+        resources: &ResourceProfile,
     ) -> Self {
         let host = EngineWatchdogHost {
             table,
             tunnel,
             pressure: Arc::new(PressureArbiter::new(mitm, tasks.clone(), life)),
             tasks,
+            release_tailscale: resources
+                .tailscale
+                .map(|_| concord_mesh::release_tailscale_memory as fn()),
         };
         let memory = Self::new(host, Arc::new(PlatformMemory));
-        memory.startup.store(Arc::new(startup));
+        memory.startup.store(Arc::new(resources.startup_options()));
         memory
     }
 
@@ -142,16 +144,15 @@ impl Memory {
 
     fn spawn(&self, config: WatchdogConfig, policy: ActivePolicy) -> Running {
         let stop = CancellationToken::new();
-        let wake = Arc::new(Notify::new());
         self.host.tasks.spawn_to_end(run_loop(RunArgs {
             host: Arc::clone(&self.host),
             source: Arc::clone(&self.source),
             config,
             policy,
             stop: stop.clone(),
-            wake: Arc::clone(&wake),
+            wake: Arc::clone(self.host.pressure.wake()),
         }));
-        Running { config, stop, wake }
+        Running { config, stop }
     }
 
     pub(super) fn set_host_level(&self, level: i32) {
@@ -160,13 +161,18 @@ impl Memory {
             self.host
                 .tasks
                 .spawn_blocking(concord_platform::release_free_memory);
+            self.host.collect_tailscale();
             self.notify_external_pressure();
         });
     }
 
+    pub(super) fn collect_tailscale(&self) {
+        self.host.collect_tailscale();
+    }
+
     pub(super) fn notify_external_pressure(&self) {
-        if let Some(live) = lock(&self.slot).as_ref() {
-            live.wake.notify_one();
+        if lock(&self.slot).is_some() {
+            self.host.pressure.wake().notify_one();
         }
     }
 }

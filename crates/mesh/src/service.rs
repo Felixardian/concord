@@ -16,6 +16,7 @@ use concord_common::sync::lock;
 use concord_common::{IpVersion, Outbound, OutboundInfo, OutboundKind, Tasks};
 use concord_config::mesh::TailscaleMesh;
 use concord_platform::Platform;
+use concord_proxy::stack::TcpBufferCeilings;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -29,7 +30,7 @@ use crate::remembered::DirTable;
 #[cfg(test)]
 use crate::remembered::StateFile;
 pub(crate) use crate::service_start::wait_on;
-pub use crate::service_start::{Committed, Staged, StagedToken, TailscaleSpec};
+pub use crate::service_start::{Committed, NodeLimits, Staged, StagedToken, TailscaleSpec};
 use crate::service_start::{StartTask, run_start, tsnet_starter};
 #[cfg(test)]
 use crate::service_start::{load_library_with, node_config};
@@ -81,11 +82,21 @@ struct Inner {
 
 type CurrentGuard<'a> = std::sync::MutexGuard<'a, CurrentState>;
 
+/// What a host's memory limit leaves the mesh; `None` keeps the default.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MeshLimits {
+    /// The Tailscale library itself.
+    pub node: Option<NodeLimits>,
+    /// Each TCP connection through a node.
+    pub tcp_buffers: Option<TcpBufferCeilings>,
+}
+
 /// Production controller for the device's joined Tailscale mesh.
 pub struct Mesh {
     platform: Arc<dyn Platform>,
     tasks: Tasks,
     starter: NodeStarter,
+    limits: MeshLimits,
     inner: Arc<Inner>,
 }
 
@@ -126,10 +137,24 @@ impl Mesh {
         Self::with_starter(platform, tasks, tsnet_starter())
     }
 
+    /// Every node it starts runs under `limits`.
+    pub fn with_limits(platform: Arc<dyn Platform>, tasks: Tasks, limits: MeshLimits) -> Arc<Mesh> {
+        Self::build(platform, tasks, tsnet_starter(), limits)
+    }
+
     pub(crate) fn with_starter(
         platform: Arc<dyn Platform>,
         tasks: Tasks,
         starter: NodeStarter,
+    ) -> Arc<Mesh> {
+        Self::build(platform, tasks, starter, MeshLimits::default())
+    }
+
+    fn build(
+        platform: Arc<dyn Platform>,
+        tasks: Tasks,
+        starter: NodeStarter,
+        limits: MeshLimits,
     ) -> Arc<Mesh> {
         let id = NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed);
         let receipts = DirReceipts::default();
@@ -139,6 +164,7 @@ impl Mesh {
             platform,
             tasks,
             starter,
+            limits,
             inner: Arc::new(Inner {
                 id,
                 current: Mutex::new(CurrentState {
@@ -418,7 +444,8 @@ impl Mesh {
         deferreds: impl IntoIterator<Item = SlotDeferred>,
     ) -> Committed {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        let gen_env = GenerationEnv::new(spec.env.clone(), spec.sock_opts.clone());
+        let gen_env = GenerationEnv::new(spec.env.clone(), spec.sock_opts.clone())
+            .within(self.limits.tcp_buffers);
         let (mut attempt, node_tasks) = Attempt::new(
             id,
             Arc::from(TAILSCALE),
@@ -463,6 +490,7 @@ impl Mesh {
             platform,
             node_tasks: node_tasks.clone(),
             starter,
+            limits: self.limits.node,
             receipts,
         }));
         Committed::Applied
@@ -744,7 +772,7 @@ mod tests {
             None,
         )
         .await;
-        let value: Value = serde_json::from_str(&node_config(&spec)).unwrap();
+        let value: Value = serde_json::from_str(&node_config(&spec, None)).unwrap();
         assert_eq!(value["hostname"], "");
     }
 
@@ -755,13 +783,103 @@ mod tests {
             Tasks::current(Default::default(), Default::default()),
         );
         let value: Value =
-            serde_json::from_str(&node_config(&sample_spec(&mesh, true).await)).unwrap();
+            serde_json::from_str(&node_config(&sample_spec(&mesh, true).await, None)).unwrap();
         assert_eq!(value["accept_routes"], false);
         assert_eq!(value["exit_node_allow_lan_access"], true);
         assert_eq!(value["ephemeral"], true);
         assert_eq!(value["state_in_memory"], true);
         assert_eq!(value["via"], true);
         assert_eq!(value["extra_root_cas"], json!(["AQID"]));
+    }
+
+    #[tokio::test]
+    async fn node_config_names_limits_only_where_the_host_has_them() {
+        let mesh = Mesh::new(
+            test_platform(),
+            Tasks::current(Default::default(), Default::default()),
+        );
+        let spec = sample_spec(&mesh, true).await;
+        let config =
+            |limits| -> Value { serde_json::from_str(&node_config(&spec, limits)).unwrap() };
+        assert_eq!(config(None).get("limits"), None);
+        let limits = NodeLimits {
+            read_batch: 1.try_into().unwrap(),
+            send_slots: 2.try_into().unwrap(),
+            gc_percent: 50.try_into().unwrap(),
+            processors: 2.try_into().unwrap(),
+        };
+        assert_eq!(
+            config(Some(limits))["limits"],
+            json!({"read_batch": 1, "send_slots": 2, "gc_percent": 50, "processors": 2})
+        );
+    }
+
+    /// The window scale a SYN offers, which its receive buffer's ceiling sets.
+    fn offered_scale(packet: &[u8]) -> Option<u8> {
+        let tcp = packet.get(20..).filter(|_| packet[9] == 6)?;
+        let mut options = tcp.get(20..usize::from(tcp[12] >> 4) * 4)?;
+        loop {
+            match options {
+                [3, 3, scale, ..] => return Some(*scale),
+                [1, rest @ ..] => options = rest,
+                [_, len, ..] if *len > 1 => options = options.get(usize::from(*len)..)?,
+                _ => return None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_through_the_node_buffers_what_the_host_lets_it() {
+        let ceilings = TcpBufferCeilings {
+            receive: (256 << 10).try_into().unwrap(),
+            send: (512 << 10).try_into().unwrap(),
+        };
+        for (tcp_buffers, scale) in [(None, 7), (Some(ceilings), 3)] {
+            let tracked = crate::testing::Tracked::new();
+            let (offered, mut scales) = tokio::sync::mpsc::unbounded_channel();
+            let starter: NodeStarter = Arc::new(move |start, tasks, _cancel| {
+                let offered = offered.clone();
+                Box::pin(async move {
+                    let (launch, bridge) = Launch::spawn_with(start, &tasks, |_| {
+                        let state = TestState::default();
+                        *lock(&state.on_send) = Some(Box::new(move |packet| {
+                            if let Some(scale) = offered_scale(packet) {
+                                let _ = offered.send(scale);
+                            }
+                        }));
+                        Ok(ManagedNode::Test(TestNode::new(Arc::new(state))))
+                    })?;
+                    bridge.event(Event::Addrs(r#"{"ipv4":"100.64.0.1"}"#));
+                    bridge.event(Event::Netmap(
+                        r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"peers":[{"id":"a","name":"phone","addrs":["100.64.0.2"]}]}"#,
+                    ));
+                    Ok(launch)
+                })
+            });
+            let limits = MeshLimits {
+                node: None,
+                tcp_buffers,
+            };
+            let mesh = Mesh::build(test_platform(), tracked.tasks.clone(), starter, limits);
+            let (spec, outbound) = sample_staged(&mesh).await;
+            assert_eq!(
+                mesh.commit(spec, CommitTarget::Running).await,
+                Ok(Committed::Applied)
+            );
+            let env = test_env();
+            let cx = DialCx::new(&env, Initiator::Direct, None);
+            let peer = Address::Socket("100.64.0.2:443".parse().unwrap());
+            let seen = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    dialed = outbound.connect(&cx, &peer) => {
+                        panic!("nothing answers the dial: {:?}", dialed.err())
+                    }
+                    seen = scales.recv() => seen,
+                }
+            });
+            assert_eq!(seen.await.expect("no SYN reached the node"), Some(scale));
+            mesh.stop().await;
+        }
     }
 
     #[tokio::test]

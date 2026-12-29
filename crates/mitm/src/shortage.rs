@@ -78,27 +78,45 @@ struct Told {
     since: u32,
 }
 
+pub struct MemoryLine {
+    pub below: u64,
+    pub reached: Box<dyn Fn() + Send + Sync>,
+}
+
 pub(crate) struct Room {
-    below: Option<u64>,
+    line: Option<MemoryLine>,
     told: Mutex<HashMap<(Shortage, String), Told>>,
 }
 
 impl Room {
-    pub(crate) fn new(below: Option<u64>) -> Arc<Room> {
+    pub(crate) fn new(line: Option<MemoryLine>) -> Arc<Room> {
         Arc::new(Room {
-            below,
+            line,
             told: Mutex::default(),
         })
     }
 
     /// Where the host sets no memory limit, a body over a size limit is the user's own setting.
     pub(crate) fn minor(&self, why: Shortage) -> bool {
-        self.below.is_none() && why == Shortage::Size
+        self.line.is_none() && why == Shortage::Size
     }
 
     pub(crate) fn left(&self) -> Option<u64> {
-        let below = self.below?;
-        Some(below.saturating_sub(concord_platform::process_memory_reach()?))
+        let line = self.line.as_ref()?;
+        self.check();
+        Some(
+            line.below
+                .saturating_sub(concord_platform::process_memory_reach()?),
+        )
+    }
+
+    /// The host's watchdog reads the footprint, so this does too.
+    pub(crate) fn check(&self) {
+        if let Some(line) = &self.line
+            && concord_platform::process_memory_footprint().is_some_and(|used| used >= line.below)
+        {
+            (line.reached)();
+        }
     }
 
     pub(crate) fn tell(&self, why: Shortage, work: &str, host: &str) {
@@ -167,13 +185,20 @@ pub(crate) fn rewrites(rules: &[Arc<BodyRewrite>]) -> String {
 mod tests {
     use super::*;
 
+    fn line(below: u64) -> Option<MemoryLine> {
+        Some(MemoryLine {
+            below,
+            reached: Box::new(|| {}),
+        })
+    }
+
     #[test]
     fn work_fits_up_to_the_line_and_anywhere_without_one() {
         assert!(fits(Some(12), 12));
         assert!(!fits(Some(12), 13));
         assert!(!fits(Some(0), 1));
         assert!(fits(None, usize::MAX));
-        assert_eq!(Room::new(Some(1)).left(), Some(0));
+        assert_eq!(Room::new(line(1)).left(), Some(0));
         assert_eq!(Room::new(None).left(), None);
     }
 
@@ -199,7 +224,7 @@ mod tests {
     async fn large_bodies_without_a_memory_limit_are_one_info_line_a_minute() {
         let said = crate::testing::Diagnostics::installed();
         let (warnings, guard) = crate::testing::capture_warnings();
-        let bounded = Room::new(Some(1));
+        let bounded = Room::new(line(1));
         bounded.tell(Shortage::Size, "script Video", "a.test");
         drop(guard);
         assert_eq!(lock(&warnings).len(), 1);

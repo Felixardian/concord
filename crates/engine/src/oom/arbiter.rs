@@ -9,6 +9,7 @@ use concord_common::Tasks;
 use concord_common::pressure::{MemoryPressure, PressurePublisher};
 use concord_common::sync::lock;
 use concord_mitm::{PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -81,6 +82,8 @@ pub(crate) struct PressureArbiter {
     life: Arc<Lifecycle>,
     levels: Mutex<Levels>,
     publisher: PressurePublisher,
+    /// Has the watchdog sample at once.
+    wake: Arc<Notify>,
     mitm: Arc<MitmService>,
     tasks: Tasks,
 }
@@ -91,8 +94,21 @@ impl PressureArbiter {
             life,
             levels: Mutex::default(),
             publisher: PressurePublisher::new(),
+            wake: Arc::default(),
             mitm,
             tasks,
+        }
+    }
+
+    pub(super) fn wake(&self) -> &Arc<Notify> {
+        &self.wake
+    }
+
+    /// Work that found the process where the watchdog arms. Between two samples of an unarmed
+    /// watchdog it can go far past that; an armed one keeps its own pace.
+    pub(crate) fn line_reached(&self) {
+        if lock(&self.levels).watchdog == MemoryPressure::None {
+            self.wake.notify_one();
         }
     }
 

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
 	"strings"
@@ -53,7 +54,20 @@ type nodeConfig struct {
 	ExtraRootCAs [][]byte `json:"extra_root_cas"`
 	// Via sends the node's own TCP through Concord, which dials it through the node's
 	// dialer-proxy. Its UDP sockets stay the device's own.
-	Via bool `json:"via"`
+	Via    bool       `json:"via"`
+	Limits nodeLimits `json:"limits"`
+}
+
+// nodeLimits are what the host's memory limit leaves the library; a zero keeps the default.
+type nodeLimits struct {
+	// ReadBatch is how many packets wireguard-go reads from the device at once.
+	ReadBatch int `json:"read_batch"`
+	// SendSlots is how many batches wait for wireguard-go to read them.
+	SendSlots int `json:"send_slots"`
+	// GCPercent is Go's own, for the whole process.
+	GCPercent int `json:"gc_percent"`
+	// Processors is Go's GOMAXPROCS, for the whole process.
+	Processors int `json:"processors"`
 }
 
 type node struct {
@@ -491,6 +505,12 @@ func cts_runtime_bytes() C.int64_t {
 	return C.int64_t(total.Uint64() - released.Uint64())
 }
 
+// cts_release_memory collects garbage and returns what is free to the system. It blocks for as
+// long as the collection takes.
+//
+//export cts_release_memory
+func cts_release_memory() { debug.FreeOSMemory() }
+
 //export cts_abi_version
 func cts_abi_version() C.int32_t { return C.CTS_ABI_VERSION }
 
@@ -521,13 +541,19 @@ func cts_start(config *C.char, length C.size_t, cb *C.cts_callbacks, why *C.char
 	if err != nil {
 		return refuse(err.Error(), why, whyLen)
 	}
+	if cfg.Limits.GCPercent > 0 {
+		debug.SetGCPercent(cfg.Limits.GCPercent)
+	}
+	if cfg.Limits.Processors > 0 {
+		runtime.GOMAXPROCS(cfg.Limits.Processors)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	g := newGate()
 	n := &node{cb: cb, gate: g, cfg: cfg, ctx: ctx, cancel: cancel,
 		startDone: make(chan struct{}), digestDue: make(chan struct{}, 1)}
 	n.tun = newPacketTun(cb, g, func(msg string) {
 		n.emit(C.CTS_EVENT_LOG, msg)
-	})
+	}, cfg.Limits)
 	if n.tun == nil {
 		cancel()
 		return refuse("allocating RX ring failed", why, whyLen)

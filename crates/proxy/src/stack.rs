@@ -356,10 +356,11 @@ impl Stack {
 
     pub fn start_with_rx(
         config: &StackConfig,
+        buffers: Option<TcpBufferCeilings>,
         tasks: &Tasks,
         direct_rx: Option<Box<dyn DirectRx>>,
     ) -> Wired {
-        Stack::wire(config, None, tasks, direct_rx)
+        Stack::wire(config, buffers, tasks, direct_rx)
     }
 
     fn wire(

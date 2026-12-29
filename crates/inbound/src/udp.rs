@@ -208,16 +208,18 @@ pub(crate) fn recv_from(socket: &UdpSocket, packet: &mut PacketBuf) -> io::Resul
 }
 
 /// Replies hold their admission's `UdpOut` weakly, so they end with it while the socket stays.
-pub(crate) async fn run(slot: Arc<Slot>, held: Arc<HeldUdp>, tasks: Tasks) {
+pub(crate) async fn run(slot: Arc<Slot>, held: Arc<HeldUdp>, port: Tasks) {
     let socket = held.socket();
     let local = socket.local_addr().ok();
     loop {
         let admission = slot.load().udp.admission.clone();
         let until = &admission.until;
-        if until.is_cancelled() {
+        let ended = port.child_token();
+        if until.is_cancelled() || ended.is_cancelled() {
             return;
         }
-        let out = UdpOut::new(held.clone(), tasks.with_stop(until.clone()));
+        let _ended = ended.clone().drop_guard();
+        let out = UdpOut::new(held.clone(), port.with_stop(ended.clone()));
         let receiving = receive(
             socket,
             |packet| recv_from(socket, packet),
@@ -229,7 +231,9 @@ pub(crate) async fn run(slot: Arc<Slot>, held: Arc<HeldUdp>, tasks: Tasks) {
                 }
             },
         );
-        until.run_until_cancelled(receiving).await;
+        until
+            .run_until_cancelled(ended.run_until_cancelled(receiving))
+            .await;
     }
 }
 
@@ -407,7 +411,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
-            admission: crate::ctx::Admission::new(&Default::default(), &cancel),
+            admission: crate::ctx::Admission::new(&Default::default(), cancel.child_token()),
             name: Arc::from("test"),
             special: None,
             shown: None,
@@ -598,7 +602,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let ctx = Arc::new(ListenCtx {
             snapshot: snapshot.clone(),
-            admission: crate::ctx::Admission::new(&Default::default(), &cancel),
+            admission: crate::ctx::Admission::new(&Default::default(), cancel.child_token()),
             name: Arc::from("test"),
             special: None,
             shown: None,

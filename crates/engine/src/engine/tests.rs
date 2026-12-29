@@ -125,7 +125,7 @@ async fn a_hosts_memory_budget_stands_over_the_profiles_and_under_the_hosts_opti
     assert!(started.enabled);
     assert_eq!(
         (started.memory_limit, started.safety_margin),
-        (44 << 20, 6 << 20)
+        (50 << 20, 6 << 20)
     );
     let patched = engine
         .memory

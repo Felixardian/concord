@@ -161,6 +161,100 @@ async fn manual_release_drains_pools_without_resetting_outbounds() {
 }
 
 #[tokio::test]
+async fn arming_the_trigger_and_the_hosts_warning_each_collect_the_tailscale_library() {
+    static COLLECTED: AtomicUsize = AtomicUsize::new(0);
+    fn collect() {
+        COLLECTED.fetch_add(1, Ordering::SeqCst);
+    }
+    async fn reached(count: usize) {
+        tokio::time::timeout(PATIENCE, async {
+            while COLLECTED.load(Ordering::SeqCst) < count {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("collected {COLLECTED:?} times, want {count}"));
+    }
+
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let fx = EngineFixture::new_async().await;
+    fx.setup_yaml("mixed-port: 0\n", CoreOptions::default())
+        .await;
+    let source = ControllableSource::new(false, sample(10 * MIB, None));
+    let (watchdog, tracker) = fx.watchdog_releasing(source.clone(), Some(collect));
+    watchdog.apply(Some(limit(100 * MIB)));
+
+    for (usage, count) in [(92, 1), (96, 2)] {
+        *lock(&source.current) = sample(usage * MIB, None);
+        watchdog.notify_external_pressure();
+        reached(count).await;
+    }
+    watchdog.stop();
+    watchdog.set_host_level(concord_mitm::PRESSURE_NO_BODIES.into());
+    reached(3).await;
+
+    watchdog.set_host_level(0);
+    finish_tasks(tracker).await;
+    fx.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_decrypted_connection_past_the_line_has_an_unarmed_watchdog_sample_at_once() {
+    use concord_common::intercept::{InterceptFlow, Offer};
+
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let mut host = crate::HostProfile::native();
+    host.resources.memory = Some(crate::MemoryBudget {
+        limit: 3.try_into().unwrap(),
+        safety_margin: 1.try_into().unwrap(),
+    });
+    let fx = EngineFixture::on(host).await;
+    fx.setup_yaml(
+        "mitm:\n  enable: true\n  hostname: [example.test]\n",
+        CoreOptions::default(),
+    )
+    .await;
+    let source = ControllableSource::new(false, sample(10 * MIB, None));
+    let (watchdog, tracker) = fx.watchdog(source.clone());
+    let wake = fx.engine.memory.pressure().wake().clone();
+    let decrypt = async || {
+        let flow = InterceptFlow::to_dst(
+            concord_common::FlowMeta {
+                network: concord_common::Network::Tcp,
+                inbound: concord_common::InboundInfo::new(concord_common::InboundKind::Http),
+                src: "127.0.0.1:40000".parse().unwrap(),
+                dst: Address::new("example.test", 80),
+                dscp: 0,
+            },
+            concord_common::ConnTiming::start(),
+        );
+        let interceptor = fx.engine.mitm().interceptor().unwrap();
+        let (_client, stream) = tokio::io::duplex(64);
+        let request = b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        let offer = interceptor.offer(&flow, Box::new(stream), request.to_vec());
+        assert!(matches!(offer.await, Offer::Serve(_)));
+    };
+
+    watchdog.apply(Some(limit(100 * MIB)));
+    source.wait_for_next_sample(0).await;
+    *lock(&source.current) = sample(92 * MIB, None);
+    decrypt().await;
+    wait_for_pressure(MemoryPressure::Warning).await;
+
+    let arbiter = fx.engine.memory.pressure();
+    watchdog.stop();
+    finish_tasks(tracker).await;
+    let armed = CancellationToken::new();
+    arbiter.with_watchdog_action(&armed, |levels| {
+        arbiter.write_watchdog_locked(levels, MemoryPressure::Warning);
+    });
+    decrypt().await;
+    assert!(poll_once(&mut Box::pin(wake.notified())).await.is_pending());
+    arbiter.retire_watchdog(&armed);
+    fx.engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn watchdog_closes_connections_resets_outbounds_clears_dns_and_drains_pools() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let dns_queries = Arc::new(AtomicUsize::new(0));

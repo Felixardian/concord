@@ -40,11 +40,13 @@ const (
 // empty, or buffered in the lazily allocated txRingSlots outbound ring while wireguard-go is
 // busy; only when the ring is full does cts_send return 0 and owe Concord a `writable` wake.
 type packetTun struct {
-	cb            *C.cts_callbacks
-	gate          *gate
-	writable      func()
-	readable      func()
-	onLog         func(string)
+	cb       *C.cts_callbacks
+	gate     *gate
+	writable func()
+	readable func()
+	onLog    func(string)
+	// batch is what BatchSize reports: above one, wireguard-go takes 128 KiB per read, not one packet.
+	batch         int
 	rxAllocErrors atomic.Uint64
 	gsoErrors     atomic.Uint64
 	events        chan tun.Event
@@ -55,7 +57,7 @@ type packetTun struct {
 	reader  *pendingRead
 	starved bool
 	read    pendingRead
-	ring    [txRingSlots]txBatch
+	ring    []txBatch
 	qHead   int
 	qTail   int
 	qLen    int
@@ -96,12 +98,19 @@ func (b *txBatch) ensure() {
 	b.packets = make([]tun.ReadPacket, tunBatch)
 }
 
-// drainInto appends the slot's remaining packets to a Read's slab for as long as they fit.
-func (b *txBatch) drainInto(slab []byte, packets []tun.ReadPacket, out, offset int) (int, int) {
+// drain moves the slot's remaining packets into a Read's slab for as long as they fit, dropping
+// one that an empty slab does not hold.
+func (t *packetTun) drain(b *txBatch, slab []byte, packets []tun.ReadPacket) (out int) {
+	offset := tun.ReadPacketSpacing
 	for b.next < b.n && out < len(packets) {
 		p := b.packets[b.next]
 		if offset+p.Size+tun.ReadPacketSpacing > len(slab) {
-			break
+			if out > 0 {
+				break
+			}
+			t.tooLong(p.Size)
+			b.next++
+			continue
 		}
 		copy(slab[offset:], b.slab[p.Offset:p.Offset+p.Size])
 		packets[out] = tun.ReadPacket{Offset: offset, Size: p.Size}
@@ -109,7 +118,13 @@ func (b *txBatch) drainInto(slab []byte, packets []tun.ReadPacket, out, offset i
 		out++
 		b.next++
 	}
-	return out, offset
+	return out
+}
+
+func (t *packetTun) tooLong(size int) {
+	t.reportLog(&t.gsoErrors, func(n uint64) string {
+		return fmt.Sprintf("packet of %d bytes exceeds the read slab (total=%d)", size, n)
+	})
 }
 
 func rxHead(r *C.cts_rx_ring) *atomic.Uint64 {
@@ -208,7 +223,7 @@ func releaseRxRing(r *C.cts_rx_ring) {
 	C.free(unsafe.Pointer(r))
 }
 
-func newPacketTun(cb *C.cts_callbacks, g *gate, onLog func(string)) *packetTun {
+func newPacketTun(cb *C.cts_callbacks, g *gate, onLog func(string), limits nodeLimits) *packetTun {
 	t := newTunWithReadable(
 		func() {
 			if g.enter() {
@@ -227,7 +242,18 @@ func newPacketTun(cb *C.cts_callbacks, g *gate, onLog func(string)) *packetTun {
 		return nil
 	}
 	t.cb, t.gate, t.onLog = cb, g, onLog
+	t.limit(limits)
 	return t
+}
+
+// limit applies the host's limits before wireguard-go first sees the device.
+func (t *packetTun) limit(limits nodeLimits) {
+	if limits.ReadBatch > 0 {
+		t.batch = min(limits.ReadBatch, tunBatch)
+	}
+	if limits.SendSlots > 0 {
+		t.ring = make([]txBatch, limits.SendSlots)
+	}
 }
 
 func newTun(writable func()) *packetTun {
@@ -242,6 +268,8 @@ func newTunWithReadable(writable, readable func()) *packetTun {
 	t := &packetTun{
 		writable: writable,
 		readable: readable,
+		batch:    tunBatch,
+		ring:     make([]txBatch, txRingSlots),
 		events:   make(chan tun.Event, 1),
 		closed:   make(chan struct{}),
 		read:     pendingRead{done: make(chan struct{}, 1)},
@@ -388,9 +416,7 @@ func (t *packetTun) fillBatch(packets [][]byte, gsoSizes []uint16, slab []byte, 
 				if out > 0 {
 					break
 				}
-				t.reportLog(&t.gsoErrors, func(n uint64) string {
-					return fmt.Sprintf("packet of %d bytes exceeds the read slab (total=%d)", len(pkt), n)
-				})
+				t.tooLong(len(pkt))
 				taken++
 				continue
 			}
@@ -447,13 +473,14 @@ func (t *packetTun) push(packets [][]byte, gsoSizes []uint16) int {
 		t.mu.Unlock()
 		return 0
 	}
-	if t.qLen == 0 && t.reader != nil {
+	// A frame's segments need a whole batch of entries, which a shorter Read does not bring.
+	if t.qLen == 0 && t.reader != nil && t.batch == tunBatch {
 		r := t.reader
 		t.reader = nil
 		t.mu.Unlock()
 		return t.pushDirect(r, packets, gsoSizes)
 	}
-	if t.qLen == txRingSlots {
+	if t.qLen == len(t.ring) {
 		t.starved = true
 		t.mu.Unlock()
 		return 0
@@ -466,23 +493,28 @@ func (t *packetTun) push(packets [][]byte, gsoSizes []uint16) int {
 func (t *packetTun) pushDirect(r *pendingRead, packets [][]byte, gsoSizes []uint16) int {
 	taken, out := t.fillBatch(packets, gsoSizes, r.slab, r.packets)
 	if out == 0 {
-		t.mu.Lock()
-		if t.isClosed() {
-			// Read either already saw taken==true after <-t.closed and is waiting on
-			// <-r.done, or has not checked t.reader yet; signaling r.n = 0 wakes it with
-			// os.ErrClosed in both orders.
-			t.mu.Unlock()
-			r.n = 0
-			r.done <- struct{}{}
-			return taken
-		}
-		t.reader = r
-		t.mu.Unlock()
+		t.giveBack(r)
 		return taken
 	}
 	r.n = out
 	r.done <- struct{}{}
 	return taken
+}
+
+// giveBack returns a Read that got no packet to waiting.
+func (t *packetTun) giveBack(r *pendingRead) {
+	t.mu.Lock()
+	if t.isClosed() {
+		// Read either already saw taken==true after <-t.closed and is waiting on
+		// <-r.done, or has not checked t.reader yet; signaling r.n = 0 wakes it with
+		// os.ErrClosed in both orders.
+		t.mu.Unlock()
+		r.n = 0
+		r.done <- struct{}{}
+		return
+	}
+	t.reader = r
+	t.mu.Unlock()
 }
 
 func (t *packetTun) pushRing(slot *txBatch, packets [][]byte, gsoSizes []uint16) int {
@@ -501,17 +533,21 @@ func (t *packetTun) pushRing(slot *txBatch, packets [][]byte, gsoSizes []uint16)
 		r := t.reader
 		t.reader = nil
 		t.mu.Unlock()
-		r.n, _ = slot.drainInto(r.slab, r.packets, 0, tun.ReadPacketSpacing)
+		r.n = t.drain(slot, r.slab, r.packets)
+		if r.n == 0 {
+			t.giveBack(r)
+			return taken
+		}
 		if slot.next < slot.n {
 			t.mu.Lock()
-			t.qTail = (t.qTail + 1) % txRingSlots
+			t.qTail = (t.qTail + 1) % len(t.ring)
 			t.qLen++
 			t.mu.Unlock()
 		}
 		r.done <- struct{}{}
 		return taken
 	}
-	t.qTail = (t.qTail + 1) % txRingSlots
+	t.qTail = (t.qTail + 1) % len(t.ring)
 	t.qLen++
 	t.mu.Unlock()
 	return taken
@@ -519,18 +555,15 @@ func (t *packetTun) pushRing(slot *txBatch, packets [][]byte, gsoSizes []uint16)
 
 func (t *packetTun) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
 	t.mu.Lock()
-	if t.qLen > 0 {
+	for t.qLen > 0 {
 		slot := &t.ring[t.qHead]
 		t.mu.Unlock()
-		n, _ := slot.drainInto(slab, packets, 0, tun.ReadPacketSpacing)
-		if n == 0 {
-			return 0, tun.ErrTooManySegments
-		}
+		n := t.drain(slot, slab, packets)
 		if slot.next < slot.n {
 			return n, nil
 		}
 		t.mu.Lock()
-		t.qHead = (t.qHead + 1) % txRingSlots
+		t.qHead = (t.qHead + 1) % len(t.ring)
 		t.qLen--
 		starved := t.starved
 		t.starved = false
@@ -539,7 +572,10 @@ func (t *packetTun) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
 		if starved && !closed {
 			t.writable()
 		}
-		return n, nil
+		if n > 0 {
+			return n, nil
+		}
+		t.mu.Lock()
 	}
 	r := &t.read
 	r.slab, r.packets = slab, packets
@@ -736,7 +772,7 @@ func (t *packetTun) Write(bufs [][]byte, offset int) (int, error) {
 func (t *packetTun) MTU() (int, error)        { return tunMTU, nil }
 func (t *packetTun) Name() (string, error)    { return "concord", nil }
 func (t *packetTun) Events() <-chan tun.Event { return t.events }
-func (t *packetTun) BatchSize() int           { return tunBatch }
+func (t *packetTun) BatchSize() int           { return t.batch }
 func (t *packetTun) File() *os.File           { return nil }
 
 func (t *packetTun) Close() error {

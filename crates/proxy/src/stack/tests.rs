@@ -848,6 +848,7 @@ async fn an_idle_stack_without_tcp_timers_stays_parked() {
             mtu: 1280,
             gso: false,
         },
+        None,
         &crate::testing::test_tasks(),
         Some(Box::new(CountingRx {
             wake: wake.clone(),
@@ -928,6 +929,7 @@ async fn try_inline_rx_never_blocks_on_lock_and_serializes_with_rx_return_teardo
             mtu: 1280,
             gso: false,
         },
+        None,
         &tasks,
         Some(rx),
     );
@@ -1022,6 +1024,7 @@ fn dropped_driver_future_closes_direct_rx_and_revokes_inline() {
                 mtu: 1280,
                 gso: false,
             },
+            None,
             &tasks,
             Some(Box::new(CloseTracker {
                 wake: Arc::new(Notify::new()),
@@ -1077,6 +1080,7 @@ fn unpolled_driver_future_drop_closes_direct_rx_and_marks_finished() {
                 mtu: 1280,
                 gso: false,
             },
+            None,
             &tasks,
             Some(Box::new(UnpolledTracker {
                 wake: Arc::new(Notify::new()),
@@ -1141,6 +1145,7 @@ async fn stop_while_driver_draining_closes_and_returns_only_after_drain_exits() 
             mtu: 1280,
             gso: false,
         },
+        None,
         &tasks,
         Some(Box::new(PausingDrainRx {
             wake: Arc::new(Notify::new()),
@@ -1212,6 +1217,7 @@ async fn drain_panic_loses_the_direct_source_and_errs_rx_return() {
             mtu: 1280,
             gso: false,
         },
+        None,
         &tasks,
         Some(Box::new(PanickingDrainRx {
             wake: Arc::new(Notify::new()),
@@ -1269,6 +1275,7 @@ async fn a_dropped_rx_return_still_closes_the_direct_source() {
             mtu: 1280,
             gso: false,
         },
+        None,
         &tasks,
         Some(Box::new(CloseTracker {
             wake: Arc::new(Notify::new()),
@@ -1330,6 +1337,7 @@ async fn a_packet_too_big_through_the_direct_source_shrinks_the_tcp_segments() {
             mtu: 1280,
             gso: false,
         },
+        None,
         &crate::testing::test_tasks(),
         Some(Box::new(QueueRx {
             wake: wake.clone(),

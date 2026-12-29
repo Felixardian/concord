@@ -413,6 +413,7 @@ impl Tunnel {
                 mtu: TAILSCALE_MTU,
                 gso: true,
             },
+            bridge.gen_env.tcp_buffers,
             tasks,
             Some(rx),
         );

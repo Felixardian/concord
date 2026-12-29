@@ -80,6 +80,7 @@ pub use rules::{PinKey, PinRead, Pins};
 pub use script::{
     EVENT_ENGINE_STARTED, EVENT_NETWORK_CHANGED, EVENT_PROFILE_RELOADED, ScriptError,
 };
+pub use shortage::MemoryLine;
 pub use task::{ScriptOutput, ScriptRunError};
 pub use view::{
     BodyReplacementView, BodyRewriteView, HeaderAction, HeaderRewriteView, HeaderView,

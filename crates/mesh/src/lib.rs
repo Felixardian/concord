@@ -29,10 +29,13 @@ mod testing;
 mod tunnel;
 mod via;
 
-pub use concord_tsnet::runtime_bytes as tailscale_runtime_bytes;
+pub use concord_tsnet::{
+    release_memory as release_tailscale_memory, runtime_bytes as tailscale_runtime_bytes,
+};
 pub use remembered::SUFFIXES_FILE;
 pub use service::{
-    Candidate, Committed, Mesh, MeshPlan, Staged, StagedToken, Stale, TailscaleSpec,
+    Candidate, Committed, Mesh, MeshLimits, MeshPlan, NodeLimits, Staged, StagedToken, Stale,
+    TailscaleSpec,
 };
 pub use slot::Inbound;
 pub use slot_view::CommitTarget;

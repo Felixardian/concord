@@ -216,10 +216,10 @@ notifying its Android client (SFA) to stop the VPN. Concord reports the fault to
 service can end the affected run, remove the running notification and show the reason. It does not
 automatically restart the VPN or change the user's settings.
 
-**iOS Packet Tunnel.** The system kills a Packet Tunnel extension at 50 MiB, so Concord there works to a 44 MiB
-memory limit, holds the userspace TCP stack and the UDP NAT to the sizes sing-tun's iOS build uses, caps the
-receive windows of QUIC and HTTP/2 connections, and runs MITM and scripts with lower limits (`docs/usage.md`, MITM In
-An iOS Packet Tunnel).
+**iOS Packet Tunnel.** The system kills a Packet Tunnel extension at 50 MiB, so Concord there closes
+its connections at 44 MiB, holds the userspace TCP stack and the UDP NAT to the sizes sing-tun's iOS build uses, those
+of Tailscale's connections included, caps the receive windows of QUIC and HTTP/2 connections, and runs MITM and scripts
+with lower limits (`docs/usage.md`, MITM In An iOS Packet Tunnel).
 
 **Settings a VPN extension cannot carry out.** On iOS and HarmonyOS, `routing-mark` (top level, nodes,
 `mesh.tailscale` and `listeners`) and `dns.listen-routing-mark` are ignored, and `redir-port`, `tproxy-port` and

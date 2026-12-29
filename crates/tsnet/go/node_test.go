@@ -102,7 +102,7 @@ func TestStopWaitsForTheInFlightReadableCallback(t *testing.T) {
 	close(n.startDone)
 	n.logins = n.newLogins()
 	n.backend = serverBackend{n}
-	n.tun = newPacketTun(n.cb, n.gate, func(string) {})
+	n.tun = newPacketTun(n.cb, n.gate, func(string) {}, nodeLimits{})
 	if n.tun == nil {
 		t.Fatal("newPacketTun failed")
 	}
@@ -1501,7 +1501,7 @@ func TestPrefsFailureStillClosesStartedServerOnStop(t *testing.T) {
 	}
 	n.logins = n.newLogins()
 	n.backend = serverBackend{n}
-	n.tun = newPacketTun(n.cb, n.gate, func(string) {})
+	n.tun = newPacketTun(n.cb, n.gate, func(string) {}, nodeLimits{})
 	if n.tun == nil {
 		t.Fatal("newPacketTun failed")
 	}

@@ -259,10 +259,10 @@ the field.
 | `$persistentStore` | `1 MiB` | The write fails |
 | Upstream HTTP/2 receive window, for each stream and connection | `512 KiB`, `1 MiB` | The server waits |
 
-A script given a body, and a body rewrite, also run only while what they need keeps the process under 32 MiB, checked
+A script given a body, and a body rewrite, also run only while what they need keeps the process under 38 MiB, checked
 once when their turn comes; otherwise the message passes on as it came. A script given no body is not held to that and
 gets a smaller heap when little is left, and one that runs out of it is reported as left undone for want of memory
-rather than as failed; but at 32 MiB the memory watchdog raises the pressure to level `2` below, where no HTTP script
+rather than as failed; but at 38 MiB the memory watchdog raises the pressure to level `2` below, where no HTTP script
 starts, with a body or without. Never held back for memory are `SCRIPT` rules, `dns` scripts and, on a decrypted
 connection, rules that reject, redirect or answer without reading a body; the scripts among them still wait for the one
 slot, and a `SCRIPT` rule that gets none within its `timeout`, because a long `cron` script holds it, does not match. A
@@ -271,8 +271,8 @@ body over a limit is logged as a warning here and listed in the capture as well.
 Besides those past `max-sessions`, two kinds of connection are relayed as they came for as long as they last, so that no
 rewrite, mock or HTTP script acts on them, those that reject included: a TLS connection opened while the bodies being
 worked on fill `body-buffer`, with a warning that names the host, and any connection opened at pressure level `3`. The
-watchdog raises that level at 38 MiB and closes the connections there are; those the apps open again are relayed so
-until the process is back under 32 MiB.
+watchdog raises that level at 44 MiB and closes the connections there are; those the apps open again are relayed so
+until the process is back under 38 MiB.
 
 MITM memory pressure levels, reported by the host through `core.setPressure` or raised by the memory watchdog; each
 level adds to the ones below it, and new work runs again once the level is back down. A level the host reports holds

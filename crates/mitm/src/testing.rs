@@ -501,7 +501,10 @@ pub(crate) fn rig_within(
     let notices = Arc::new(Notices::default());
     let env = MitmEnv {
         ceilings,
-        memory,
+        memory: memory.map(|below| crate::MemoryLine {
+            below,
+            reached: Box::new(|| {}),
+        }),
         home: Arc::new(HomeDir::new(home.path())),
         trust: TrustStore::new(&[], Vec::new()),
         dialer: dialer.clone(),
