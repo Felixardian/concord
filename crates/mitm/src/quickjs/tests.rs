@@ -17,8 +17,8 @@ use super::QuickJs;
 use crate::body_pool::BodyPool;
 use crate::limits::ScriptPool;
 use crate::script::{
-    Grant, HeaderList, ScriptDial, ScriptError, ScriptEvent, ScriptInvocation, ScriptKind,
-    ScriptRequest, ScriptResponse, ScriptResult, ScriptRuntime,
+    Grant, HeaderList, OUT_OF_MEMORY, ScriptDial, ScriptError, ScriptEvent, ScriptInvocation,
+    ScriptKind, ScriptRequest, ScriptResponse, ScriptResult, ScriptRuntime,
 };
 use crate::testing::{Reply, start_server};
 
@@ -186,6 +186,18 @@ async fn a_body_over_the_runs_memory_limit_fails_the_script() {
             let outcome = run_granted(&rig, "$done({})", invocation, small).await;
             assert_eq!(outcome.is_ok(), fits, "{mode:?} {size}");
         }
+    }
+}
+
+/// QuickJS words these in many ways, or in none.
+#[tokio::test]
+async fn a_heap_too_small_to_start_in_reads_as_out_of_memory() {
+    let rig = rig();
+    for memory in [1, 1 << 10, 32 << 10, 64 << 10, 128 << 10] {
+        let small = Grant { memory, ..grant() };
+        let outcome = run_granted(&rig, "$done({})", response_invocation(), small).await;
+        let error = outcome.unwrap_err().0;
+        assert!(error.starts_with(OUT_OF_MEMORY), "{memory}: {error}");
     }
 }
 

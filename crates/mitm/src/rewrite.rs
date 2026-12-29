@@ -247,13 +247,13 @@ pub(crate) async fn run_work_off_runtime(
     budget: std::time::Duration,
 ) -> Result<(RewriteOutcome, BodyLease), Shortage> {
     let jq_tree = if rules.iter().any(|rule| rule.uses_jq()) {
-        Some(crate::jq::tree_estimate(content.bytes()).await)
+        let copies = content.bytes().len().saturating_mul(BODY_COPIES);
+        Some((crate::jq::tree_estimate(content.bytes()).await, copies))
     } else {
         None
     };
-    let copies = content.bytes().len().saturating_mul(BODY_COPIES);
     let work = move || apply_rules(content, &rules, max_bytes, lease);
-    let result = if let Some(tree) = jq_tree {
+    let result = if let Some((tree, copies)) = jq_tree {
         let wait = budget.min(BODY_WAIT);
         let jq_permit = env.jq.enter(tree, wait).await.ok_or(Shortage::Turn)?;
         if !fits(env.room.left(), copies.saturating_add(tree)) {
@@ -277,9 +277,7 @@ pub(crate) async fn run_work_off_runtime(
             Err(_) => Err("a jq body rewrite ended unexpectedly".to_string()),
         })
     } else {
-        if !fits(env.room.left(), copies) {
-            return Err(Shortage::Memory);
-        }
+        env.room.check();
         let task = env.tasks.spawn_blocking(work);
         tokio::time::timeout(budget, task)
             .await

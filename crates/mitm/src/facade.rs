@@ -13,7 +13,9 @@ use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 
 use crate::ca::{Authority, CaError, CertificateInfo, PreparedCa};
-use crate::capture::{Body, CaptureStore, Exchange, ExchangeList, QueryAnswer};
+use crate::capture::{
+    Body, BodyPart, CaptureStore, Exchange, ExchangeList, MemoryShort, QueryAnswer,
+};
 use crate::config::{
     Applied, CompiledSection, ParseEnv, PreparedCandidate, RawConfig, SectionError, Validation,
     check_def,
@@ -628,8 +630,14 @@ impl Mitm {
         self.shared.captures.find(id)
     }
 
-    pub fn body(&self, id: i64, response: bool) -> Option<Body> {
-        self.shared.captures.find_body(id, response)
+    pub fn body(
+        &self,
+        id: i64,
+        response: bool,
+        part: BodyPart,
+    ) -> Result<Option<Body>, MemoryShort> {
+        let left = || self.shared.room.left();
+        self.shared.captures.find_body(id, response, part, left)
     }
 
     pub fn set_pressure(&self, level: u8) {

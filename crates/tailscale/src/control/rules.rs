@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use concord_common::domain::has_suffix;
+
 use super::providers;
 use crate::data::DEFAULT_PROTOCOLS;
 use crate::types::{DnsPlan, Region, RelayMap, RelayNode, Resolver, Rule, Target, Upstream};
@@ -290,7 +292,10 @@ pub(super) fn dns_plan(
     }
     for (name, _) in extra_records(config) {
         let name = name.to_ascii_lowercase();
-        if !routes.keys().any(|route| covers(route, &name)) {
+        if !routes
+            .keys()
+            .any(|route| route.is_empty() || has_suffix(&name, route))
+        {
             routes.insert(name, Vec::new());
         }
     }
@@ -348,11 +353,6 @@ fn hosts(own: &Node, peers: &[&Node], config: &DnsConfig) -> (Hosts, Hosts) {
     }
     hosts.extend(extra);
     (hosts, subdomains)
-}
-
-fn covers(route: &str, name: &str) -> bool {
-    let below = name.strip_suffix(route);
-    route.is_empty() || below.is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
 
 /// Go's `resolversWithDelays`: a public service is asked over HTTPS first, and on port 53 later,

@@ -7,7 +7,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use time::OffsetDateTime;
-use ts_keys::{DiscoPublicKey, MachinePublicKey, NodePublicKey};
+use ts_keys::{DiscoPublicKey, NodePublicKey};
 
 use super::hostinfo::Hostinfo;
 use super::{keys, nullable};
@@ -117,8 +117,6 @@ pub(crate) struct Node {
     pub(crate) key_expiry: Option<OffsetDateTime>,
     #[serde(with = "nullable::go_bytes")]
     pub(crate) key_signature: Vec<u8>,
-    #[serde(with = "keys::optional")]
-    pub(crate) machine: Option<MachinePublicKey>,
     #[serde(with = "keys::optional")]
     pub(crate) disco_key: Option<DiscoPublicKey>,
     #[serde(deserialize_with = "nullable::or_default")]

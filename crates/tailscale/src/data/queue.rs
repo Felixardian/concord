@@ -12,7 +12,7 @@ use ts_packet::PacketMut;
 use crate::types::IdentityEpoch;
 
 /// wireguard-go's `DefaultQueueOutboundSize` and `DefaultQueueInboundSize`, on iOS too.
-const PLACES: usize = 1024;
+pub(crate) const PLACES: usize = 1024;
 /// The MTU of tsnet's TUN device. A longer packet takes a place per this many bytes, which
 /// bounds the bytes a queue holds as well.
 const PLACE_BYTES: usize = 1280;

@@ -85,10 +85,36 @@ pub struct ExchangeList {
     pub exchanges: Vec<ExchangeSummary>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct BodyPart {
+    pub offset: usize,
+    pub length: usize,
+}
+
+impl BodyPart {
+    pub const WHOLE: BodyPart = BodyPart {
+        offset: 0,
+        length: usize::MAX,
+    };
+
+    pub(crate) fn of(self, piece: &[u8], at: usize) -> &[u8] {
+        let within = |end: usize| end.saturating_sub(at).min(piece.len());
+        let end = self.offset.saturating_add(self.length);
+        piece
+            .get(within(self.offset)..within(end))
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryShort;
+
 /// A body as kept, decoded unless `encoding` names a coding left on it.
 #[derive(Clone, Debug)]
 pub struct Body {
     pub data: Vec<u8>,
+    /// The bytes of the whole body, of which `data` may be a part.
+    pub size: usize,
     pub truncated: bool,
     pub encoding: String,
 }

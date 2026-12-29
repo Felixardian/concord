@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::Tasks;
+use concord_common::mesh::{MeshPath, MeshPing};
 use rand::seq::IteratorRandom as _;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -27,18 +28,14 @@ use ts_packet::PacketMut;
 use self::direct::{Checked, Direct, Event};
 use self::disco::{Disco, Message};
 pub(crate) use self::path::From;
-use self::path::{Input, Output, Path, Ways};
+use self::path::{Input, Output, PING_TIMEOUT, Path, Ways};
 use self::relay::{Arrival, RelayEvent};
 use self::relays::Relays;
-use crate::types::{
-    Env, LocalReport, Netmap, NodeError, Peer, PingPath, PingReply, RegionId, Reply, Transport,
-};
+use crate::types::{Env, LocalReport, Netmap, NodeError, Peer, RegionId, Reply, Transport};
 
 /// What a pong says a ping through a relay came from, with the region as its port
 /// (`tailcfg.DerpMagicIPAddr`).
 const RELAY_MAGIC: Ipv4Addr = Ipv4Addr::new(127, 3, 3, 40);
-/// How long one ping waits for its pong (`tsconst.DefaultPingTimeout`).
-const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A `WireGuard` packet, not yet authenticated.
 pub(crate) struct Arrived {
@@ -95,7 +92,7 @@ struct Remote {
 }
 
 struct Pinging {
-    reply: Reply<PingReply>,
+    reply: Reply<MeshPing>,
     until: Instant,
 }
 
@@ -525,7 +522,7 @@ impl Magic {
         }
     }
 
-    pub(crate) fn ping(&mut self, node: &NodePublicKey, reply: Reply<PingReply>, now: Instant) {
+    pub(crate) fn ping(&mut self, node: &NodePublicKey, reply: Reply<MeshPing>, now: Instant) {
         let token = self.next_ping;
         self.next_ping = self.next_ping.wrapping_add(1);
         let until = now + PING_TIMEOUT;
@@ -538,13 +535,13 @@ impl Magic {
             return;
         };
         let path = match way {
-            From::Direct(addr) => PingPath::Direct(addr),
+            From::Direct(addr) => MeshPath::Direct(addr.to_string()),
             From::Relay(id) => {
                 let region = self.relays.map().regions.get(&id);
-                PingPath::Relay(region.map(|region| region.code.clone()).unwrap_or_default())
+                MeshPath::Relay(region.map(|region| region.code.clone()).unwrap_or_default())
             }
         };
-        let _ = pinging.reply.send(Ok(PingReply { latency, path }));
+        let _ = pinging.reply.send(Ok(MeshPing { latency, path }));
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
@@ -606,7 +603,7 @@ mod tests {
             peers,
             exit: None,
             rules: Vec::new(),
-            dns: Arc::new(DnsPlan::default()),
+            dns: DnsPlan::default(),
             withheld: Vec::new(),
             relays: Arc::new(RelayMap::default()),
             silent: false,

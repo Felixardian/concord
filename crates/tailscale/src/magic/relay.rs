@@ -33,7 +33,7 @@ const V6_HEAD_START: Duration = Duration::from_millis(200);
 /// What `derp.Client.Recv` waits for a frame; the server keeps alive every 60 s.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// magicsock's `derpWriteQueueDepth`.
-const MAX_WAITING: usize = 32;
+pub(super) const MAX_WAITING: usize = 32;
 /// `util/backoff`'s first step, and magicsock's cap for a relay.
 const BACKOFF_STEP: Duration = Duration::from_millis(10);
 const BACKOFF_CAP: Duration = Duration::from_secs(5);
@@ -260,11 +260,13 @@ pub(super) async fn measure(env: &dyn Env, region: &Region) -> io::Result<(Durat
             .body(Empty::<Bytes>::new())
             .map_err(io::Error::other)?;
         let started = Instant::now();
-        let answer = sender.send_request(request);
-        let status = tokio::select! {
-            answer = answer => answer.map_err(io::Error::other)?.status(),
-            _ = connection => return Err(io::ErrorKind::UnexpectedEof.into()),
+        let mut answer = std::pin::pin!(sender.send_request(request));
+        // The poll that ends the connection may be the one that handed the answer over.
+        let answer = tokio::select! {
+            answer = &mut answer => answer,
+            _ = connection => answer.await,
         };
+        let status = answer.map_err(io::Error::other)?.status();
         if status.is_success() {
             Ok((started.elapsed(), v6))
         } else {
@@ -661,7 +663,7 @@ mod tests {
     }
 
     fn region(fake: &FakeRelay) -> Region {
-        region_of(node(fake.addr().port(), fake.cert_name().unwrap()))
+        region_of(node(fake.addr().port(), fake.cert_name()))
     }
 
     fn client(fake: &FakeRelay, home: bool) -> Client {
@@ -682,8 +684,7 @@ mod tests {
         fake.until(|| !fake.is_preferred(&client.key)).await;
     }
 
-    #[tokio::test]
-    async fn a_relay_is_sent_its_host_name_and_checked_by_its_certificate_name() {
+    fn tls_server() -> (TlsServer, String) {
         let made = rcgen::generate_simple_self_signed(["cert.test".to_owned()]).unwrap();
         let (pem, key) = (made.cert.pem(), made.signing_key.serialize_pem());
         let server = TlsServer::new(&ServerOptions {
@@ -693,6 +694,34 @@ mod tests {
             alpn: Vec::new(),
         })
         .unwrap();
+        (server, pem)
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_answers_and_closes_is_measured() {
+        let (server, pem) = tls_server();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = server.accept(stream).await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+            }
+            let answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(answer).await.unwrap();
+            stream.flush().await.unwrap();
+        };
+        let env = TestEnv::trusting(&pem);
+        let region = region_of(node(port, "cert.test".into()));
+        let (measured, ()) = tokio::join!(measure(&env, &region), served);
+        assert!(!measured.expect("a latency").1);
+    }
+
+    #[tokio::test]
+    async fn a_relay_is_sent_its_host_name_and_checked_by_its_certificate_name() {
+        let (server, pem) = tls_server();
         let env = TestEnv::trusting(&pem);
         for (cert_name, good) in [
             ("cert.test", true),

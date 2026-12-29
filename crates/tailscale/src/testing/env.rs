@@ -32,7 +32,6 @@ struct Inner {
     dialed: Vec<(String, u16)>,
     dial_tailnet: Option<Hook<SocketAddr, BoxStream>>,
     udp_tailnet: Option<Hook<(), Arc<dyn PacketSession>>>,
-    ping: Option<Hook<IpAddr, Duration>>,
     device_dns: Option<DeviceDns>,
     router: Option<(Ipv4Addr, Ipv4Addr)>,
     no_udp: bool,
@@ -269,12 +268,8 @@ impl Env for TestEnv {
         }
     }
 
-    async fn ping(&self, to: IpAddr) -> io::Result<Duration> {
-        let answer = self.inner.borrow().ping.clone();
-        match answer {
-            Some(answer) => answer(to).await,
-            None => Err(unset("ping")),
-        }
+    async fn ping(&self, _: IpAddr) -> io::Result<Duration> {
+        Err(unset("ping"))
     }
 
     fn trust(&self) -> &Arc<TrustStore> {

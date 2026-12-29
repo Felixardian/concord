@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::node::Prefix;
 use super::nullable;
 
 pub(crate) const PEERAPI4: &str = "peerapi4";
@@ -20,18 +19,8 @@ pub(crate) struct Hostinfo {
     pub(crate) backend_log_id: String,
     #[serde(rename = "OS", skip_serializing_if = "String::is_empty")]
     pub(crate) os: String,
-    #[serde(rename = "OSVersion", skip_serializing_if = "String::is_empty")]
-    pub(crate) os_version: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) hostname: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub(crate) app: String,
-    #[serde(
-        rename = "RoutableIPs",
-        deserialize_with = "nullable::or_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub(crate) routable_ips: Vec<Prefix>,
     #[serde(
         deserialize_with = "nullable::or_default",
         skip_serializing_if = "Vec::is_empty"

@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use bytes::Bytes;
 use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer, UpstreamDialer};
 use concord_common::mesh::Refused;
 use concord_common::sync::lock;
@@ -344,9 +343,9 @@ impl Core {
         self.check_script_pressure(script.kind)
             .map_err(Unrun::Short)?;
         invocation.kind = script.kind;
-        let body = invocation.body().map_or(0, Bytes::len);
+        let has_body = invocation.body().is_some_and(|body| !body.is_empty());
         let left = self.shared.room.left();
-        let Some(heap) = shortage::script_heap(left, body, slot.memory_limit()) else {
+        let Some(heap) = shortage::script_heap(left, has_body, slot.memory_limit()) else {
             return Err(Unrun::Short(Shortage::Memory));
         };
         invocation.name.clone_from(&script.name);

@@ -142,7 +142,6 @@ pub(crate) struct StartTask {
     pub(crate) spec: TailscaleSpec,
     pub(crate) gen_env: GenerationEnv,
     pub(crate) exit: AttemptExit,
-    pub(crate) canonical_dir: PathBuf,
     pub(crate) platform: Arc<dyn Platform>,
     pub(crate) node_tasks: Tasks,
     pub(crate) starter: NodeStarter,
@@ -152,7 +151,7 @@ pub(crate) struct StartTask {
 pub(crate) async fn run_start(task: StartTask) {
     let admitted = task
         .receipts
-        .admit(&task.canonical_dir, &task.attempt.stop)
+        .admit(task.spec.canonical_dir(), &task.attempt.stop)
         .await;
     match admitted {
         AdmitResult::Ready => {}
@@ -160,7 +159,7 @@ pub(crate) async fn run_start(task: StartTask) {
         AdmitResult::StopTimedOut => {
             tracing::error!(
                 "[Tailscale] start aborted: previous node stop timed out for {}",
-                task.canonical_dir.display()
+                task.spec.canonical_dir().display()
             );
             task.exit.finish(ExitReason::StopTimedOut);
             return;

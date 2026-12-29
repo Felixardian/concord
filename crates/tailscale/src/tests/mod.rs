@@ -15,6 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
+use concord_common::mesh::MeshLogin;
 use concord_common::{BoxStream, IpVersion, PacketSession, Tasks};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -28,8 +29,7 @@ use ts_keys::{MachineKeyPair, NodeKeyPair};
 
 use crate::testing::{Device, FakeControl, FakeRelay, TestEnv};
 use crate::{
-    BackendState, DeviceDns, Env, Inbound, LoginPhase, Node, NodeConfig, NodeError, NodeView,
-    Secret, Started,
+    BackendState, DeviceDns, Env, Inbound, Node, NodeConfig, NodeError, NodeView, Secret, Started,
 };
 
 /// The key the recorded Go states were signed in with.
@@ -267,30 +267,30 @@ impl Running {
 
     async fn running(&mut self) -> NodeView {
         let up = |view: &NodeView| {
-            view.digest.state == BackendState::Running && view.login == LoginPhase::Idle
+            view.digest.state == BackendState::Running && view.login == MeshLogin::Idle
         };
         self.until("the node to run", up).await
     }
 
     async fn link(&mut self) -> String {
-        let ready = |view: &NodeView| matches!(view.login, LoginPhase::Ready(_));
+        let ready = |view: &NodeView| matches!(view.login, MeshLogin::Ready(_));
         match self.until("a login link", ready).await.login {
-            LoginPhase::Ready(link) => link,
+            MeshLogin::Ready(link) => link,
             other => panic!("not a link: {other:?}"),
         }
     }
 
     /// The link the node shows once it is not `old`.
     async fn next_link(&mut self, old: &str) -> String {
-        let other = |view: &NodeView| matches!(&view.login, LoginPhase::Ready(link) if link != old);
+        let other = |view: &NodeView| matches!(&view.login, MeshLogin::Ready(link) if link != old);
         self.until("another login link", other).await;
         self.link().await
     }
 
     async fn failure(&mut self) -> String {
-        let failed = |view: &NodeView| matches!(view.login, LoginPhase::Failed(_));
+        let failed = |view: &NodeView| matches!(view.login, MeshLogin::Failed(_));
         match self.until("a failed login", failed).await.login {
-            LoginPhase::Failed(why) => why,
+            MeshLogin::Failed(why) => why,
             other => panic!("not a failure: {other:?}"),
         }
     }

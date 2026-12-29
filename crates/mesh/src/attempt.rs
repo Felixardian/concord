@@ -1,6 +1,6 @@
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 
 use concord_common::Tasks;
 use concord_common::sync::lock;
@@ -65,13 +65,6 @@ impl NodeSlot {
     /// it inside `NodeSlot.inner` without introducing a lock edge.
     pub(crate) fn set_rev(&self, rev: u64) {
         self.rev.store(rev, Ordering::SeqCst);
-    }
-
-    pub(crate) fn drain(&self) {
-        if let Err(TryLockError::WouldBlock) = self.inner.try_lock() {
-            self.probes.hit(Point::DrainWaits);
-            drop(lock(&self.inner));
-        }
     }
 
     /// One-way revocation (Step 2 of teardown). Idempotent; must be called off slot/current locks.

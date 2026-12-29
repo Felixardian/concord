@@ -1,75 +1,123 @@
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 
+use self::bounded::{Allowance, Zstd, brotli};
 use crate::body::Coding;
-use crate::capture::Body;
+use crate::capture::{Body, BodyPart, MemoryShort};
 
-enum Decoded {
-    Whole(Vec<u8>),
-    Cut(Vec<u8>),
+mod bounded;
+
+struct Decoded {
+    data: Vec<u8>,
+    size: usize,
+    is_cut: bool,
 }
 
-/// The body with its content codings removed, in the order they were applied.
-/// A coding it cannot read leaves the body encoded and names the codings.
-pub(crate) fn decode_body(data: Vec<u8>, truncated: bool, encoding: &str, limit: i64) -> Body {
-    let codings: Vec<String> = encoding
+fn codings(encoding: &str) -> impl DoubleEndedIterator<Item = String> + '_ {
+    encoding
         .split(',')
         .map(|coding| coding.trim().to_ascii_lowercase())
         .filter(|coding| !coding.is_empty() && coding != "identity")
-        .collect();
-    if codings.is_empty() || data.is_empty() {
-        return Body {
-            data,
-            truncated,
-            encoding: String::new(),
+}
+
+pub(crate) fn is_coded(encoding: &str) -> bool {
+    codings(encoding).next().is_some()
+}
+
+/// `part` of the body with its content codings removed, in the order they were applied.
+/// A coding it cannot read leaves the body encoded and names the codings.
+pub(crate) fn decode_body(
+    data: &[u8],
+    truncated: bool,
+    encoding: &str,
+    limit: i64,
+    part: BodyPart,
+    left: &impl Fn() -> Option<u64>,
+) -> Result<Body, MemoryShort> {
+    let as_kept = |encoding: &str| Body {
+        data: part.of(data, 0).to_vec(),
+        size: data.len(),
+        truncated,
+        encoding: encoding.to_string(),
+    };
+    if data.is_empty() || !is_coded(encoding) {
+        return Ok(as_kept(""));
+    }
+    let mut decoded: Option<Decoded> = None;
+    let mut is_cut = truncated;
+    let mut rest = codings(encoding).rev().peekable();
+    while let Some(coding) = rest.next() {
+        let from = decoded.as_ref().map_or(data, |decoded| &decoded.data);
+        let keep = match rest.peek() {
+            Some(_) => BodyPart::WHOLE,
+            None => part,
         };
+        let Some(next) = decode(&coding, from, limit, keep, left())? else {
+            return Ok(as_kept(encoding));
+        };
+        is_cut |= next.is_cut;
+        decoded = Some(next);
     }
-    let (mut current, mut short) = (data.clone(), false);
-    for coding in codings.iter().rev() {
-        match decode(coding, &current, limit) {
-            Some(Decoded::Whole(out)) => current = out,
-            Some(Decoded::Cut(out)) => {
-                current = out;
-                short = true;
-            }
-            None => {
-                return Body {
-                    data,
-                    truncated,
-                    encoding: encoding.to_string(),
-                };
-            }
-        }
-    }
-    Body {
-        data: current,
-        truncated: truncated || short,
+    let Some(Decoded { data, size, .. }) = decoded else {
+        return Ok(as_kept(""));
+    };
+    Ok(Body {
+        data,
+        size,
+        truncated: is_cut,
         encoding: String::new(),
+    })
+}
+
+fn decode(
+    coding: &str,
+    data: &[u8],
+    limit: i64,
+    part: BodyPart,
+    left: Option<u64>,
+) -> Result<Option<Decoded>, MemoryShort> {
+    let cap = usize::try_from(limit.max(0)).unwrap_or(usize::MAX);
+    let allowance = Allowance::of(left);
+    let reader = decoder(coding, data, cap, &allowance).filter(|_| !allowance.is_short());
+    let decoded = reader.and_then(|reader| read_limited(reader, cap, part));
+    match allowance.is_short() {
+        true => Err(MemoryShort),
+        false => Ok(decoded),
     }
+}
+
+fn decoder<'a>(
+    coding: &str,
+    data: &'a [u8],
+    cap: usize,
+    allowance: &'a Allowance,
+) -> Option<Box<dyn Read + 'a>> {
+    Some(match coding {
+        "br" => Box::new(brotli(data, allowance)),
+        "zstd" => Box::new(Zstd::new(data, cap.saturating_add(1))?),
+        coding => Coding::named(coding)?.decoder(data),
+    })
 }
 
 /// Returns what it read before the data or the limit ran out, so a cut body still shows its start.
-fn decode(coding: &str, data: &[u8], limit: i64) -> Option<Decoded> {
-    let reader: Box<dyn Read + '_> = match coding {
-        "br" => Box::new(brotli_decompressor::Decompressor::new(data, 4096)),
-        "zstd" => Box::new(ruzstd::decoding::StreamingDecoder::new(data).ok()?),
-        coding => Coding::named(coding)?.decoder(data),
-    };
-    read_limited(reader, limit)
-}
-
-fn read_limited(reader: Box<dyn Read + '_>, limit: i64) -> Option<Decoded> {
-    let cap = u64::try_from(limit).unwrap_or(0);
-    let mut out = Vec::new();
-    let result = reader.take(cap.saturating_add(1)).read_to_end(&mut out);
-    if out.len() as u64 > cap {
-        out.truncate(cap as usize);
-        return Some(Decoded::Cut(out));
+fn read_limited(mut reader: Box<dyn Read + '_>, cap: usize, part: BodyPart) -> Option<Decoded> {
+    let mut piece = [0u8; 8192];
+    let (mut data, mut size, mut is_cut) = (Vec::new(), 0, false);
+    while !is_cut {
+        match reader.read(&mut piece) {
+            Ok(0) => break,
+            Ok(read) => {
+                let within = read.min(cap - size);
+                let piece = piece.get(..within).unwrap_or_default();
+                data.extend_from_slice(part.of(piece, size));
+                size += within;
+                is_cut = within < read;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(_) if size == 0 => return None,
+            Err(_) => is_cut = true,
+        }
     }
-    match result {
-        Ok(_) => Some(Decoded::Whole(out)),
-        Err(_) if out.is_empty() => None,
-        Err(_) => Some(Decoded::Cut(out)),
-    }
+    Some(Decoded { data, size, is_cut })
 }
 
 #[cfg(test)]
@@ -77,6 +125,10 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    fn decode_body(data: Vec<u8>, truncated: bool, encoding: &str, limit: i64) -> Body {
+        super::decode_body(&data, truncated, encoding, limit, BodyPart::WHOLE, &|| None).unwrap()
+    }
 
     fn gzip(text: &[u8]) -> Vec<u8> {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -160,5 +212,27 @@ mod tests {
         let mut zstd = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x09, 0x49, 0x00, 0x00];
         zstd.extend_from_slice(b"zstd body");
         assert_eq!(decode_body(zstd, false, "zstd", 100).data, b"zstd body");
+    }
+
+    #[test]
+    fn a_part_of_a_body_comes_with_the_size_of_the_whole() {
+        let part = |offset, length| BodyPart { offset, length };
+        for (encoding, data) in [
+            ("", b"0123456789".to_vec()),
+            ("gzip", gzip(b"0123456789")),
+            ("gzip, gzip", gzip(&gzip(b"0123456789"))),
+        ] {
+            for (part, given) in [
+                (part(2, 3), &b"234"[..]),
+                (part(8, 5), b"89"),
+                (part(0, 10), b"0123456789"),
+                (part(20, 5), b""),
+            ] {
+                let body = super::decode_body(&data, false, encoding, 100, part, &|| None);
+                let body = body.unwrap();
+                assert_eq!((body.data.as_slice(), body.size), (given, 10), "{encoding}");
+                assert!(!body.truncated);
+            }
+        }
     }
 }

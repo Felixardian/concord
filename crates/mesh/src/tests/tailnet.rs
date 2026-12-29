@@ -88,7 +88,7 @@ impl Side {
         }
         let home = tempfile::tempdir().unwrap();
         let tracked = Tracked::new();
-        let mesh = Mesh::new(test_platform(), tracked.tasks.clone());
+        let mesh = Mesh::new(test_platform(), tracked.tasks.clone(), None);
         let config = TailscaleMesh {
             hostname: hostname.into(),
             auth_key: KEY.into(),

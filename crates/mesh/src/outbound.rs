@@ -1,11 +1,11 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::addr::{unmap, unmap_socket};
 use concord_common::error::{context, shared};
-use concord_common::mesh::{Refused, TAILSCALE, same_name};
+use concord_common::mesh::{Refused, SERVICE_V4, SERVICE_V6, TAILSCALE, same_name};
 use concord_common::packet::{UdpIp, UdpTarget};
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, HostResolver, Initiator, IpVersion, LookupIps,
@@ -30,12 +30,8 @@ pub(crate) struct TailscaleOutbound {
     pub(crate) dialer_proxy: Option<Arc<str>>,
 }
 
-/// Tailscale's service addresses (`net/tsaddr`), which only netstack answered. An exit node must
-/// never be sent them.
-const SERVICE_ADDRS: [IpAddr; 2] = [
-    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 100)),
-    IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53)),
-];
+/// Only netstack answered these. An exit node must never be sent them.
+const SERVICE_ADDRS: [IpAddr; 2] = [IpAddr::V4(SERVICE_V4), IpAddr::V6(SERVICE_V6)];
 
 /// Of several addresses turned away, the greatest reason is the one reported.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -229,7 +225,6 @@ async fn admit_publish(
                     Admit::Wait(_) => Publish::Retry,
                     _ if view.ready_stack_id == Some(tunnel.stack_id()) => Publish::Deliver,
                     _ if view.ready_stack_id.is_some() => Publish::Retry,
-                    // The slot can hand out a ready stack before publishing the view that names it.
                     _ => Publish::RetryAfter(view.rev),
                 })
             })
@@ -679,7 +674,10 @@ mod tests {
             name: Arc::from(TAILSCALE),
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
             slot: slot.clone(),
-            attempt: attempt.clone(),
+            attempt: Attempt {
+                stop: stop.clone(),
+                ..attempt.clone()
+            },
             exit: AttemptExit::inert(),
             platform: test_platform(),
         };
@@ -691,14 +689,8 @@ mod tests {
                 .unwrap();
         }
         let rx: Box<dyn DirectRx> = Box::new(IdleRx(Arc::new(Notify::new())));
-        let (tunnel, _send, _send_done, _rx_return) = Tunnel::wire(
-            bridge,
-            attempt.node.clone(),
-            rx,
-            vec![IpAddr::from([100, 64, 0, 1])],
-            node_tasks,
-            stop,
-        );
+        let (tunnel, _send, _send_done, _rx_return) =
+            Tunnel::wire(bridge, rx, vec![IpAddr::from([100, 64, 0, 1])], node_tasks);
         tunnel
     }
 
@@ -1780,24 +1772,25 @@ mod tests {
         stop: &CancellationToken,
         rx: Box<dyn DirectRx>,
     ) -> Arc<Tunnel> {
-        let bridge = outbound_test_bridge(slot, attempt);
-        let (tunnel, _send, _send_done, _rx_return) = Tunnel::wire(
-            bridge,
-            attempt.node.clone(),
-            rx,
-            vec![IpAddr::from([100, 64, 0, 1])],
-            node_tasks,
-            stop,
-        );
+        let bridge = outbound_test_bridge(slot, attempt, stop);
+        let (tunnel, _send, _send_done, _rx_return) =
+            Tunnel::wire(bridge, rx, vec![IpAddr::from([100, 64, 0, 1])], node_tasks);
         tunnel
     }
 
-    fn outbound_test_bridge(slot: &TailnetSlot, attempt: &Attempt) -> Arc<Bridge> {
+    fn outbound_test_bridge(
+        slot: &TailnetSlot,
+        attempt: &Attempt,
+        stop: &CancellationToken,
+    ) -> Arc<Bridge> {
         let start = Start {
             name: Arc::from(TAILSCALE),
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
             slot: slot.clone(),
-            attempt: attempt.clone(),
+            attempt: Attempt {
+                stop: stop.clone(),
+                ..attempt.clone()
+            },
             exit: AttemptExit::inert(),
             platform: test_platform(),
         };
@@ -2330,8 +2323,7 @@ mod tests {
         slot.finish_close(attempt.teardown().revoke());
     }
 
-    /// The slot hands out a ready stack before it publishes the view naming that stack. Gate 3
-    /// then waits for the view instead of dialling again on the same stack.
+    /// While no view names a stack, Gate 3 waits for the next view instead of dialling again.
     #[tokio::test]
     async fn gate3_waits_for_the_view_that_names_a_stack_already_handed_out() {
         let tasks = Tasks::current(Default::default(), Default::default());
@@ -2356,25 +2348,29 @@ mod tests {
         let stop = CancellationToken::new();
         let tunnel = wire_tunnel_for_attempt(&slot, &attempt, &node_tasks, &stop);
 
-        let publication = slot.probes().hold(Point::Drained);
-        let publisher = std::thread::spawn({
-            let slot = slot.clone();
-            let tunnel = tunnel.clone();
-            move || {
-                slot.apply(SlotEvent::Tunnel {
-                    generation: 1,
-                    target_ver: 0,
-                    update: TunnelUpdate::Ready(tunnel),
-                })
-            }
-        });
-        publication.entered();
+        assert!(matches!(
+            slot.apply(SlotEvent::Tunnel {
+                generation: 1,
+                target_ver: 0,
+                update: TunnelUpdate::Ready(tunnel.clone()),
+            }),
+            ApplyResult::Applied
+        ));
         let handed_out = slot
             .tunnel_for_gen(1, Duration::from_secs(1))
             .await
             .unwrap_or_else(|_| panic!("the slot must already hand out the new stack"));
         assert_eq!(handed_out.stack_id(), tunnel.stack_id());
-        assert_eq!(slot.view().ready_stack_id, None);
+        slot.probes().once(Point::BeforeHandOut, {
+            let slot = slot.clone();
+            move || {
+                slot.apply(SlotEvent::Tunnel {
+                    generation: 1,
+                    target_ver: 1,
+                    update: TunnelUpdate::Cleared,
+                });
+            }
+        });
 
         let env = test_env();
         let cx = DialCx::new(
@@ -2394,9 +2390,16 @@ mod tests {
             poll_fn(|c| std::task::Poll::Ready(dial.as_mut().poll(c).is_pending())).await,
             "Gate 3 must wait for the view instead of retrying the dial"
         );
+        assert_eq!(slot.view().ready_stack_id, None);
 
-        publication.release();
-        assert!(matches!(publisher.join().unwrap(), ApplyResult::Applied));
+        assert!(matches!(
+            slot.apply(SlotEvent::Tunnel {
+                generation: 1,
+                target_ver: 1,
+                update: TunnelUpdate::Ready(tunnel.clone()),
+            }),
+            ApplyResult::Applied
+        ));
         assert!(
             tokio::time::timeout(Duration::from_secs(2), dial)
                 .await
@@ -2409,8 +2412,6 @@ mod tests {
         slot.finish_close(attempt.teardown().revoke());
     }
 
-    /// A TCP connection made on a stack the slot handed out before publishing the view naming it
-    /// is delivered once that view arrives, without a second handshake.
     #[tokio::test]
     async fn tcp_on_a_stack_handed_out_before_its_view_is_delivered_after_one_handshake() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2464,24 +2465,26 @@ mod tests {
             Box::new(QueueRx { wake, frames }),
         );
 
-        let publication = slot.probes().hold(Point::Drained);
-        let publisher = std::thread::spawn({
+        assert!(matches!(
+            slot.apply(SlotEvent::Tunnel {
+                generation: 1,
+                target_ver: 0,
+                update: TunnelUpdate::Ready(tunnel.clone()),
+            }),
+            ApplyResult::Applied
+        ));
+
+        let (at_gate_tx, at_gate_rx) = tokio::sync::oneshot::channel();
+        slot.probes().once(Point::BeforeHandOut, {
             let slot = slot.clone();
-            let tunnel = tunnel.clone();
             move || {
                 slot.apply(SlotEvent::Tunnel {
                     generation: 1,
-                    target_ver: 0,
-                    update: TunnelUpdate::Ready(tunnel),
-                })
+                    target_ver: 1,
+                    update: TunnelUpdate::Cleared,
+                });
+                let _ = at_gate_tx.send(());
             }
-        });
-        publication.entered();
-        assert_eq!(slot.view().ready_stack_id, None);
-
-        let (at_gate_tx, at_gate_rx) = tokio::sync::oneshot::channel();
-        slot.probes().once(Point::BeforeHandOut, move || {
-            let _ = at_gate_tx.send(());
         });
         let env = test_env();
         let cx = DialCx::new(&env, Initiator::Direct, None);
@@ -2503,8 +2506,14 @@ mod tests {
         assert_eq!(syns.load(Ordering::SeqCst), 1);
         assert_eq!(slot.view().ready_stack_id, None);
 
-        publication.release();
-        assert!(matches!(publisher.join().unwrap(), ApplyResult::Applied));
+        assert!(matches!(
+            slot.apply(SlotEvent::Tunnel {
+                generation: 1,
+                target_ver: 1,
+                update: TunnelUpdate::Ready(tunnel.clone()),
+            }),
+            ApplyResult::Applied
+        ));
         assert_eq!(slot.view().ready_stack_id, Some(tunnel.stack_id()));
         let delivered = tokio::time::timeout(Duration::from_secs(2), dial)
             .await
@@ -2835,7 +2844,8 @@ mod tests {
         let tasks = Tasks::current(Default::default(), Default::default());
         let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
         let (attempt, node_tasks) = Attempt::new(1, &tasks);
-        let bridge = outbound_test_bridge(&slot, &attempt);
+        let stop1 = CancellationToken::new();
+        let bridge = outbound_test_bridge(&slot, &attempt, &stop1);
         let state = Arc::new(TestState::default());
         let host = "private.mesh.test";
         let peer = Ipv4Addr::new(100, 64, 0, 9);
@@ -2890,15 +2900,12 @@ mod tests {
             digest: digest(r#"{"state":"Running","self":{"id":"s","addrs":["100.64.0.1"]},"peers":[{"id":"p","name":"peer","addrs":["100.64.0.9"]}],"dns":{"forward":["mesh.test"]}}"#),
             links: &[],
         }), ApplyResult::Applied));
-        let stop1 = CancellationToken::new();
         let stop2 = CancellationToken::new();
         let (v1, _send, _sent, _returned) = Tunnel::wire(
             bridge,
-            attempt.node.clone(),
             Box::new(rx),
             vec![Ipv4Addr::new(100, 64, 0, 1).into()],
             &node_tasks,
-            &stop1,
         );
         assert!(matches!(
             slot.apply(SlotEvent::Tunnel {
@@ -3025,17 +3032,19 @@ mod tests {
             name: Arc::from("ts"),
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
             slot: slot.clone(),
-            attempt: attempt.clone(),
+            attempt: Attempt {
+                node: node_v2.clone(),
+                stop: stop2.clone(),
+                ..attempt.clone()
+            },
             exit: AttemptExit::inert(),
             platform: test_platform(),
         });
         let (v2, _send2, _send_done2, _rx_ret2) = Tunnel::wire(
             bridge2.clone(),
-            node_v2.clone(),
             Box::new(IdleRx(Arc::new(Notify::new()))),
             vec![IpAddr::from([100, 64, 0, 1])],
             &node_tasks,
-            &stop2,
         );
         let _ = slot.apply(SlotEvent::Tunnel {
             generation: 1,
@@ -3290,17 +3299,19 @@ mod tests {
             name: "ts-v2".into(),
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
             slot: slot.clone(),
-            attempt: attempt.clone(),
+            attempt: Attempt {
+                node: node_v2.clone(),
+                stop: stop2.clone(),
+                ..attempt.clone()
+            },
             exit: AttemptExit::inert(),
             platform: test_platform(),
         });
         let (v2, _send2, _send_done2, _rx_ret2) = Tunnel::wire(
             bridge2.clone(),
-            node_v2.clone(),
             Box::new(IdleRx(Arc::new(Notify::new()))),
             vec![IpAddr::from([100, 64, 0, 1])],
             &node_tasks,
-            &stop2,
         );
         let _ = slot.apply(SlotEvent::Tunnel {
             generation: 1,

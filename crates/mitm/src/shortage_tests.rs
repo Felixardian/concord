@@ -13,6 +13,7 @@ use hyper::body::Frame;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::capture::BodyPart;
 use crate::limits::{HostCeilings, PRESSURE_NO_BODIES};
 use crate::script::testkit::{Behavior, FakeProgram, FakeRuntime, granted_program, sync_program};
 use crate::script::{ScriptResponse, ScriptResult};
@@ -98,7 +99,7 @@ fn on_bodies() -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn work_on_a_body_waits_for_no_memory_and_is_named() {
+async fn a_script_on_a_body_waits_for_no_memory_and_is_named_while_a_rewrite_runs() {
     let small = small(FULL).await;
     let rig = &small.rig;
     assert!(rig.config(on_bodies()).await.is_empty());
@@ -107,17 +108,13 @@ async fn work_on_a_body_waits_for_no_memory_and_is_named() {
     let (warnings, guard) = capture_warnings();
     for _ in 0..2 {
         assert_eq!(client.get("/s").await.text(), "example.test|/s||");
-        assert_eq!(client.get("/r").await.text(), "example.test|/r||");
+        assert_eq!(client.get("/r").await.text(), "other.test|/r||");
     }
     drop(guard);
     assert!(lock(&small.heaps).is_empty());
     let warnings = lock(&warnings);
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("script Ads left"), "{warnings:?}");
-    assert!(
-        warnings[1].contains("body rewrite of the profile left"),
-        "{warnings:?}"
-    );
     let listed = rig.mitm.exchanges("conn-1").exchanges;
     let skipped = |id| {
         let actions = rig.mitm.exchange(id).unwrap().actions;
@@ -126,7 +123,11 @@ async fn work_on_a_body_waits_for_no_memory_and_is_named() {
             .filter(|action| action.kind == "skipped")
             .count()
     };
-    assert!(listed.iter().all(|exchange| skipped(exchange.id) == 1));
+    assert_eq!(listed.len(), 4);
+    for exchange in listed {
+        let is_script = exchange.path == "/s";
+        assert_eq!(skipped(exchange.id), usize::from(is_script));
+    }
 }
 
 #[tokio::test]
@@ -166,11 +167,11 @@ async fn rules_and_scripts_that_read_no_body_run_with_no_memory_left() {
 }
 
 #[tokio::test]
-async fn a_memory_limit_without_ceilings_holds_a_rewrite_too() {
+async fn a_memory_limit_without_ceilings_holds_a_jq_rewrite_too() {
     let server = start_server(true, &["http/1.1"], echo()).await;
     let rig = with_ca(rig_within(server.addr, None, None, Some(FULL)));
     let section = decrypting(json!({
-        "body-rewrite": [r"http-response ^https://example\.test/r example other"],
+        "body-rewrite": [r"http-response-jq ^https://example\.test/r '.a = 1'"],
     }));
     assert!(rig.config(section).await.is_empty());
     let mut client = rig.client().await;
@@ -535,4 +536,33 @@ async fn a_validation_names_the_limits_the_host_lowers() {
         issues[0].message.starts_with("max-body-size: 8388608"),
         "{issues:?}"
     );
+}
+
+#[tokio::test]
+async fn a_captured_body_is_decoded_only_within_what_is_left() {
+    let brotli = [&[0xa0, 0x00, 0x10][..], b"brotli body", &[0x03]].concat();
+    for (memory, is_short) in [(FULL, true), (ROOMY, false)] {
+        let served = brotli.clone();
+        let service: Service = Arc::new(move |_| {
+            let body = http_body_util::Full::new(Bytes::from(served.clone()));
+            let mut answer = http::Response::new(body.map_err(|never| match never {}).boxed());
+            let coding = http::HeaderValue::from_static("br");
+            answer.headers_mut().insert("content-encoding", coding);
+            Box::pin(async move { answer })
+        });
+        let server = start_service(&["http/1.1"], service).await;
+        let small = small_before(server, crate::limits::tests::ceilings(), memory);
+        let rig = &small.rig;
+        assert!(rig.config(decrypting(json!({}))).await.is_empty());
+        rig.mitm.set_capture(true);
+        let mut client = rig.client().await;
+        assert_eq!(client.get("/").await.body, brotli);
+        let id = rig.mitm.exchanges("conn-1").exchanges[0].id;
+        let read = |response| rig.mitm.body(id, response, BodyPart::WHOLE);
+        assert_eq!(read(true).is_err(), is_short);
+        if let Ok(body) = read(true) {
+            assert_eq!(body.unwrap().data, b"brotli body");
+        }
+        assert!(read(false).unwrap().unwrap().data.is_empty());
+    }
 }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use concord_common::mesh::{MeshLogin, MeshPing};
 use concord_common::{BoxStream, IpVersion, PacketSession};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -104,26 +105,6 @@ impl IdentityEpoch {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
-pub enum LoginPhase {
-    #[default]
-    Idle,
-    Fetching,
-    Ready(String),
-    Failed(String),
-}
-
-impl fmt::Debug for LoginPhase {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Idle => f.write_str("Idle"),
-            Self::Fetching => f.write_str("Fetching"),
-            Self::Ready(_) => f.write_str("Ready(***)"),
-            Self::Failed(why) => f.debug_tuple("Failed").field(why).finish(),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BackendState {
     #[default]
@@ -135,7 +116,7 @@ pub enum BackendState {
 
 #[derive(Clone, Debug, Default)]
 pub struct NodeView {
-    pub login: LoginPhase,
+    pub login: MeshLogin,
     pub digest: Arc<Digest>,
     pub addrs: Vec<IpAddr>,
     pub epoch: IdentityEpoch,
@@ -177,7 +158,7 @@ pub(crate) struct Netmap {
     pub(crate) peers: Vec<Peer>,
     pub(crate) exit: Option<NodeId>,
     pub(crate) rules: Vec<Rule>,
-    pub(crate) dns: Arc<DnsPlan>,
+    pub(crate) dns: DnsPlan,
     pub(crate) withheld: Vec<String>,
     pub(crate) relays: Arc<RelayMap>,
     pub(crate) silent: bool,
@@ -346,20 +327,8 @@ pub(crate) enum ControlCommand {
 }
 
 pub(crate) enum WireCommand {
-    Ping { to: IpAddr, reply: Reply<PingReply> },
+    Ping { to: IpAddr, reply: Reply<MeshPing> },
     Traffic(Reply<Vec<Traffic>>),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PingReply {
-    pub latency: Duration,
-    pub path: PingPath,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PingPath {
-    Direct(SocketAddr),
-    Relay(String),
 }
 
 /// Bytes on the wire of authenticated `WireGuard` messages, handshakes and keepalives included.

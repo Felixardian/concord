@@ -10,10 +10,8 @@ use ts_keys::{MachineKeyPair, NodeKeyPair};
 
 use super::document::{self, Document};
 use super::profile::{self, View};
+use crate::lock::store::LOCK_STATES;
 use crate::types::{NodeConfig, NodeError, Secret};
-
-/// Where Go keeps a Tailnet Lock state for each profile ID.
-const LOCK_STATES: &str = "tka-profiles";
 
 /// The file as last read or written. It alone writes it, whole, with whatever it does not know
 /// kept as found.

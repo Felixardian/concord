@@ -8,12 +8,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use concord_common::mesh::MeshLogin;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use super::{KEY, Machine, udp, within};
 use crate::testing::{FakeControl, TestEnv};
-use crate::{BackendState, LoginPhase, NodeError};
+use crate::{BackendState, NodeError};
 
 const OTHER_KEY: &str = "tskey-b";
 /// The product's bound on a request somebody waits for, a login link included.
@@ -734,7 +735,7 @@ async fn a_login_without_a_link_in_time_fails_and_a_late_link_still_shows() {
     let tries = || machine.env.dials("127.0.0.1");
     // By the third try the node has heard what went wrong with the first.
     within("a third try", machine.env.until(|| tries() >= 3)).await;
-    assert_eq!(node.view.borrow().login, LoginPhase::Fetching);
+    assert_eq!(node.view.borrow().login, MeshLogin::Fetching);
 
     // Nothing reaches the server, so no socket is waited for while time is skipped.
     tokio::time::pause();
@@ -745,7 +746,7 @@ async fn a_login_without_a_link_in_time_fails_and_a_late_link_still_shows() {
     assert!(why.contains("refused"), "{why}");
     let tried = tries();
     within("another try", machine.env.until(|| tries() > tried)).await;
-    assert_eq!(node.view.borrow().login, LoginPhase::Failed(why));
+    assert_eq!(node.view.borrow().login, MeshLogin::Failed(why));
     machine.env.unblock("127.0.0.1");
     node.link().await;
     node.stop().await;
@@ -765,7 +766,7 @@ async fn a_node_that_registered_and_waits_for_its_map_reports_no_failed_login() 
     tokio::time::resume();
 
     let view = node.view.borrow().clone();
-    assert_eq!(view.login, LoginPhase::Idle);
+    assert_eq!(view.login, MeshLogin::Idle);
     assert_eq!(view.digest.state, BackendState::Starting);
     control.set_map_held(false);
     control.refresh();
@@ -787,7 +788,7 @@ async fn a_login_that_waits_for_approval_is_over() {
     });
     let view = waiting.await;
 
-    assert_eq!(view.login, LoginPhase::Idle);
+    assert_eq!(view.login, MeshLogin::Idle);
     control.set_authorized(true);
     node.running().await;
     node.stop().await;
@@ -800,10 +801,10 @@ async fn a_node_that_needs_a_login_says_it_is_asking_and_has_no_node_of_its_own(
     let machine = Machine::new(&control, "alice");
     let mut node = machine.start();
 
-    let first = node.until("word of a login", |view| view.login != LoginPhase::Idle);
+    let first = node.until("word of a login", |view| view.login != MeshLogin::Idle);
     let view = first.await;
 
-    assert_eq!(view.login, LoginPhase::Fetching);
+    assert_eq!(view.login, MeshLogin::Fetching);
     assert_eq!(view.digest.state, BackendState::NeedsLogin);
     assert_eq!(view.digest.own, None);
     assert!(view.digest.peers.is_empty());

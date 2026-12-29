@@ -155,11 +155,9 @@ pub(crate) enum ExchangeErr {
 /// `Launch` and `NodeSlot`.
 pub(crate) struct Tunnel {
     pub(crate) stack: Arc<Stack>,
-    node: Arc<NodeSlot>,
     bridge: Arc<Bridge>,
     stack_id: u64,
     addrs: Vec<IpAddr>,
-    launch_stop: CancellationToken,
     send_stop: CancellationToken,
     driver: StackDriver,
 }
@@ -176,11 +174,9 @@ pub(super) struct Start {
 impl Tunnel {
     pub(super) fn wire(
         bridge: Arc<Bridge>,
-        node: Arc<NodeSlot>,
         rx: Box<dyn DirectRx>,
         addrs: Vec<IpAddr>,
         tasks: &Tasks,
-        launch: &CancellationToken,
     ) -> (
         Arc<Self>,
         tokio::task::JoinHandle<()>,
@@ -201,11 +197,9 @@ impl Tunnel {
         let send_stop = CancellationToken::new();
         let tunnel = Arc::new(Tunnel {
             stack: wired.stack,
-            node,
             bridge,
             stack_id,
             addrs,
-            launch_stop: launch.clone(),
             send_stop,
             driver: wired.driver,
         });
@@ -214,9 +208,13 @@ impl Tunnel {
         (tunnel, send, send_done, wired.rx_return)
     }
 
+    fn node(&self) -> &Arc<NodeSlot> {
+        &self.bridge.attempt.node
+    }
+
     fn carry_node(self: &Arc<Self>, tasks: &Tasks) {
-        let _ = self.node.with(|node| node.carry_on(self));
-        let node = self.node.clone();
+        let _ = self.node().with(|node| node.carry_on(self));
+        let node = self.node().clone();
         listen_peerapi(&self.stack, tasks, move |conn, remote| {
             let _ = node.with(|node| node.serve_peerapi(conn, remote));
         });
@@ -230,12 +228,11 @@ impl Tunnel {
         tokio::task::JoinHandle<()>,
         oneshot::Receiver<io::Result<()>>,
     ) {
-        let node = self.node.clone();
         let bridge = self.bridge.clone();
         let driver = self.driver.clone();
         let (done_tx, done_rx) = oneshot::channel();
         let handle = tasks.with_stop(self.send_stop.clone()).spawn(async move {
-            let outcome = send(&mut outgoing, &node, &bridge, &driver).await;
+            let outcome = send(&mut outgoing, &bridge, &driver).await;
             if let Err(err) = &outcome {
                 tracing::warn!("[Tailscale]({}) send ended: {err}", bridge.name);
             }
@@ -259,7 +256,7 @@ impl Tunnel {
     }
 
     pub(super) fn usable(&self) -> bool {
-        !self.launch_stop.is_cancelled()
+        !self.bridge.attempt.stop.is_cancelled()
             && !self.send_stop.is_cancelled()
             && !self.driver.is_finished()
     }
@@ -284,7 +281,7 @@ impl Tunnel {
     }
 
     pub(super) fn while_open<R>(&self, f: impl FnOnce() -> R) -> Result<R, GateReject> {
-        self.node.while_open(f)
+        self.node().while_open(f)
     }
 
     pub(super) async fn exchange_admitted(
@@ -293,7 +290,7 @@ impl Tunnel {
         query: &[u8],
     ) -> Result<Vec<u8>, ExchangeErr> {
         let asked = self
-            .node
+            .node()
             .with_admitted_rev(rev, |node| node.query_dns(query));
         match asked {
             Ok(answer) => tokio::time::timeout(DNS_TIMEOUT, answer)
@@ -354,12 +351,8 @@ impl Drop for Tunnel {
     }
 }
 
-async fn send(
-    outgoing: &mut StackRecv,
-    node: &NodeSlot,
-    bridge: &Bridge,
-    driver: &StackDriver,
-) -> io::Result<()> {
+async fn send(outgoing: &mut StackRecv, bridge: &Bridge, driver: &StackDriver) -> io::Result<()> {
+    let node = &bridge.attempt.node;
     let mut packets: Vec<Outbound> = Vec::with_capacity(BATCH);
     loop {
         outgoing.recycle_gso(&mut packets);
@@ -516,11 +509,12 @@ pub(crate) mod tests {
         (start, slot, attempt, node_tasks)
     }
 
-    fn test_bridge(name: &str, tasks: &Tasks) -> (Arc<Bridge>, Arc<NodeSlot>, AttemptExit) {
-        let (start, ..) = test_start_fixture(name, PathBuf::new(), tasks);
+    fn test_bridge(name: &str, tasks: &Tasks) -> (Arc<Bridge>, AttemptExit) {
+        let (start, _, attempt, _) = test_start_fixture(name, PathBuf::new(), tasks);
         let (bridge, _desired, exit) = Bridge::new(start);
-        let node = NodeSlot::new_for_test(TestNode::new(Arc::new(TestState::default())).ready().0);
-        (bridge, node, exit)
+        let node = TestNode::new(Arc::new(TestState::default()));
+        assert!(attempt.node.launch(|| node.ready()).is_some());
+        (bridge, exit)
     }
 
     #[test]
@@ -574,16 +568,14 @@ pub(crate) mod tests {
             .build()
             .unwrap();
         waiting.block_on(async {
-            let (bridge, node, _exit) = test_bridge("ts-drain", &tracked.tasks);
+            let (bridge, _exit) = test_bridge("ts-drain", &tracked.tasks);
             let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
             let (release_tx, release_rx) = std_mpsc::sync_channel(1);
             let closed = Arc::new(AtomicBool::new(false));
             let pause = Arc::new(AtomicBool::new(false));
             let wake = Arc::new(Notify::new());
-            let launch_stop = CancellationToken::new();
             let active = crate::launch::ActiveStack::wire(
                 bridge.clone(),
-                node.clone(),
                 Box::new(PausingDrainRx {
                     wake: wake.clone(),
                     pause_next: pause.clone(),
@@ -593,7 +585,6 @@ pub(crate) mod tests {
                 }),
                 vec![IpAddr::from([100, 64, 0, 2])],
                 &tracked.tasks,
-                &launch_stop,
             );
             let tunnel = active.tunnel().clone();
             pause.store(true, Ordering::SeqCst);
@@ -622,10 +613,8 @@ pub(crate) mod tests {
             let (release_tx2, release_rx2) = std_mpsc::sync_channel(1);
             let closed2 = Arc::new(AtomicBool::new(false));
             let pause2 = Arc::new(AtomicBool::new(false));
-            let launch_stop2 = CancellationToken::new();
             let active2 = crate::launch::ActiveStack::wire(
                 bridge.clone(),
-                node,
                 Box::new(PausingDrainRx {
                     wake: wake.clone(),
                     pause_next: pause2.clone(),
@@ -635,7 +624,6 @@ pub(crate) mod tests {
                 }),
                 vec![IpAddr::from([100, 64, 0, 3])],
                 &tracked.tasks,
-                &launch_stop2,
             );
             let tunnel2 = active2.tunnel().clone();
             pause2.store(true, Ordering::SeqCst);

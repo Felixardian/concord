@@ -18,8 +18,8 @@
 | `tailscale::control::rules::BACKUP_DELAY` | 200 ms | B | sing-box's tailscale 1.106.3 `wellKnownHostBackupDelay` (`net/dns/resolver/forwarder.go:100`). |
 | `tailscale::control::map::MAX_SLEEP` | 300 s | B | sing-box's tailscale 1.106.3 `maxSleep` on a server-requested sleep (`control/controlclient/direct.go:1700`). |
 | `tailscale::control::map::SILENCE_LIMIT` | 120 s | B | sing-box's tailscale 1.106.3 `watchdogTimeout` (`control/controlclient/direct.go:1023`). |
-| `tailscale::control::map::DECODED_LIMIT` | `if cfg!(target_os = "ios") { 16 << 20 } else { DEFAULT_RESOURCE_LIMIT }` | O | One decoded map message under Concord's memory limits, where sing-box's tailscale 1.106.3 allows 1 GiB (`control/controlclient/direct.go:1475`): the default resource cap (`crates/common/src/budget.rs:11`), and 16 MiB on iOS, chosen under the 50 MiB the extension is allowed (`crates/engine/src/host.rs:54`). |
-| `tailscale::control::map::FRAME_LIMIT` | `DECODED_LIMIT as usize` | O | The compressed frame takes the decoded bound (`crates/common/src/budget.rs:11`, `crates/engine/src/host.rs:54`); sing-box's tailscale 1.106.3 bounds it separately at 256 MiB (`control/controlclient/direct.go:1470`). |
+| `tailscale::control::map::DECODED_LIMIT` | `if cfg!(target_os = "ios") { 16 << 20 } else { DEFAULT_RESOURCE_LIMIT }` | O | One decoded map message under Concord's memory limits, where sing-box's tailscale 1.106.3 allows 1 GiB (`control/controlclient/direct.go:1475`): the default resource cap (`crates/common/src/budget.rs:11`), and 16 MiB on iOS, chosen under the 50 MiB the extension is allowed (`crates/engine/src/host.rs:56`). |
+| `tailscale::control::map::FRAME_LIMIT` | `DECODED_LIMIT as usize` | O | The compressed frame takes the decoded bound (`crates/common/src/budget.rs:11`, `crates/engine/src/host.rs:56`); sing-box's tailscale 1.106.3 bounds it separately at 256 MiB (`control/controlclient/direct.go:1470`). |
 | `tailscale::control::map::MIN_CLOCK_SKEW` | `time::Duration::minutes(1)` | B | sing-box's tailscale 1.106.3 `minClockDelta` (`ipn/ipnlocal/expiry.go:28`). |
 | `tailscale::control::netmap::EXPIRY_EPOCH` | 1673373066 | B | sing-box's tailscale 1.106.3 `flagExpiredPeersEpoch` (`ipn/ipnlocal/expiry.go:23`). |
 | `tailscale::control::GOODBYE_TIMEOUT` | 5 s | B | sing-box's tailscale 1.106.3 bounds an ephemeral node's logout at shutdown (`ipn/ipnlocal/local.go:1405`). |
@@ -27,7 +27,7 @@
 | `tailscale::control::register::MAX_ANSWER_BYTES` | 1 MiB | B | sing-box's tailscale 1.106.3 `decode` reads at most `1<<20` (`control/controlclient/direct.go:1450`). |
 | `tailscale::control::sign_in::LINK_TIMEOUT` | 30 s | O | The bound a host puts on one control call to a node, `CONTROL_TIMEOUT` (`crates/common/src/mesh.rs:222`). |
 | `tailscale::data::filter::FLOW_CAPACITY` | 512 | B | sing-box's tailscale 1.106.3 `lruMax` (`wgengine/filter/filter.go:109`). |
-| `tailscale::data::queue::PLACES`, `tailscale::magic::socket::MAX_WAITING` | 1024 | B | sing-box's wireguard-go (`sagernet/wireguard-go 20261126003404`) `DefaultQueueOutboundSize` and `DefaultQueueInboundSize` = 1024 (`device/queueconstants_default.go:14-15`, `device/queueconstants_ios.go:15-16`). |
+| `tailscale::data::queue::PLACES` | 1024 | B | sing-box's wireguard-go (`sagernet/wireguard-go 20261126003404`) `DefaultQueueOutboundSize` and `DefaultQueueInboundSize` = 1024 (`device/queueconstants_default.go:14-15`, `device/queueconstants_ios.go:15-16`). |
 | `tailscale::data::queue::PLACE_BYTES` | 1280 | B | sing-box's tailscale 1.106.3 TUN MTU, `safeTUNMTU` (`net/tstun/mtu.go:79`): one place per MTU of packet, which bounds a queue's bytes too. |
 | `tailscale::data::queue::BATCH` | 128 | B | sing-box's wireguard-go (`sagernet/wireguard-go 20261126003404`) `IdealBatchSize` (`conn/conn.go:20`). |
 | `tailscale::dns::TTL` | 5 s | B | sing-box's tailscale 1.106.3 `defaultTTL` (`net/dns/resolver/tsdns.go:59`). |
@@ -41,7 +41,7 @@
 | `tailscale::peerapi::MAX_QUERY_BYTES` | 256 KiB | B | sing-box's tailscale 1.106.3 `maxQueryLen` (`ipn/ipnlocal/peerapi.go:952`). |
 | `tailscale::lock::chain::MAX_SCAN` | 2000 | B | sing-box's tailscale 1.106.3 `maxScanIterations` and `maxSyncIter` (`tka/limits.go:21,27`). |
 | `tailscale::lock::chain::MAX_SYNC_HEAD_WALK` | 1000 | B | sing-box's tailscale 1.106.3 `maxSyncHeadIntersectionIter` (`tka/limits.go:24`). |
-| `tailscale::magic::PING_TIMEOUT`, `tailscale::magic::path::PING_TIMEOUT` | 5 s | B | sing-box's tailscale 1.106.3 `DefaultPingTimeout` (`tsconst/ping.go:11`). |
+| `tailscale::magic::path::PING_TIMEOUT` | 5 s | B | sing-box's tailscale 1.106.3 `DefaultPingTimeout` (`tsconst/ping.go:11`). |
 | `tailscale::magic::derp::MAX_FRAME` | 1 MiB | B | sing-box's tailscale 1.106.3 refuses a longer DERP frame (`derp/derp_client.go:620`). |
 | `tailscale::magic::derp::MAX_GREETING` | 1 KiB | B | sing-box's tailscale 1.106.3 `recvServerKey` reads a frame of at most `1<<10` (`derp/derp_client.go:182`). |
 | `tailscale::magic::derp::MAX_HEALTH_TEXT` | 1 KiB | B | Analogue: sing-box's tailscale 1.106.3 `maxErrBodyBytes`, what it keeps of a relay's error text (`derp/derphttp/derphttp_client.go:369`). |
@@ -98,7 +98,7 @@
 | `tailscale::magic::relay::DIAL_TIMEOUT` | 1500 ms | B | sing-box's tailscale 1.106.3 `dialNodeTimeout` (`derp/derphttp/derphttp_client.go:836`). |
 | `tailscale::magic::relay::V6_HEAD_START` | 200 ms | B | sing-box's tailscale 1.106.3 holds the IPv4 dial back while IPv6 works (`derp/derphttp/derphttp_client.go:888`). |
 | `tailscale::magic::relay::IDLE_TIMEOUT` | 120 s | B | sing-box's tailscale 1.106.3 `derp.Client.Recv` read deadline (`derp/derp_client.go:587`). |
-| `tailscale::magic::relay::MAX_WAITING`, `tailscale::magic::relays::QUEUE` | 32 | B | sing-box's tailscale 1.106.3 `derpWriteQueueDepth` (`wgengine/magicsock/derp.go:328`). Concord's one channel from all relays takes the same depth, where magicsock's `derpRecvCh` holds 1 (`wgengine/magicsock/magicsock.go:612`). |
+| `tailscale::magic::relay::MAX_WAITING` | 32 | B | sing-box's tailscale 1.106.3 `derpWriteQueueDepth` (`wgengine/magicsock/derp.go:328`). Concord's one channel from all relays takes the same depth, where magicsock's `derpRecvCh` holds 1 (`wgengine/magicsock/magicsock.go:612`). |
 | `tailscale::magic::relay::BACKOFF_STEP` | 10 ms | B | sing-box's tailscale 1.106.3 `defaultInitialBackoff` (`util/backoff/backoff.go:39`). |
 | `tailscale::magic::relay::BACKOFF_CAP` | 5 s | B | sing-box's tailscale 1.106.3 backoff cap of a DERP reader (`wgengine/magicsock/derp.go:557`). |
 | `tailscale::magic::relays::IDLE` | 60 s | B | sing-box's tailscale 1.106.3 `derpInactiveCleanupTime` (`wgengine/magicsock/derp.go:1079`). |

@@ -503,6 +503,7 @@ pub(crate) fn rig_within(
         ceilings,
         memory: memory.map(|below| crate::MemoryLine {
             below,
+            armed: below,
             reached: Box::new(|| {}),
         }),
         home: Arc::new(HomeDir::new(home.path())),

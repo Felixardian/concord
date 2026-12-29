@@ -7,6 +7,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use concord_common::mesh::MeshPing;
 use concord_common::{BoxStream, Tasks};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -17,7 +18,7 @@ use crate::dns::resolve;
 use crate::peerapi::{PeerApi, Visitor, is_filtered};
 use crate::types::{
     ControlCommand, Env, Install, Installed, LocalReport, Netmap, NodeConfig, NodeError, NodeView,
-    Peer, PingReply, Reply, Traffic, WireCommand,
+    Peer, Reply, Traffic, WireCommand,
 };
 
 /// How long a stopping node goes on telling the control server so. The state it is writing is
@@ -138,7 +139,7 @@ impl Node {
     pub fn ping(
         &self,
         to: IpAddr,
-    ) -> impl Future<Output = Result<PingReply, NodeError>> + Send + use<> {
+    ) -> impl Future<Output = Result<MeshPing, NodeError>> + Send + use<> {
         ask(self.data.clone(), move |reply| WireCommand::Ping {
             to,
             reply,

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use concord_common::addr::unmap;
 use concord_common::cidr::parse_prefix;
 use concord_common::domain::has_suffix;
-use concord_common::mesh::{MeshState, name_key};
+use concord_common::mesh::{MeshState, assigned_by_tailscale, name_key};
 use concord_tailscale::{Digest, DigestPeer};
 
 use crate::tailnet;
@@ -82,17 +82,6 @@ impl Route {
     }
 }
 
-/// `IsTailscaleIP` of `net/tsaddr`.
-fn assigned_by_tailscale(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            a == 100 && b & 0xc0 == 64 && !(b == 115 && c & 0xfe == 92)
-        }
-        IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
-    }
-}
-
 fn canonical(name: &str) -> String {
     name_key(name).into_owned()
 }
@@ -131,7 +120,7 @@ impl Claims {
         let mut hosts: HashSet<String> = own
             .chain(&digest.peers)
             .map(|peer| canonical(&peer.dns_name))
-            .chain(dns.extra.iter().map(|record| canonical(&record.name)))
+            .chain(dns.extra.iter().map(|name| canonical(name)))
             .filter(|name| !name.is_empty())
             .collect();
         hosts.shrink_to_fit();
@@ -302,7 +291,7 @@ pub fn under_any(host: &str, suffixes: &[String]) -> bool {
 mod tests {
     use serde_json::json;
 
-    use concord_tailscale::{BackendState, DigestRecord};
+    use concord_tailscale::BackendState;
 
     use super::*;
     use crate::testing::digest;
@@ -515,10 +504,7 @@ mod tests {
         digest.dns.local.push("dev.corp.example".into());
         let shadowed = Claims::new(&digest, &[]);
         assert!(!shadowed.name("printer"));
-        digest.dns.extra.push(DigestRecord {
-            name: "printer.dev.corp.example".into(),
-            ..Default::default()
-        });
+        digest.dns.extra.push("printer.dev.corp.example".into());
         assert!(Claims::new(&digest, &[]).name("printer"));
     }
 

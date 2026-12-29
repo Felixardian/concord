@@ -101,5 +101,4 @@ pub(crate) struct TkaInfo {
 #[serde(default, rename_all = "PascalCase")]
 pub(crate) struct ControlDebug {
     pub(crate) sleep_seconds: f64,
-    pub(crate) exit: Option<i64>,
 }

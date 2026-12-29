@@ -8,6 +8,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
+use concord_common::mesh::{SERVICE_V4, SERVICE_V6};
 use concord_common::{BoxStream, CoreError};
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::RecordType;
@@ -21,7 +22,7 @@ use hyper_util::rt::TokioIo;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use crate::dns::{DnsError, InTailnet, Question, SERVICE_V4, SERVICE_V6, address, is_below, relay};
+use crate::dns::{DnsError, InTailnet, Question, address, is_below, relay};
 use crate::types::{DeviceDns, Env};
 
 const MAX_PEER_QUERIES: usize = 256;

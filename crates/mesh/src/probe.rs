@@ -9,9 +9,6 @@ pub(crate) use silent::*;
 pub enum Point {
     /// An admitted call holds the node gate and has not reached the node.
     AdmittedCall,
-    DrainWaits,
-    /// The calls admitted under the old view are over and the new one is not visible yet.
-    Drained,
     NameWaits,
     BeforeHandOut,
     /// Tells the send task's `AbortHandle`.

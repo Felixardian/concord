@@ -7,7 +7,7 @@ use concord_common::{
     Address, BoxStream, DialCx, DialEnv, EventSink, HostResolver, IpVersion, LookupIps, NodeDialer,
     PacketSession, SockOpts, SocketFactory,
 };
-use concord_tailscale::{BackendState, Digest, DigestDns, DigestPeer, DigestRecord, IdentityEpoch};
+use concord_tailscale::{BackendState, Digest, DigestDns, DigestPeer, IdentityEpoch};
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -44,11 +44,7 @@ pub(crate) fn digest(json: &str) -> Arc<Digest> {
             search: list(&dns["search"], text),
             local: list(&dns["local"], text),
             forward: list(&dns["forward"], text),
-            extra: list(&dns["extra"], |record| DigestRecord {
-                name: text(&record["name"]),
-                kind: text(&record["type"]),
-                value: text(&record["value"]),
-            }),
+            extra: list(&dns["extra"], |record| text(&record["name"])),
         },
     })
 }

@@ -11,6 +11,8 @@ use super::aum::{Aum, hash_text, parse_hash};
 use super::cbor::{self, Value, Writer};
 use super::{AumHash, Authority, Untrusted, chain};
 
+/// Where Go keeps a Tailnet Lock state for each profile ID.
+pub(crate) const LOCK_STATES: &str = "tka-profiles";
 const ANCESTOR: &str = "last_active_ancestor";
 
 #[derive(Debug, thiserror::Error)]
@@ -27,7 +29,7 @@ pub(crate) struct Stored {
 }
 
 pub(crate) fn directory(state_dir: &Path, profile: &str) -> PathBuf {
-    state_dir.join("tka-profiles").join(profile)
+    state_dir.join(LOCK_STATES).join(profile)
 }
 
 fn failed(path: &Path) -> impl FnOnce(io::Error) -> StoreError {

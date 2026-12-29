@@ -10,6 +10,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use concord_common::dns_relay::DNS_TIMEOUT;
+use concord_common::domain::has_suffix;
+use concord_common::mesh::{SERVICE_V4, SERVICE_V6};
 use hickory_proto::op::{Header, Message, MessageType, Metadata, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA, PTR, SOA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
@@ -20,8 +22,6 @@ use crate::types::{DnsPlan, Env, Resolver, Upstream};
 
 const TTL: Duration = Duration::from_secs(5);
 const NEGATIVE_TTL: Duration = Duration::from_secs(10);
-pub(crate) const SERVICE_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
-pub(crate) const SERVICE_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
 const SERVICE_NAME: &str = "magicdns.localhost-tailscale-daemon";
 
 #[derive(Debug, thiserror::Error)]
@@ -304,19 +304,14 @@ fn reverse_address(name: &str) -> Option<IpAddr> {
     Some(Ipv6Addr::from(value).into())
 }
 
-fn covers(suffix: &str, name: &str) -> bool {
-    let below = name.strip_suffix(suffix);
-    below.is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-}
-
 pub(crate) fn is_below(name: &str, suffix: &str) -> bool {
-    covers(suffix, name) && name != suffix
+    has_suffix(name, suffix) && name != suffix
 }
 
 /// The suffix without resolvers that makes this node authoritative for `name`.
 fn zone_of<'a>(plan: &'a DnsPlan, name: &str) -> Option<&'a str> {
     let own = plan.routes.iter().filter(|(suffix, resolvers)| {
-        !suffix.is_empty() && resolvers.is_empty() && covers(suffix, name)
+        !suffix.is_empty() && resolvers.is_empty() && has_suffix(name, suffix)
     });
     own.map(|(suffix, _)| suffix.as_str()).min()
 }
@@ -326,7 +321,7 @@ fn zone_of<'a>(plan: &'a DnsPlan, name: &str) -> Option<&'a str> {
 fn upstreams<'a>(plan: &'a DnsPlan, name: &str) -> Option<&'a [Upstream]> {
     let mut routes = plan.routes.iter();
     let routed = routes.find(|(suffix, resolvers)| {
-        !suffix.is_empty() && !resolvers.is_empty() && covers(suffix, name)
+        !suffix.is_empty() && !resolvers.is_empty() && has_suffix(name, suffix)
     });
     routed.map(|(_, resolvers)| resolvers.as_slice())
 }

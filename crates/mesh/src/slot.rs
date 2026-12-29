@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::attempt::{Revoked, Teardown};
 use crate::launch::{Attempt, Launch};
-use crate::probe::{Point, Probes};
+use crate::probe::Probes;
 use crate::remembered::SuffixWrite;
 pub use crate::slot_view::StagedGuard;
 pub(crate) use crate::slot_view::{
@@ -40,7 +40,6 @@ pub struct TailnetSlot(Arc<SlotInner>);
 struct SlotState {
     generation: u64,
     rev: u64,
-    published_rev: u64,
     phase: SlotPhase,
     tailnet: Tailnet,
     staged_leases: usize,
@@ -94,18 +93,12 @@ impl SlotState {
     }
 
     /// Bumps the slot's view revision (`rev`) and writes it `SeqCst` into the active attempt's
-    /// `NodeSlot` gate under `SlotInner.state`, returning the active `NodeSlot` for off-lock
-    /// Stage 2 `drain()` invalidation.
-    fn bump_rev(&mut self) -> (u64, Option<Arc<crate::attempt::NodeSlot>>) {
+    /// `NodeSlot` gate, which from then on refuses a call judged under an earlier view.
+    fn bump_rev(&mut self) {
         self.rev = self.rev.wrapping_add(1);
-        let node = match &self.phase {
-            SlotPhase::Active { attempt, .. } => {
-                attempt.node.set_rev(self.rev);
-                Some(attempt.node.clone())
-            }
-            _ => None,
-        };
-        (self.rev, node)
+        if let SlotPhase::Active { attempt, .. } = &self.phase {
+            attempt.node.set_rev(self.rev);
+        }
     }
 
     fn freeze(&self) -> Arc<FrozenClaims> {

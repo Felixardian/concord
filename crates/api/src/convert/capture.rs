@@ -99,6 +99,7 @@ project_struct! {
 
 project_struct! {
     pub fn body(EngineBody) -> MitmBody {
+        size: (data.len() < size).then_some(count(size)),
         data: base64::engine::general_purpose::STANDARD.encode(data),
         truncated, encoding,
     }
@@ -262,6 +263,7 @@ mod tests {
         for (data, expected) in [(vec![], ""), (vec![0xff], "/w==")] {
             assert_eq!(
                 wire(body(EngineBody {
+                    size: data.len(),
                     data,
                     truncated: false,
                     encoding: String::new()
@@ -365,6 +367,7 @@ mod tests {
         for full in [true, false] {
             let kept = EngineBody {
                 data: b"/page|yes".to_vec(),
+                size: 9,
                 truncated: full,
                 encoding: if full { "gzip".into() } else { String::new() },
             };
@@ -375,6 +378,13 @@ mod tests {
             };
             assert_eq!(wire(body(kept)), expected);
         }
+        let page = EngineBody {
+            data: b"page".to_vec(),
+            size: 9,
+            truncated: false,
+            encoding: String::new(),
+        };
+        assert_eq!(wire(body(page)), json!({"data": "cGFnZQ==", "size": 9}));
     }
 
     #[test]

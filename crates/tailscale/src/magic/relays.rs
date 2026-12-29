@@ -10,11 +10,9 @@ use tokio::time::Instant;
 use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_packet::PacketMut;
 
-use super::relay::{self, Arrival, Relay};
+use super::relay::{self, Arrival, MAX_WAITING, Relay};
 use crate::types::{Env, LocalReport, Region, RegionId, RelayMap};
 
-/// Go's `derpWriteQueueDepth`.
-const QUEUE: usize = 32;
 /// Go's `derpInactiveCleanupTime`, counted from the last packet sent.
 const IDLE: Duration = Duration::from_secs(60);
 
@@ -45,7 +43,7 @@ impl Relays {
         tasks: Tasks,
         report: watch::Receiver<LocalReport>,
     ) -> Self {
-        let (arrive, arrived) = mpsc::channel(QUEUE);
+        let (arrive, arrived) = mpsc::channel(MAX_WAITING);
         Self {
             env,
             tasks,
@@ -72,7 +70,7 @@ impl Relays {
     pub(super) fn reconnect(&mut self, now: Instant) {
         self.lines.clear();
         self.heard.clear();
-        (self.arrive, self.arrived) = mpsc::channel(QUEUE);
+        (self.arrive, self.arrived) = mpsc::channel(MAX_WAITING);
         self.keep_home(now);
     }
 
@@ -118,7 +116,7 @@ impl Relays {
             let key = self.key.clone()?;
             let region = Arc::new(self.map.regions.get(&id)?.clone());
             self.lost(id);
-            let (outgoing, waiting) = mpsc::channel(QUEUE);
+            let (outgoing, waiting) = mpsc::channel(MAX_WAITING);
             let (home, is_home) = watch::channel(self.home == Some(id));
             self.tasks.spawn(relay::run(Relay {
                 id,
@@ -207,7 +205,7 @@ impl Relays {
 
     /// Cancel-safe.
     pub(super) async fn recv(&mut self, into: &mut Vec<Arrival>) {
-        if self.arrived.recv_many(into, QUEUE).await == 0 {
+        if self.arrived.recv_many(into, MAX_WAITING).await == 0 {
             std::future::pending::<()>().await;
         }
     }

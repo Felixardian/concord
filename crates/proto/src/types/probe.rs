@@ -139,6 +139,9 @@ dto! {
     pub struct MitmBody {
         /// Base64.
         pub data: String,
+        /// The bytes of the whole body, where `data` is only a part of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub size: Option<u64>,
         #[serde(default, skip_serializing_if = "is_false")]
         pub truncated: bool,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -155,10 +158,18 @@ dto! {
         pub id: i64,
     }
 
+    /// Answers `conflict` `memory_short` where decoding the body takes more than the memory limit
+    /// of the host leaves.
     pub struct MitmBodyParams {
         pub id: i64,
         #[serde(default)]
         pub response: bool,
+        /// The first byte to give of the body as decoded, its start unless given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub offset: Option<u64>,
+        /// How many bytes to give at most, all that follow unless given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub length: Option<u64>,
     }
 }
 

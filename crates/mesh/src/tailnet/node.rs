@@ -6,12 +6,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
 
-use concord_common::mesh::{MeshLogin, MeshPath, MeshPing, PEERAPI_PORT};
+use concord_common::mesh::{MeshLogin, MeshPing, PEERAPI_PORT};
 use concord_common::{BoxStream, Tasks};
 use concord_proxy::stack::{DirectRx, Stack};
 use concord_tailscale::{
-    Digest, Env, IdentityEpoch, Inbound, LoginPhase, Node, NodeConfig, NodeError, NodeView,
-    PingPath, Started, Traffic,
+    Digest, Env, IdentityEpoch, Inbound, Node, NodeConfig, NodeError, NodeView, Started, Traffic,
 };
 use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -31,19 +30,14 @@ pub(crate) enum Wanted {
 
 impl Wanted {
     fn of(view: &NodeView) -> Self {
-        let login = match &view.login {
-            LoginPhase::Idle if view.addrs.is_empty() => return Self::Idle,
-            LoginPhase::Idle => {
-                return Self::Run {
-                    addrs: view.addrs.clone(),
-                    epoch: view.epoch,
-                };
-            }
-            LoginPhase::Fetching => MeshLogin::Fetching,
-            LoginPhase::Ready(url) => MeshLogin::Ready(url.clone()),
-            LoginPhase::Failed(why) => MeshLogin::Failed(why.clone()),
-        };
-        Self::NeedsLogin(login)
+        match &view.login {
+            MeshLogin::Idle if view.addrs.is_empty() => Self::Idle,
+            MeshLogin::Idle => Self::Run {
+                addrs: view.addrs.clone(),
+                epoch: view.epoch,
+            },
+            login => Self::NeedsLogin(login.clone()),
+        }
     }
 }
 
@@ -136,17 +130,7 @@ impl TailnetNode {
         to: IpAddr,
     ) -> impl Future<Output = io::Result<MeshPing>> + Send + use<> {
         let asked = self.node.ping(to);
-        async move {
-            let reply = asked.await.map_err(io_error)?;
-            let path = match reply.path {
-                PingPath::Direct(addr) => MeshPath::Direct(addr.to_string()),
-                PingPath::Relay(region) => MeshPath::Relay(region),
-            };
-            Ok(MeshPing {
-                latency: reply.latency,
-                path,
-            })
-        }
+        async move { asked.await.map_err(io_error) }
     }
 
     pub(crate) fn traffic(&self) -> impl Future<Output = io::Result<Vec<Traffic>>> + Send + use<> {
@@ -403,13 +387,13 @@ mod tests {
         );
 
         let expired = NodeView {
-            login: LoginPhase::Ready("https://login.test/a".into()),
+            login: MeshLogin::Ready("https://login.test/a".into()),
             addrs: Vec::new(),
             ..running.clone()
         };
         shown.tell("ts", &expired, &told);
         let logged_out = NodeView {
-            login: LoginPhase::Idle,
+            login: MeshLogin::Idle,
             ..expired
         };
         shown.tell("ts", &logged_out, &told);

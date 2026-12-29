@@ -21,27 +21,9 @@ const NAME_LIMIT: usize = 253;
 
 pub use concord_common::mesh::StateFile;
 
-/// Suffix persistence mode fixed once at `Mesh::stage` entry.
-pub(crate) enum SuffixBacking {
-    Ephemeral,
-    Persistent(Arc<dyn StateFile>),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CommittedDisk {
-    seq: u64,
-    suffixes: Vec<String>,
-}
-
-/// Off-lock disk read result consumed under `Mesh.current` when directory `ver` still matches.
-pub(crate) struct LoadedSuffixes {
-    committed: Option<CommittedDisk>,
-    initial_view: Vec<String>,
-}
-
 struct StoreState {
     next_seq: u64,
-    committed: Option<CommittedDisk>,
+    committed: Option<Vec<String>>,
     in_flight: usize,
     writes_idle: watch::Sender<bool>,
 }
@@ -82,11 +64,7 @@ impl SuffixWrite {
         };
         let ok = match written {
             Ok(()) => {
-                let mut state = lock(&self.store.state);
-                state.committed = Some(CommittedDisk {
-                    seq: self.seq,
-                    suffixes: std::mem::take(&mut self.suffixes),
-                });
+                lock(&self.store.state).committed = Some(std::mem::take(&mut self.suffixes));
                 true
             }
             Err(err) => {
@@ -120,35 +98,17 @@ fn decode(content: &[u8]) -> io::Result<Vec<String>> {
     }
 }
 
-/// Reads a persistent suffix file off-lock.
-pub(crate) fn read_state_file(file: &dyn StateFile) -> LoadedSuffixes {
-    let (initial_view, committed) = match file.read() {
-        Ok(Some(content)) => match decode(&content) {
-            Ok(suffixes) => (suffixes.clone(), Some(CommittedDisk { seq: 0, suffixes })),
-            Err(err) => {
-                tracing::warn!(
-                    "[Tailscale] the tailnet's remembered DNS suffixes cannot be read: {err}"
-                );
-                (Vec::new(), None)
-            }
-        },
-        Ok(None) => (
-            Vec::new(),
-            Some(CommittedDisk {
-                seq: 0,
-                suffixes: Vec::new(),
-            }),
-        ),
+/// Reads a persistent suffix file off-lock; `None` when what it holds is not known.
+pub(crate) fn read_state_file(file: &dyn StateFile) -> Option<Vec<String>> {
+    let content = file.read();
+    match content.and_then(|content| content.map_or(Ok(Vec::new()), |content| decode(&content))) {
+        Ok(suffixes) => Some(suffixes),
         Err(err) => {
             tracing::warn!(
                 "[Tailscale] the tailnet's remembered DNS suffixes cannot be read: {err}"
             );
-            (Vec::new(), None)
+            None
         }
-    };
-    LoadedSuffixes {
-        committed,
-        initial_view,
     }
 }
 
@@ -171,16 +131,16 @@ impl SuffixStore {
 
     pub(crate) fn from_loaded(
         file: Arc<dyn StateFile>,
-        loaded: LoadedSuffixes,
+        committed: Option<Vec<String>>,
         probes: Probes,
     ) -> Arc<Self> {
         let (writes_idle, _) = watch::channel(true);
         Arc::new(Self {
             file: Some(file),
-            latest_view: ArcSwap::from_pointee(loaded.initial_view),
+            latest_view: ArcSwap::from_pointee(committed.clone().unwrap_or_default()),
             state: Mutex::new(StoreState {
                 next_seq: 0,
-                committed: loaded.committed,
+                committed,
                 in_flight: 0,
                 writes_idle,
             }),
@@ -214,7 +174,7 @@ impl SuffixStore {
             && state
                 .committed
                 .as_ref()
-                .is_some_and(|committed| committed.suffixes == suffixes)
+                .is_some_and(|committed| committed == suffixes)
         {
             return None;
         }
@@ -337,7 +297,7 @@ impl DirTable {
         dir: &Path,
         ver: u64,
         file: Arc<dyn StateFile>,
-        loaded: LoadedSuffixes,
+        committed: Option<Vec<String>>,
         probes: Probes,
     ) -> Option<Arc<SuffixStore>> {
         let unchanged = matches!(
@@ -350,7 +310,7 @@ impl DirTable {
         if !unchanged {
             return None;
         }
-        let store = SuffixStore::from_loaded(file, loaded, probes);
+        let store = SuffixStore::from_loaded(file, committed, probes);
         let next_ver = self.alloc_ver();
         self.entries.insert(
             dir.to_path_buf(),
@@ -432,11 +392,8 @@ pub(crate) mod testing {
             Self::from_loaded(file, loaded, Probes::default())
         }
 
-        pub(crate) fn committed_snapshot(&self) -> Option<(u64, Vec<String>)> {
-            lock(&self.state)
-                .committed
-                .as_ref()
-                .map(|c| (c.seq, c.suffixes.clone()))
+        pub(crate) fn committed_snapshot(&self) -> Option<Vec<String>> {
+            lock(&self.state).committed.clone()
         }
     }
 
@@ -502,7 +459,7 @@ mod tests {
         commit(&store, &["tail.example".into()]);
         assert_eq!(
             store.committed_snapshot(),
-            Some((1, vec!["tail.example".to_string()]))
+            Some(vec!["tail.example".to_string()])
         );
         file.broken.store(true, Ordering::Relaxed);
         let failed = store.plan_write(&["corp.example".into()]).unwrap();
@@ -511,7 +468,7 @@ mod tests {
         assert_eq!(store.snapshot(), ["corp.example"]);
         assert_eq!(
             store.committed_snapshot(),
-            Some((1, vec!["tail.example".to_string()]))
+            Some(vec!["tail.example".to_string()])
         );
         file.broken.store(false, Ordering::Relaxed);
         assert_eq!(open_test(file.clone()).snapshot(), ["tail.example"]);
@@ -522,7 +479,7 @@ mod tests {
         assert!(retry.commit());
         assert_eq!(
             store.committed_snapshot(),
-            Some((3, vec!["corp.example".to_string()]))
+            Some(vec!["corp.example".to_string()])
         );
         assert_eq!(open_test(file).snapshot(), ["corp.example"]);
     }
@@ -589,7 +546,7 @@ mod tests {
         // Before B finishes, committed snapshot must already be A!
         assert_eq!(
             store.committed_snapshot(),
-            Some((1, vec!["a.example".to_string()]))
+            Some(vec!["a.example".to_string()])
         );
         // If B then fails, committed snapshot remains A.
         file.inner.broken.store(true, Ordering::Relaxed);
@@ -597,7 +554,7 @@ mod tests {
         assert!(!t2.join().unwrap());
         assert_eq!(
             store.committed_snapshot(),
-            Some((1, vec!["a.example".to_string()]))
+            Some(vec!["a.example".to_string()])
         );
     }
 

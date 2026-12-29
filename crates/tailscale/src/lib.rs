@@ -17,9 +17,8 @@ mod types;
 mod wire;
 
 pub use data::{Inbound, Outbound};
-pub use digest::{Digest, DigestDns, DigestPeer, DigestRecord};
+pub use digest::{Digest, DigestDns, DigestPeer};
 pub use node::{Node, Started};
 pub use types::{
-    BackendState, DeviceDns, Env, IdentityEpoch, LoginPhase, NodeConfig, NodeError, NodeView,
-    PingPath, PingReply, Secret, Traffic,
+    BackendState, DeviceDns, Env, IdentityEpoch, NodeConfig, NodeError, NodeView, Secret, Traffic,
 };

@@ -6,16 +6,16 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::task::{Context, Poll};
 
+use concord_common::mesh::assigned_by_tailscale;
 use concord_common::{Address, Datagram, RecvBatch};
 use concord_platform::{UDP_BATCH, UdpBatch};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use ts_packet::PacketMut;
 
+use crate::data::PLACES;
 use crate::types::{EndpointKind, LocalEndpoint};
 
-/// Datagrams held for a socket that takes no more: as many as `data::queue::PLACES`.
-const MAX_WAITING: usize = 1024;
 /// As many addresses of one IPv6 subnet as Go reports.
 const PER_V6_SUBNET: usize = 2;
 
@@ -93,7 +93,7 @@ impl Socket {
                 }
             }
         }
-        let room = MAX_WAITING.saturating_sub(self.waiting.len());
+        let room = PLACES.saturating_sub(self.waiting.len());
         for packet in packets.into_iter().skip(sent).take(room) {
             bytes += packet.len();
             self.waiting.push_back((to, packet));
@@ -168,7 +168,7 @@ impl Sockets {
     }
 
     /// The bytes taken, and what became of one of `packets` that was refused. The socket takes
-    /// some of them later, in order; past [`MAX_WAITING`] they are dropped.
+    /// some of them later, in order; past [`PLACES`] they are dropped.
     pub(super) fn send(
         &mut self,
         to: SocketAddr,
@@ -232,20 +232,13 @@ impl Sockets {
     }
 }
 
-fn is_tailscale(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => matches!(ip.octets(), [100, 64..=127, ..]),
-        IpAddr::V6(ip) => ip.segments().starts_with(&[0xfd7a, 0x115c, 0xa1e0]),
-    }
-}
-
 /// Which addresses are worth telling a peer. Link-local IPv4 and unique local IPv6 ones only
 /// where there is nothing else: some clouds translate them. Loopback where there is no network.
 fn usable(all: Vec<IpAddr>) -> Vec<IpAddr> {
     let (mut regular, mut fallback, mut loopback) = (Vec::new(), Vec::new(), Vec::new());
     let mut subnets: Vec<[u16; 4]> = Vec::new();
     for ip in all.into_iter().map(|ip| ip.to_canonical()) {
-        if is_tailscale(&ip) || ip.is_unspecified() {
+        if assigned_by_tailscale(ip) || ip.is_unspecified() {
             continue;
         }
         match ip {
@@ -302,6 +295,12 @@ mod tests {
         assert_eq!(usable(addrs(&["127.0.0.1"])), addrs(&["127.0.0.1"]));
     }
 
+    #[test]
+    fn an_address_of_chromeos_is_a_local_one_and_tailscales_own_is_not() {
+        let all = addrs(&["100.101.1.2", "100.115.92.2", "fd7a:115c:a1e0::1"]);
+        assert_eq!(usable(all), addrs(&["100.115.92.2"]));
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "a loopback socket of the test's own"
@@ -343,10 +342,10 @@ mod tests {
         let socket = sockets.v4.as_mut().unwrap();
         // Behind one that waits, everything waits.
         socket.waiting.push_back((to, PacketMut::from(vec![0])));
-        let packets = (0..MAX_WAITING + 5).map(|_| PacketMut::from(vec![0; 2]));
+        let packets = (0..PLACES + 5).map(|_| PacketMut::from(vec![0; 2]));
         let (bytes, refused) = sockets.send(to, packets.collect());
         assert!(refused.is_ok());
-        assert_eq!(bytes, 2 * (MAX_WAITING - 1));
-        assert_eq!(sockets.v4.unwrap().waiting.len(), MAX_WAITING);
+        assert_eq!(bytes, 2 * (PLACES - 1));
+        assert_eq!(sockets.v4.unwrap().waiting.len(), PLACES);
     }
 }

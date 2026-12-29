@@ -9,6 +9,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::capture::BodyPart;
 use crate::limits::{PRESSURE_NO_BODIES, PRESSURE_NO_SCRIPTS, PRESSURE_NONE, PRESSURE_RELAY};
 use crate::script::testkit::{FakeRuntime, granted_program, sync_program};
 use crate::script::{
@@ -398,7 +399,11 @@ async fn captures_file_exchanges_under_their_connection() {
     assert_eq!(chains, ["REJECT", "MAP-LOCAL"]);
     let exchange = rig.mitm.exchange(listed.exchanges[0].id).unwrap();
     assert_eq!(exchange.connection, "conn-1");
-    let body = rig.mitm.body(exchange.summary.id, true).unwrap();
+    let body = rig
+        .mitm
+        .body(exchange.summary.id, true, BodyPart::WHOLE)
+        .unwrap()
+        .unwrap();
     assert_eq!(body.data, b"example.test|/p?x=1||");
     rig.mitm.set_capture(false);
     client.get("/q").await;

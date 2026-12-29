@@ -10,7 +10,9 @@ use crate::error::Failure;
 impl Engine {
     /// Like [`Engine::new`], joined to a network whose claims the test writes.
     pub fn with_mesh(config: EngineConfig, mesh: Arc<dyn MeshClaims>) -> Arc<Self> {
-        Self::build_with(config, Some(mesh), concord_mesh::Mesh::new)
+        Self::build_with(config, Some(mesh), |platform, tasks| {
+            concord_mesh::Mesh::new(platform, tasks, None)
+        })
     }
 
     pub fn task_count(&self) -> usize {

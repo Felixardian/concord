@@ -17,7 +17,7 @@ use rand::Rng;
 use crate::body_pool::{BodyLease, BodyPool};
 use rquickjs::function::Func;
 use rquickjs::{
-    CatchResultExt, CaughtError, Context, Ctx, Exception, FromJs, Function, IntoJs, Object,
+    CatchResultExt, CaughtError, Context, Ctx, Error, Exception, FromJs, Function, IntoJs, Object,
     Runtime, TypedArray, Value,
 };
 use serde::{Deserialize, Serialize};
@@ -94,7 +94,10 @@ fn describe_exception(exception: &Exception<'_>) -> String {
         .ok()
         .flatten();
     let text = match name {
-        Some(name) if name == "InternalError" && message == "out of memory" => {
+        // The message is empty when there was no memory left for it.
+        Some(name)
+            if name == "InternalError" && (message.is_empty() || message == "out of memory") =>
+        {
             return OUT_OF_MEMORY.to_string();
         }
         Some(name) if !name.is_empty() => format!("{name}: {message}"),
@@ -116,6 +119,7 @@ fn describe(err: &CaughtError<'_>) -> String {
     match err {
         CaughtError::Exception(exception) => describe_exception(exception),
         CaughtError::Value(value) => describe_thrown(value),
+        CaughtError::Error(Error::Allocation) => OUT_OF_MEMORY.to_string(),
         CaughtError::Error(err) => err.to_string(),
     }
 }
@@ -597,8 +601,9 @@ fn run_thread(mut setup: Setup) -> Result<ScriptResult, ScriptError> {
     let runtime = Runtime::new().map_err(|err| fail(err.to_string()))?;
     runtime.set_memory_limit(setup.memory_limit as usize);
     let flag = setup.cancel.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || flag.load(Ordering::Relaxed))));
-    let context = Context::full(&runtime).map_err(|err| fail(err.to_string()))?;
+    let interrupted = flag.clone();
+    runtime.set_interrupt_handler(Some(Box::new(move || interrupted.load(Ordering::Relaxed))));
+    let context = Context::full(&runtime).map_err(|_| fail(OUT_OF_MEMORY.to_string()))?;
     let state = Rc::new(State {
         timers: RefCell::default(),
         http: Cell::new(0),
@@ -608,9 +613,16 @@ fn run_thread(mut setup: Setup) -> Result<ScriptResult, ScriptError> {
     let body = setup.body.take();
     let setup = Rc::new(setup);
 
+    // What stops a script that has not begun is the want of memory, however QuickJS words it.
+    let unready = |why: String| match why.starts_with(OUT_OF_MEMORY) || flag.load(Ordering::Relaxed)
+    {
+        true => why,
+        false => format!("{OUT_OF_MEMORY} before it started: {why}"),
+    };
     let started = context.with(|ctx| -> Result<(), String> {
-        install(&ctx, &state, &setup, input, body).map_err(|err| err.to_string())?;
-        super::bytecode::run(&ctx, prelude)?;
+        let installed = install(&ctx, &state, &setup, input, body).catch(&ctx);
+        installed.map_err(|err| unready(describe(&err)))?;
+        super::bytecode::run(&ctx, prelude).map_err(|err| unready(err.into()))?;
         match super::bytecode::run(&ctx, &setup.program.bytecode) {
             Err(thrown) if state.done.borrow().is_none() => Err(thrown.into()),
             _ => Ok(()),

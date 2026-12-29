@@ -123,6 +123,7 @@ async fn aggregated_module_fetch_over_64_mib_emits_failed_keeps_old_file_and_cle
         service.clone(),
         tasks.clone(),
         Default::default(),
+        false,
     ));
     service
         .start(

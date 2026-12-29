@@ -8536,11 +8536,30 @@
         "response": {
           "type": "boolean",
           "default": false
+        },
+        "offset": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The first byte to give of the body as decoded, its start unless given."
+        },
+        "length": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How many bytes to give at most, all that follow unless given."
         }
       },
       "required": [
         "id"
-      ]
+      ],
+      "description": "Answers `conflict` `memory_short` where decoding the body takes more than the memory limit\nof the host leaves."
     },
     "MitmBodyResult": {
       "type": "object",
@@ -8564,6 +8583,15 @@
         "data": {
           "type": "string",
           "description": "Base64."
+        },
+        "size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The bytes of the whole body, where `data` is only a part of it."
         },
         "truncated": {
           "type": "boolean"

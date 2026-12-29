@@ -236,7 +236,7 @@ impl Engine {
     pub fn new(config: EngineConfig) -> Arc<Self> {
         let tcp_buffers = config.host.resources.tcp_buffers;
         Self::build_with(config, None, |platform, tasks| {
-            concord_mesh::Mesh::with_tcp_buffers(platform, tasks, tcp_buffers)
+            concord_mesh::Mesh::new(platform, tasks, tcp_buffers)
         })
     }
 

@@ -10,6 +10,7 @@ tunables. `module::*` covers every constant in that module and its submodules th
 | `tunnel::usage::SLOT_SECONDS` | 900 s, the slot of `usage.take` entries on Concord's host wire format: UTC offsets in the IANA time zone database are whole multiples of 15 minutes (`zone1970.tab`, as `Asia/Kathmandu` +05:45), so a host regroups slots into any local hour or day |
 | `tunnel::smart::TLS_RECORD` | TLS record content type handshake = 22 (RFC 8446 §5.1, RFC 5246 §6.2.1), the first byte a TLS client sends |
 | `message::service::Service::FIRST_SUB` | 1, the first subscription id a server gives on Concord's own host wire format, where 0 names none; a host that relays another server's frames starts its own ids above that server's |
+| `mitm::capture_body::bounded::END_OF_FRAME` | A block header with Last_Block set, Raw_Block and a size of 0 (RFC 8878 §3.1.1.2), then the 4 bytes of a Content_Checksum (§3.1.1), which the decoder reads and does not compare |
 | `mitm::hooks::DNS_PORT` | The port a DNS server listens on, 53 (RFC 1035 §4.2) |
 | `engine::accepted::VERSION` | On-disk JSON schema version `1` of `accepted.json`, the header of a host's saved apply; a core refuses a header of any other version as damaged rather than reading it |
 | `engine::engine::mitm::index::INDEX_VERSION` | On-disk JSON schema version `2` of `mitm/module-resources.json` (content-addressed `managed/` namespace, without legacy `inline` field); checked on open to distinguish v2 from legacy v1 migration. |

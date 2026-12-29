@@ -48,15 +48,8 @@ type Frames = mpsc::UnboundedSender<Vec<u8>>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RelayCounters {
-    pub accepted: u64,
-    pub tls_failures: u64,
     pub handshakes: u64,
     pub relayed: u64,
-    pub dropped: u64,
-    pub pings: u64,
-    pub pongs: u64,
-    pub preferred_notes: u64,
-    pub unknown_frames: u64,
 }
 
 struct Client {
@@ -79,7 +72,6 @@ struct Inner {
 impl Inner {
     fn relay(&mut self, from: NodePublicKey, body: &[u8], back: &Frames) {
         let Some((to, packet)) = body.split_first_chunk::<32>() else {
-            self.counters.dropped += 1;
             return;
         };
         let to = NodePublicKey::from_bytes(*to);
@@ -92,7 +84,6 @@ impl Inner {
                 sender.sent_to.insert(to);
             }
         } else {
-            self.counters.dropped += 1;
             // Go says so only of a disco packet, so that its sender gives the path up.
             if packet.starts_with(DISCO_MAGIC) {
                 let _ = back.send(peer_gone(to, NOT_HERE));
@@ -131,7 +122,7 @@ impl Tls {
 
 struct State {
     key: NodeKeyPair,
-    tls: Option<Tls>,
+    tls: Tls,
     inner: watch::Sender<Inner>,
 }
 
@@ -231,22 +222,19 @@ impl State {
         self.inner.send_modify(|inner| match kind {
             SEND_PACKET => inner.relay(from, body, back),
             PING => {
-                inner.counters.pings += 1;
                 let _ = back.send(frame(PONG, &[body]));
             }
             PONG => {
-                inner.counters.pongs += 1;
                 if let Some(data) = body.first_chunk::<8>() {
                     inner.pongs.push(*data);
                 }
             }
             NOTE_PREFERRED => {
-                inner.counters.preferred_notes += 1;
                 if let Some(client) = inner.clients.get_mut(&from) {
                     client.preferred = body == [1];
                 }
             }
-            _ => inner.counters.unknown_frames += 1,
+            _ => {}
         });
     }
 }
@@ -287,14 +275,8 @@ where
 
 async fn serve(state: Arc<State>, scope: Scope, stream: TcpStream) {
     state.gate().await;
-    match &state.tls {
-        None => serve_http(state.clone(), scope, stream).await,
-        Some(tls) => match tls.server.accept(stream).await {
-            Ok(stream) => serve_http(state.clone(), scope, stream).await,
-            Err(_) => state
-                .inner
-                .send_modify(|inner| inner.counters.tls_failures += 1),
-        },
+    if let Ok(stream) = state.tls.server.accept(stream).await {
+        serve_http(state.clone(), scope, stream).await;
     }
 }
 
@@ -404,10 +386,6 @@ pub struct FakeRelay {
 impl FakeRelay {
     /// Serves TLS on a self-signed certificate.
     pub async fn start() -> Self {
-        Self::listen(Some(Tls::self_signed())).await
-    }
-
-    async fn listen(tls: Option<Tls>) -> Self {
         let (listener, addr) = bind().await;
         let scope = Scope::new();
         let inner = Inner {
@@ -420,19 +398,13 @@ impl FakeRelay {
         };
         let state = Arc::new(State {
             key: NodeKeyPair::random(),
-            tls,
+            tls: Tls::self_signed(),
             inner: watch::Sender::new(inner),
         });
         let serving = state.clone();
         accept(&scope, listener, move |stream| {
-            let mut connections = None;
-            serving.inner.send_modify(|inner| {
-                inner.counters.accepted += 1;
-                connections = Some(inner.connections.clone());
-            });
-            if let Some(connections) = connections {
-                connections.spawn(serve(serving.clone(), connections.clone(), stream));
-            }
+            let connections = serving.inner.borrow().connections.clone();
+            connections.spawn(serve(serving.clone(), connections.clone(), stream));
         });
         Self {
             state,
@@ -446,9 +418,8 @@ impl FakeRelay {
     }
 
     /// The `CertName` that pins this relay's certificate.
-    pub fn cert_name(&self) -> Option<String> {
-        let tls = self.state.tls.as_ref()?;
-        Some(format!("sha256-raw:{}", tls.digest))
+    pub fn cert_name(&self) -> String {
+        format!("sha256-raw:{}", self.state.tls.digest)
     }
 
     /// A `DERPMap` whose one region is this relay, without STUN.
@@ -461,7 +432,7 @@ impl FakeRelay {
                 "Name": format!("{region}a"),
                 "RegionID": region,
                 "HostName": HOST,
-                "CertName": self.cert_name().unwrap_or_default(),
+                "CertName": self.cert_name(),
                 "IPv4": "127.0.0.1",
                 "IPv6": "none",
                 "STUNPort": -1,

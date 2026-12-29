@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, watch};
 
 pub(crate) use filter::DEFAULT_PROTOCOLS;
 pub use queue::{Inbound, Outbound};
-pub(crate) use queue::{Queues, queues};
+pub(crate) use queue::{PLACES, Queues, queues};
 
 use crate::types::{Env, Install, Installed, LocalReport, NodeError, WireCommand};
 

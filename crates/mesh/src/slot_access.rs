@@ -15,16 +15,9 @@ pub(crate) enum TunnelGenErr {
     Io(io::Error),
 }
 
-struct Publication {
-    rev: u64,
-    node: Arc<crate::attempt::NodeSlot>,
-    view: Arc<PublishedView>,
-}
-
 #[must_use]
 pub(crate) struct SlotDeferred {
     slot: TailnetSlot,
-    publish: Option<Publication>,
     stop_launch: Option<CancellationToken>,
     dropped_launch: Option<Arc<Launch>>,
     persist: Option<SuffixWrite>,
@@ -57,12 +50,6 @@ impl SlotPhase {
 
 impl SlotDeferred {
     pub(crate) fn run(self) {
-        if let Some(Publication { rev, node, view }) = self.publish {
-            node.drain();
-            self.slot.probes().hit(Point::Drained);
-            let mut state = self.slot.lock_state();
-            self.slot.publish(&mut state, rev, view);
-        }
         if let Some(stop) = self.stop_launch {
             stop.cancel();
         }
@@ -141,7 +128,6 @@ impl TailnetSlot {
         let state = SlotState {
             generation: 0,
             rev: 0,
-            published_rev: 0,
             phase,
             tailnet,
             staged_leases: 0,
@@ -171,44 +157,29 @@ impl TailnetSlot {
         lock(&self.0.state)
     }
 
-    /// A node active before `step` may still have calls under the old view: the `SlotDeferred`
-    /// publishes the new one after them. Any other view is out before the lock is released, which
-    /// a commit under `Mesh.current` counts on.
+    /// A new view is out before the lock is released, which a commit under `Mesh.current` counts
+    /// on. A call the node took under the old view may still run.
     fn transition(
         &self,
         step: impl FnOnce(&mut SlotState) -> StepOutcome,
     ) -> (ApplyResult, SlotDeferred) {
         let mut state = self.lock_state();
-        let was_active = state.phase.is_active();
         let outcome = step(&mut state);
-        let mut publish = None;
         if outcome.effect.republish() {
-            let (rev, node) = state.bump_rev();
-            let view = Arc::new(state.view());
-            match node.filter(|_| was_active) {
-                Some(node) => publish = Some(Publication { rev, node, view }),
-                None => self.publish(&mut state, rev, view),
-            }
+            state.bump_rev();
+            self.0.view.store(Arc::new(state.view()));
+            bump_watch(&self.0.events);
         }
         drop(state);
         drop(outcome.revoked);
         let deferred = SlotDeferred {
             slot: self.clone(),
-            publish,
             stop_launch: outcome.stop_launch,
             dropped_launch: outcome.dropped_launch,
             persist: outcome.persist,
             notify: outcome.effect.notify(),
         };
         (outcome.result, deferred)
-    }
-
-    fn publish(&self, state: &mut SlotState, rev: u64, view: Arc<PublishedView>) {
-        if state.published_rev < rev {
-            state.published_rev = rev;
-            self.0.view.store(view);
-            bump_watch(&self.0.events);
-        }
     }
 
     pub(crate) fn apply_deferred(&self, event: SlotEvent<'_>) -> (ApplyResult, SlotDeferred) {

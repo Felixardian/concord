@@ -8,9 +8,9 @@ use concord_config::mitm::module::{Environment, ModuleInput};
 use concord_config::mitm::modules::AppliedModule;
 use concord_download::Fetcher;
 use concord_mitm::{
-    Body, CaError, CertificateInfo, EVENT_NETWORK_CHANGED, Exchange, ExchangeList, ExchangeQuery,
-    Limits, LocalClock, MemoryLine, Mitm, MitmEnv, ModuleView, QueryAnswer,
-    RawConfig as MitmConfig, ScriptOutput, Validation,
+    Body, BodyPart, CaError, CertificateInfo, EVENT_NETWORK_CHANGED, Exchange, ExchangeList,
+    ExchangeQuery, Limits, LocalClock, MemoryLine, MemoryShort, Mitm, MitmEnv, ModuleView,
+    QueryAnswer, RawConfig as MitmConfig, ScriptOutput, Validation,
 };
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
@@ -26,6 +26,7 @@ pub(crate) use self::store::{ResourceStore as ModuleResources, StoreHandles};
 use super::NOT_INITIALIZED;
 use super::events::OrderedEvents;
 use crate::error::Failure;
+use crate::host::MemoryBudget;
 
 mod disk;
 mod index;
@@ -141,14 +142,18 @@ impl MitmService {
             dialer: tunnel.upstream_dialer(),
             clock: Arc::new(DeviceClock),
             ceilings: resources.mitm,
-            memory: resources.mitm_memory().map(|below| MemoryLine {
-                below,
-                reached: Box::new(move || {
-                    if let Some(pressure) = arbiter.upgrade() {
-                        pressure.line_reached();
-                    }
+            memory: resources
+                .memory
+                .map(MemoryBudget::thresholds)
+                .map(|lines| MemoryLine {
+                    below: lines.trigger,
+                    armed: lines.armed,
+                    reached: Box::new(move || {
+                        if let Some(pressure) = arbiter.upgrade() {
+                            pressure.line_reached();
+                        }
+                    }),
                 }),
-            }),
             events: self.events.sink().clone(),
             tasks,
         }));
@@ -259,8 +264,9 @@ impl MitmService {
         Ok(self.started()?.exchange(id))
     }
 
-    pub fn body(&self, id: i64, response: bool) -> Result<Option<Body>, Failure> {
-        Ok(self.started()?.body(id, response))
+    pub fn body(&self, id: i64, response: bool, part: BodyPart) -> Result<Option<Body>, Failure> {
+        let body = self.started()?.body(id, response, part);
+        body.map_err(|MemoryShort| Failure::EngineBusy("memory_short"))
     }
 
     /// Waits for `gate` and compiles the section before any profile state is published.

@@ -247,6 +247,5 @@ pub(super) fn hostinfo(reach: &Reach) -> Hostinfo {
             port,
         })
         .into(),
-        ..Hostinfo::default()
     }
 }

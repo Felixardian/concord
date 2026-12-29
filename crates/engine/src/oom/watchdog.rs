@@ -47,7 +47,12 @@ impl Memory {
         let host = EngineWatchdogHost {
             table,
             tunnel,
-            pressure: Arc::new(PressureArbiter::new(mitm, tasks.clone(), life)),
+            pressure: Arc::new(PressureArbiter::new(
+                mitm,
+                tasks.clone(),
+                life,
+                resources.memory.is_some(),
+            )),
             tasks,
         };
         let memory = Self::new(host, Arc::new(PlatformMemory));

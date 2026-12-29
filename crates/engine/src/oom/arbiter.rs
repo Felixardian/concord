@@ -86,10 +86,17 @@ pub(crate) struct PressureArbiter {
     wake: Arc<Notify>,
     mitm: Arc<MitmService>,
     tasks: Tasks,
+    /// On a host with a memory budget MITM goes on until the watchdog triggers.
+    has_budget: bool,
 }
 
 impl PressureArbiter {
-    pub(crate) fn new(mitm: Arc<MitmService>, tasks: Tasks, life: Arc<Lifecycle>) -> Self {
+    pub(crate) fn new(
+        mitm: Arc<MitmService>,
+        tasks: Tasks,
+        life: Arc<Lifecycle>,
+        has_budget: bool,
+    ) -> Self {
         Self {
             life,
             levels: Mutex::default(),
@@ -97,7 +104,15 @@ impl PressureArbiter {
             wake: Arc::default(),
             mitm,
             tasks,
+            has_budget,
         }
+    }
+
+    fn mitm_level(&self, levels: &Levels) -> u8 {
+        if self.has_budget && levels.watchdog < MemoryPressure::Critical {
+            return PRESSURE_NONE;
+        }
+        levels.effective_mitm()
     }
 
     pub(super) fn wake(&self) -> &Arc<Notify> {
@@ -114,7 +129,7 @@ impl PressureArbiter {
 
     fn publish_locked(&self, levels: &Levels) {
         self.publisher.set(levels.effective_pool());
-        self.mitm.apply_effective_pressure(levels.effective_mitm());
+        self.mitm.apply_effective_pressure(self.mitm_level(levels));
     }
 
     /// Claims the lifetime and clears in one hold of `levels`, after any action under way.
@@ -135,7 +150,7 @@ impl PressureArbiter {
     pub(crate) fn install_mitm<T>(&self, swap: impl FnOnce(u8) -> T) -> T {
         let levels = lock(&self.levels);
         self.publisher.set(levels.effective_pool());
-        swap(levels.effective_mitm())
+        swap(self.mitm_level(&levels))
     }
 
     /// The token check and synchronous effects share the lock used by revocation and `clear`.

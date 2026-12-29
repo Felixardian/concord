@@ -46,12 +46,6 @@ pub struct DigestDns {
     pub search: Vec<String>,
     pub local: Vec<String>,
     pub forward: Vec<String>,
-    pub extra: Vec<DigestRecord>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DigestRecord {
-    pub name: String,
-    pub kind: String,
-    pub value: String,
+    /// Names the tailnet answers for that no node of it has.
+    pub extra: Vec<String>,
 }

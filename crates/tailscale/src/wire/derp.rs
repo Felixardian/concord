@@ -9,12 +9,10 @@ use super::nullable;
 pub(crate) struct DerpMap {
     #[serde(rename = "HomeParams")]
     pub(crate) home_params: Option<HomeParams>,
-    /// `None` keeps the previous regions and `omit_default_regions`. A `null` region, which
-    /// Headscale has sent, is to be dropped.
+    /// `None` keeps the previous regions. A `null` region, which Headscale has sent, is to be
+    /// dropped.
     #[serde(rename = "Regions")]
     pub(crate) regions: Option<BTreeMap<i64, Option<DerpRegion>>>,
-    #[serde(rename = "omitDefaultRegions")]
-    pub(crate) omit_default_regions: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

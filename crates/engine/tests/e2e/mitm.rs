@@ -1,4 +1,4 @@
-use concord_engine::mitm_types::{ExchangeQuery, StatusClass};
+use concord_engine::mitm_types::{BodyPart, ExchangeQuery, StatusClass};
 
 use super::*;
 
@@ -628,7 +628,8 @@ async fn mitm_captures_the_exchanges_of_a_decrypted_connection() {
     assert_eq!(found.connection, id);
     assert_eq!(found.summary.status, 200);
     assert_eq!(found.request_header["X-Mitm"], ["yes"]);
-    let body = rig.engine.mitm().body(exchange_id, true).unwrap().unwrap();
+    let body = rig.engine.mitm().body(exchange_id, true, BodyPart::WHOLE);
+    let body = body.unwrap().unwrap();
     assert_eq!(body.data, b"/page|yes");
 
     drop(stream);

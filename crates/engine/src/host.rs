@@ -5,6 +5,8 @@ pub use concord_config::Platform;
 pub use concord_mitm::{HostCeilings, Limits as MitmLimits};
 pub use concord_tun::TcpBufferCeilings;
 
+use crate::oom::Thresholds;
+
 /// What the embedding host's platform lets the core do, and what it does for the core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostProfile {
@@ -111,15 +113,6 @@ impl ResourceProfile {
         }
     }
 
-    /// What MITM work may take the process to: a margin below where the watchdog acts.
-    pub(crate) fn mitm_memory(&self) -> Option<u64> {
-        let MemoryBudget {
-            limit,
-            safety_margin,
-        } = self.memory?;
-        Some(limit.get().saturating_sub(2 * safety_margin.get()))
-    }
-
     pub(crate) fn stack_limits(&self) -> concord_tun::StackLimits {
         concord_tun::StackLimits {
             tcp_flows: self.tcp_flows,
@@ -127,6 +120,12 @@ impl ResourceProfile {
             tcp_buffers: self.tcp_buffers,
             pool_chunks: self.pool_chunks,
         }
+    }
+}
+
+impl MemoryBudget {
+    pub(crate) fn thresholds(self) -> Thresholds {
+        Thresholds::below(self.limit.get(), self.safety_margin.get())
     }
 }
 
@@ -266,10 +265,14 @@ mod tests {
         assert!(resources.memory.is_some());
         assert_eq!(resources.mitm, ios_mitm());
         assert!(resources.mitm.is_some());
-        assert_eq!(resources.mitm_memory(), Some(38 << 20));
+        let lines = |of: &ResourceProfile| {
+            let lines = of.memory.map(MemoryBudget::thresholds)?;
+            Some((lines.armed, lines.trigger))
+        };
+        assert_eq!(lines(resources), Some((38 << 20, 44 << 20)));
         let mut smaller = resources.clone();
         smaller.memory.as_mut().unwrap().limit = NonZeroU64::new(30 << 20).unwrap();
-        assert_eq!(smaller.mitm_memory(), Some(18 << 20));
+        assert_eq!(lines(&smaller), Some((18 << 20, 24 << 20)));
         let leaves = ResourceProfile {
             tcp_flows: None,
             udp_flows: None,

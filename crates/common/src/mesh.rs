@@ -2,10 +2,25 @@
 //! ask through `MeshClaims` before any mode or rule; the engine injects the network.
 
 use std::borrow::Cow;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::{fmt, io};
 
 /// The built-in policy that sends traffic out through the tailnet.
 pub const TAILSCALE: &str = "TAILSCALE";
+
+pub const SERVICE_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 100);
+pub const SERVICE_V6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x53);
+
+/// `IsTailscaleIP` of `net/tsaddr`: the CGNAT range less the one ChromeOS uses, or its ULA.
+pub fn assigned_by_tailscale(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            matches!(ip.octets(), [100, 64..=127, ..])
+                && !matches!(ip.octets(), [100, 115, 92..=93, _])
+        }
+        IpAddr::V6(ip) => matches!(ip.segments(), [0xfd7a, 0x115c, 0xa1e0, ..]),
+    }
+}
 
 /// A name as the network tells names apart: ASCII case and a trailing dot do not count.
 pub fn name_key(host: &str) -> Cow<'_, str> {
@@ -210,9 +225,9 @@ mod claims {
 
 #[cfg(feature = "io")]
 mod control {
-    use std::io;
     use std::net::IpAddr;
     use std::time::Duration;
+    use std::{fmt, io};
 
     use async_trait::async_trait;
     use tokio::sync::watch;
@@ -253,7 +268,7 @@ mod control {
     }
 
     /// Where an interactive login stands.
-    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    #[derive(Clone, Default, PartialEq, Eq)]
     pub enum MeshLogin {
         #[default]
         Idle,
@@ -262,6 +277,17 @@ mod control {
         Ready(String),
         /// Why there is no link. Nothing asks again until the host calls `MeshControl::login`.
         Failed(String),
+    }
+
+    impl fmt::Debug for MeshLogin {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Idle => f.write_str("Idle"),
+                Self::Fetching => f.write_str("Fetching"),
+                Self::Ready(_) => f.write_str("Ready(***)"),
+                Self::Failed(why) => f.debug_tuple("Failed").field(why).finish(),
+            }
+        }
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -327,3 +353,19 @@ impl InboundPorts {
 
 /// Where a node serves its PeerAPI, which no port table may take over.
 pub const PEERAPI_PORT: u16 = 1;
+
+#[cfg(all(test, feature = "io"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_printed_login_does_not_show_its_link() {
+        let status = MeshStatus {
+            login: MeshLogin::Ready("https://login.test/secret".into()),
+            ..MeshStatus::default()
+        };
+        let printed = format!("{status:?}");
+        assert!(printed.contains("Ready(***)"), "{printed}");
+        assert!(!printed.contains("login.test"), "{printed}");
+    }
+}

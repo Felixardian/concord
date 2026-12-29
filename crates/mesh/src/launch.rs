@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::probe::Point;
 use super::service_start::StartConfig;
-use super::slot::{ExitReason, SlotEvent, TailnetSlot, TunnelUpdate};
+use super::slot::{ExitReason, SlotEvent, TunnelUpdate};
 use super::tailnet::{NodeEnv, TailnetNode, Wanted};
 #[cfg(any(test, feature = "test-support"))]
 use super::test_node::TestNode;
@@ -129,7 +129,6 @@ impl ManagedNode {
 
 pub(super) struct Launch {
     pub(super) bridge: Arc<Bridge>,
-    node: Arc<NodeSlot>,
 }
 
 impl Launch {
@@ -149,8 +148,7 @@ impl Launch {
         create: impl FnOnce(&Arc<Bridge>) -> (ManagedNode, Box<dyn DirectRx>),
     ) -> Option<Arc<Self>> {
         let (bridge, desired, exit) = Bridge::new(start);
-        let attempt = bridge.attempt().clone();
-        let rx = attempt.node.launch(|| create(&bridge))?;
+        let rx = bridge.attempt().node.launch(|| create(&bridge))?;
         Some(Self::spawn_supervise(bridge, rx, desired, tasks, exit))
     }
 
@@ -161,10 +159,8 @@ impl Launch {
         tasks: &Tasks,
         exit: AttemptExit,
     ) -> Arc<Self> {
-        let attempt = bridge.attempt().clone();
         let launch = Arc::new(Launch {
             bridge: bridge.clone(),
-            node: attempt.node.clone(),
         });
         let owner = tasks.clone();
         tasks.spawn_to_end(supervise(
@@ -172,7 +168,6 @@ impl Launch {
             rx,
             desired,
             owner,
-            attempt.stop,
             exit.into_supervisor(),
         ));
         launch
@@ -182,8 +177,12 @@ impl Launch {
         self.bridge.last_complaint()
     }
 
+    fn node(&self) -> &NodeSlot {
+        &self.bridge.attempt().node
+    }
+
     pub(super) fn link_changed(&self) {
-        let _ = self.node.with(ManagedNode::link_changed);
+        let _ = self.node().with(ManagedNode::link_changed);
     }
 
     pub(super) async fn login(&self) -> io::Result<()> {
@@ -209,7 +208,7 @@ impl Launch {
         deadline: tokio::time::Instant,
         ask: impl FnOnce(&ManagedNode) -> Answer<T>,
     ) -> io::Result<T> {
-        let answer = self.node.with(ask)?;
+        let answer = self.node().with(ask)?;
         tokio::time::timeout_at(deadline, answer).await?
     }
 
@@ -218,7 +217,7 @@ impl Launch {
     /// it, so the node is what bounds it.
     pub(super) async fn logout(&self) -> io::Result<()> {
         let run = self.bridge.target();
-        let answer = self.node.with(ManagedNode::logout)?;
+        let answer = self.node().with(ManagedNode::logout)?;
         tokio::select! {
             res = answer => {
                 if res.is_ok() {
@@ -256,14 +255,11 @@ pub(super) struct ActiveStack {
 impl ActiveStack {
     pub(super) fn wire(
         bridge: Arc<Bridge>,
-        node: Arc<NodeSlot>,
         rx: Box<dyn DirectRx>,
         addrs: Vec<IpAddr>,
         tasks: &Tasks,
-        stop: &CancellationToken,
     ) -> Self {
-        let (tunnel, send, send_done, rx_return) =
-            Tunnel::wire(bridge, node, rx, addrs, tasks, stop);
+        let (tunnel, send, send_done, rx_return) = Tunnel::wire(bridge, rx, addrs, tasks);
         let stop_on_drop = StopOnDrop(tunnel.clone());
         Self {
             tunnel,
@@ -394,33 +390,19 @@ async fn await_supervise_wake(
     }
 }
 
-fn declare_supervise_fail(
-    slot: &TailnetSlot,
-    bridge: &Bridge,
-    generation: u64,
-    reason: ExitReason,
-) {
-    let _ = slot.apply(SlotEvent::Fail {
-        attempt_id: bridge.attempt().id,
-        generation,
-        reason,
-    });
-}
-
 async fn supervise(
     bridge: Arc<Bridge>,
     rx: Box<dyn DirectRx>,
     mut desired: watch::Receiver<VersionedTarget>,
     tasks: Tasks,
-    stop: CancellationToken,
     exit_guard: AttemptExit,
 ) {
+    let Attempt { node, stop, .. } = bridge.attempt();
     if stop.is_cancelled() {
         exit_guard.finish(ExitReason::SupervisorDropped);
         return;
     }
     let (slot, generation) = bridge.slot();
-    let node = &bridge.attempt().node;
     let mut held = Held::Source(rx);
     let mut wired = IdentityEpoch::default();
     let (reason, held) = loop {
@@ -431,7 +413,7 @@ async fn supervise(
             Wanted::NeedsLogin(_) => {
                 if let Held::Stack(old) = held {
                     let lost = "receive handover failed during login teardown";
-                    match reclaim(old, &bridge, &stop, lost).await {
+                    match reclaim(old, &bridge, stop, lost).await {
                         Ok(source) => held = source,
                         Err(why) => break (why, None),
                     }
@@ -450,7 +432,7 @@ async fn supervise(
                         Held::Source(rx) => rx,
                         Held::Stack(old) => {
                             let lost = "receive handover failed during stack swap";
-                            match reclaim(old, &bridge, &stop, lost).await {
+                            match reclaim(old, &bridge, stop, lost).await {
                                 Ok(source) => held = source,
                                 Err(why) => break (why, None),
                             }
@@ -462,8 +444,7 @@ async fn supervise(
                     }
                     let _ = node.with(|node| node.attach_for(epoch));
                     wired = epoch;
-                    let next =
-                        ActiveStack::wire(bridge.clone(), node.clone(), rx, addrs, &tasks, &stop);
+                    let next = ActiveStack::wire(bridge.clone(), rx, addrs, &tasks);
                     let tunnel = next.tunnel.clone();
                     held = Held::Stack(next);
                     tunnel
@@ -475,7 +456,7 @@ async fn supervise(
                 });
             }
         }
-        match await_supervise_wake(&stop, &mut held, &mut desired).await {
+        match await_supervise_wake(stop, &mut held, &mut desired).await {
             SuperviseWake::Stop => break (ExitReason::SupervisorDropped, Some(held)),
             SuperviseWake::StackExited(why) => {
                 tracing::warn!(
@@ -491,20 +472,6 @@ async fn supervise(
         Some(Held::Stack(stack)) => Some(stack),
         _ => None,
     };
-    finish_supervise_exit(slot, &bridge, generation, active, exit_guard, reason).await;
-}
-
-async fn finish_supervise_exit(
-    slot: &TailnetSlot,
-    bridge: &Bridge,
-    generation: u64,
-    active: Option<ActiveStack>,
-    exit_guard: AttemptExit,
-    reason: ExitReason,
-) {
-    if !matches!(reason, ExitReason::SupervisorDropped) {
-        declare_supervise_fail(slot, bridge, generation, reason.clone());
-    }
     if let Some(old) = &active {
         old.tunnel.request_stop();
     }
@@ -517,7 +484,8 @@ async fn finish_supervise_exit(
 #[cfg(test)]
 pub(super) mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::task::{Context, Wake, Waker};
 
     use concord_common::SockOpts;
     use concord_common::sync::lock;
@@ -525,7 +493,7 @@ pub(super) mod tests {
     use tokio::task::AbortHandle;
 
     use super::*;
-    use crate::slot::{ApplyResult, DirReceipts, GenerationEnv, StartRequest};
+    use crate::slot::{ApplyResult, DirReceipts, GenerationEnv, StartRequest, TailnetSlot};
     use crate::tailnet::{Sink as _, Tailnet};
     use crate::test_node::{ReleaseOnDrop, TestState};
     use crate::testing::{login_ready, test_env};
@@ -1017,15 +985,12 @@ pub(super) mod tests {
             });
             let mut blocked = bridge.probes.told::<()>(Point::SendBlocked);
             let (node, rx) = TestNode::new(state.clone()).ready();
-            let node_slot = NodeSlot::new_for_test(node);
-            let stop = CancellationToken::new();
+            assert!(bridge.attempt().node.launch(|| (node, ())).is_some());
             let (tunnel, send_handle, send_done, rx_return) = Tunnel::wire(
                 bridge,
-                node_slot,
                 rx,
                 vec![IpAddr::from([100, 64, 0, 2])],
                 &tracked.tasks,
-                &stop,
             );
 
             let _conn = tunnel
@@ -1037,7 +1002,7 @@ pub(super) mod tests {
                 .unwrap();
             blocked.next().await;
 
-            // Stop ONLY the driver (`stop` is NOT cancelled): `send()` MUST wake via
+            // Stop ONLY the driver (the attempt's `stop` is NOT cancelled): `send()` MUST wake via
             // `driver_exited.cancelled()` and report `BrokenPipe`!
             tunnel.stop_driver();
             let outcome = tokio::time::timeout(Duration::from_secs(2), send_done)
@@ -1199,23 +1164,44 @@ pub(super) mod tests {
         assert!(err.to_string().contains("https://login.test/open"));
     }
 
+    struct ViewWhenTold {
+        slot: TailnetSlot,
+        rev: AtomicU64,
+    }
+
+    impl Wake for ViewWhenTold {
+        fn wake(self: Arc<Self>) {
+            self.rev.store(self.slot.view().rev, Ordering::SeqCst);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn target_version_handles_aba_coalescing_needs_login_interleaving_and_stale_clear() {
         let tracked = crate::testing::Tracked::new();
         let h = mock_launch(&tracked.tasks);
         let (slot, generation) = h.bridge.slot();
 
-        let desired = crate::tunnel::tests::desired_receiver(&h.bridge);
-        let publication = slot.probes().hold(Point::Drained);
-        let bridge = h.bridge.clone();
-        let publisher = std::thread::spawn(move || {
-            bridge.runs_on(&["100.64.0.2"]);
+        let mut desired = crate::tunnel::tests::desired_receiver(&h.bridge);
+        let told = Arc::new(ViewWhenTold {
+            slot: slot.clone(),
+            rev: AtomicU64::new(0),
         });
-        publication.entered();
-        let before_publish = desired.borrow().0;
-        publication.release();
-        publisher.join().unwrap();
-        assert_eq!(before_publish, 0, "target watch led the slot publication");
+        let before = slot.view().rev;
+        {
+            let waker = Waker::from(told.clone());
+            let mut changed = std::pin::pin!(desired.changed());
+            assert!(
+                changed
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            h.bridge.runs_on(&["100.64.0.2"]);
+        }
+        assert!(
+            told.rev.load(Ordering::SeqCst) > before,
+            "target watch led the slot publication"
+        );
         assert_eq!(desired.borrow().0, 1);
         let first = wait_tunnel(slot, SWAP_WAIT).await.unwrap();
         assert_eq!(first.addrs(), &[IpAddr::from([100, 64, 0, 2])]);
@@ -1269,7 +1255,7 @@ pub(super) mod tests {
         assert!(err.to_string().contains("https://login.test/v4"));
     }
 
-    /// Once `supervise` chooses a failure reason, it declares `SlotEvent::Fail`
+    /// Once `supervise` chooses a failure reason, it declares the failure
     /// BEFORE awaiting async `old.teardown()` so a concurrent `Halt` during stack
     /// teardown cannot steal first-declarer ownership or overwrite the failure into `Stopped`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

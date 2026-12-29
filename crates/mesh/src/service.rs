@@ -106,28 +106,16 @@ impl MeshPlan {
 }
 
 impl Mesh {
-    pub fn new(platform: Arc<dyn Platform>, tasks: Tasks) -> Arc<Mesh> {
-        Self::with_starter(platform, tasks, tailnet_starter())
-    }
-
     /// `tcp_buffers` bounds each TCP connection through a node.
-    pub fn with_tcp_buffers(
+    pub fn new(
         platform: Arc<dyn Platform>,
         tasks: Tasks,
         tcp_buffers: Option<TcpBufferCeilings>,
     ) -> Arc<Mesh> {
-        Self::build(platform, tasks, tailnet_starter(), tcp_buffers)
+        Self::with_starter(platform, tasks, tailnet_starter(), tcp_buffers)
     }
 
     pub(crate) fn with_starter(
-        platform: Arc<dyn Platform>,
-        tasks: Tasks,
-        starter: NodeStarter,
-    ) -> Arc<Mesh> {
-        Self::build(platform, tasks, starter, None)
-    }
-
-    fn build(
         platform: Arc<dyn Platform>,
         tasks: Tasks,
         starter: NodeStarter,
@@ -451,13 +439,11 @@ impl Mesh {
         let platform = self.platform.clone();
         let starter = self.starter.clone();
         let receipts = self.inner.receipts.clone();
-        let canonical_dir = spec.canonical_dir().to_path_buf();
         node_tasks.spawn(run_start(StartTask {
             attempt,
             spec,
             gen_env,
             exit,
-            canonical_dir,
             platform,
             node_tasks: node_tasks.clone(),
             starter,
@@ -661,6 +647,7 @@ mod tests {
         let mesh = Mesh::new(
             test_platform(),
             Tasks::current(Default::default(), Default::default()),
+            None,
         );
         for (dialer_proxy, underlay) in [("", Underlay::Device), ("hop", Underlay::Policy("hop"))] {
             let config = TailscaleMesh {
@@ -766,7 +753,8 @@ mod tests {
                     );
                 Some(launch)
             });
-            let mesh = Mesh::build(test_platform(), tracked.tasks.clone(), starter, tcp_buffers);
+            let mesh =
+                Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, tcp_buffers);
             let (spec, outbound) = sample_staged(&mesh).await;
             assert_eq!(
                 mesh.commit(spec, CommitTarget::Running).await,
@@ -800,7 +788,7 @@ mod tests {
             Some(launch)
         });
         let tracked = crate::testing::Tracked::new();
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let spec = sample_spec(&mesh, true).await;
         let committed = mesh.commit(spec, CommitTarget::Running).await;
         assert_eq!(committed, Ok(Committed::Applied));
@@ -830,6 +818,7 @@ mod tests {
         let mesh = Mesh::new(
             test_platform(),
             Tasks::current(Default::default(), Default::default()),
+            None,
         );
         let a = sample_spec(&mesh, false).await;
         let opts = SockOpts {
@@ -931,6 +920,7 @@ mod tests {
         let mesh = Mesh::new(
             test_platform(),
             Tasks::current(Default::default(), Default::default()),
+            None,
         );
         let (spec, outbound) = sample_staged(&mesh).await;
         assert_eq!(
@@ -982,7 +972,7 @@ mod tests {
             Some(launch)
         });
 
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let (spec, outbound) = sample_staged(&mesh).await;
         assert_eq!(
             mesh.commit(spec, CommitTarget::Running).await,
@@ -1151,7 +1141,7 @@ mod tests {
             };
             Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let spec = sample_spec(&mesh, true).await;
         assert_eq!(
             mesh.commit(spec, CommitTarget::Running).await,
@@ -1194,7 +1184,7 @@ mod tests {
             launch.bridge.ended("the start fails".into());
             Some(launch)
         });
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let remembered: Arc<dyn StateFile> = Arc::new(MemStateFile(Mutex::new(Some(
             br#"["corp.example"]"#.to_vec(),
         ))));
@@ -1259,7 +1249,7 @@ mod tests {
             };
             Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let spec1 = sample_spec(&mesh, false).await;
         assert_eq!(
             mesh.commit(spec1, CommitTarget::Running).await,
@@ -1345,7 +1335,7 @@ mod tests {
             launch.bridge.runs_on(&["100.64.0.1"]);
             Some(launch)
         });
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let spec1 = sample_spec(&mesh, true).await;
         assert_eq!(
             mesh.commit(spec1, CommitTarget::Running).await,
@@ -1440,7 +1430,7 @@ mod tests {
             };
             Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
 
         struct TempDir(PathBuf);
         impl Drop for TempDir {
@@ -1585,7 +1575,7 @@ mod tests {
             };
             Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         (mesh, spawned)
     }
 
@@ -1726,7 +1716,7 @@ mod tests {
             };
             Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
 
         // Install A.
         let spec_a = sample_spec(&mesh, true).await;
@@ -1850,8 +1840,13 @@ mod tests {
             };
             Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
-        let mesh1 = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter.clone());
-        let mesh2 = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh1 = Mesh::with_starter(
+            test_platform(),
+            tracked.tasks.clone(),
+            starter.clone(),
+            None,
+        );
+        let mesh2 = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
 
         // 1. Cross-Mesh boundary: candidate staged on `mesh2` at epoch 0 must be rejected by
         // `mesh1` even when `mesh1` also sits at epoch 0, without advancing `mesh1`'s epoch.
@@ -1925,7 +1920,7 @@ mod tests {
             };
             Launch::spawn_with(start, &tasks, |_| stub_node(&tasks, node))
         });
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
 
         // 1. Install ephemeral A and publish real Running netmap with suffix `a.internal`.
         let mut cfg_a = base_config(true);
@@ -2062,7 +2057,7 @@ mod tests {
         let starter: NodeStarter = Arc::new(|_, _, _| {
             panic!("starter must not run when parent Tasks is already cancelled before spawn");
         });
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let spec = sample_spec(&mesh, true).await;
         let slot = spec.slot().clone();
 
@@ -2125,7 +2120,7 @@ mod tests {
                 TestNode::guarded(&tasks, DropFlag(dropped)).ready()
             })
         });
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let spec = sample_spec(&mesh, true).await;
         let slot = spec.slot().clone();
         assert_eq!(
@@ -2206,7 +2201,7 @@ mod tests {
         let starter: NodeStarter = Arc::new(|start, _, tasks| {
             Launch::spawn_with(start, &tasks, |_| TestNode::idle().ready())
         });
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let written_notify = Arc::new(tokio::sync::Notify::new());
         let spy = Arc::new(LockCheckFile {
             inner: MemoryFile::default(),
@@ -2290,7 +2285,7 @@ mod tests {
         let starter: NodeStarter = Arc::new(|start, _, tasks| {
             Launch::spawn_with(start, &tasks, |_| TestNode::idle().ready())
         });
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
 
         // Install A first and retain its outbound to prove retirement later.
         let mut cfg_a = base_config(true);
@@ -2447,7 +2442,7 @@ mod tests {
         });
 
         let tracked = crate::testing::Tracked::new();
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let dir = PathBuf::from("/tmp/ts-sync-start-cancel-dir");
 
         // Observe every receipt `DirReceipts` parks on
@@ -2709,7 +2704,7 @@ mod tests {
         let starter: NodeStarter = Arc::new(|start, _, tasks| {
             Launch::spawn_with(start, &tasks, |_| TestNode::idle().ready())
         });
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let mut written = mesh.stage_probes().told::<bool>(Point::SuffixWritten);
 
         // 0. Staging & dropping multiple different directories without installing leaves ZERO
@@ -3013,7 +3008,7 @@ mod tests {
         let starter: NodeStarter = Arc::new(|start, _, tasks| {
             Launch::spawn_with(start, &tasks, |_| TestNode::idle().ready())
         });
-        let mesh = Mesh::with_starter(test_platform(), tasks, starter);
+        let mesh = Mesh::with_starter(test_platform(), tasks, starter, None);
         let mut written = mesh.stage_probes().told::<bool>(Point::SuffixWritten);
 
         let dir = PathBuf::from("/tmp/ts-v5-3-dir");
@@ -3229,7 +3224,7 @@ mod tests {
         let starter: NodeStarter = Arc::new(|start, _, tasks| {
             Launch::spawn_with(start, &tasks, |_| TestNode::idle().ready())
         });
-        let mesh = Mesh::with_starter(test_platform(), tasks, starter);
+        let mesh = Mesh::with_starter(test_platform(), tasks, starter, None);
         let mut written = mesh.stage_probes().told::<bool>(Point::SuffixWritten);
 
         let dir = PathBuf::from("/tmp/ts-v5-10-shared");
@@ -3373,6 +3368,7 @@ mod tests {
             crate::testing::test_platform(),
             tracked.tasks.clone(),
             starter,
+            None,
         );
         let cfg_for = |host: &str| {
             let mut c = base_config(true);
@@ -3547,6 +3543,7 @@ mod tests {
         let mesh = Mesh::new(
             test_platform(),
             Tasks::current(Default::default(), Default::default()),
+            None,
         );
         let err = mesh
             .stage(
@@ -3596,7 +3593,7 @@ mod tests {
             Some(launch)
         });
 
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let mut watch = mesh.changes();
         assert_eq!(mesh.status().await.state, MeshState::Stopped);
         assert_eq!(
@@ -3903,7 +3900,7 @@ mod tests {
             Some(launch)
         });
 
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let spec = sample_spec(&mesh, true).await;
         assert_eq!(
             mesh.commit(spec, CommitTarget::Running).await,
@@ -3986,7 +3983,7 @@ mod tests {
             Some(launch)
         });
 
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let spec = sample_spec(&mesh, true).await;
         assert_eq!(
             mesh.commit(spec, CommitTarget::Running).await,
@@ -4064,7 +4061,7 @@ mod tests {
             Some(launch)
         });
 
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let mut changes = mesh.changes();
         assert_eq!(mesh.status().await.state, MeshState::Stopped);
 
@@ -4138,7 +4135,7 @@ mod tests {
             Some(launch)
         });
 
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let spec = sample_spec(&mesh, true).await;
         assert_eq!(
             mesh.commit(spec, CommitTarget::Running).await,
@@ -4194,7 +4191,7 @@ mod tests {
     #[tokio::test]
     async fn mesh_control_reports_closing_failed_and_sealed_nodes_as_disconnected() {
         let tracked = crate::testing::Tracked::new();
-        let mesh = Mesh::new(test_platform(), tracked.tasks.clone());
+        let mesh = Mesh::new(test_platform(), tracked.tasks.clone(), None);
         for handover in [false, true] {
             let slot = Arc::new(TailnetSlot::new_for_unit(Tailnet::ephemeral()));
             if handover {
@@ -4251,7 +4248,7 @@ mod tests {
             Some(launch)
         });
 
-        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter);
+        let mesh = Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None);
         let spec = sample_spec(&mesh, true).await;
         assert_eq!(
             mesh.commit(spec, CommitTarget::Running).await,
@@ -4271,15 +4268,7 @@ mod tests {
         .await
         .unwrap();
 
-        let slot = mesh.inner.active.load_full();
         let bridge = lock(&bridge_holder).as_ref().unwrap().clone();
-        let publication = slot.probes().hold(Point::Drained);
-        let pub_thread = std::thread::spawn(move || {
-            bridge.shows(r#"{"state":"Running","self":{"id":"s"}}"#);
-        });
-        publication.entered();
-
-        // Raw digest is already Running in Stage 1, but Stage 3 has not published Running yet.
         assert_eq!(mesh.status().await.state, MeshState::Starting);
         assert_eq!(
             mesh.logout().await.unwrap_err().kind(),
@@ -4296,8 +4285,7 @@ mod tests {
             io::ErrorKind::NotConnected
         );
 
-        publication.release();
-        pub_thread.join().unwrap();
+        bridge.shows(r#"{"state":"Running","self":{"id":"s"}}"#);
         assert_eq!(mesh.status().await.state, MeshState::Running);
         mesh.logout().await.unwrap();
         mesh.ping(

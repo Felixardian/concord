@@ -6,7 +6,6 @@ use std::time::Duration;
 use concord_common::sync::lock;
 use tokio::time::Instant;
 
-use crate::limits::SCRIPT_HEAP_PER_BODY;
 use crate::rules::BodyRewrite;
 use crate::script::ScriptError;
 
@@ -80,6 +79,7 @@ struct Told {
 
 pub struct MemoryLine {
     pub below: u64,
+    pub armed: u64,
     pub reached: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -113,7 +113,7 @@ impl Room {
     /// The host's watchdog reads the footprint, so this does too.
     pub(crate) fn check(&self) {
         if let Some(line) = &self.line
-            && concord_platform::process_memory_footprint().is_some_and(|used| used >= line.below)
+            && concord_platform::process_memory_footprint().is_some_and(|used| used >= line.armed)
         {
             (line.reached)();
         }
@@ -155,19 +155,13 @@ pub(crate) fn fits(left: Option<u64>, bytes: usize) -> bool {
     left.is_none_or(|left| bytes as u64 <= left)
 }
 
-/// The heap a script over `body` bytes gets of the `slot` it holds. One that works on a body
-/// needs [`SCRIPT_HEAP_PER_BODY`] of it beside the body's copies, and does not run without.
-/// One that has none may only reject or answer, so it runs whatever is `left`.
-pub(crate) fn script_heap(left: Option<u64>, body: usize, slot: u64) -> Option<u64> {
-    let Some(left) = left else {
-        return Some(slot);
+pub(crate) fn script_heap(left: Option<u64>, has_body: bool, slot: u64) -> Option<u64> {
+    let left = match left {
+        None => slot,
+        Some(left) if has_body => left,
+        Some(left) => left.max(SCRIPT_BASE),
     };
-    if body == 0 {
-        return Some(left.max(SCRIPT_BASE).min(slot));
-    }
-    let left = left.checked_sub(body.saturating_mul(BODY_COPIES) as u64)?;
-    let needed = body.saturating_mul(SCRIPT_HEAP_PER_BODY as usize) as u64;
-    (left >= needed.saturating_add(SCRIPT_BASE).min(slot)).then(|| left.min(slot))
+    (left > 0).then(|| left.min(slot))
 }
 
 pub(crate) fn rewrites(rules: &[Arc<BodyRewrite>]) -> String {
@@ -188,6 +182,7 @@ mod tests {
     fn line(below: u64) -> Option<MemoryLine> {
         Some(MemoryLine {
             below,
+            armed: below,
             reached: Box::new(|| {}),
         })
     }
@@ -246,15 +241,15 @@ mod tests {
     }
 
     #[test]
-    fn a_script_with_a_body_needs_its_heap_and_one_without_always_runs() {
+    fn a_script_with_a_body_gets_what_is_left_and_one_without_always_runs() {
         const MIB: u64 = 1 << 20;
-        let heap = |left: u64, body| script_heap(Some(left * MIB), body, 12 * MIB);
         let slot = 12 * MIB;
-        assert_eq!(heap(23, 1 << 20), Some(slot));
-        assert_eq!(heap(12, 1 << 20), None);
-        assert_eq!(heap(12, 256 << 10), Some(11 * MIB));
-        assert_eq!(heap(1, 0), Some(SCRIPT_BASE));
-        assert_eq!(heap(23, 0), Some(slot));
-        assert_eq!(script_heap(None, 1 << 30, slot), Some(slot));
+        let heap = |left: u64, has_body| script_heap(Some(left * MIB), has_body, slot);
+        assert_eq!(heap(23, true), Some(slot));
+        assert_eq!(heap(3, true), Some(3 * MIB));
+        assert_eq!(heap(0, true), None);
+        assert_eq!(heap(0, false), Some(SCRIPT_BASE));
+        assert_eq!(heap(23, false), Some(slot));
+        assert_eq!(script_heap(None, true, slot), Some(slot));
     }
 }

@@ -101,7 +101,7 @@ pub fn mesh_with_starter(
 ) -> Arc<Mesh> {
     let wrapped: NodeStarter =
         Arc::new(move |start, config, tasks| Some(starter(StartArgs(start, config), tasks).0));
-    Mesh::with_starter(platform, tasks, wrapped)
+    Mesh::with_starter(platform, tasks, wrapped, None)
 }
 
 /// Slot-backed test harness exposing `MeshClaims` via the production `TailnetSlot` / `PublishedView`

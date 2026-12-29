@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_common::Tasks;
+use concord_common::mesh::MeshLogin;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -34,8 +35,8 @@ use self::tailnet_lock::TailnetLock;
 use crate::digest::Digest;
 use crate::state::{Change, Profile, Store};
 use crate::types::{
-    BackendState, ControlCommand, DnsPlan, Env, IdentityEpoch, Install, Installed, LocalReport,
-    LoginPhase, Netmap, NodeConfig, NodeError, NodeId, NodeView, Secret,
+    BackendState, ControlCommand, Env, IdentityEpoch, Install, Installed, LocalReport, Netmap,
+    NodeConfig, NodeError, NodeId, NodeView, Secret,
 };
 
 /// How long a stopping ephemeral node tries to take itself off the tailnet, as Go does.
@@ -157,7 +158,6 @@ struct Actor {
     /// The node and user the epoch stands for.
     identity: Option<(String, i64)>,
     exit: Option<NodeId>,
-    dns: Arc<DnsPlan>,
     lock: TailnetLock,
     lock_head: watch::Sender<String>,
     /// Logins in a row the server took and then sent no map for, and what the next one waits.
@@ -205,7 +205,6 @@ impl Actor {
             epoch: IdentityEpoch::default(),
             identity: None,
             exit: None,
-            dns: Arc::default(),
             lock: TailnetLock::default(),
             lock_head: watch::Sender::default(),
             unheard: Backoff::default(),
@@ -404,7 +403,7 @@ impl Actor {
         }
         if !tailnet.own.machine_authorized {
             let digest = netmap::digest(tailnet, None, BackendState::NeedsApproval);
-            self.publish(None, digest, LoginPhase::Idle, None).await;
+            self.publish(None, digest, MeshLogin::Idle, None).await;
             return Ok(Next::At(None));
         }
         let verdict = match open.store.current() {
@@ -431,7 +430,7 @@ impl Actor {
             node: self.exit,
             report: &report,
         };
-        let mut built = netmap::build(
+        let built = netmap::build(
             tailnet,
             &self.config,
             &joined.key,
@@ -442,11 +441,6 @@ impl Actor {
         self.exit = built.map.exit;
         self.unmeasured = built.unmeasured;
         let digest = netmap::digest(tailnet, Some(&built), BackendState::Running);
-        if built.map.dns == self.dns {
-            built.map.dns = self.dns.clone();
-        } else {
-            self.dns = built.map.dns.clone();
-        }
         let due = built.due.map(|at| {
             let left = Duration::try_from(at - now - tailnet.clock_ahead).unwrap_or_default();
             clock + left
@@ -457,7 +451,7 @@ impl Actor {
             .chain(built.complaint)
             .collect();
         let complaint = (!complaints.is_empty()).then(|| complaints.join("; "));
-        self.publish(Some(built.map), digest, LoginPhase::Idle, complaint)
+        self.publish(Some(built.map), digest, MeshLogin::Idle, complaint)
             .await;
         Ok(Next::At(due))
     }
@@ -494,7 +488,7 @@ impl Actor {
                 tracing::warn!("[Tailscale] {err}");
                 let digest = Digest::of_state(BackendState::NeedsLogin);
                 let why = format!("saving the login: {err}");
-                self.publish(None, digest, LoginPhase::Failed(why), None)
+                self.publish(None, digest, MeshLogin::Failed(why), None)
                     .await;
                 return Ok(Some(Instant::now() + REQUEST_TIMEOUT));
             }
@@ -515,7 +509,7 @@ impl Actor {
         &mut self,
         map: Option<Netmap>,
         digest: Digest,
-        login: LoginPhase,
+        login: MeshLogin,
         complaint: Option<String>,
     ) {
         let addrs = map.as_ref().map(|map| map.own.addrs.clone());
@@ -554,7 +548,7 @@ impl Actor {
         self.identity = None;
         self.exit = None;
         let digest = Digest::of_state(BackendState::NeedsLogin);
-        self.publish(None, digest, LoginPhase::Fetching, None).await;
+        self.publish(None, digest, MeshLogin::Fetching, None).await;
         let Some(profile) = profile.filter(|profile| profile.node_key.is_some()) else {
             return Ok(());
         };

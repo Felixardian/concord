@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use concord_common::mesh::assigned_by_tailscale;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -12,7 +13,7 @@ use ts_keys::{NodeKeyPair, NodePublicKey};
 
 use super::map::Tailnet;
 use super::rules::{self, magic_suffix, single_addrs};
-use crate::digest::{Digest, DigestDns, DigestPeer, DigestRecord};
+use crate::digest::{Digest, DigestDns, DigestPeer};
 use crate::types::{
     BackendState, DnsPlan, LocalReport, Netmap, NodeConfig, NodeId, Own, Peer, RegionId, Transport,
 };
@@ -147,7 +148,7 @@ pub(crate) fn build(
         peers: peers.collect(),
         exit: chosen.map(|node| NodeId(node.id)),
         rules: filter,
-        dns: Arc::new(dns),
+        dns,
         withheld: tailnet.dns.exit_node_filtered_set.clone(),
         relays: Arc::new(rules::relay_map(&tailnet.relays)),
         silent: tailnet.own.cap_map.contains_key(SILENT_DISCO),
@@ -213,17 +214,6 @@ fn own(node: &Node) -> Own {
     }
 }
 
-/// An address Tailscale assigns: the CGNAT range less the one `ChromeOS` uses, or its ULA.
-fn is_tailscale(addr: IpAddr) -> bool {
-    match addr.to_canonical() {
-        IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            a == 100 && (64..128).contains(&b) && !(b == 115 && (92..94).contains(&c))
-        }
-        IpAddr::V6(v6) => matches!(v6.segments(), [0xfd7a, 0x115c, 0xa1e0, ..]),
-    }
-}
-
 /// `net` unmapped, or `None` if it has bits set past its length.
 fn normal(net: Prefix) -> Option<Prefix> {
     let addr = net.addr.to_canonical();
@@ -241,8 +231,8 @@ fn peer(node: &Node, key: NodePublicKey, accept_routes: bool, exit: bool) -> Pee
     let mut addrs = Vec::new();
     let mut routes = Vec::new();
     for &net in node.allowed_ips.iter().flatten() {
-        let its_own =
-            (net.is_single_ip() && is_tailscale(net.addr)) || node.addresses.contains(&net);
+        let its_own = (net.is_single_ip() && assigned_by_tailscale(net.addr))
+            || node.addresses.contains(&net);
         let Some(net) = normal(net) else {
             continue;
         };
@@ -427,7 +417,9 @@ fn peer_digest(node: &Node, expired: bool, accept_routes: bool) -> DigestPeer {
         id: node.stable_id.clone(),
         name: node.hostinfo.hostname.clone(),
         dns_name: node.name.strip_suffix('.').unwrap_or(&node.name).to_owned(),
-        addrs: single_addrs(node).filter(|&a| is_tailscale(a)).collect(),
+        addrs: single_addrs(node)
+            .filter(|&a| assigned_by_tailscale(a))
+            .collect(),
         os: node.hostinfo.os.clone(),
         online: node.online == Some(true),
         exit_option: offers_exit(node),
@@ -443,7 +435,7 @@ fn peer_digest(node: &Node, expired: bool, accept_routes: bool) -> DigestPeer {
     }
     let allowed = node.allowed_ips.iter().flatten();
     peer.hosted_addrs = allowed
-        .filter(|net| net.is_single_ip() && is_tailscale(net.addr))
+        .filter(|net| net.is_single_ip() && assigned_by_tailscale(net.addr))
         .map(|net| net.addr)
         .filter(|addr| !peer.addrs.contains(addr))
         .collect();
@@ -452,7 +444,7 @@ fn peer_digest(node: &Node, expired: bool, accept_routes: bool) -> DigestPeer {
         peer.routes = node
             .primary_routes
             .iter()
-            .filter(|net| net.bits > 0 && !(net.is_single_ip() && is_tailscale(net.addr)))
+            .filter(|net| net.bits > 0 && !(net.is_single_ip() && assigned_by_tailscale(net.addr)))
             .map(|net| net.masked().to_string())
             .collect();
         peer.routes.sort();
@@ -481,20 +473,15 @@ fn digest_dns<'a>(
         names.sort();
         names
     };
-    let mut extra: Vec<DigestRecord> = rules::extra_records(config)
+    let extra: BTreeSet<String> = rules::extra_records(config)
         .filter(|(name, _)| !name.is_empty() && !nodes.contains(&name.to_ascii_lowercase()))
-        .map(|(name, addr)| DigestRecord {
-            name: name.to_owned(),
-            kind: if addr.is_ipv4() { "A" } else { "AAAA" }.to_owned(),
-            value: addr.to_string(),
-        })
+        .map(|(name, _)| name.to_owned())
         .collect();
-    extra.sort_by(|a, b| (&a.name, &a.value, &a.kind).cmp(&(&b.name, &b.value, &b.kind)));
     DigestDns {
         search: plan.search.clone(),
         local: suffixes(true),
         forward: suffixes(false),
-        extra,
+        extra: extra.into_iter().collect(),
     }
 }
 
@@ -910,15 +897,7 @@ mod tests {
         assert_eq!(named, ["t.ts.net"]);
         assert_eq!(shown.dns.forward, ["alpha.example", "corp.example"]);
         assert_eq!(shown.dns.search, ["t.ts.net"]);
-        let extra: Vec<(&str, &str, &str)> = shown
-            .dns
-            .extra
-            .iter()
-            .map(|record| (&*record.name, &*record.kind, &*record.value))
-            .collect();
-        let db = ("db.corp.example", "A", "10.1.0.8");
-        let web = ("web.corp.example", "A", "10.1.0.9");
-        assert_eq!(extra, [db, web]);
+        assert_eq!(shown.dns.extra, ["db.corp.example", "web.corp.example"]);
     }
 
     #[test]

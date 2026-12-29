@@ -92,6 +92,24 @@ pub(crate) enum ActivePolicy {
     Available,
 }
 
+/// What of a memory limit the watchdog acts at.
+pub(crate) struct Thresholds {
+    pub trigger: u64,
+    pub armed: u64,
+    pub resume: u64,
+}
+
+impl Thresholds {
+    pub(crate) fn below(limit: u64, margin: u64) -> Self {
+        let margin = margin.min(limit);
+        Self {
+            trigger: limit - margin,
+            armed: limit.saturating_sub(margin.saturating_mul(2)),
+            resume: limit.saturating_sub(margin.saturating_mul(4)),
+        }
+    }
+}
+
 impl ActivePolicy {
     /// `sing-box v1.15.0-alpha.13` `service/oomkiller/policy.go:44-62`. Its iOS NetworkExtension
     /// mode needs no branch here: that host's profile carries the limit.
@@ -307,8 +325,8 @@ impl WatchdogCore {
                 let Some(usage) = sample.usage else {
                     return self.state;
                 };
-                let (trigger, armed, _) = self.limit_thresholds(limit);
-                (usage >= trigger, usage >= armed)
+                let lines = self.limit_thresholds(limit);
+                (usage >= lines.trigger, usage >= lines.armed)
             }
             ActivePolicy::Available => {
                 let Some(available) = sample.available else {
@@ -339,7 +357,7 @@ impl WatchdogCore {
                 let Some(usage) = sample.usage else {
                     return true;
                 };
-                let (_, _, resume) = self.limit_thresholds(limit);
+                let Thresholds { resume, .. } = self.limit_thresholds(limit);
                 usage < resume
             }
             ActivePolicy::Available => match sample.available {
@@ -352,17 +370,13 @@ impl WatchdogCore {
         }
     }
 
-    fn limit_thresholds(&self, limit: u64) -> (u64, u64, u64) {
-        let raw_margin = if self.config.safety_margin > 0 {
+    fn limit_thresholds(&self, limit: u64) -> Thresholds {
+        let margin = if self.config.safety_margin > 0 {
             self.config.safety_margin
         } else {
             DEFAULT_SAFETY_MARGIN
         };
-        let margin = raw_margin.min(limit);
-        let trigger = limit.saturating_sub(margin);
-        let armed = limit.saturating_sub(margin.saturating_mul(2));
-        let resume = limit.saturating_sub(margin.saturating_mul(4));
-        (trigger, armed, resume)
+        Thresholds::below(limit, margin)
     }
 
     fn available_thresholds(&self, usage: u64) -> (u64, u64, u64) {

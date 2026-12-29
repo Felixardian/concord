@@ -255,14 +255,15 @@ the field.
 | `$persistentStore` | `1 MiB` | The write fails |
 | Upstream HTTP/2 receive window, for each stream and connection | `512 KiB`, `1 MiB` | The server waits |
 
-A script given a body, and a body rewrite, also run only while what they need keeps the process under 38 MiB, checked
-once when their turn comes; otherwise the message passes on as it came. A script given no body is not held to that and
-gets a smaller heap when little is left, and one that runs out of it is reported as left undone for want of memory
-rather than as failed; but at 38 MiB the memory watchdog raises the pressure to level `2` below, where no HTTP script
-starts, with a body or without. Never held back for memory are `SCRIPT` rules, `dns` scripts and, on a decrypted
-connection, rules that reject, redirect or answer without reading a body; the scripts among them still wait for the one
-slot, and a `SCRIPT` rule that gets none within its `timeout`, because a long `cron` script holds it, does not match. A
-body over a limit is logged as a warning here and listed in the capture as well.
+A script given a body gets at most the memory left below 44 MiB, and a jq rewrite runs only while the estimate of what
+it needs stays below that; where it does not suffice the message passes on as it came, and the work is reported as left
+undone for want of memory. A script given no body always gets at least 4 MiB. Below 44 MiB nothing else is held back:
+the pressure the system reports through `core.setPressure`, and the memory watchdog from 38 MiB on, release caches and
+have the watchdog sample every 100 ms, but raise none of the levels below. Never held back for memory are `SCRIPT`
+rules, `dns` scripts and, on a decrypted connection, rules that reject, redirect or answer without reading a body; the
+scripts among them still wait for the one slot, and a `SCRIPT` rule that gets none within its `timeout`, because a long
+`cron` script holds it, does not match. A body over a limit is logged as a warning here and listed in the capture as
+well.
 
 Besides those past `max-sessions`, two kinds of connection are relayed as they came for as long as they last, so that no
 rewrite, mock or HTTP script acts on them, those that reject included: a TLS connection opened while the bodies being
@@ -270,9 +271,10 @@ worked on fill `body-buffer`, with a warning that names the host, and any connec
 watchdog raises that level at 44 MiB and closes the connections there are; those the apps open again are relayed so
 until the process is back under 38 MiB.
 
-MITM memory pressure levels, reported by the host through `core.setPressure` or raised by the memory watchdog; each
-level adds to the ones below it, and new work runs again once the level is back down. A level the host reports holds
-for 60 s from the last such report; a lower one, `0` included, does not lift it sooner.
+MITM memory pressure levels, reported by the host through `core.setPressure` or raised by the memory watchdog (in an iOS
+Packet Tunnel only level `3`, and only by the watchdog); each level adds to the ones below it, and new work runs again
+once the level is back down. A level the host reports holds for 60 s from the last such report; a lower one, `0`
+included, does not lift it sooner.
 
 - `1`: no HTTP, cron or event script starts, nor one run by hand. An HTTP request or response goes on unchanged, a
   cron or event run is skipped rather than put off, and a script run by hand answers with the reason. `SCRIPT` rules

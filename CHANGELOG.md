@@ -88,6 +88,7 @@
   picks. The log now includes Wintun's own messages and the step that failed.
 - On macOS and iOS, hosts can give the system's version for module requirements to read as `SYSTEM_VERSION`, in
   `mitm.module-system-version` and as `systemVersion` in `mitm.readModule`. `<` and `>` compare it by its numbers.
+- `mitm.body` takes `offset` and `length` to return a part of a body, with the `size` of the whole.
 
 ### Fixes
 
@@ -182,6 +183,8 @@
 - An HTTP message whose `Connection` header names thousands of headers no longer takes long to forward.
 - REALITY and JLS listeners no longer drop a connection when part of its first data arrives with the end of the
   handshake.
+- In an iOS Packet Tunnel, scripts, body rewrites and capture go on up to 44 MiB, where the connections are closed. They
+  stopped at 38 MiB, sooner for a large body, and for a minute after any memory warning of the system.
 
 ## 0.1.1
 

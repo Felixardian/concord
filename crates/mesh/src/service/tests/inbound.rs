@@ -35,7 +35,7 @@ impl Rig {
             Some(launch)
         });
         Rig {
-            mesh: Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter),
+            mesh: Mesh::with_starter(test_platform(), tracked.tasks.clone(), starter, None),
             tracked,
             bridges,
             logouts,

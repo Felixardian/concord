@@ -14,6 +14,7 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use super::*;
 use crate::launch::{Attempt, AttemptExit, NodeSlot};
+use crate::probe::Point;
 use crate::slot_view::{NameVerdict, canonical_dir_key};
 use crate::tailnet::{Sink as _, Snapshot};
 use crate::test_node::{ReleaseOnDrop, TestNode, TestState};
@@ -497,6 +498,8 @@ pub(super) fn stub_tunnel(tasks: &Tasks, stop: &CancellationToken) -> Arc<Tunnel
     );
     let (mut attempt, _) = Attempt::new(1, tasks);
     attempt.generation = 1;
+    attempt.stop = stop.clone();
+    assert!(attempt.node.launch(|| TestNode::idle().ready()).is_some());
     let start = Start {
         name: Arc::from("TAILSCALE"),
         gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
@@ -506,16 +509,9 @@ pub(super) fn stub_tunnel(tasks: &Tasks, stop: &CancellationToken) -> Arc<Tunnel
         platform: test_platform(),
     };
     let (bridge, ..) = Bridge::new(start);
-    let node = NodeSlot::new_for_test(TestNode::idle().ready().0);
     let rx: Box<dyn DirectRx> = Box::new(MatrixRx(Arc::new(Notify::new())));
-    let (tunnel, _send, _send_done, _rx_return) = Tunnel::wire(
-        bridge,
-        node,
-        rx,
-        vec![IpAddr::from([100, 64, 0, 1])],
-        tasks,
-        stop,
-    );
+    let (tunnel, _send, _send_done, _rx_return) =
+        Tunnel::wire(bridge, rx, vec![IpAddr::from([100, 64, 0, 1])], tasks);
     tunnel
 }
 
@@ -1956,7 +1952,10 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier() {
             name: Arc::from("TAILSCALE"),
             gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
             slot: slot.clone(),
-            attempt: attempt.clone(),
+            attempt: Attempt {
+                stop: stop.clone(),
+                ..attempt.clone()
+            },
             exit: AttemptExit::inert(),
             platform: test_platform(),
         };
@@ -1967,14 +1966,8 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier() {
         });
         assert!(attempt.node.launch(|| node.ready()).is_some());
         let rx: Box<dyn DirectRx> = Box::new(MatrixRx(Arc::new(Notify::new())));
-        let (tunnel, _send, _send_done, _rx_return) = Tunnel::wire(
-            bridge,
-            attempt.node.clone(),
-            rx,
-            vec![IpAddr::from([100, 64, 0, 1])],
-            node_tasks,
-            stop,
-        );
+        let (tunnel, _send, _send_done, _rx_return) =
+            Tunnel::wire(bridge, rx, vec![IpAddr::from([100, 64, 0, 1])], node_tasks);
         tunnel
     }
 
@@ -2092,7 +2085,6 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier() {
     call.entered();
     assert_eq!(e_hits.load(Ordering::SeqCst), 0);
 
-    let mut drain = e_attempt.node.probes.told::<()>(Point::DrainWaits);
     let (pub_done_tx, pub_done_rx) = std::sync::mpsc::channel();
     let slot_pub = slot_e.clone();
     let pub_thread = std::thread::spawn(move || {
@@ -2103,17 +2095,6 @@ async fn dns_verdict_needs_login_rev_drift_and_drain_barrier() {
         });
         let _ = pub_done_tx.send(matches!(res, ApplyResult::Applied));
     });
-    drain.next().await;
-    assert!(
-        pub_done_rx.try_recv().is_err(),
-        "Stage 2 drain() must block Stage 3 view publication while an in-flight call holds Gate 2"
-    );
-    assert_eq!(
-        slot_e.view().rev,
-        live_permit.rev,
-        "new rev must not be published before drain() completes"
-    );
-
     call.release();
     assert!(inflight.join().unwrap().is_ok());
     assert!(pub_done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
@@ -2365,214 +2346,56 @@ async fn bridge_fail_before_ready_blocks_confirm_and_preserves_handover_sealed()
     slot_a.finish_close(a_attempt.teardown().revoke());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_three_stage_apply_never_publishes_undrained_newer_rev_f254() {
-    use std::sync::mpsc as std_mpsc;
-    use std::time::Duration;
-
-    let tracked = crate::testing::Tracked::new();
-    let slot = TailnetSlot::for_test(
-        Tailnet::ephemeral(),
-        PathBuf::from("/tmp/ts-f254-apply-rev"),
-        DirReceipts::default(),
-        tracked.tasks.clone(),
-    );
-    let (attempt, _node_tasks) = Attempt::new(1, &tracked.tasks);
-    assert!(attempt.node.launch(|| TestNode::idle().ready()).is_some());
-    assert!(matches!(
-        slot.apply(SlotEvent::Start(StartRequest {
-            attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
-            lease: StartLease::Current,
-        })),
-        ApplyResult::Started { generation: 1 }
-    ));
-    assert!(matches!(
-        slot.apply(SlotEvent::Digest {
-            generation: 1,
-            digest: digest(r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"dns":{"forward":["r0.example"]}}"#),
-            links: &[],
-        }),
-        ApplyResult::Applied
-    ));
-    let r0_view = slot.view();
-    let NameVerdict::Answer = r0_view.judge_name("app.r0.example") else {
-        panic!("expected production Answer permit for r0.example");
-    };
-    let r0 = r0_view.rev;
-
-    // Pause Thread A strictly AFTER Stage 2 drain() for rev (r0 + 1) and BEFORE Stage 3 publish.
-    let publication = slot.probes().hold(Point::Drained);
-    let slot_a = slot.clone();
-    let thread_a = std::thread::spawn(move || {
-        slot_a.apply(SlotEvent::Digest {
-            generation: 1,
-            digest: digest(r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"dns":{"forward":["r1.example"]}}"#),
-            links: &[],
-        })
-    });
-    publication.entered();
-    assert_eq!(slot.view().rev, r0);
-
-    // Hold the real node gate while the next revision waits to drain.
-    let (gate_entered_tx, gate_entered_rx) = std_mpsc::sync_channel::<()>(1);
-    let (gate_release_tx, gate_release_rx) = std_mpsc::sync_channel::<()>(1);
-    let node_gate = attempt.node.clone();
-    let gate_thread = std::thread::spawn(move || {
-        node_gate.with(|_| {
-            let _ = gate_entered_tx.try_send(());
-            gate_release_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("in-flight control RPC release timed out");
-        })
-    });
-    gate_entered_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("in-flight control RPC did not park inside NodeSlot.inner");
-
-    // Start Thread B applying rev (r0 + 2): Stage 1 bumps state.rev -> r0 + 2, then Stage 2
-    // blocks in NodeSlot::drain() waiting for the held node gate.
-    let mut drain = attempt.node.probes.told::<()>(Point::DrainWaits);
-    let slot_b = slot.clone();
-    let thread_b = std::thread::spawn(move || {
-        slot_b.apply(SlotEvent::Digest {
-            generation: 1,
-            digest: digest(r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"dns":{"forward":["r2.example"]}}"#),
-            links: &[],
-        })
-    });
-    drain.next().await;
-
-    // Let Thread A finish Stage 3 while Thread B is STILL blocked in drain(): Thread A must
-    // publish ONLY its own drained rev (r0 + 1), NEVER the undrained newer rev (r0 + 2).
-    publication.release();
-    assert!(matches!(thread_a.join().unwrap(), ApplyResult::Applied));
-    let mid_view = slot.view();
-    let NameVerdict::Answer = mid_view.judge_name("app.r1.example") else {
-        panic!("Thread A must publish its drained r1.example snapshot");
-    };
-    assert_eq!(
-        mid_view.rev,
-        r0 + 1,
-        "Thread A must publish only its own drained target_rev, not undrained newer state.rev"
-    );
-    assert_eq!(
-        mid_view.snapshot.digest.dns.forward,
-        vec!["r1.example".to_string()]
-    );
-
-    // Release in-flight control RPC so Thread B finishes drain() and publishes rev (r0 + 2).
-    gate_release_tx.send(()).unwrap();
-    assert!(gate_thread.join().unwrap().is_ok());
-    assert!(matches!(thread_b.join().unwrap(), ApplyResult::Applied));
-    let final_view = slot.view();
-    let NameVerdict::Answer = final_view.judge_name("app.r2.example") else {
-        panic!("Thread B must publish r2.example after drain");
-    };
-    assert_eq!(final_view.rev, r0 + 2);
-    assert_eq!(
-        final_view.snapshot.digest.dns.forward,
-        vec!["r2.example".to_string()]
-    );
-
-    slot.finish_close(attempt.teardown().revoke());
-}
-
 #[tokio::test]
-async fn undrained_netmap_does_not_leak_remembered_suffix_before_stage2_drain_f254() {
-    use concord_common::mesh::{NameClaim, NameClaimOutcome, resolve_name_claim};
-    use std::sync::mpsc as std_mpsc;
+async fn a_view_is_published_while_a_call_under_the_old_one_is_being_made() {
+    use std::sync::mpsc;
     use std::time::Duration;
 
-    use crate::remembered::StateFile;
+    use crate::attempt::GateReject;
+
     let tracked = crate::testing::Tracked::new();
-    let file = Arc::new(crate::remembered::testing::MemoryFile::default());
-    file.replace(br#"["old.example"]"#).unwrap();
-    let loaded = crate::remembered::read_state_file(&*file);
-    let tailnet = Tailnet::from_store(crate::remembered::SuffixStore::from_loaded(
-        file,
-        loaded,
-        Probes::default(),
-    ));
-    let slot = TailnetSlot::for_test(
-        tailnet,
-        PathBuf::new(),
-        DirReceipts::default(),
-        tracked.tasks.clone(),
-    );
-    let claims = slot.clone();
+    let slot = TailnetSlot::new_for_unit(Tailnet::ephemeral());
     let (attempt, _) = Attempt::new(1, &tracked.tasks);
-    attempt.node.launch(|| TestNode::idle().ready()).unwrap();
-    assert!(matches!(
-        slot.apply(SlotEvent::Start(StartRequest {
-            attempt: attempt.clone(),
-            gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
-            lease: StartLease::Current,
-        })),
-        ApplyResult::Started { generation: 1 }
-    ));
-    let r0 = slot.view().rev;
-    assert_eq!(claims.name("db.old.example"), NameClaim::Unsettled);
+    assert!(attempt.node.launch(|| TestNode::idle().ready()).is_some());
+    let started = slot.apply(SlotEvent::Start(StartRequest {
+        attempt: attempt.clone(),
+        gen_env: GenerationEnv::new(test_env(), SockOpts::default()),
+        lease: StartLease::Current,
+    }));
+    assert!(matches!(started, ApplyResult::Started { generation: 1 }));
+    let old = slot.view().rev;
 
-    // Hold the real node gate until the test releases it.
-    let (rpc_entered_tx, rpc_entered_rx) = std_mpsc::sync_channel::<()>(1);
-    let (rpc_release_tx, rpc_release_rx) = std_mpsc::sync_channel::<()>(1);
-    let node_rpc = attempt.node.clone();
-    let rpc_thread = std::thread::spawn(move || {
-        node_rpc.with(|_| {
-            let _ = rpc_entered_tx.try_send(());
-            rpc_release_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("control RPC release timed out");
-        })
-    });
-    rpc_entered_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("control RPC did not park inside NodeSlot.inner");
-
-    let mut drain = attempt.node.probes.told::<()>(Point::DrainWaits);
-    let slot_netmap = slot.clone();
-    let netmap_thread = std::thread::spawn(move || {
-        slot_netmap.apply(SlotEvent::Digest {
+    let call = attempt.node.probes.hold(Point::AdmittedCall);
+    let node = attempt.node.clone();
+    let making = std::thread::spawn(move || node.with_admitted_rev(old, |_| ()));
+    call.entered();
+    let (published, publication) = mpsc::channel();
+    let update = slot.clone();
+    let updating = std::thread::spawn(move || {
+        let applied = update.apply(SlotEvent::Digest {
             generation: 1,
             digest: digest(r#"{"state":"Running","self":{"id":"a","addrs":["100.64.0.1"]},"dns":{"forward":["new.example"]}}"#),
             links: &[],
-        })
+        });
+        let _ = published.send(matches!(applied, ApplyResult::Applied));
     });
-    drain.next().await;
-
-    // Before Stage 2 drain completes, the published view (rev r0) MUST still retain its
-    // snapshotted remembered suffixes so `db.old.example` stays Wait/Unsettled (never NotMine).
-    assert_eq!(slot.view().rev, r0);
     assert_eq!(
-        slot.view().judge_name("db.old.example"),
-        NameVerdict::Wait {
-            rev: r0,
-            guarded: false,
-        }
+        publication.recv_timeout(Duration::from_secs(2)),
+        Ok(true),
+        "the update waited for the call"
     );
-    assert_eq!(claims.name("db.old.example"), NameClaim::Unsettled);
-    assert_eq!(
-        resolve_name_claim(&claims, "db.old.example", Duration::from_millis(10)).await,
-        NameClaimOutcome::TimedOut,
-        "undrained Stage-1 suffix replacement must not flip published view to NotMine"
-    );
-
-    // Release control RPC so Stage 2 drain & Stage 3 publish complete; now `old.example` is NotMine.
-    rpc_release_tx.send(()).unwrap();
-    assert!(rpc_thread.join().unwrap().is_ok());
+    let view = slot.view();
     assert!(matches!(
-        netmap_thread.join().unwrap(),
-        ApplyResult::Applied
+        view.judge_name("db.new.example"),
+        NameVerdict::Answer
     ));
-    assert_eq!(slot.view().rev, r0 + 1);
-    assert_eq!(claims.name("db.old.example"), NameClaim::No);
-    assert_eq!(
-        resolve_name_claim(&claims, "db.old.example", Duration::from_millis(10)).await,
-        NameClaimOutcome::NotMine
-    );
-    assert_eq!(claims.name("db.new.example"), NameClaim::Yes);
 
+    call.release();
+    assert_eq!(making.join().unwrap(), Ok(()));
+    updating.join().unwrap();
+    let late = attempt.node.with_admitted_rev(old, |_| ());
+    assert_eq!(late, Err(GateReject::StaleRev));
+    assert_eq!(attempt.node.with_admitted_rev(view.rev, |_| ()), Ok(()));
     slot.finish_close(attempt.teardown().revoke());
 }
 

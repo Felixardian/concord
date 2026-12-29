@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use concord_common::mesh::MeshLogin;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -15,7 +16,7 @@ use super::{Actor, Open, Reach, Step, keys, until};
 use crate::digest::Digest;
 use crate::lock::{Credential, Untrusted, resign};
 use crate::state::Profile;
-use crate::types::{BackendState, ControlCommand, LoginPhase, NodeError, Secret};
+use crate::types::{BackendState, ControlCommand, NodeError, Secret};
 use crate::wire::register::{Login, User};
 
 /// Without a link by then the login shows as failed, though it goes on being tried: the bound
@@ -139,9 +140,9 @@ impl Actor {
         };
 
         let mut phase = if needed {
-            LoginPhase::Fetching
+            MeshLogin::Fetching
         } else {
-            LoginPhase::Idle
+            MeshLogin::Idle
         };
         let state = if needed {
             BackendState::NeedsLogin
@@ -174,12 +175,12 @@ impl Actor {
                 command = commands.recv() => match command {
                     Some(ControlCommand::Login(reply)) => {
                         let _ = reply.send(match phase {
-                            LoginPhase::Idle => Err(NodeError::NeedsLogin(
+                            MeshLogin::Idle => Err(NodeError::NeedsLogin(
                                 "tailscale node does not need a login".into(),
                             )),
                             _ => Ok(()),
                         });
-                        if matches!(phase, LoginPhase::Ready(_) | LoginPhase::Failed(_)) {
+                        if matches!(phase, MeshLogin::Ready(_) | MeshLogin::Failed(_)) {
                             return Ok(Step::SignIn { asked: true, fresh: true });
                         }
                     }
@@ -195,20 +196,20 @@ impl Actor {
                     // What is left is the wait for a network map, which is no part of a login.
                     if needed {
                         let starting = Digest::of_state(BackendState::Starting);
-                        self.publish(None, starting, LoginPhase::Idle, None).await;
+                        self.publish(None, starting, MeshLogin::Idle, None).await;
                     }
                     return Ok(Step::Follow(Box::new(joined)));
                 }
                 Some(progress) = heard.recv() => match progress {
                     Progress::Link(link) => {
                         deadline = None;
-                        phase = LoginPhase::Ready(link.expose().to_owned());
+                        phase = MeshLogin::Ready(link.expose().to_owned());
                         self.show_login(&phase);
                     }
                     Progress::Refused(why) => {
-                        if !matches!(phase, LoginPhase::Ready(_)) {
+                        if !matches!(phase, MeshLogin::Ready(_)) {
                             deadline = None;
-                            phase = LoginPhase::Failed(why);
+                            phase = MeshLogin::Failed(why);
                             self.show_login(&phase);
                         }
                     }
@@ -216,7 +217,7 @@ impl Actor {
                 },
                 () = until(deadline) => {
                     deadline = None;
-                    phase = LoginPhase::Failed(if trouble.is_empty() {
+                    phase = MeshLogin::Failed(if trouble.is_empty() {
                         format!("the control server sent no login link within {LINK_TIMEOUT:?}")
                     } else {
                         trouble.clone()
@@ -227,7 +228,7 @@ impl Actor {
         }
     }
 
-    fn show_login(&self, phase: &LoginPhase) {
+    fn show_login(&self, phase: &MeshLogin) {
         self.view.send_modify(|view| {
             view.login = phase.clone();
             if view.digest.state != BackendState::NeedsLogin {

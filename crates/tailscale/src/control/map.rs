@@ -276,7 +276,6 @@ fn merge_relays(current: &mut DerpMap, delta: DerpMap) {
     if let Some(mut regions) = delta.regions {
         regions.retain(|_, region| region.is_some());
         current.regions = Some(regions);
-        current.omit_default_regions = delta.omit_default_regions;
     }
     if let Some(mut params) = delta.home_params {
         if params.region_score.is_none() {
