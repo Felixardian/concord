@@ -901,7 +901,8 @@ profile; only a Stash `fake-ip-filter: []` marked `#!replace` empties the profil
 
 A profile puts modules in force under `mitm.modules`: each has a `name` and either `text` or a `path` inside the
 MITM directory (`mitm/` under the home directory), with `arguments` and `attachments` as `mitm.readModule` takes
-them. `mitm.module-policy` maps a module's policy names to the profile's outbounds; a name it does not map is taken
+them. A module's `user-agent` is sent in place of `global-ua` for its remote files and rule sets; modules that share a
+rule set name use the first one's. `mitm.module-policy` maps a module's policy names to the profile's outbounds; a name it does not map is taken
 as an outbound of that name, and a rule whose policy names none is left out, not sent to `MATCH`'s. The modules'
 rules go ahead of the profile's in module order, their rule sets become rule providers, their DNS and hosts entries
 edit the profile's, and their MITM lines follow the profile's; their `%INSERT%` hostnames come before the rest. A

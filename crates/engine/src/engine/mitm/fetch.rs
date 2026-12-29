@@ -35,6 +35,7 @@ struct RefreshJob {
     mitm: Arc<Mitm>,
     applied: Arc<Applied>,
     module_name: String,
+    user_agent: Option<String>,
     id: u64,
     cancel: CancellationToken,
 }
@@ -148,6 +149,7 @@ impl ResourceStore {
                 mitm: Arc::clone(&mitm),
                 applied: Arc::clone(applied),
                 module_name: module.spec.name.clone(),
+                user_agent: module.spec.user_agent.clone(),
                 id: *next_refresh_id,
                 cancel: CancellationToken::new(),
             };
@@ -172,7 +174,7 @@ impl ResourceStore {
         let downloads = tokio::select! {
             biased;
             () = job.cancel.cancelled() => return,
-            downloads = self.download_all(urls) => downloads,
+            downloads = self.download_all(urls, job.user_agent.as_deref()) => downloads,
         };
         let _gate = tokio::select! {
             biased;
@@ -209,7 +211,7 @@ impl ResourceStore {
 
     /// Downloads `urls` under one permit. A URL that cannot be fetched or spilled records why,
     /// and the others still install.
-    async fn download_all(&self, urls: Vec<String>) -> Vec<Download> {
+    async fn download_all(&self, urls: Vec<String>, user_agent: Option<&str>) -> Vec<Download> {
         let _permit = self.downloads.acquire().await;
         let staging = self.home.join(staging_dir());
         let mut downloads = Vec::with_capacity(urls.len());
@@ -219,10 +221,12 @@ impl ResourceStore {
                 state.next_request += 1;
                 state.next_request
             };
-            let fetched =
-                download_spilled_ok(&*self.fetcher, rule_set_request(&url), &self.home, &staging)
-                    .await
-                    .map_err(FetchFailure::of);
+            let mut resource = rule_set_request(&url);
+            let agent = user_agent.map(|agent| ("User-Agent".to_owned(), agent.to_owned()));
+            resource.headers.extend(agent);
+            let fetched = download_spilled_ok(&*self.fetcher, resource, &self.home, &staging)
+                .await
+                .map_err(FetchFailure::of);
             downloads.push(Download {
                 url,
                 request,

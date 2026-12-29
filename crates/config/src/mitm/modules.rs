@@ -94,6 +94,9 @@ pub struct ModuleSpec {
     /// By the relative path the module names, the file in the resources directory.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub attachments: BTreeMap<String, String>,
+    /// Sent for its remote files in place of `global-ua`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
     /// Off, it is read so that the files it reads are kept, and takes no effect.
     pub enabled: bool,
 }
@@ -106,6 +109,7 @@ impl Default for ModuleSpec {
             text: None,
             arguments: BTreeMap::new(),
             attachments: BTreeMap::new(),
+            user_agent: None,
             enabled: true,
         }
     }
@@ -279,9 +283,9 @@ impl Modules {
         for entry in &network.hosts {
             raw.hosts.insert(entry.domain.clone(), json!(entry.values));
         }
-        for set in rule_sets(self.in_force()) {
+        for (set, user_agent) in rule_sets(self.in_force()) {
             if !raw.rule_providers.contains_key(&set.name) {
-                let provider = provider_map(&set);
+                let provider = provider_map(&set, user_agent);
                 raw.rule_providers.insert(set.name, provider);
             }
         }
@@ -442,15 +446,25 @@ fn edit_list(map: &mut Map, key: &str, edit: &ListEdit) {
 
 /// The modules' rule sets, an inline set of one name gathering its lines from every module
 /// that writes it, as Surge adds up `[Ruleset]` sections of one name.
-fn rule_sets<'a>(modules: impl Iterator<Item = &'a AppliedModule>) -> Vec<RuleSetDef> {
-    let mut sets: Vec<RuleSetDef> = Vec::new();
+fn rule_sets<'a>(
+    modules: impl Iterator<Item = &'a AppliedModule>,
+) -> Vec<(RuleSetDef, Option<&'a str>)> {
+    let mut sets: Vec<(RuleSetDef, Option<&str>)> = Vec::new();
     let mut named: HashMap<&str, usize> = HashMap::new();
-    for set in modules.flat_map(|module| &module.def.rule_sets) {
+    let written = modules.flat_map(|module| {
+        let user_agent = module.spec.user_agent.as_deref();
+        module
+            .def
+            .rule_sets
+            .iter()
+            .map(move |set| (set, user_agent))
+    });
+    for (set, user_agent) in written {
         match named
             .get(set.name.as_str())
             .and_then(|&at| sets.get_mut(at))
         {
-            Some(known) => {
+            Some((known, _)) => {
                 if let (RuleSetSource::Inline { rules }, RuleSetSource::Inline { rules: more }) =
                     (&mut known.source, &set.source)
                 {
@@ -459,14 +473,14 @@ fn rule_sets<'a>(modules: impl Iterator<Item = &'a AppliedModule>) -> Vec<RuleSe
             }
             None => {
                 named.insert(&set.name, sets.len());
-                sets.push(set.clone());
+                sets.push((set.clone(), user_agent));
             }
         }
     }
     sets
 }
 
-fn provider_map(set: &RuleSetDef) -> Map {
+fn provider_map(set: &RuleSetDef, user_agent: Option<&str>) -> Map {
     let mut provider = Map::new();
     let mut put = |key: &str, value: Value| {
         provider.insert(key.to_string(), value);
@@ -482,6 +496,9 @@ fn provider_map(set: &RuleSetDef) -> Map {
             put("type", json!("http"));
             put("url", json!(url));
             put("format", json!(format));
+            if let Some(user_agent) = user_agent {
+                put("header", json!({"User-Agent": [user_agent]}));
+            }
             if let Some(interval) = interval {
                 put("interval", json!(interval));
             }

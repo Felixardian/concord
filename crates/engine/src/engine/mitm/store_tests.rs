@@ -65,6 +65,7 @@ struct Answers {
     entries: Mutex<BTreeMap<String, (u16, Vec<u8>)>>,
     hang: AtomicBool,
     calls: AtomicUsize,
+    headers: Mutex<Vec<Vec<(String, String)>>>,
     gate: Mutex<
         std::collections::VecDeque<(
             tokio::sync::oneshot::Sender<()>,
@@ -89,6 +90,7 @@ impl Fetcher for Answers {
         use tokio::io::AsyncWriteExt as _;
 
         self.calls.fetch_add(1, Ordering::SeqCst);
+        lock(&self.headers).push(request.headers.clone());
         let gate = lock(&self.gate).pop_front();
         if let Some((entered, release)) = gate {
             let _ = entered.send(());
@@ -1307,5 +1309,19 @@ async fn a_download_that_cannot_be_written_into_place_fails_the_refresh_and_keep
         std::fs::read(rig.dir.path().join(index_path())).unwrap(),
         index
     );
+    drop(rig.shutdown_into_dir().await);
+}
+
+#[tokio::test]
+async fn a_modules_files_are_fetched_as_the_user_agent_it_names() {
+    let rig = Rig::new();
+    rig.answers.set(URL, 200, b"v1");
+    let mut module = reading(&[URL], &[]);
+    module.spec.user_agent = Some("Mine/1".into());
+    rig.apply_modules(vec![module]).await;
+    rig.wait_idle().await;
+
+    let sent = ("User-Agent".to_owned(), "Mine/1".to_owned());
+    assert!(lock(&rig.answers.headers)[0].contains(&sent));
     drop(rig.shutdown_into_dir().await);
 }
