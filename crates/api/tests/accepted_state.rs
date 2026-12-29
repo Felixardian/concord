@@ -75,7 +75,7 @@ async fn replay_with(control: &Control, replay: Value) -> Result<ConfigApplyResu
 }
 
 async fn now(control: &Control, group: &str) -> Option<String> {
-    let groups = control.proxy_groups(Empty {}).await.unwrap();
+    let groups = control.proxy_groups(ListParams::default()).await.unwrap();
     groups
         .groups
         .into_iter()
@@ -139,7 +139,11 @@ async fn an_apply_0_1_1_saved_from_a_recipe_is_replayed() {
     replay(&control).await.unwrap();
     assert_eq!(general(&control).await["mode"], json!("global"));
     assert_eq!(now(&control, "Proxy").await.as_deref(), Some("a"));
-    let rules = control.rule_list(Empty {}).await.unwrap().rules;
+    let rules = control
+        .rule_list(ListParams::default())
+        .await
+        .unwrap()
+        .rules;
     assert_eq!(
         rules.first().map(|rule| rule.payload.as_str()),
         Some("a.example")

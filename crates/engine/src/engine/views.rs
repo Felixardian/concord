@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use concord_common::PacketBuf;
-use concord_common::RouteView;
 use concord_common::stream_buffer::StreamBuffer;
 use concord_common::sync::lock;
+use concord_common::{Excerpt, PacketBuf, RouteView};
 use concord_tun::Congestion;
 
 use super::{Applied, Engine};
@@ -11,7 +10,8 @@ use crate::faults::ServiceFault;
 use crate::lan;
 use crate::probe::{OutboundIpResult, ServiceItem};
 use crate::views::{
-    Capabilities, Features, GeneralView, MemoryDetail, MemoryStats, RuleView, TunView, WarningView,
+    Capabilities, Features, GeneralView, ListedRule, MemoryDetail, MemoryStats, RuleView, TunView,
+    WarningView,
 };
 
 impl Engine {
@@ -188,6 +188,27 @@ impl Engine {
                 miss_at: stats.miss_at,
             })
             .collect()
+    }
+
+    /// The excerpt of the rules, and how many its limit leaves out.
+    pub fn listed_rules(&self, of: &Excerpt) -> (Vec<ListedRule>, Option<u32>) {
+        let Some(runtime) = self.runtime() else {
+            return Default::default();
+        };
+        let rules = runtime.program.rules().enumerate();
+        let found = rules.filter(|(_, (rule, target))| {
+            [rule.type_name, rule.payload, target]
+                .iter()
+                .any(|text| of.has(text))
+        });
+        let (found, more) = of.take(found);
+        let found = found.into_iter().map(|(index, (rule, target))| ListedRule {
+            index,
+            kind: rule.type_name,
+            payload: rule.payload.to_string(),
+            target: target.to_string(),
+        });
+        (found.collect(), more)
     }
 
     pub fn set_rule_stats_enabled(&self, enabled: bool) {

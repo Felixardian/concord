@@ -23,6 +23,7 @@ impl From<&GroupView> for GroupInfo {
             kind: view.kind.display_name().to_string(),
             now: view.now.clone(),
             all: view.all.as_ref().map(names),
+            more: view.more,
             test_url: view.test_url.clone(),
             expected_status: view.expected_status.clone(),
             fixed: view.fixed.clone(),

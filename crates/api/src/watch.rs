@@ -128,10 +128,6 @@ pub fn profile_proxies(
     (proxies, states)
 }
 
-pub fn proxy_groups(engine: &Engine) -> ProxyGroups {
-    ProxyGroups::from(&engine.proxy_views())
-}
-
 /// What the client holds, to send only what differs.
 #[derive(Default)]
 struct ProxyMemo {
@@ -305,6 +301,7 @@ mod tests {
                 kind: concord_engine::GroupKind::Select,
                 now: Some(now.to_string()),
                 all: Some(members),
+                more: None,
                 test_url: String::new(),
                 expected_status: None,
                 fixed: None,

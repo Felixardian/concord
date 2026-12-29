@@ -74,18 +74,22 @@ impl Control {
         self.engine.disable_rules(updates);
     }
 
-    pub(super) async fn rule_list(&self, _params: Empty) -> Result<RuleList, ApiError> {
+    pub(super) async fn rule_list(&self, params: ListParams) -> Result<RuleList, ApiError> {
+        let of = convert::excerpt(&params);
+        let (rules, more) = self.engine.listed_rules(&of);
+        let rules = rules.into_iter().map(|rule| RuleEntry {
+            kind: rule.kind.to_string(),
+            payload: rule.payload,
+            target: rule.target,
+            index: if of.is_whole() {
+                None
+            } else {
+                u32::try_from(rule.index).ok()
+            },
+        });
         Ok(RuleList {
-            rules: self
-                .engine
-                .rules()
-                .into_iter()
-                .map(|rule| RuleEntry {
-                    kind: rule.kind,
-                    payload: rule.payload,
-                    target: rule.target,
-                })
-                .collect(),
+            rules: rules.collect(),
+            more,
         })
     }
 

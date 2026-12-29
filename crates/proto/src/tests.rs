@@ -240,6 +240,7 @@ fn payloads_follow_the_conventions() {
         kind: "Selector".into(),
         now: None,
         all: None,
+        more: None,
         test_url: String::new(),
         expected_status: None,
         fixed: None,

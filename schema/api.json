@@ -157,7 +157,7 @@
       "kind": "unary",
       "exec": "concurrent",
       "params": {
-        "$ref": "#/$defs/Empty"
+        "$ref": "#/$defs/ListParams"
       },
       "result": {
         "$ref": "#/$defs/ProxyGroups"
@@ -317,7 +317,7 @@
       "kind": "unary",
       "exec": "concurrent",
       "params": {
-        "$ref": "#/$defs/Empty"
+        "$ref": "#/$defs/ListParams"
       },
       "result": {
         "$ref": "#/$defs/RuleList"
@@ -2934,6 +2934,26 @@
         }
       }
     },
+    "ListParams": {
+      "type": "object",
+      "properties": {
+        "search": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "description": "`search` keeps the rows with this text in any case and `limit` that many of them, with the\nrest counted in `more`. Without either the answer is whole."
+    },
     "ProxyGroups": {
       "type": "object",
       "properties": {
@@ -2961,7 +2981,7 @@
         "groups",
         "nodes"
       ],
-      "description": "Group names in display order with `GLOBAL` first, the groups, and every\nnode a group can name."
+      "description": "Group names in display order with `GLOBAL` first, the groups, and every\nnode a group can name. `ListParams` cut each group's `all` by itself, and leave the\nnodes that are still in one."
     },
     "GroupInfo": {
       "type": "object",
@@ -2987,6 +3007,15 @@
           "items": {
             "type": "string"
           }
+        },
+        "more": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "How many members the `limit` left out of `all`."
         },
         "testUrl": {
           "type": "string"
@@ -3602,6 +3631,14 @@
           "items": {
             "$ref": "#/$defs/RuleEntry"
           }
+        },
+        "more": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         }
       },
       "required": [
@@ -3619,6 +3656,15 @@
         },
         "target": {
           "type": "string"
+        },
+        "index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The position in the whole list, given when only a part was asked for."
         }
       },
       "required": [

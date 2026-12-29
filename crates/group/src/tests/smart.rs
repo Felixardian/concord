@@ -103,7 +103,7 @@ async fn a_smart_group_is_named_smart_and_shows_its_pin_as_fixed() {
     assert_eq!(group.fixed(&group.members()), "b");
     let view = match rig
         .out
-        .views()
+        .views(&Excerpt::default())
         .proxies
         .into_iter()
         .find(|(key, _)| key.as_ref() == "s")

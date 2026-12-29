@@ -25,9 +25,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_common::sync::lock;
 use concord_common::{
-    Address, BoxStream, CoreEvent, DialCx, DialEnv, EventSink, FlowMeta, HostResolver, InboundInfo,
-    InboundKind, Initiator, IpVersion, LookupIps, Network, Outbound, OutboundInfo, OutboundKind,
-    PacketSession, ResourcePhase, SockOpts, SocketFactory,
+    Address, BoxStream, CoreEvent, DialCx, DialEnv, EventSink, Excerpt, FlowMeta, HostResolver,
+    InboundInfo, InboundKind, Initiator, IpVersion, LookupIps, Network, Outbound, OutboundInfo,
+    OutboundKind, PacketSession, ResourcePhase, SockOpts, SocketFactory,
 };
 use concord_config::proxy::{Capabilities, ProxyDef, ProxyParse, parse_proxy};
 use concord_config::{LoadOptions, Profile, load_str};

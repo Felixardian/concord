@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use concord_common::{Address, Network};
+use concord_common::{Address, Excerpt, Network};
 
 use crate::group::Group;
 use crate::health::HealthSnapshot;
@@ -18,15 +19,16 @@ fn node_view(leaf: &Leaf) -> NodeView {
 }
 
 impl Outbounds {
-    fn group_view(&self, group: &Arc<Group>) -> GroupView {
+    fn group_view(&self, group: &Arc<Group>, of: &Excerpt) -> GroupView {
         let flow = dummy_flow(Address::new("", 0), Network::Tcp);
         let members = group.members();
-        let listing = group.listing(&members);
+        let (listing, more) = group.listing(&members, of);
         let view = GroupView {
             name: group.name().clone(),
             kind: group.kind(),
             now: Some(group.now(&flow)),
             all: Some(listing),
+            more,
             test_url: group.url().to_string(),
             expected_status: Some(group.expected_text().to_string()),
             fixed: Some(group.fixed(&members)),
@@ -54,7 +56,10 @@ impl Outbounds {
         });
         let groups = self.groups().iter().map(|group| {
             let state = self.state_of(&Node::Group(group.clone()));
-            (ProxyView::Group(self.group_view(group)), state)
+            (
+                ProxyView::Group(self.group_view(group, &Excerpt::default())),
+                state,
+            )
         });
         leaves.chain(groups).collect()
     }
@@ -106,20 +111,28 @@ impl Outbounds {
     /// What `proxy.list` shows: group names in config order with the built-in
     /// `GLOBAL` first, and every routable name, where a provider's node wins a
     /// name it shares with a node of the profile.
-    pub fn views(&self) -> ProxyViews {
+    /// `of` picks from each group's members, and a node in none of them is left out.
+    pub fn views(&self, of: &Excerpt) -> ProxyViews {
         let groups = self.groups().iter().map(|group| group.name());
         let all = ProxyViews::order(groups, self.builtin_global());
 
-        let mut proxies: Vec<(Arc<str>, ProxyView)> = Vec::new();
-        self.visit_routable(|item| match &item {
-            Node::Leaf(leaf) => {
-                proxies.push((leaf.name().clone(), ProxyView::Node(node_view(leaf))))
-            }
-            Node::Group(group) => proxies.push((
-                group.name().clone(),
-                ProxyView::Group(self.group_view(group)),
-            )),
+        let (mut leaves, mut groups) = (Vec::new(), Vec::new());
+        self.visit_routable(|item| match item {
+            Node::Leaf(leaf) => leaves.push(leaf),
+            Node::Group(group) => groups.push(self.group_view(&group, of)),
         });
+        if !of.is_whole() {
+            let members = groups.iter().flat_map(|group| group.all.iter().flatten());
+            let members: HashSet<_> = members.collect();
+            leaves.retain(|leaf| members.contains(leaf.name()));
+        }
+        let leaves = leaves
+            .iter()
+            .map(|leaf| (leaf.name().clone(), ProxyView::Node(node_view(leaf))));
+        let groups = groups
+            .into_iter()
+            .map(|group| (group.name.clone(), ProxyView::Group(group)));
+        let proxies = leaves.chain(groups).collect();
         ProxyViews { all, proxies }
     }
 }

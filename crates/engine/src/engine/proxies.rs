@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use concord_common::{Change, Origin};
+use concord_common::{Change, Excerpt, Origin};
 use concord_group::{
     DelayTarget, DelayTest, NodeStateView, NodeView, ProxyView, ProxyViews, SelectError,
     SelectionStore, StatusRanges, TestUrl,
@@ -53,8 +53,12 @@ impl Engine {
     }
 
     pub fn proxy_views(&self) -> ProxyViews {
+        self.proxy_views_of(&Excerpt::default())
+    }
+
+    pub fn proxy_views_of(&self, of: &Excerpt) -> ProxyViews {
         self.outbounds()
-            .map(|outbounds| outbounds.views())
+            .map(|outbounds| outbounds.views(of))
             .unwrap_or_default()
     }
 

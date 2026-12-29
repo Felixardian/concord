@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::mesh::{MeshClaims, NameClaim, Refused};
-use concord_common::{Address, CoreError};
+use concord_common::{Address, CoreError, Excerpt};
 use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel};
 use concord_mesh::test_support::Point;
 use concord_test_support::{port_to_bind_later, tcp_echo};
@@ -356,7 +356,8 @@ async fn production_mesh_follows_engine_lifecycle_and_wires_tailscale_builtin() 
     assert!(runtime.outbounds.node("TAILSCALE").is_some());
     let all = runtime.outbounds.group("all").unwrap();
     let names: Vec<String> = all
-        .listing(&all.members())
+        .listing(&all.members(), &Excerpt::default())
+        .0
         .into_iter()
         .map(|name| name.to_string())
         .collect();

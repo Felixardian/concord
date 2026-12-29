@@ -138,7 +138,7 @@ macro_rules! with_methods {
             { kind: unary, fun: config_validate, name: "config.validate", exec: Concurrent, params: $crate::types::ConfigValidateParams, result: $crate::types::ConfigValidateResult, event: (), policy: None, cap: None }
             { kind: unary, fun: config_decrypt, name: "config.decrypt", exec: Concurrent, params: $crate::types::ConfigDecryptParams, result: $crate::types::TextResult, event: (), policy: None, cap: None }
 
-            { kind: unary, fun: proxy_groups, name: "proxy.groups", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::ProxyGroups, event: (), policy: None, cap: None }
+            { kind: unary, fun: proxy_groups, name: "proxy.groups", exec: Concurrent, params: $crate::types::ListParams, result: $crate::types::ProxyGroups, event: (), policy: None, cap: None }
             { kind: stream, fun: proxy_watch, name: "proxy.watch", exec: Inline, params: $crate::types::ProxyWatchParams, result: $crate::types::ProxyGroups, event: $crate::types::ProxyDelta, policy: Latest, cap: None }
             { kind: unary, fun: proxy_select, name: "proxy.select", exec: Concurrent, params: $crate::types::ProxySelectParams, result: $crate::types::ProxySelectResult, event: (), policy: None, cap: None }
             { kind: unary, fun: proxy_definition, name: "proxy.definition", exec: Concurrent, params: $crate::types::ProxyDefinitionParams, result: $crate::types::ProxyDefinition, event: (), policy: None, cap: None }
@@ -155,7 +155,7 @@ macro_rules! with_methods {
             { kind: unary, fun: provider_get, name: "provider.get", exec: Concurrent, params: $crate::types::ProviderNameParams, result: $crate::types::ProviderInfo, event: (), policy: None, cap: None }
             { kind: unary, fun: provider_update, name: "provider.update", exec: Concurrent, params: $crate::types::ProviderNameParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: provider_side_load, name: "provider.sideLoad", exec: Concurrent, params: $crate::types::ProviderSideLoadParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
-            { kind: unary, fun: rule_list, name: "rule.list", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::RuleList, event: (), policy: None, cap: None }
+            { kind: unary, fun: rule_list, name: "rule.list", exec: Concurrent, params: $crate::types::ListParams, result: $crate::types::RuleList, event: (), policy: None, cap: None }
             { kind: unary, fun: rule_match, name: "rule.match", exec: Concurrent, params: $crate::types::RuleMatchParams, result: $crate::types::RuleMatch, event: (), policy: None, cap: None }
             { kind: unary, fun: rule_set_dump, name: "ruleSet.dump", exec: Concurrent, params: $crate::types::RuleSetDumpParams, result: $crate::types::TextResult, event: (), policy: None, cap: None }
             { kind: unary, fun: rule_set_inspect, name: "ruleSet.inspect", exec: Concurrent, params: $crate::types::RuleSetCompileParams, result: $crate::types::RuleSetInfo, event: (), policy: None, cap: None }

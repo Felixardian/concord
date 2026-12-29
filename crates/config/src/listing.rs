@@ -30,6 +30,8 @@ pub struct GroupView {
     pub kind: GroupKind,
     pub now: Option<String>,
     pub all: Option<Vec<Arc<str>>>,
+    /// How many members an excerpt leaves out of `all`.
+    pub more: Option<u32>,
     pub test_url: String,
     pub expected_status: Option<String>,
     pub fixed: Option<String>,
@@ -371,6 +373,7 @@ impl<'a> Table<'a> {
             kind: def.kind,
             now,
             all: Some(all),
+            more: None,
             test_url: url.to_string(),
             expected_status: Some(def.expected_status.clone()),
             fixed: Some(fixed),

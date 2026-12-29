@@ -64,6 +64,8 @@ When a configured value cannot be honored, refuse it visibly, naming the entry a
 default only when the user chose it. Never silently substitute, drop, or keep running something other than what the
 UI shows.
 
+A key added to the parser, or a default that changes, goes into `docs/config.yaml` in the same change.
+
 ## Behaviour Against mihomo
 
 - Where Concord differs from mihomo in wire defaults, padding, framing, queue sizes or edge cases, align it to mihomo

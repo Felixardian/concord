@@ -95,7 +95,7 @@ To validate a profile without running it and print JSON warnings, run `concord -
 it as the Android build loads it).
 
 [docs/usage.md](docs/usage.md) covers building on Windows, running as a server, the home directory, geodata, reloading
-and dashboards.
+and dashboards. [docs/config.yaml](docs/config.yaml) explains every key a profile can hold.
 
 Applications can also embed Concord, as a child process on desktop or as `libconcord.so` on Android, and drive it
 through the JSON-RPC API. [FlClash](https://github.com/chen08209/FlClash) is built this way.

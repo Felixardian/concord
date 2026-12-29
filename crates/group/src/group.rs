@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use concord_common::sync::lock;
-use concord_common::{CoreError, FlowMeta, OutboundKind, is_refused};
+use concord_common::{CoreError, Excerpt, FlowMeta, OutboundKind, is_refused};
 use concord_config::group::GroupKind;
 use concord_config::members::{Selection, selected};
 use concord_platform::is_local_exhaustion;
@@ -426,11 +426,12 @@ impl Group {
         members.emptiness().listed(members.nodes(), fallback)
     }
 
-    pub fn listing(&self, members: &Members) -> Vec<Arc<str>> {
+    pub fn listing(&self, members: &Members, of: &Excerpt) -> (Vec<Arc<str>>, Option<u32>) {
         #[cfg(test)]
         LISTING_CALLS.with(|calls| calls.set(calls.get() + 1));
         let listed = self.listed(members);
-        listed.iter().map(|node| node.name().clone()).collect()
+        let names = listed.iter().map(Node::name);
+        of.take(names.filter(|name| of.has(name)).cloned())
     }
 
     pub fn pick(self: &Arc<Self>, flow: &FlowMeta, host: Option<&str>, touch: Touch) -> Pick {

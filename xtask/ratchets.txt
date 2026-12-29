@@ -20,7 +20,7 @@ string-errors crates/tls 1
 string-errors crates/tunnel 1
 string-errors tools/bench 88
 test-only crates/common 6
-test-only crates/config 1
+test-only crates/config 2
 test-only crates/dns 2
 test-only crates/engine 9
 test-only crates/group 47

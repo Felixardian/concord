@@ -102,7 +102,10 @@ impl Rig {
     }
 
     async fn groups(&self) -> ProxyGroups {
-        self.control.proxy_groups(Empty {}).await.unwrap()
+        self.control
+            .proxy_groups(ListParams::default())
+            .await
+            .unwrap()
     }
 
     fn profile(&self, name: &str) -> ProfileRef {
@@ -454,7 +457,11 @@ async fn an_apply_leaves_a_config_that_loads_alone() {
     control.config_apply(replay).await.unwrap();
     let general = control.config_general(Empty {}).await.unwrap();
     assert_eq!(general.mode, TunnelMode::Global);
-    let rules = control.rule_list(Empty {}).await.unwrap().rules;
+    let rules = control
+        .rule_list(ListParams::default())
+        .await
+        .unwrap()
+        .rules;
     let kinds: Vec<_> = rules
         .iter()
         .map(|rule| (rule.kind.as_str(), rule.payload.as_str()))
@@ -464,7 +471,7 @@ async fn an_apply_leaves_a_config_that_loads_alone() {
         [("Domain", "first.test"), ("Match", "")],
         "{kinds:?}"
     );
-    let groups = control.proxy_groups(Empty {}).await.unwrap();
+    let groups = control.proxy_groups(ListParams::default()).await.unwrap();
     assert!(groups.nodes.iter().any(|node| node.name == "a"));
     control.shutdown().await;
 
@@ -993,6 +1000,98 @@ async fn an_apply_does_not_wait_for_a_provider_download() {
             .is_err(),
         "the download has no outcome yet"
     );
+    rig.finish().await;
+}
+
+const LISTS: &str = "proxies:
+  - {name: tokyo-1, type: socks5, server: 192.0.2.1, port: 1}
+  - {name: tokyo-2, type: socks5, server: 192.0.2.2, port: 1}
+  - {name: osaka, type: socks5, server: 192.0.2.3, port: 1}
+proxy-groups:
+  - {name: S, type: select, proxies: [tokyo-1, tokyo-2, osaka]}
+  - {name: O, type: select, proxies: [osaka, S]}
+rules:
+  - DOMAIN,a.test,O
+  - DOMAIN-SUFFIX,Tokyo.test,S
+  - DOMAIN,b.test,O
+  - DOMAIN,tokyo.example,S
+  - MATCH,S
+";
+
+#[tokio::test]
+async fn a_client_that_asks_for_whole_lists_gets_the_answers_it_always_got() {
+    let rig = Rig::new().await;
+    rig.write_config(LISTS);
+    rig.apply().await.unwrap();
+    let whole = || serde_json::from_str::<ListParams>("{}").unwrap();
+
+    let rules = rig.control.rule_list(whole()).await.unwrap();
+    assert_eq!(
+        serde_json::to_string(&rules).unwrap(),
+        concat!(
+            r#"{"rules":[{"type":"Domain","payload":"a.test","target":"O"},"#,
+            r#"{"type":"DomainSuffix","payload":"tokyo.test","target":"S"},"#,
+            r#"{"type":"Domain","payload":"b.test","target":"O"},"#,
+            r#"{"type":"Domain","payload":"tokyo.example","target":"S"},"#,
+            r#"{"type":"Match","payload":"","target":"S"}]}"#,
+        )
+    );
+
+    let groups = rig.control.proxy_groups(whole()).await.unwrap();
+    assert_eq!(
+        serde_json::to_string(&groups).unwrap(),
+        concat!(
+            r#"{"order":["GLOBAL","S","O"],"groups":["#,
+            r#"{"name":"S","type":"Selector","now":"tokyo-1","all":["tokyo-1","tokyo-2","osaka"],"testUrl":"","hidden":false,"icon":"","emptyFallback":"COMPATIBLE"},"#,
+            r#"{"name":"O","type":"Selector","now":"osaka","all":["osaka","S"],"testUrl":"","hidden":false,"icon":"","emptyFallback":"COMPATIBLE"},"#,
+            r#"{"name":"GLOBAL","type":"Selector","now":"DIRECT","all":["DIRECT","REJECT","tokyo-1","tokyo-2","osaka","S","O"],"testUrl":"","hidden":true,"icon":"","emptyFallback":"COMPATIBLE"}"#,
+            r#"],"nodes":[{"name":"DIRECT","type":"Direct"},{"name":"REJECT","type":"Reject"},{"name":"REJECT-DROP","type":"RejectDrop"},"#,
+            r#"{"name":"COMPATIBLE","type":"Compatible"},{"name":"PASS","type":"Pass"},{"name":"PASS-RULE","type":"PassRule"},"#,
+            r#"{"name":"tokyo-1","type":"Socks5"},{"name":"tokyo-2","type":"Socks5"},{"name":"osaka","type":"Socks5"}]}"#,
+        )
+    );
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn part_of_a_list_says_how_much_more_there_is_and_where_a_rule_stands() {
+    let rig = Rig::new().await;
+    rig.write_config(LISTS);
+    rig.apply().await.unwrap();
+    let of = |search: Option<&str>, limit| ListParams {
+        search: search.map(str::to_owned),
+        limit,
+    };
+    let rules = async |of| {
+        let list = rig.control.rule_list(of).await.unwrap();
+        let rules = list.rules.into_iter();
+        let rules = rules.map(|rule| (rule.index, rule.payload));
+        (rules.collect::<Vec<_>>(), list.more)
+    };
+    let row = |index, payload: &str| (Some(index), payload.to_owned());
+    let (first, second) = (row(1, "tokyo.test"), row(3, "tokyo.example"));
+    assert_eq!(
+        rules(of(Some("TOKYO"), None)).await,
+        (vec![first.clone(), second], None)
+    );
+    assert_eq!(
+        rules(of(Some("tokyo"), Some(1))).await,
+        (vec![first], Some(1))
+    );
+    assert_eq!(rules(of(None, Some(0))).await, (vec![], Some(5)));
+
+    let list = rig.control.proxy_groups(of(Some("Tokyo"), Some(1)));
+    let list = list.await.unwrap();
+    assert_eq!(list.order, ["GLOBAL", "S", "O"]);
+    let members = |name: &str| {
+        let group = list.groups.iter().find(|group| group.name == name);
+        let group = group.unwrap();
+        (group.all.clone().unwrap(), group.more)
+    };
+    assert_eq!(members("S"), (vec!["tokyo-1".to_owned()], Some(1)));
+    assert_eq!(members("O"), (vec![], None));
+    let nodes: Vec<_> = list.nodes.iter().map(|node| &node.name).collect();
+    assert_eq!(nodes, ["tokyo-1"], "only those a group still lists");
     rig.finish().await;
 }
 
@@ -2572,7 +2671,7 @@ async fn a_connection_names_the_position_of_the_rule_that_decided_it() {
         );
         streams.push(stream);
     }
-    let rules = rig.control.rule_list(Empty::default()).await.unwrap();
+    let rules = rig.control.rule_list(ListParams::default()).await.unwrap();
     assert_eq!(
         rules.rules[1].kind, "DstPort",
         "the index points into rule.list"

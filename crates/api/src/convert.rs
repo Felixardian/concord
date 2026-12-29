@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use concord_common::{
-    Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, DnsRecord, EndReason,
+    Change, ConnEnd, ConnFailure, ConnRecord, ConnStep, ConnTiming, DnsRecord, EndReason, Excerpt,
     FailureKind, FindProcessMode as EngineLookup, LogLevel as EngineLevel,
     Network as EngineNetwork, Origin, StateChange, TunnelMode as EngineMode,
 };
@@ -16,11 +16,16 @@ use concord_proto::types::{
     Capabilities, ChangeOrigin, ConnectionEnd, ConnectionEndReason, ConnectionFailure,
     ConnectionFailureKind, ConnectionInfo, ConnectionTiming, CoreEvent, DelayRecord, DnsEntry,
     DnsQueryResult, DnsQuestion, DnsRecord as WireRecord, FaultReason, FaultService, Features,
-    FindProcessMode, GeneralState, LogLevel, Network, ProviderInfo, ProviderKind, ProxyState,
-    RuleMatch, RuleNeed, ServiceFault, StateChangeKind, TunState, TunnelMode, UnknownRule,
-    UrlHealth, UsageBatch, UsageEntry, Warning, WarningSubject,
+    FindProcessMode, GeneralState, ListParams, LogLevel, Network, ProviderInfo, ProviderKind,
+    ProxyState, RuleMatch, RuleNeed, ServiceFault, StateChangeKind, TunState, TunnelMode,
+    UnknownRule, UrlHealth, UsageBatch, UsageEntry, Warning, WarningSubject,
 };
 use serde_json::Value;
+
+pub fn excerpt(params: &ListParams) -> Excerpt {
+    let limit = params.limit.and_then(|limit| usize::try_from(limit).ok());
+    Excerpt::new(params.search.as_deref(), limit)
+}
 
 macro_rules! project_struct {
     ($vis:vis fn $name:ident($from:ident) -> $to:ident { $($field:ident $(: $value:expr)?),+ $(,)? }) => {

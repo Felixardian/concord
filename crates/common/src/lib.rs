@@ -11,6 +11,7 @@ pub mod clock;
 pub mod console;
 pub mod domain;
 pub mod escape;
+mod excerpt;
 pub mod meta;
 pub mod options;
 pub mod pressure;
@@ -91,6 +92,7 @@ pub const PRODUCT_NAME: &str = match option_env!("CONCORD_PRODUCT_NAME") {
 
 pub use addr::{Address, Host, IpVersion, Network, ip4p_target};
 pub use clock::ClockOffset;
+pub use excerpt::Excerpt;
 pub use meta::{
     DnsMode, FlowKey, FlowMeta, HttpFacts, InboundInfo, InboundKind, ProcessInfo, RouteState,
     Special, UdpFlow, next_conn,

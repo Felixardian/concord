@@ -45,8 +45,9 @@ impl Control {
         }
     }
 
-    pub(super) async fn proxy_groups(&self, _params: Empty) -> Result<ProxyGroups, ApiError> {
-        Ok(streams::proxy_groups(&self.engine))
+    pub(super) async fn proxy_groups(&self, params: ListParams) -> Result<ProxyGroups, ApiError> {
+        let views = self.engine.proxy_views_of(&convert::excerpt(&params));
+        Ok(ProxyGroups::from(&views))
     }
 
     pub(super) async fn proxy_watch(

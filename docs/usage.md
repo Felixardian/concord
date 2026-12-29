@@ -34,7 +34,8 @@ concord run -c config.yaml
 
 Concord loads the profile, opens the listeners it declares (`mixed-port`, `port`, `socks-port`, `redir-port`,
 `tproxy-port`, `tun`, `listeners`, `tunnels`, `ss-config`, `vmess-config`) and logs to standard error at the profile's
-`log-level`. Ctrl-C or SIGTERM stops it. `-f` is accepted for `-c`, as mihomo spells it.
+`log-level`. Ctrl-C or SIGTERM stops it. `-f` is accepted for `-c`, as mihomo spells it. [config.yaml](config.yaml)
+explains every key a profile can hold.
 
 TUN needs the privileges the platform requires to create a device and change routes.
 

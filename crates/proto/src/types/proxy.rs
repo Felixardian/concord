@@ -21,6 +21,9 @@ dto! {
         pub now: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub all: Option<Vec<String>>,
+        /// How many members the `limit` left out of `all`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub more: Option<u32>,
         pub test_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expected_status: Option<String>,
@@ -32,7 +35,8 @@ dto! {
     }
 
     /// Group names in display order with `GLOBAL` first, the groups, and every
-    /// node a group can name.
+    /// node a group can name. `ListParams` cut each group's `all` by itself, and leave the
+    /// nodes that are still in one.
     pub struct ProxyGroups {
         pub order: Vec<String>,
         pub groups: Vec<GroupInfo>,

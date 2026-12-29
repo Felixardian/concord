@@ -2,6 +2,8 @@
 
 pub mod base;
 pub mod builtin;
+#[cfg(test)]
+mod config_doc_tests;
 pub mod congestion;
 pub mod crypt;
 pub mod dns;

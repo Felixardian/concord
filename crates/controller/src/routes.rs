@@ -5,8 +5,8 @@ use std::time::Duration;
 use concord_api::{Control, ControlService, DelayTarget, Delivery, Origin, Reload};
 use concord_common::Tasks;
 use concord_proto::types::{
-    ConnectionCloseParams, DelayRunEvent, DnsQueryParams, Empty, ProviderKind, ProxySelectParams,
-    ProxyStatesParams,
+    ConnectionCloseParams, DelayRunEvent, DnsQueryParams, Empty, ListParams, ProviderKind,
+    ProxySelectParams, ProxyStatesParams,
 };
 use concord_proto::{ApiError, ErrorData, MAX_MESSAGE};
 use futures_util::StreamExt;
@@ -104,7 +104,11 @@ impl Routes {
     }
 
     async fn catalog(&self) -> Option<Catalog> {
-        let groups = self.control.proxy_groups(Empty {}).await.ok()?;
+        let groups = self
+            .control
+            .proxy_groups(ListParams::default())
+            .await
+            .ok()?;
         let states = self
             .control
             .proxy_states(ProxyStatesParams::default())

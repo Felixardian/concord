@@ -207,10 +207,15 @@ dto! {
         pub kind: String,
         pub payload: String,
         pub target: String,
+        /// The position in the whole list, given when only a part was asked for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub index: Option<u32>,
     }
 
     pub struct RuleList {
         pub rules: Vec<RuleEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub more: Option<u32>,
     }
 
     /// `host` is not dialled; the rules' lookup of it is a connection's own.

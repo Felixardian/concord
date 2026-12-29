@@ -1206,7 +1206,11 @@ rules:
     )
     .await;
     for _ in 0..200 {
-        let groups = rig.control.proxy_groups(Empty {}).await.unwrap();
+        let groups = rig
+            .control
+            .proxy_groups(ListParams::default())
+            .await
+            .unwrap();
         if provider_nodes(&groups) == ["one"] {
             break;
         }
@@ -1239,7 +1243,11 @@ rules:
     };
     assert!(delta.nodes.iter().any(|node| node.name == "two"));
     assert!(delta.removed.iter().any(|name| name == "one"));
-    let groups = rig.control.proxy_groups(Empty {}).await.unwrap();
+    let groups = rig
+        .control
+        .proxy_groups(ListParams::default())
+        .await
+        .unwrap();
     assert_eq!(provider_nodes(&groups), ["two"]);
     let provider = rig.call("GET", "/providers/proxies/sub", None).await.json();
     assert_eq!(provider["proxies"][0]["name"], "two");
@@ -2355,7 +2363,11 @@ rules:
     )
     .await;
     for _ in 0..200 {
-        let groups = rig.control.proxy_groups(Empty {}).await.unwrap();
+        let groups = rig
+            .control
+            .proxy_groups(ListParams::default())
+            .await
+            .unwrap();
         if provider_nodes(&groups) == ["one"] {
             break;
         }

@@ -1,0 +1,2561 @@
+# Every key Concord reads, with what it does. This is a reference, not a recommended profile: do not
+# run it whole. Copy the parts you need; a profile needs few of them.
+#
+# A key written plainly shows its default, so leaving it out changes nothing. The entries of
+# `proxies`, `proxy-providers`, `proxy-groups`, `rule-providers`, `rules`, `sub-rules`, `listeners`
+# and `tunnels` are examples instead: by default there are none. A key commented out without a
+# space, as in `#listen:`, is an example too: remove the `#` and put in your own value.
+#
+# The public DNS services in the DNS examples are real. Every other server, password, key and
+# address is a placeholder to replace, unless it is a default. `file.md#heading` names a section of
+# another file in this directory. Paths are relative to the home directory and cannot leave it: see
+# usage.md#the-home-directory.
+
+# --------------------------------------------------------------------------------------------------
+# General
+# --------------------------------------------------------------------------------------------------
+
+# --- Local proxy ports ---
+
+# Port that takes both HTTP and SOCKS connections. 0 opens none, here and for the ports below.
+# Android skips ports below 1024.
+mixed-port: 0
+#mixed-port: 7890
+
+# HTTP proxy port.
+port: 0
+
+# SOCKS4 and SOCKS5 proxy port.
+socks-port: 0
+
+# Port for TCP that your firewall redirects here. Linux, Android and macOS only; Linux needs root or
+# CAP_NET_ADMIN.
+redir-port: 0
+
+# Port for TCP and UDP that your firewall sends here with TPROXY. Linux and Android only.
+tproxy-port: 0
+
+# Let other devices use the ports above. When false they listen on 127.0.0.1 only.
+allow-lan: false
+
+# Address the ports listen on while `allow-lan` is true; `*` is every address.
+bind-address: "*"
+#bind-address: 192.168.1.2
+
+# Clients that may connect to the HTTP and SOCKS ports, as ranges. An empty list admits nobody. Does
+# not cover `redir-port` and `tproxy-port`; for `listeners` see `users` there.
+lan-allowed-ips: [0.0.0.0/0, "::/0"]
+
+# Clients turned away even when `lan-allowed-ips` has them.
+#lan-disallowed-ips: [192.168.1.100/32]
+
+# Users of the HTTP and SOCKS ports, as `user:password`. An empty list asks for no password.
+# `redir-port` and `tproxy-port` never ask for one.
+authentication: []
+#authentication: ["alice:password"]
+
+# Clients that need no password.
+#skip-auth-prefixes: [127.0.0.0/8, "::1/128"]
+
+# --- Routing and connections ---
+
+# How connections are routed:
+#   rule    by `rules`
+#   global  all through what is selected in the group GLOBAL
+#   direct  all directly
+mode: rule
+
+# Least serious messages to log: debug, info, warning, error, or silent for none.
+log-level: info
+
+# Use IPv6. When false, names get no IPv6 addresses. `dns.ipv6` is a separate switch.
+ipv6: true
+
+# Measure a node's delay without the time taken to connect to it, by timing a second request.
+unified-delay: false
+
+# Connect to all addresses of a server at once and keep the first that answers, rather than trying
+# them in turn. Useful when some of them are often unreachable.
+tcp-concurrent: false
+
+# When to find out which program opened a connection: `strict` only when a rule needs it, `always`
+# for every connection, `off` never, so PROCESS rules do not match.
+find-process-mode: strict
+
+# Network interface outgoing connections use. Empty follows the system's default route. HarmonyOS
+# ignores it, here, on nodes and in `mesh`.
+interface-name: ""
+#interface-name: en0
+
+# Firewall mark of outgoing connections, 0 for none. Linux and Android only.
+routing-mark: 0
+
+# Seconds a TCP connection is idle before it is probed, and between probes. 0 means 300 and 75.
+keep-alive-idle: 0
+keep-alive-interval: 0
+
+# Send no such probes. Android never sends them.
+disable-keep-alive: false
+
+# --- Downloads and geodata ---
+
+# User-Agent of the downloads of providers and geodata.
+global-ua: clash.meta/1.10.0
+
+# Skip downloading a provider that has not changed, when its server says so.
+etag-support: true
+
+# Update the geodata files on a schedule.
+geo-auto-update: false
+
+# Hours between those updates.
+geo-update-interval: 24
+
+# Where geodata files are downloaded from. Each is fetched when a rule first needs it; see
+# usage.md#geodata.
+geox-url:
+  # Countries of addresses, for GEOIP.
+  mmdb: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb
+  # Network operators of addresses, for IP-ASN.
+  asn: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb
+  # Domain categories, for GEOSITE.
+  geosite: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat
+
+# `geodata-mode`, `geodata-loader`, `geosite-matcher` and `geox-url.geoip` are accepted and have no
+# effect: see compatibility.md#how-unsupported-input-is-handled.
+
+# --- Dashboard: used by `concord run`; an app that embeds Concord has its own way in ---
+
+# Address of the REST API that dashboards connect to. Empty opens none.
+external-controller: ""
+#external-controller: 127.0.0.1:9090
+
+# Password of that API. Set one whenever other devices can reach the address.
+secret: ""
+
+# Which web pages may call the API.
+external-controller-cors:
+  # Origins allowed, `*` for any; an empty list also allows any.
+  allow-origins: ["*"]
+  # Let pages from public sites reach the API on a private address.
+  allow-private-network: true
+
+# Directory with a dashboard, served at /ui/. Concord does not download one: see
+# usage.md#dashboards.
+#external-ui: ui
+
+# Subdirectory of `external-ui` to serve.
+#external-ui: ui
+#external-ui-name: zashboard
+
+# --- Memory watchdog: see compatibility.md#deliberate-differences ---
+
+# Free memory, and close connections if that is not enough, before the system runs out. Any of the
+# three keys below turns it on as well. macOS needs `memory-limit`.
+memory-watchdog: false
+
+# Memory Concord may use, in bytes. 0 goes by what the system has left.
+memory-limit: 0
+#memory-limit: 209715200
+
+# How far from the limit it steps in, in bytes. 0 means 5 MiB with `memory-limit`, and 32 to 128 MiB
+# by use without.
+memory-safety-margin: 0
+
+# Free memory but never close connections.
+memory-report-only: false
+
+# --------------------------------------------------------------------------------------------------
+# DNS
+# --------------------------------------------------------------------------------------------------
+
+dns:
+  # Use the servers below. When false, names are looked up with the system's DNS servers, and the
+  # server lists, `listen`, `enhanced-mode` and `use-system-hosts` have no effect.
+  enable: false
+
+  # Address where other programs can send DNS queries, over UDP and TCP. Empty opens none; `:1053`
+  # listens on every address. The TUN answers DNS without it. Android skips ports below 1024.
+  listen: ""
+  #listen: 127.0.0.1:1053
+
+  # Firewall mark of the `listen` sockets, 0 for none. Linux and Android only.
+  listen-routing-mark: 0
+
+  # What an app gets when it asks for a name:
+  #   redir-host  the real address; Concord remembers its name, so domain rules still match
+  #   fake-ip     a placeholder address at once; the name is looked up only when it is needed
+  #   normal      the real address, and the name is not remembered
+  enhanced-mode: redir-host
+  #enhanced-mode: fake-ip
+
+  # Answer IPv6 (AAAA) queries. When false they get an empty answer. The top-level `ipv6` must be
+  # true as well.
+  ipv6: false
+
+  # How long a connection waits for the name's IPv6 address once it has the IPv4 one, in
+  # milliseconds. Raise it if IPv6 addresses are often missed. 0 means 100.
+  ipv6-timeout: 100
+
+  # Answer from the top-level `hosts`. Connections use `hosts` whatever this says.
+  use-hosts: true
+
+  # Read the system's hosts file as well.
+  use-system-hosts: true
+
+  # --- Servers ---
+
+  # The servers asked for every name nothing below covers. All are asked at once and the first good
+  # answer is used. Your list replaces the default one.
+  nameserver:
+    - https://doh.pub/dns-query
+    - tls://223.5.5.5:853
+  # The forms a server can take, here and in every other server list. `dhcp://` and `ts://` servers:
+  # see compatibility.md#partial-support.
+  #nameserver:
+  #  - 8.8.8.8                       # plain DNS over UDP, port 53; the same as udp://8.8.8.8:53
+  #  - tcp://8.8.8.8                 # DNS over TCP, port 53
+  #  - tls://dns.google              # DNS over TLS, port 853
+  #  - https://dns.google/dns-query  # DNS over HTTPS, port 443; http:// goes unencrypted
+  #  - quic://dns.adguard-dns.com    # DNS over QUIC, port 853
+  #  - system                        # the system's DNS servers
+  #  - rcode://refused               # asks nobody and answers with this code: success, refused,
+  #                                  # name_error, server_failure, format_error, not_implemented
+  #  - et://office                   # names of the EasyTier network the node `office` joined
+  # Options follow a `#` and are joined with `&`. For udp, tcp, tls, quic, https and http servers
+  # one of them may be a bare name, which says how to reach the server: a node, a group, a network
+  # interface or RULES. Of several only the last counts, and it goes before `respect-rules`. The
+  # system's servers are always asked directly; write `system://` to give them the other options.
+  #nameserver:
+  #  - https://dns.google/dns-query#Proxy          # through this node or group, or, when there is
+  #                                                # none of that name, this network interface
+  #  - https://dns.google/dns-query#RULES          # through whatever the rules pick
+  #  - https://dns.google/dns-query#h3=true        # https:// only: HTTP/3 and nothing else,
+  #                                                # whatever `prefer-h3` says
+  #  - https://dns.google/dns-query#Proxy&h3=true  # both
+  #  - tls://192.0.2.53#skip-cert-verify=true      # accept any certificate, which is unsafe
+  #  - tls://192.0.2.53#name-cert-verify=dns.example.com  # the name its certificate must have
+  #  - tls://dns.example.com#disable-reuse=true    # tls:// only: a new connection for each query
+  #  - 8.8.8.8#ecs=203.0.113.0/24                  # send this client subnet if the query has none
+  #  - 8.8.8.8#ecs=203.0.113.0/24&ecs-override=true  # send it in place of any the query has
+  #  - 8.8.8.8#disable-ipv6=true                   # no IPv6 answers; disable-ipv4 for no IPv4 ones
+  #  - 8.8.8.8#disable-qtype-65=true               # no answers of this record type, by number
+
+  # Servers that look up the host names in the other server lists. Each must itself be given by IP
+  # address, as in tls://223.5.5.5, or be `system`. The list cannot be empty.
+  default-nameserver:
+    - 114.114.114.114
+    - 223.5.5.5
+    - 8.8.8.8
+    - 1.0.0.1
+
+  # Other servers for some names; they replace `nameserver` and `fallback` there. A key is a domain,
+  # a `geosite:` category or a `rule-set:` of the domain kind; commas join several. A value is one
+  # server or a list.
+  #nameserver-policy:
+  #  www.example.com: 192.0.2.53
+  #  "+.example.org,+.example.net": [192.0.2.53, 192.0.2.54]
+  #  "geosite:cn,private": https://doh.pub/dns-query
+  #  "rule-set:office": system
+
+  # Servers that look up the addresses of your proxy servers. Without it `nameserver` does. Set it
+  # when `nameserver` is reached through a proxy, which cannot connect before its own name is known.
+  #proxy-server-nameserver:
+  #  - https://doh.pub/dns-query
+
+  # As `nameserver-policy`, for proxy servers' names. Needs `proxy-server-nameserver`.
+  #proxy-server-nameserver: [https://doh.pub/dns-query]
+  #proxy-server-nameserver-policy:
+  #  "+.example.com": 192.0.2.53
+
+  # Servers for the names of connections that go out DIRECT. Without it `nameserver` is asked.
+  #direct-nameserver:
+  #  - system
+
+  # Let `nameserver-policy` choose the servers for DIRECT names too. Matters only with
+  # `direct-nameserver` set.
+  direct-nameserver-follow-policy: false
+
+  # Send queries to `nameserver`, `nameserver-policy` and `fallback` servers through the outbound
+  # the rules pick for them, instead of directly. Needs `proxy-server-nameserver`.
+  respect-rules: false
+  #respect-rules: true
+  #proxy-server-nameserver: [https://doh.pub/dns-query]
+
+  # Ask https:// servers over HTTP/3 and HTTP/2 together and stay with the faster one.
+  prefer-h3: false
+
+  # --- Fallback ---
+
+  # Servers whose answer is used when `nameserver` fails or `fallback-filter` rejects its answer.
+  # Use it when `nameserver` returns wrong addresses for some names.
+  #fallback:
+  #  - https://dns.google/dns-query
+  #  - tls://1.1.1.1:853
+
+  # Ask `fallback` only when it is needed, rather than together with `nameserver`. Fewer queries,
+  # but names that need it take longer.
+  fallback-lazy-query: false
+
+  # When to use `fallback`. Read only when `fallback` is set. The defaults differ from mihomo's: see
+  # compatibility.md#deliberate-differences.
+  fallback-filter:
+    # Reject a `nameserver` address outside the country `geoip-code`. Private addresses pass.
+    geoip: false
+    # Two-letter country code. While it is empty, `geoip: true` does nothing.
+    geoip-code: ""
+    #geoip-code: CN
+    # Reject `nameserver` addresses in these ranges.
+    ipcidr: []
+    #ipcidr: [240.0.0.0/4]
+    # Names that always go to `fallback`.
+    #domain: [+.example.com]
+    # Categories of names that always go to `fallback`.
+    geosite: []
+    #geosite: [gfw]
+
+  # --- Fake IP: used when `enhanced-mode` is `fake-ip` ---
+
+  # IPv4 range the placeholder addresses come from. Change it if your network uses this range.
+  fake-ip-range: 198.18.0.1/16
+
+  # The same for IPv6. Empty gives no IPv6 placeholders. Needs both `ipv6` switches.
+  fake-ip-range6: ""
+  #fake-ip-range6: fdfe:dcba:9876::1/64
+
+  # Names picked out for `fake-ip-filter-mode`: domains, `geosite:` categories, `rule-set:` names.
+  # Add names whose apps need the real address, such as LAN devices. Your list replaces this one,
+  # which lets Windows see that it is online and is not mihomo's: see
+  # compatibility.md#deliberate-differences.
+  #   www.example.com  this name only
+  #   *.example.com    one label in front of it
+  #   .example.com     every name under it, but not itself
+  #   +.example.com    itself and every name under it
+  fake-ip-filter:
+    - dns.msftncsi.com
+    - www.msftncsi.com
+    - www.msftconnecttest.com
+  #fake-ip-filter: ["+.lan", "geosite:private", "rule-set:office"]
+
+  # How `fake-ip-filter` is read:
+  #   blacklist  the names in it get real addresses, all others placeholders
+  #   whitelist  the names in it get placeholders, all others real addresses
+  #   rule       it holds domain rules ending in fake-ip or real-ip; the first match decides, and a
+  #              name no rule matches gets a placeholder
+  fake-ip-filter-mode: blacklist
+  #fake-ip-filter-mode: rule
+  #fake-ip-filter:
+  #  - DOMAIN-SUFFIX,lan,real-ip
+  #  - RULE-SET,office,real-ip
+  #  - MATCH,fake-ip
+
+  # How long apps may keep a placeholder address, in seconds; at least 1.
+  fake-ip-ttl: 1
+
+  # Do not remember the names of real addresses given out in fake-ip mode. Connections to them then
+  # match domain rules only if the sniffer finds the name.
+  fake-ip-disable-mapping: false
+
+  # --- Cache ---
+
+  # Which answers to drop when the cache is full: `lru` the ones unused for longest, `arc` also
+  # keeps those asked for often. Empty means lru.
+  cache-algorithm: ""
+
+  # Answers each cache holds; `nameserver`, `default-nameserver`, `proxy-server-nameserver` and
+  # `direct-nameserver` have one each. 0 means 4096, or 1024 in an iOS VPN.
+  cache-max-size: 0
+
+# --------------------------------------------------------------------------------------------------
+# Hosts
+# --------------------------------------------------------------------------------------------------
+
+# Fixed answers for names, ahead of DNS. A name may start with `*.` for one label or `+.` for itself
+# and every name under it. A name given another name for a node's `server`: see
+# compatibility.md#routing.
+#hosts:
+#  router.example.com: 192.168.1.1
+#  nas.example.com: [192.168.1.2, "fd00::2"]
+#  www.example.net: www.example.com     # use the other name's address
+#  me.example.com: lan                  # this device's own addresses
+#  "+.corp.example.com": script:corp    # ask the `dns` script `corp`, declared in `mitm.script`
+#mitm:
+#  enable: true                         # scripts run only with this on
+#  decrypt-tls: false                   # not needed for a `dns` script
+#  script:
+#    - corp = type=dns,script-path=corp.js
+
+# --------------------------------------------------------------------------------------------------
+# TUN
+# --------------------------------------------------------------------------------------------------
+
+# A virtual network interface that takes the traffic of the whole system. It needs administrator or
+# root rights. On Android and iOS the app sets up the interface and most of these keys do not apply.
+# `stack`, `gso-max-size`, `recvmsgx`, `sendmsgx` and `processors-per-channel` are accepted and have
+# no effect: see compatibility.md#partial-support.
+tun:
+  enable: false
+
+  # Name of the interface; empty picks one. macOS takes only names like utun9.
+  device: ""
+  #device: utun9
+
+  # Largest packet of the interface, in bytes, 576 to 65535. 0 means 9000.
+  mtu: 0
+
+  # Send the system's traffic to the interface. When false you add the routes yourself.
+  auto-route: true
+
+  # Follow the system's default interface for outgoing connections, so they do not come back into
+  # the TUN. Used when the top-level `interface-name` is empty.
+  auto-detect-interface: true
+
+  # Close the ways around the TUN: on Linux block IPv4 or IPv6 when the TUN does not carry it, on
+  # Windows stop DNS queries on other interfaces as well. No effect on macOS.
+  strict-route: false
+
+  # DNS servers whose queries Concord answers itself, as `address:port`; `any` is every address, and
+  # `tcp://` in front takes queries over TCP.
+  dns-hijack: ["0.0.0.0:53"]
+  #dns-hijack: ["any:53", "tcp://any:53"]
+
+  # Seconds an idle UDP session is kept. 0 means 300, and less for some ports: see
+  # compatibility.md#deliberate-differences.
+  udp-timeout: 0
+
+  # How TCP to local apps paces itself: cubic, reno or bbr. Empty means cubic.
+  congestion-controller: ""
+
+  # Answer pings here instead of passing them on to their target.
+  disable-icmp-forwarding: false
+
+  # Accepted for compatibility; Linux uses offload whenever it can: see
+  # compatibility.md#partial-support.
+  #gso: true
+
+  # --- Which addresses go through the TUN; needs `auto-route` ---
+
+  # Only these ranges. Empty takes everything.
+  route-address: []
+  #route-address: [0.0.0.0/1, 128.0.0.0/1, "::/1", "8000::/1"]
+
+  # All but these ranges.
+  route-exclude-address: []
+  #route-exclude-address: [192.168.0.0/16, "fc00::/7"]
+
+  # The older spelling of the two keys above; their ranges are added to them.
+  inet4-route-address: []
+  inet6-route-address: []
+  inet4-route-exclude-address: []
+  inet6-route-exclude-address: []
+
+  # --- Which traffic goes through the TUN; Linux only ---
+
+  # Only traffic that arrives on these interfaces, or all but it. Use one of the two.
+  include-interface: []
+  exclude-interface: []
+  #include-interface: [lo, br-lan]
+
+  # Only programs of these users, by number, or all but theirs.
+  include-uid: []
+  exclude-uid: []
+  #exclude-uid: [1000]
+
+  # Leave out traffic from or to these ports.
+  exclude-src-port: []
+  exclude-dst-port: []
+  #exclude-dst-port: [22]
+
+  # --- Redirection by the kernel; desktop Linux only, needs `auto-route` ---
+
+  # Hand TCP over with nftables or iptables, which is faster, above all for a router. Limits: see
+  # compatibility.md#partial-support.
+  auto-redirect: false
+
+  # Only devices with these MAC addresses, or all but them. Needs `auto-redirect`.
+  include-mac-address: []
+  exclude-mac-address: []
+  #enable: true
+  #auto-redirect: true
+  #exclude-mac-address: ["02:00:00:00:00:01"]
+
+  # Take addresses from `rule-providers` of the ipcidr kind: only those in the first list, or all
+  # but those in the second. Needs `auto-redirect`. The top-level `routing-mark` must then be 0 or
+  # equal to `auto-redirect-output-mark`.
+  route-address-set: []
+  route-exclude-address-set: []
+  #auto-redirect: true
+  #route-exclude-address-set: [private-ip]
+
+  # Firewall marks and the rule priority used with the two sets above. Change them if other software
+  # uses the same numbers. 0 means 0x2023, 0x2024 and 32768.
+  auto-redirect-input-mark: 0
+  auto-redirect-output-mark: 0
+  auto-redirect-iproute2-fallback-rule-index: 0
+
+# --------------------------------------------------------------------------------------------------
+# Sniffer
+# --------------------------------------------------------------------------------------------------
+
+# Reads the domain out of the first bytes of a connection, so that domain rules match apps that
+# connect to an address.
+sniffer:
+  enable: false
+
+  # What to look for and on which ports. A type without `ports` uses 80 for HTTP and 443 for the
+  # others. Nothing is read while this and `sniffing` are empty.
+  sniff: {}
+  #sniff:
+  #  HTTP:
+  #    ports: [80, 8080-8880]
+  #    override-destination: false    # for this type, instead of the key below
+  #  TLS:
+  #    ports: [443, 8443]
+  #  QUIC:
+  #    ports: [443]
+
+  # Connect to the domain found rather than to the address the app asked for. When false the domain
+  # is used only to match rules.
+  override-destination: true
+
+  # Look also at connections whose name came from DNS in redir-host mode.
+  force-dns-mapping: true
+
+  # Look at connections made to an address with no name known.
+  parse-pure-ip: true
+
+  # Look also at connections to these names. Same forms as in `hosts`; `geosite:` and `rule-set:`
+  # work too.
+  force-domain: []
+  #force-domain: [+.example.com]
+
+  # Names to ignore when they are what was found.
+  skip-domain: []
+  #skip-domain: [+.push.example.com]
+
+  # Leave out connections from or to these addresses: ranges, `geoip:` countries, `rule-set:` names.
+  #skip-src-address: [192.168.0.3/32]
+  #skip-dst-address: [192.0.2.0/24, "geoip:cn", "rule-set:private-ip"]
+
+  # The older spelling of `sniff`, read only while `sniff` is empty: the types, and the ports for
+  # all of them.
+  #sniffing: [tls, http]
+  port-whitelist: []
+  #sniffing: [tls, http]
+  #port-whitelist: [80, 443, 8000-9999]
+
+# --------------------------------------------------------------------------------------------------
+# Time
+# --------------------------------------------------------------------------------------------------
+
+# Take the time from a server, for protocols that fail when the system clock is wrong.
+ntp:
+  enable: false
+  server: time.apple.com
+  port: 123
+  # Minutes between checks.
+  interval: 30
+  # Node or group to ask through. Empty asks directly.
+  dialer-proxy: ""
+  # Set the system clock too. Needs administrator or root rights.
+  write-to-system: false
+
+# --------------------------------------------------------------------------------------------------
+# What is kept across restarts
+# --------------------------------------------------------------------------------------------------
+
+profile:
+  # The nodes picked in groups.
+  store-selected: true
+  # The placeholder addresses of fake-ip mode, so apps that remember one still connect.
+  store-fake-ip: false
+
+# --------------------------------------------------------------------------------------------------
+# Certificates and experiments
+# --------------------------------------------------------------------------------------------------
+
+# Certificate authorities to trust besides the built-in ones, as files or PEM text. The older
+# spelling `custom-certifactes` works too, and those of both are trusted. The other keys of `tls`
+# have no effect: see compatibility.md#partial-support.
+#tls:
+#  custom-certificates:
+#    - certs/ca.pem
+
+experimental:
+  # Connect to an IPv6 address that carries an IPv4 address and port (IP4P) as that IPv4 address.
+  dialer-ip4p-convert: false
+
+# --------------------------------------------------------------------------------------------------
+# Mesh
+# --------------------------------------------------------------------------------------------------
+
+# Joins this device to a Tailscale network. Send traffic there with the policy `TAILSCALE`. Not in
+# mihomo, which has a node type instead: see compatibility.md#deliberate-differences.
+mesh:
+  tailscale:
+    enable: false
+    # Name of this device in the network. Empty uses the device's own.
+    hostname: ""
+    # Key to join with. Without one, Concord gives a link to sign in with.
+    auth-key: ""
+    #auth-key: tskey-auth-example
+    # Server that runs the network, such as your own Headscale. Empty is Tailscale's.
+    control-url: ""
+    #control-url: https://headscale.example.com
+    # Directory for the device's identity.
+    state-dir: ""
+    #state-dir: tailscale
+    # Remove the device from the network soon after it goes offline.
+    ephemeral: false
+    # Reach the subnets other devices share.
+    accept-routes: false
+    # Device whose Internet access to use: its name or address, or `auto:any`. Empty uses none.
+    exit-node: ""
+    # Reach your own LAN directly while an exit node is in use.
+    exit-node-allow-lan-access: false
+    # Node or group to reach Tailscale's servers through. Direct links to devices do not use it.
+    dialer-proxy: ""
+    # Network interface and firewall mark for its traffic, instead of the top-level ones.
+    interface-name: ""
+    routing-mark: 0
+    # Ports on this device the network may connect to; each leads to the same port on 127.0.0.1.
+    # `concord run` only. TCP port 1 cannot be used.
+    #inbound:
+    #  tcp: [22, 8080]
+    #  udp: [5353]
+
+# --------------------------------------------------------------------------------------------------
+# Nodes
+# --------------------------------------------------------------------------------------------------
+
+# The servers traffic can go through. Copy an entry and put in what your server's owner gave you.
+# Most profiles get their nodes from `proxy-providers` instead.
+#
+# The first entries explain the keys many types share: every node, TLS, transports,
+# multiplexing and XHTTP. After them each type shows only its own keys, and takes the shared ones
+# its first line names.
+proxies:
+  # --- Keys of every node ---
+
+  - name: Every node                # must be unique, and is what groups and rules refer to
+    type: ss                        # the protocol
+    server: server.example.com      # name or address
+    port: 8388
+    cipher: aes-128-gcm
+    password: password
+    # Carry UDP. Without it, UDP routed to this node is refused. hysteria, hysteria2, tuic,
+    # shadowquic and openvpn always carry UDP; http and ssh never do.
+    udp: false
+    # Which addresses of `server` to use: dual, ipv4, ipv6, ipv4-prefer or ipv6-prefer.
+    ip-version: dual
+    # Node or group to reach the server through.
+    dialer-proxy: ""
+    # Network interface and firewall mark of its connections, instead of the top-level ones.
+    interface-name: ""
+    routing-mark: 0
+    # TCP Fast Open: send data with the first packet. The server and the network must allow it.
+    tfo: false
+    # Multipath TCP, for a server that has it.
+    mptcp: false
+
+  # --- TLS ---
+
+  # vmess, vless, trojan, anytls and the other types that say so take these keys. `tls` itself is
+  # for vmess, vless, socks5, http and gost-relay; the others always use TLS. vmess and vless write
+  # the name as `servername`, the others as `sni`.
+  - name: TLS
+    type: vmess
+    server: server.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    cipher: auto
+    tls: true                       # false when left out
+    # Name to ask for and to check the certificate against. Empty uses `server`.
+    servername: ""
+    # Protocols to offer, such as h2 and http/1.1. Leave it out unless the server needs others.
+    #alpn: [h2, http/1.1]
+    # Browser whose TLS handshake to imitate: chrome, firefox, safari, ios, android, edge, 360, qq,
+    # random or none. Older names: see compatibility.md#partial-support.
+    client-fingerprint: ""
+    #client-fingerprint: chrome
+    # Accept any certificate, which lets anyone in between read the traffic.
+    skip-cert-verify: false
+    # Check the certificate against this name instead of the one asked for.
+    name-cert-verify: ""
+    # Accept only the certificate with this SHA-256, in hex.
+    fingerprint: ""
+    # Certificate and key to show a server that asks for them, as files or PEM text.
+    #certificate: certs/client.crt
+    #private-key: certs/client.key
+    # Encrypted ClientHello: hides the name asked for.
+    ech-opts:
+      enable: false
+      # Base64 config from the server. Empty looks it up in DNS.
+      config: ""
+      # Name to look it up under instead of the server name.
+      query-server-name: ""
+
+  # One of the next three can take the place of ordinary TLS.
+  # REALITY, on vmess, vless and trojan. The first two values come from the server.
+  - name: REALITY
+    type: vless
+    server: server.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    servername: www.example.com     # a name the server accepts
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      short-id: "0123456789abcdef"
+      # Offer the post-quantum key exchange.
+      support-x25519mlkem768: false
+  # ShadowTLS, on vmess, vless, trojan and anytls: the handshake is one with a real website.
+  - name: ShadowTLS
+    type: vless
+    server: server.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    servername: www.example.com
+    shadow-tls-opts:
+      password: password
+      version: 2                    # 1, 2 or 3, as on the server
+  # JLS, on the same types: only a client with the password is answered by the server.
+  - name: JLS
+    type: vless
+    server: server.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    servername: www.example.com
+    jls-opts:
+      username: alice
+      password: password
+
+  # --- Transports: `network` on vmess, vless and trojan ---
+
+  # Leave `network` out for plain TCP. trojan takes ws, httpupgrade, grpc and xhttp only.
+  - name: WebSocket
+    type: vmess
+    server: server.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    cipher: auto
+    tls: true
+    network: ws                     # httpupgrade is the same with `v2ray-http-upgrade: true`
+    ws-opts:
+      path: /
+      headers:
+        Host: www.example.com
+      # Bytes of data to send with the first request, and the header that carries them. Without a
+      # header they go in the path.
+      max-early-data: 0
+      early-data-header-name: ""
+      #max-early-data: 2048
+      #early-data-header-name: Sec-WebSocket-Protocol
+      # Use a plain HTTP upgrade, as V2Ray's httpupgrade, and send data before it is answered.
+      v2ray-http-upgrade: false
+      v2ray-http-upgrade-fast-open: false
+  - name: gRPC
+    type: vless
+    server: server.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    network: grpc
+    grpc-opts:
+      grpc-service-name: example    # as on the server
+      grpc-user-agent: ""
+      # Seconds between checks that the connection is alive. 0 sends none.
+      ping-interval: 0
+      # When to open another connection: up to `max-connections`, once each carries `min-streams`;
+      # or once each carries `max-streams`. All 0 uses one connection.
+      max-connections: 0
+      min-streams: 0
+      max-streams: 0
+  - name: HTTP/2
+    type: vmess
+    server: server.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    cipher: auto
+    tls: true                       # h2 needs it
+    network: h2
+    h2-opts:
+      host: [www.example.com]       # one is picked at random for each connection
+      path: /
+  - name: HTTP
+    type: vmess
+    server: server.example.com
+    port: 80
+    uuid: 00000000-0000-4000-8000-000000000001
+    cipher: auto
+    network: http
+    http-opts:
+      method: GET
+      path: [/, /video]             # one is picked at random, as with the headers
+      headers:
+        Host: [www.example.com]
+        Connection: [keep-alive]
+
+  # XHTTP. Servers understand the last part of these keys only when it is set there too.
+  - name: XHTTP
+    type: vless
+    server: server.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    alpn: [h2]                      # h3 runs it over QUIC, http/1.1 over HTTP/1.1
+    network: xhttp
+    xhttp-opts:
+      path: /
+      host: ""                      # empty uses the TLS name
+      # How uploads are sent: packet-up in many requests, which any CDN passes; stream-up in one
+      # long request; stream-one together with the download. auto is stream-one or stream-up with
+      # REALITY and packet-up without.
+      mode: auto
+      headers: {}
+      # Leave out the header that makes the upload look like gRPC.
+      no-grpc-header: false
+      # Random padding of each request, in bytes. A range like this can be given for each number
+      # below as well.
+      x-padding-bytes: 100-1000
+      # Largest upload request, in bytes, and the least time between two, in milliseconds.
+      sc-max-each-post-bytes: "1000000"
+      sc-min-posts-interval-ms: "30"
+      # Receive window of each stream, in bytes. 0 uses the built-in size.
+      max-receive-buffer-per-stream: 0
+      # Sharing of connections; "0" is no limit. Set one of the first two.
+      reuse-settings:
+        max-concurrency: "0"        # streams at once on a connection
+        max-connections: "0"        # connections
+        c-max-reuse-times: "0"      # times a connection is used
+        h-max-request-times: "0"    # requests on a connection
+        h-max-reusable-secs: "0"    # seconds a connection is used
+        h-keep-alive-period: 0      # seconds between checks; 0 the usual ones, -1 none
+      # Another place for the padding, instead of the Referer header.
+      x-padding-obfs-mode: false
+      x-padding-placement: queryInHeader  # or header, query, cookie
+      x-padding-key: x_padding
+      x-padding-header: X-Padding
+      x-padding-method: ""          # empty for repeated X, or tokenish
+      # Where the session, the upload's number and its data go.
+      session-placement: path       # or query, header, cookie
+      session-key: ""               # its name there; empty uses the usual one
+      session-table: ""             # characters of a session: uuid, hex, Base62, or your own
+      session-length: ""            # 16-32 with `session-table`
+      seq-placement: path           # or query, header, cookie
+      seq-key: ""
+      uplink-data-placement: body   # or header, cookie
+      uplink-data-key: ""
+      uplink-chunk-size: ""         # bytes in one header or cookie
+      uplink-http-method: POST
+      # Download over another connection. Whatever is left out is as for the upload; it takes
+      # path, host, headers, reuse-settings, max-receive-buffer-per-stream, and the server and TLS
+      # keys.
+      #download-settings:
+      #  server: cdn.example.com
+      #  port: 443
+      #  tls: true
+      #  servername: cdn.example.com
+      #  alpn: [h2]
+      #  path: /
+      #  host: cdn.example.com
+      #  headers: {X-Example: "1"}
+      #  client-fingerprint: chrome
+      #  skip-cert-verify: false
+      #  name-cert-verify: ""
+      #  fingerprint: ""
+      #  max-receive-buffer-per-stream: 0
+      #  reuse-settings: {max-concurrency: 16-32}
+
+  # --- Multiplexing: `smux` ---
+
+  # Carry many connections over few, for a sing-box or mihomo server with it turned on. It saves
+  # handshakes and can slow large downloads. Usually on ss, vmess, vless or trojan.
+  - name: Multiplexing
+    type: vmess
+    server: server.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    cipher: auto
+    smux:
+      enabled: true                 # false when left out
+      protocol: h2mux               # or smux, yamux
+      # As in `grpc-opts`, except that all 0 is 8 streams for each connection.
+      max-connections: 0
+      min-streams: 0
+      max-streams: 0
+      # Pad the first packets. The server must do so too.
+      padding: false
+      # Send UDP outside it.
+      only-tcp: false
+      # Send at a fixed speed: see compatibility.md#partial-support.
+      brutal-opts:
+        enabled: false
+        up: ""                      # speeds as `50 Mbps`; a bare number is Mbps
+        down: ""
+
+  # --- Shadowsocks ---
+
+  - name: ss
+    type: ss
+    server: server.example.com
+    port: 8388
+    # aes-128-gcm, aes-256-gcm, chacha20-ietf-poly1305, xchacha20-ietf-poly1305, none, or one of
+    # 2022-blake3-aes-128-gcm, 2022-blake3-aes-256-gcm and 2022-blake3-chacha20-poly1305, whose
+    # password is a Base64 key of the cipher's length. The older ctr, cfb and ccm ciphers and
+    # rc4-md5 work too.
+    cipher: 2022-blake3-aes-128-gcm
+    password: AAAAAAAAAAAAAAAAAAAAAA==
+    udp: true
+    # Send UDP inside TCP, for networks that block or slow UDP. The version is 1 or 2.
+    udp-over-tcp: false
+    udp-over-tcp-version: 1
+  # Plugins, set as on the server. `client-fingerprint` applies to those that use TLS.
+  - name: ss obfs
+    type: ss
+    server: server.example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: password
+    plugin: obfs
+    plugin-opts:
+      mode: tls                     # or http
+      host: www.example.com         # bing.com when left out
+  - name: ss v2ray-plugin
+    type: ss
+    server: server.example.com
+    port: 443
+    cipher: aes-128-gcm
+    password: password
+    client-fingerprint: ""
+    plugin: v2ray-plugin            # gost-plugin takes the same, but not the two last keys
+    plugin-opts:
+      mode: websocket
+      host: www.example.com         # bing.com when left out
+      path: /
+      headers: {}
+      mux: true
+      # TLS, and the keys of the TLS entry above that the plugin takes.
+      tls: true                     # false when left out
+      skip-cert-verify: false
+      name-cert-verify: ""
+      fingerprint: ""
+      #certificate: certs/client.crt
+      #private-key: certs/client.key
+      ech-opts: {enable: false, config: "", query-server-name: ""}
+      v2ray-http-upgrade: false
+      v2ray-http-upgrade-fast-open: false
+  - name: ss shadow-tls
+    type: ss
+    server: server.example.com
+    port: 443
+    cipher: aes-128-gcm
+    password: password
+    client-fingerprint: chrome
+    plugin: shadow-tls
+    plugin-opts:
+      host: www.example.com         # the website whose handshake is used
+      password: password
+      version: 2                    # 1, 2 or 3
+      alpn: [h2, http/1.1]
+      skip-cert-verify: false
+      name-cert-verify: ""
+      fingerprint: ""
+      #certificate: certs/client.crt
+      #private-key: certs/client.key
+  - name: ss jls
+    type: ss
+    server: server.example.com
+    port: 443
+    cipher: aes-128-gcm
+    password: password
+    plugin: jls
+    plugin-opts:
+      host: www.example.com
+      username: alice
+      password: password
+      #alpn: [h2, http/1.1]
+
+  # --- VMess: also the TLS, `network` and `smux` keys ---
+
+  - name: vmess
+    type: vmess
+    server: server.example.com
+    port: 10086
+    uuid: 00000000-0000-4000-8000-000000000001
+    alterId: 0                      # above 0 only for very old servers
+    cipher: auto                    # or none, zero, aes-128-gcm, chacha20-poly1305, aes-128-cfb
+    udp: true
+    # How UDP is packed: xudp, packetaddr, or empty for neither. `xudp` and `packet-addr` are the
+    # older switches for the same.
+    packet-encoding: ""
+    xudp: false
+    packet-addr: false
+    # Hide the length of what is sent. The second needs a server that supports it.
+    global-padding: false
+    authenticated-length: false
+
+  # --- VLESS: also the TLS, `network` and `smux` keys ---
+
+  - name: vless
+    type: vless
+    server: server.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    udp: true
+    flow: ""
+    #flow: xtls-rprx-vision
+    # Encryption of VLESS itself, as text from the server. Empty or none leaves it to TLS.
+    encryption: ""
+    # As in vmess, except that empty means xudp.
+    packet-encoding: ""
+    xudp: false
+    packet-addr: false
+
+  # --- Trojan: also the TLS, `network` and `smux` keys ---
+
+  - name: trojan
+    type: trojan
+    server: server.example.com
+    port: 443
+    password: password
+    sni: www.example.com
+    udp: true
+    # The extra Shadowsocks layer of trojan-go servers.
+    ss-opts:
+      enabled: false
+      method: aes-128-gcm           # or aes-256-gcm, chacha20-ietf-poly1305
+      password: ""
+
+  # --- AnyTLS: also the TLS keys ---
+
+  - name: anytls
+    type: anytls
+    server: server.example.com
+    port: 443
+    password: password
+    sni: www.example.com
+    udp: true
+    # Seconds between looks for unused connections, and how long one may stay unused. 5 or less
+    # means 30.
+    idle-session-check-interval: 30
+    idle-session-timeout: 30
+    # Unused connections to keep all the same.
+    min-idle-session: 0
+    # Open a new connection every time.
+    disable-reuse: false
+    # Name of the client software to report.
+    #client-metadata: example/1.0
+
+  # --- Hysteria 2: also the TLS keys but `client-fingerprint` ---
+
+  - name: hysteria2
+    type: hysteria2
+    server: server.example.com
+    port: 443
+    password: password
+    sni: www.example.com
+    # Your connection's speed. A direction with one keeps to it whatever gets lost; empty finds the
+    # speed by itself. `50 Mbps`, or a bare number of Mbps.
+    up: ""
+    down: ""
+    #up: 50 Mbps
+    #down: 200 Mbps
+    # Disguise the traffic: salamander or gecko, as on the server.
+    obfs: ""
+    #obfs: salamander
+    #obfs-password: password
+    # Smallest and largest packets of gecko, in bytes.
+    #obfs: gecko
+    #obfs-password: password
+    #obfs-min-packet-size: 512
+    #obfs-max-packet-size: 1200
+    # Seconds to connect. 0 means the usual limit.
+    handshake-timeout: 0
+    # When finding the speed by itself: how eagerly (standard, conservative or aggressive), and how
+    # many packets to start with, 0 for 32.
+    bbr-profile: standard
+    cwnd: 0
+    # Largest UDP packet in one piece, in bytes. 0 means 1197.
+    udp-mtu: 0
+    # Receive windows in bytes, for each stream and for the connection. 0 means 8 MiB and 20 MiB.
+    # Raise them for fast links with long delays.
+    initial-stream-receive-window: 0
+    max-stream-receive-window: 0
+    initial-connection-receive-window: 0
+    max-connection-receive-window: 0
+  # Change ports now and then, against blocking by port. The server must take all of them.
+  - name: hysteria2 ports
+    type: hysteria2
+    server: server.example.com
+    ports: 20000-30000,40000        # used instead of `port`
+    hop-interval: "30"              # seconds between changes, at least 5; or a range, as 15-45
+    password: password
+  # Reach a server without a public address, through a meeting point (see `hysteria2-realm` under
+  # `listeners`). Not with `ports` or `dialer-proxy`.
+  - name: hysteria2 realm
+    type: hysteria2
+    server: server.example.com
+    port: 443
+    password: password
+    sni: www.example.com
+    realm-opts:
+      enable: true
+      server-url: https://realm.example.com
+      token: token
+      realm-id: home
+      stun-servers: [stun.example.com:3478]
+      # TLS keys for the meeting point.
+      sni: ""
+      skip-cert-verify: false
+      name-cert-verify: ""
+      fingerprint: ""
+      #alpn: [h2]
+      #certificate: certs/client.crt
+      #private-key: certs/client.key
+
+  # --- TUIC: also the TLS keys but `client-fingerprint` ---
+
+  - name: tuic
+    type: tuic
+    server: server.example.com
+    port: 443
+    # Version 5. A version 4 server takes `token` instead of these two.
+    uuid: 00000000-0000-4000-8000-000000000001
+    password: password
+    sni: www.example.com
+    alpn: [h3]
+    # Address to use instead of looking up `server`.
+    ip: ""
+    # Send UDP as separate packets (native) or in streams (quic), which lose none but are slower.
+    udp-relay-mode: native
+    # Carry UDP inside a TCP connection. The version is 1 or 2.
+    udp-over-stream: false
+    udp-over-stream-version: 1
+    # cubic, new_reno, bbr, bbr_meta_v1 or bbr_meta_v2. The next two are for bbr, as in hysteria2.
+    congestion-controller: cubic
+    bbr-profile: standard
+    cwnd: 0
+    # Milliseconds between signs of life, and to wait for the server.
+    heartbeat-interval: 10000
+    request-timeout: 8000
+    # Send data before the server has answered.
+    fast-open: false
+    # Do not send a name. This also turns off the certificate check.
+    disable-sni: false
+    # Connections open at once. 0 means 100.
+    max-open-streams: 0
+    # Receive windows in bytes, for each stream and for the connection. 0 means 15 MiB and 64 MiB.
+    recv-window-conn: 0
+    recv-window: 0
+    # Do not look for the largest packet the network takes.
+    disable-mtu-discovery: false
+    # Largest UDP packet and QUIC datagram, in bytes. 0 means 1252 and 1400, and 1400 is the most.
+    max-udp-relay-packet-size: 0
+    max-datagram-frame-size: 0
+  - name: tuic v4
+    type: tuic
+    server: server.example.com
+    port: 443
+    token: token
+    sni: www.example.com
+
+  # --- Hysteria 1: also the TLS keys but `client-fingerprint` ---
+
+  - name: hysteria
+    type: hysteria
+    server: server.example.com
+    port: 443                       # or `ports`, as in hysteria2
+    #ports: 20000-30000
+    #hop-interval: 10               # seconds
+    auth-str: password
+    #auth: cGFzc3dvcmQ=             # the same as Base64; used instead of `auth-str`
+    sni: www.example.com
+    alpn: [hysteria]
+    # Your connection's speed; both are needed. A bare number is Mbps.
+    up: 50 Mbps
+    down: 200 Mbps
+    # The older spelling, in Mbps. When set they are used instead.
+    up-speed: 0
+    down-speed: 0
+    protocol: udp                   # or wechat-video; `obfs-protocol` is the older spelling
+    obfs-protocol: ""
+    obfs: ""                        # password that hides the traffic, as on the server
+    fast-open: false
+    # As in tuic.
+    recv-window-conn: 0
+    recv-window: 0
+    disable-mtu-discovery: false
+
+  # --- ShadowQUIC ---
+
+  - name: shadowquic
+    type: shadowquic
+    server: server.example.com
+    port: 443
+    username: alice
+    password: password
+    sni: www.example.com            # the website the server passes itself off as
+    alpn: [h3]
+    quic-versions: [v1]
+    # Carry UDP in streams rather than separate packets.
+    udp-over-stream: false
+    # Milliseconds between signs of life. 0 sends none.
+    keep-alive-interval: 0
+    # As in hysteria2.
+    up: ""
+    down: ""
+    # As in tuic, except that 0 connections means 1024.
+    congestion-controller: cubic
+    bbr-profile: standard
+    cwnd: 0
+    max-open-streams: 0
+    recv-window-conn: 0
+    recv-window: 0
+    disable-mtu-discovery: false
+    max-datagram-frame-size: 0
+
+  # --- SOCKS5 and HTTP: also the TLS keys but `alpn`, `client-fingerprint` and `ech-opts` ---
+
+  # socks5 ignores `sni` as well: the certificate must be for `server`, or for `name-cert-verify`.
+  - name: socks5
+    type: socks5
+    server: server.example.com
+    port: 1080
+    username: ""
+    password: ""
+    udp: true
+    tls: false
+  - name: http
+    type: http
+    server: server.example.com
+    port: 8080
+    username: ""
+    password: ""
+    headers: {}                     # extra headers of each request to the proxy
+    tls: false
+    sni: ""
+
+  # --- Snell ---
+
+  - name: snell
+    type: snell
+    server: server.example.com
+    port: 44046
+    psk: password
+    version: 4                      # 1 to 6, as on the server; 1 when left out
+    udp: true                       # from version 3 on
+    # Ask the server to keep connections for reuse: see compatibility.md#partial-support.
+    reuse: false
+    client-fingerprint: ""          # for the shadow-tls and jls modes
+    obfs-opts:
+      mode: http                    # or tls, shadow-tls, jls; none when `obfs-opts` is left out
+      host: www.example.com         # bing.com when left out
+    #obfs-opts:
+    #  mode: shadow-tls             # takes the keys of the ss plugin of that name, as does jls
+    #  host: www.example.com
+    #  password: password
+    #  version: 2
+  - name: snell v6
+    type: snell
+    server: server.example.com
+    port: 44046
+    psk: long-password              # 12 to 255 bytes
+    version: 6
+    mode: default                   # or unshaped, unsafe-raw
+    userkey: ""                     # key of one user, on a server with several
+
+  # --- ShadowsocksR ---
+
+  - name: ssr
+    type: ssr
+    server: server.example.com
+    port: 8388
+    cipher: chacha20-ietf
+    password: password
+    obfs: tls1.2_ticket_auth        # or plain, http_simple, http_post, random_head
+    obfs-param: ""
+    # origin, auth_sha1_v4, auth_aes128_md5, auth_aes128_sha1, auth_chain_a or auth_chain_b.
+    protocol: auth_aes128_md5
+    protocol-param: ""
+    udp: true
+
+  # --- Mieru ---
+
+  - name: mieru
+    type: mieru
+    server: server.example.com
+    port: 2999
+    #port-range: 2090-2099          # used instead of `port`
+    transport: TCP                  # or UDP
+    username: alice
+    password: password
+    udp: true
+    # How many connections share one: MULTIPLEXING_OFF, _LOW, _MIDDLE or _HIGH.
+    multiplexing: MULTIPLEXING_LOW
+    # HANDSHAKE_NO_WAIT sends data before the server has answered.
+    handshake-mode: HANDSHAKE_STANDARD
+    traffic-pattern: ""             # text from the mieru tools
+
+  # --- SSH ---
+
+  - name: ssh
+    type: ssh
+    server: server.example.com
+    port: 22
+    username: alice
+    # Use a password, a key or both. The key is a file or PEM text.
+    password: password
+    #private-key: keys/id_ed25519
+    #private-key-passphrase: password
+    # Keys the server may have; without any, every server is trusted. RSA keys do not work here.
+    #host-key:
+    #  - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+    #host-key-algorithms: [ssh-ed25519]
+
+  # --- WireGuard ---
+
+  - name: wireguard
+    type: wireguard
+    server: server.example.com
+    port: 51820
+    # This device's addresses in the tunnel.
+    ip: 172.16.0.2/32
+    ipv6: fd00::2/128
+    private-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=  # the server's
+    #pre-shared-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    udp: true
+    # Three bytes some servers, such as Cloudflare WARP, expect.
+    #reserved: [209, 98, 59]
+    # Largest packet, in bytes. 0 means 1408.
+    mtu: 0
+    # Seconds between signs of life, for servers that forget idle clients. 0 sends none.
+    persistent-keepalive: 0
+    # Seconds between looks at whether the server's address changed. 0 does not look.
+    refresh-server-ip-interval: 0
+    # Look names up through the tunnel, at the servers in `dns`, which are udp:// or tcp://
+    # addresses.
+    remote-dns-resolve: false
+    #remote-dns-resolve: true
+    #dns: [192.0.2.53]
+    # How TCP in the tunnel paces itself: cubic, reno or bbr.
+    ip-stack:
+      congestion-controller: cubic
+    # AmneziaWG, WireGuard that looks like other traffic. The values come from the server.
+    #amnezia-wg-option:
+    #  jc: 5
+    #  jmin: 500
+    #  jmax: 501
+    #  s1: 30
+    #  s2: 40
+    #  s3: 0
+    #  s4: 0
+    #  h1: "123456"
+    #  h2: "67543"
+    #  h3: "123123"
+    #  h4: "32345"
+    #  i1: <b 0xf6ab><r 100>
+    #  i2: ""
+    #  i3: ""
+    #  i4: ""
+    #  i5: ""
+    #  j1: ""
+    #  j2: ""
+    #  j3: ""
+    #  itime: 60
+    # AmneziaWG version 3 adds these. Its times, `max-handshake-attempts`,
+    # `content-padding-addition` and `disable-cookies` have no effect: see
+    # compatibility.md#partial-support.
+    #amnezia-wg-option:
+    #  version: 3
+    #  header-protection-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    #  random-trailers: false
+  # Several servers, each for its own addresses.
+  - name: wireguard peers
+    type: wireguard
+    ip: 172.16.0.2/32
+    private-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    udp: true
+    peers:
+      - server: server.example.com
+        port: 51820
+        public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+        pre-shared-key: ""
+        allowed-ips: [0.0.0.0/0]
+        reserved: [0, 0, 0]
+
+  # --- MASQUE: Cloudflare WARP ---
+
+  - name: masque
+    type: masque
+    server: server.example.com
+    port: 443
+    private-key: AAAA               # this device's key and the server's, in Base64
+    public-key: AAAA
+    ip: 172.16.0.2/32
+    ipv6: fd00::2/128
+    udp: true
+    # h3, h2, or h3-l4proxy, which carries TCP only.
+    network: h3
+    # Cloudflare's, which are the defaults. With h3-l4proxy the default `sni` is
+    # consumer-masque-proxy.cloudflareclient.com.
+    uri: https://cloudflareaccess.com
+    sni: consumer-masque.cloudflareclient.com
+    skip-cert-verify: false
+    # Largest packet, in bytes. 0 means 1280.
+    mtu: 0
+    # Seconds to connect. 0 leaves it to the connection's own limit.
+    handshake-timeout: 0
+    # As in tuic.
+    congestion-controller: cubic
+    bbr-profile: standard
+    cwnd: 0
+    # As in wireguard.
+    remote-dns-resolve: false
+    #remote-dns-resolve: true
+    #dns: [192.0.2.53]
+    ip-stack:
+      congestion-controller: cubic
+
+  # --- OpenVPN ---
+
+  - name: openvpn
+    type: openvpn
+    server: server.example.com
+    port: 1194
+    proto: udp                      # or tcp
+    dev: tun
+    # Certificates and keys are the text of the blocks in the .ovpn file.
+    ca: |
+      -----BEGIN CERTIFICATE-----
+      ...
+      -----END CERTIFICATE-----
+    # Sign in with a name and password, a certificate, or both.
+    username: alice
+    password: password
+    #cert: |
+    #  -----BEGIN CERTIFICATE-----
+    #  ...
+    #  -----END CERTIFICATE-----
+    #key: |
+    #  -----BEGIN PRIVATE KEY-----
+    #  ...
+    #  -----END PRIVATE KEY-----
+    # One of the next three at most, as the server has it. `key-direction` is 0 or 1.
+    #tls-auth: |
+    #  -----BEGIN OpenVPN Static key V1-----
+    #  ...
+    #  -----END OpenVPN Static key V1-----
+    #key-direction: "1"
+    # Or:
+    #tls-crypt: |
+    #  -----BEGIN OpenVPN Static key V1-----
+    #  ...
+    #  -----END OpenVPN Static key V1-----
+    # Or:
+    #tls-crypt-v2: |
+    #  -----BEGIN OpenVPN tls-crypt-v2 client key-----
+    #  ...
+    #  -----END OpenVPN tls-crypt-v2 client key-----
+    cipher: AES-128-GCM
+    # Ciphers to offer, and the one to use if the server does not choose.
+    #data-ciphers: [AES-256-GCM, AES-128-GCM, CHACHA20-POLY1305]
+    #data-ciphers-fallback: AES-256-CBC
+    auth: SHA256                    # or SHA1, SHA384, SHA512, MD5
+    comp-lzo: ""                    # yes or adaptive if the server compresses
+    #peer-info: {UV_EXAMPLE: "1"}
+    # Seconds between signs of life, and without an answer before connecting again. 0 is off, unless
+    # the server sets it.
+    ping: 0
+    ping-restart: 0
+    # Seconds the old key still works after a new one.
+    tran-window: 3600
+    # Seconds to connect. 0 means the usual limit.
+    handshake-timeout: 0
+    # Largest packet, in bytes. 0 means 1500.
+    mtu: 0
+    # As in wireguard.
+    remote-dns-resolve: false
+    #remote-dns-resolve: true
+    #dns: [192.0.2.53]
+    ip-stack:
+      congestion-controller: cubic
+
+  # --- GOST relay: also the TLS keys ---
+
+  - name: gost-relay
+    type: gost-relay
+    server: server.example.com
+    port: 443
+    username: alice
+    password: password
+    udp: true
+    tls: true                       # false when left out
+    sni: www.example.com
+    # Let the server pick the target, for a relay set up to forward.
+    forward: false
+    # Carry many connections over one.
+    mux: false
+    # Use WebSocket.
+    ws: false
+    ws-opts:
+      path: /ws
+      headers: {}
+
+  # --- NaiveProxy: also the TLS keys but `alpn`, `certificate` and `client-fingerprint` ---
+
+  # Not in mihomo: see compatibility.md#naiveproxy-type-naive.
+  - name: naive
+    type: naive
+    server: server.example.com
+    port: 443
+    username: alice
+    password: password
+    sni: ""
+    headers: {}
+    # Connections to spread the traffic over. More of them make it easier to recognise.
+    insecure-concurrency: 1
+    # UDP needs both of these and a server that takes it. The version is 1 or 2.
+    udp: true
+    udp-over-tcp: true              # false when left out
+    udp-over-tcp-version: 2
+    # Use HTTP/3 instead of HTTP/2, with cubic, reno or bbr.
+    quic: false
+    #quic: true
+    #quic-congestion-control: bbr
+    # Receive windows in bytes. The first is the connection's with HTTP/2, where a stream gets half,
+    # and each stream's with HTTP/3; the second is the HTTP/3 connection's. 0 means 128 MiB with
+    # HTTP/2, 6 MiB and 15 MiB with HTTP/3.
+    stream-receive-window: 0
+    quic-session-receive-window: 0
+
+  # --- TrustTunnel: also the TLS keys ---
+
+  - name: trusttunnel
+    type: trusttunnel
+    server: server.example.com
+    port: 443
+    username: alice
+    password: password
+    sni: www.example.com
+    alpn: [h2]                      # must have h2, or h3 with `quic`
+    udp: true
+    # Check now and then that the connection is alive.
+    health-check: false
+    # Use HTTP/3. The next three are as in tuic.
+    quic: false
+    congestion-controller: cubic
+    bbr-profile: standard
+    cwnd: 0
+    # As in `grpc-opts`, except that all 0 means 8 connections, once each carries 5 streams.
+    max-connections: 0
+    min-streams: 0
+    max-streams: 0
+
+  # --- EasyTier ---
+
+  # Joins an EasyTier network. Limits: see compatibility.md#partial-support.
+  - name: easytier
+    type: easytier
+    network-name: office
+    network-secret: password
+    # Devices to connect to first, over tcp:// or udp://. `?peer-public-key=` pins one's key.
+    peers: ["tcp://192.0.2.10:11010"]
+    udp: true
+    # This device's name and address in the network. Without `ipv4` it is given one, as with `dhcp`.
+    hostname: ""
+    ipv4: ""
+    #ipv4: 10.144.144.2/24
+    dhcp: false
+    # Addresses to take connections on, and the public ones that lead to them.
+    #listeners: ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
+    #mapped-listeners: ["tcp://203.0.113.10:11010"]
+    # Take none. When false and `listeners` is empty, tcp://0.0.0.0:11010 is used.
+    no-listener: false
+    # Devices to use for Internet access, and whether others may use this one.
+    #exit-nodes: [10.144.144.1]
+    enable-exit-node: false
+    # Local networks to share.
+    #proxy-networks: [192.168.1.0/24]
+    # Name and directory of what it stores. Empty uses the node's name, in easytier/.
+    instance-name: ""
+    state-dir: ""
+    # Answer names of the network, which end in this zone.
+    accept-dns: false
+    tld-dns-zone: ""
+    #tld-dns-zone: et.net
+    # Encrypt what devices send each other. All of them must agree.
+    enable-encryption: true
+    encryption-algorithm: ""
+    #encryption-algorithm: chacha20
+    # Refuse to relay for devices of other networks.
+    private-mode: false
+    # Pick the path with the least delay rather than the fewest hops.
+    latency-first: false
+    # Always go through other devices, never directly.
+    disable-p2p: false
+    # Refuse EasyTier's KCP and QUIC connections.
+    disable-kcp-input: false
+    disable-quic-input: false
+    # These two do nothing when true: see compatibility.md#partial-support.
+    enable-kcp-proxy: false
+    enable-quic-proxy: false
+    # Largest packet, in bytes. 0 means 1380.
+    mtu: 0
+    # Prove who each device is with keys. Turned on by any key given here or in `peers`.
+    #secure-mode: true
+    #local-private-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    #local-public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+
+  # --- Nodes without a server ---
+
+  # Connect directly, for a direct route with its own interface or IP version.
+  - name: direct
+    type: direct
+    interface-name: ""
+    ip-version: dual
+  # Refuse the connection.
+  - name: reject
+    type: reject
+  # Answer the DNS queries sent to it. Pair it with a rule such as DST-PORT,53.
+  - name: dns
+    type: dns
+  # Go through the rules again, under another name (see REMATCH-NAME) or with other rules.
+  - name: rematch
+    type: rematch
+    target-rematch-name: again
+    target-sub-rule: office         # a list in `sub-rules`
+
+# --------------------------------------------------------------------------------------------------
+# Node providers
+# --------------------------------------------------------------------------------------------------
+
+# Lists of nodes kept outside this file, such as subscriptions. Groups take them in with `use`. A
+# list may be a profile with `proxies`, or share links.
+proxy-providers:
+  subscription:
+    type: http                      # downloaded from `url`
+    url: https://example.com/subscription
+    # File to keep it in, so that nodes are there before the next download. Empty picks a name.
+    path: ./providers/subscription.yaml
+    # Seconds between downloads. 0 downloads it only when there is no file.
+    interval: 86400                 # 0 when left out
+    # Node or group to download through. Empty follows the rules.
+    proxy: ""
+    # Headers of the request, each a list.
+    header:
+      User-Agent: [example/1.0]
+    # Largest download, in bytes. 0 means 64 MiB.
+    size-limit: 0
+    # Keep only nodes whose name matches, then drop those that match the second or are of the listed
+    # types, as in `ss|http`. The first two are regular expressions; a backquote separates several.
+    filter: ""
+    exclude-filter: ""
+    #exclude-filter: (?i)expired|traffic
+    exclude-type: ""
+    # Node or group these nodes connect through.
+    dialer-proxy: ""
+    # Secret key of a list encrypted with age.
+    #age-secret-key: AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ8H00W3
+    # Test the nodes regularly.
+    health-check:
+      enable: true                  # false when left out
+      url: https://www.gstatic.com/generate_204
+      interval: 300                 # seconds; 0 is 300 too
+      timeout: 5000                 # milliseconds
+      # Skip a test while no traffic uses the nodes.
+      lazy: true
+      # HTTP status that counts as working, as 204 or 200-299/301. `*` is any.
+      expected-status: "*"
+    # Nodes to use until the first download succeeds.
+    payload:
+      - {name: Spare, type: socks5, server: spare.example.com, port: 1080}
+    # Change every node of the list. Only the keys given here are changed.
+    override:
+      additional-prefix: "Sub "     # added to names
+      additional-suffix: ""
+      # Rewrite names, before the two above are added. `${1}` is the first group of the pattern.
+      proxy-name:
+        - {pattern: "^HK(\\d+)$", target: "Hong Kong ${1}"}
+      # These mean what they do in a node.
+      udp: true
+      #tfo: false
+      #mptcp: false
+      #udp-over-tcp: false
+      #up: 50 Mbps
+      #down: 200 Mbps
+      #skip-cert-verify: false
+      #name-cert-verify: ""
+      #ip-version: dual
+      #dialer-proxy: direct
+      #interface-name: en0
+      #routing-mark: 6666
+  local file:
+    type: file                      # read from `path`, and again when the file changes
+    path: ./providers/local.yaml
+  written here:
+    type: inline
+    payload:
+      - {name: Home, type: socks5, server: home.example.com, port: 1080}
+
+# --------------------------------------------------------------------------------------------------
+# Groups
+# --------------------------------------------------------------------------------------------------
+
+# Choices between nodes, which rules can name like a node. There is always a group GLOBAL with
+# everything in it.
+#
+# Besides nodes and groups these can be named anywhere: DIRECT; REJECT, which refuses; REJECT-DROP,
+# which leaves the app waiting; PASS, which goes on with the next rule. More: see
+# compatibility.md#routing.
+proxy-groups:
+  # You choose, in the dashboard or the app. The first entry carries the keys of every group.
+  - name: Proxy
+    type: select
+    # Nodes and groups, in the order shown.
+    proxies: [Auto, ss, vmess, DIRECT]
+    # Providers whose nodes to add after them.
+    use: [subscription]
+    # How many of `proxies` stay in front of a provider's nodes. Without it they all do.
+    #use-position: {subscription: 1}
+    # Add every node and provider, every node, or every provider.
+    include-all: false
+    include-all-proxies: false
+    include-all-providers: false
+    # Which nodes of the providers and of `include-all` to keep, as in `proxy-providers`.
+    filter: ""
+    exclude-filter: ""
+    exclude-type: ""
+    # What to use while the group has no nodes.
+    empty-fallback: COMPATIBLE      # connects directly
+    # How members are tested. Without `url` it is the provider's, then the one here.
+    url: https://www.gstatic.com/generate_204
+    # Seconds between tests. 0 is none in `select`; the other types then test the members of
+    # `proxies` every 300. A provider's nodes are tested as its `health-check` says.
+    interval: 0
+    timeout: 5000                   # milliseconds
+    lazy: true                      # skip a test while nothing uses the group
+    expected-status: "*"
+    # Failed connections in a row before the members are tested at once.
+    max-failed-times: 5
+    # Refuse UDP.
+    disable-udp: false
+    # For dashboards: do not show it, and an image to show.
+    hidden: false
+    icon: ""
+    # Choice before you make one. Only in `select`; without it the first member.
+    default-selected: ""
+    #default-selected: ss
+  # The fastest member in the last test.
+  - name: Auto
+    type: url-test
+    proxies: [ss, vmess, trojan]
+    interval: 300
+    # Milliseconds a member must be faster by to replace the current one.
+    tolerance: 0
+    #tolerance: 50
+  # The first member that works.
+  - name: First working
+    type: fallback
+    proxies: [ss, vmess]
+    interval: 300
+  # Spread connections over the members.
+  - name: Spread
+    type: load-balance
+    proxies: [ss, vmess]
+    interval: 300
+    # consistent-hashing keeps a site on one member, sticky-sessions a source and site for some
+    # time, round-robin takes them in turn.
+    strategy: consistent-hashing
+    # `in-user` keeps each user of the inbound on one member instead. Not with round-robin.
+    hash-key: ""
+  # The best member by tests and by how recent connections went: see usage.md#smart-groups.
+  - name: Smart
+    type: smart
+    proxies: [ss, vmess, trojan]
+    interval: 300
+    # Milliseconds another member must be better by.
+    tolerance: 0
+    # Favour members by name, as `pattern:factor` joined with `;`. A delay is divided by the factor,
+    # so above 1 is preferred and below 1 avoided.
+    policy-priority: ""
+    #policy-priority: "^ss$:1.5;trojan:0.8"
+
+# --------------------------------------------------------------------------------------------------
+# Rule providers
+# --------------------------------------------------------------------------------------------------
+
+# Lists of rules kept outside this file, named by RULE-SET rules, `rule-set:` entries and the TUN.
+rule-providers:
+  office:
+    type: http
+    url: https://example.com/office.yaml
+    # As in `proxy-providers`.
+    path: ./rules/office.yaml
+    interval: 86400                 # 0 when left out
+    proxy: ""
+    header: {}
+    size-limit: 0
+    # What it holds: domain for names, ipcidr for address ranges, classical for rules without a
+    # policy. How it is written: yaml, text, mrs (compact, not for classical) or domain-set (names
+    # as in Surge). Both are worked out from the content when left out.
+    behavior: domain
+    format: yaml
+    # Used until the first download succeeds.
+    payload: [+.office.example.com]
+  private-ip:
+    type: inline                    # written here
+    behavior: ipcidr
+    payload: [192.168.0.0/16, 10.0.0.0/8, "fc00::/7"]
+  apps:
+    type: file                      # read from `path`
+    behavior: classical
+    format: text
+    path: ./rules/apps.txt
+
+# --------------------------------------------------------------------------------------------------
+# Rules
+# --------------------------------------------------------------------------------------------------
+
+# Where each connection goes: the policy of the first rule that matches, a node, a group or one of
+# the names above. A rule is `TYPE,value,policy`. Without a match it goes directly.
+#
+# Options follow the policy. Address rules look a name up first; `no-resolve` keeps them from doing
+# so, and they then match only connections to an address. `src` makes them match the client instead.
+rules:
+  # --- By name ---
+  - DOMAIN,www.example.com,DIRECT
+  - DOMAIN-SUFFIX,example.com,Proxy             # the name and every name under it
+  - DOMAIN-KEYWORD,example,Proxy
+  - DOMAIN-WILDCARD,*.example.*,Proxy           # `*` is any text, `?` one character
+  - DOMAIN-REGEX,^ads?\.,REJECT
+  - GEOSITE,cn,DIRECT                           # a category of usage.md#geodata
+  # `extended-matching` matches the name the sniffer or MITM found as well as the one asked for. It
+  # works on DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD and DOMAIN-WILDCARD.
+  - DOMAIN-SUFFIX,example.net,Proxy,extended-matching
+
+  # --- By address ---
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR6,fc00::/7,DIRECT,no-resolve         # the same as IP-CIDR
+  - IP-SUFFIX,0.0.0.1/8,DIRECT,no-resolve       # by its last bits: here addresses ending in .1
+  - IP-ASN,13335,Proxy,no-resolve               # by network operator
+  - GEOIP,CN,DIRECT                             # by country; LAN is private addresses
+
+  # --- By client ---
+  - SRC-IP-CIDR,192.168.1.0/24,Proxy
+  - SRC-IP-SUFFIX,0.0.0.201/8,DIRECT
+  - SRC-IP-ASN,9808,DIRECT
+  - SRC-GEOIP,CN,DIRECT
+  - IP-CIDR,192.168.2.0/24,Proxy,src            # the same as SRC-IP-CIDR
+  - SRC-PORT,7777,DIRECT
+
+  # --- By port and kind of traffic ---
+  - DST-PORT,80/8080-8880,DIRECT                # `/` separates several, `-` makes a range
+  - NETWORK,udp,Proxy                           # or tcp
+  - DSCP,4,DIRECT                               # 0 to 63; TPROXY over TCP only
+
+  # --- By program; needs `find-process-mode` ---
+  - PROCESS-NAME,curl,Proxy                     # on Android the package name
+  - PROCESS-PATH,/usr/bin/wget,Proxy
+  - PROCESS-NAME-REGEX,(?i)telegram,Proxy
+  - PROCESS-PATH-REGEX,.*bin/wget,Proxy
+  - PROCESS-NAME-WILDCARD,*telegram*,Proxy
+  - PROCESS-PATH-WILDCARD,/usr/*/wget,Proxy
+
+  # --- By how it came in ---
+  - IN-PORT,7890,Proxy
+  # The protocol the client spoke, not the `type` of the listener: HTTP, HTTPS (through an HTTP
+  # port), SOCKS4, SOCKS5, SOCKS for both, REDIR, TPROXY, TUN, TUNNEL, INNER for Concord's own,
+  # SHADOWSOCKS, SNELL, VMESS, VLESS, TROJAN, TUIC, HYSTERIA2, ANYTLS, MIERU, SHADOWQUIC, NAIVE or
+  # TRUSTTUNNEL. For one listener, such as a `mixed` one, use IN-NAME.
+  - IN-TYPE,SOCKS/HTTP/HTTPS,Proxy
+  - IN-USER,alice/bob,Proxy
+  - IN-NAME,mixed,Proxy                         # the name of a listener
+
+  # --- By HTTP request; not in mihomo, see compatibility.md#routing ---
+  - URL-REGEX,^http://example\.com/ads,REJECT
+  - USER-AGENT,Example*,DIRECT
+
+  # --- Combinations ---
+  - AND,((DOMAIN,quic.example.com),(NETWORK,udp)),REJECT
+  - OR,((NETWORK,udp),(DOMAIN,udp.example.com)),Proxy
+  - NOT,((DOMAIN,www.example.org)),Proxy
+  - RULE-SET,office,DIRECT                      # a list of `rule-providers`
+  - RULE-SET,private-ip,DIRECT,no-resolve
+  - SUB-RULE,(NETWORK,tcp),office               # goes on in this list of `sub-rules`
+  - REMATCH-NAME,again,DIRECT                   # came back from a `rematch` node
+
+  # --- Everything else ---
+  - MATCH,Proxy
+# By a script; `requires-resolve` looks the address up for it first. Not in mihomo either.
+#rules:
+#  - SCRIPT,pick,Proxy,requires-resolve
+#  - MATCH,Proxy
+#mitm:
+#  enable: true                                 # scripts run only with this on
+#  decrypt-tls: false                           # not needed for a `rule` script
+#  script:
+#    - pick = type=rule,script-path=pick.js
+# By the number of the user running the program. Linux and Android only; elsewhere the profile does
+# not load.
+#rules:
+#  - UID,1001,DIRECT
+#  - MATCH,Proxy
+
+# Further lists of rules, for SUB-RULE, a listener's `rule` and a `rematch` node. A connection sent
+# here by SUB-RULE that matches nothing goes on with the rules after it.
+sub-rules:
+  office:
+    - DOMAIN-SUFFIX,office.example.com,DIRECT
+    - IP-CIDR,10.0.0.0/8,DIRECT
+
+# --------------------------------------------------------------------------------------------------
+# Listeners
+# --------------------------------------------------------------------------------------------------
+
+# Further ports to take connections on, each with its own settings. The proxy protocols among them
+# make this device a server: see usage.md#running-as-a-server. Limits of each type: see
+# compatibility.md#partial-support. A key Concord does not know is not reported here, so check the
+# spelling.
+#
+# The first entries explain the keys many types share: every listener, TLS and what can take its
+# place, transports and multiplexing. After them each type shows only its own keys, and takes the
+# shared ones its first line names.
+listeners:
+  # --- Keys of every listener ---
+
+  - name: mixed                     # must be unique; IN-NAME rules refer to it
+    # HTTP and SOCKS on one port; `http` and `socks` are the same for one of the two.
+    type: mixed
+    # One port or several, as 7891,8000-8010. Android skips ports below 1024.
+    port: 7891
+    # Address to listen on. Left out it is 0.0.0.0, every IPv4 address; `allow-lan` does not matter
+    # here.
+    listen: 127.0.0.1
+    # Send its connections by this list of `sub-rules`, or all to this node or group, instead of by
+    # `rules`.
+    rule: ""
+    proxy: ""
+    #rule: office
+    #proxy: Proxy
+    # Firewall mark of its sockets, 0 for none. Linux and Android only.
+    routing-mark: 0
+    # Take UDP; not on `http`.
+    udp: true
+    # Who may use it, for `http`, `socks` and `mixed`:
+    #   left out   the top-level `authentication`, `skip-auth-prefixes` and `lan-` lists apply
+    #   []         anyone who can reach the port, without a password; none of those apply
+    #   a list     these users only, from any address; none of those apply
+    # To limit the addresses as well, use `listen` or your firewall.
+    users:
+      - {username: alice, password: password}
+  - name: http
+    type: http
+    port: 7892
+    listen: 127.0.0.1
+  - name: socks
+    type: socks
+    port: 7893
+    listen: 127.0.0.1
+    udp: true
+
+  # --- TLS: vmess, vless, trojan, anytls, naive, trusttunnel, hysteria2, hysteria2-realm, tuic ---
+
+  - name: TLS
+    type: vmess
+    port: 10443
+    listen: 127.0.0.1
+    users:
+      - {username: alice, uuid: 00000000-0000-4000-8000-000000000001}
+    # The server's certificate and key, as files or PEM text. hysteria2 and tuic make their own when
+    # both are left out.
+    certificate: certs/server.crt
+    private-key: certs/server.key
+    # Ask clients for a certificate, and what to check it against, as a file or PEM text: the
+    # authorities that issue them, or a client's own certificate if it is marked as an authority.
+    #                        must send one   must be trusted by `client-auth-cert`
+    #   request              no              no
+    #   require-any          yes             no, so anyone can make one
+    #   verify-if-given      no              if it sends one
+    #   require-and-verify   yes             yes
+    # Only the last keeps strangers out. Empty means it when `client-auth-cert` is set, and asks for
+    # nothing otherwise.
+    client-auth-type: ""
+    client-auth-cert: ""
+    #client-auth-type: require-and-verify
+    #client-auth-cert: certs/clients.pem
+    # Encrypted ClientHello key, as a file or PEM text. Not on hysteria2 and tuic, nor with HTTP/3.
+    ech-key: ""
+    #ech-key: certs/ech.pem
+
+  # One of the next three can take the place of `certificate`.
+  # REALITY, on vmess, vless and trojan: others see the website `dest`.
+  - name: REALITY
+    type: vless
+    port: 10444
+    listen: 127.0.0.1
+    users:
+      - {username: alice, uuid: 00000000-0000-4000-8000-000000000001, flow: xtls-rprx-vision}
+    reality-config:
+      dest: www.example.com:443
+      private-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      short-id: ["0123456789abcdef"]
+      server-names: [www.example.com]
+      # Milliseconds a client's clock may be off. 0 does not check.
+      max-time-difference: 0
+      # Node or group to reach `dest` through. Empty follows the rules.
+      proxy: ""
+      # Slow down others than clients: after so many bytes, to so many bytes a second, with bursts.
+      # 0 bytes a second is no limit.
+      limit-fallback-upload: {after-bytes: 0, bytes-per-sec: 0, burst-bytes-per-sec: 0}
+      limit-fallback-download: {after-bytes: 0, bytes-per-sec: 0, burst-bytes-per-sec: 0}
+  # ShadowTLS, on shadowsocks, snell, vmess, vless, trojan and anytls.
+  - name: ShadowTLS
+    type: shadowsocks
+    port: 10445
+    listen: 127.0.0.1
+    cipher: aes-128-gcm
+    password: password
+    shadow-tls:
+      enable: true
+      version: 3                    # 1, 2 or 3
+      # Version 2 has one `password`, version 3 has `users`.
+      #version: 2
+      #password: password
+      users:
+        - {name: alice, password: password}
+      # The website whose handshake is used, and the node or group to reach it through.
+      handshake: {dest: "www.example.com:443", proxy: ""}
+      # Others by the name a client asks for. Not in version 1.
+      handshake-for-server-name:
+        www.example.net: {dest: "www.example.net:443", proxy: ""}
+      # Version 3: take only websites with TLS 1.3.
+      strict-mode: false
+      # Use the website a client asks for: off, authed for clients only, or all for anyone, which
+      # opens this server to strangers.
+      wildcard-sni: "off"
+  # JLS, on the same types.
+  - name: JLS
+    type: anytls
+    port: 10446
+    listen: 127.0.0.1
+    users: {alice: password}
+    jls-config:
+      enable: true
+      users:
+        - {username: alice, password: password}
+      sni: www.example.com
+      # The website others are passed on to, and how.
+      dest: www.example.com:443
+      proxy: ""
+      alpn: [h2, http/1.1]
+      rate-limit: 0                 # bytes a second for them; 0 is no limit
+
+  # --- Transports and multiplexing ---
+
+  - name: Transports
+    type: vmess
+    port: 10447
+    listen: 127.0.0.1
+    users:
+      - {username: alice, uuid: 00000000-0000-4000-8000-000000000001}
+    # Take WebSocket on this path, or gRPC with this service name, besides plain connections. On
+    # vmess, vless and trojan.
+    ws-path: ""
+    grpc-service-name: ""
+    #ws-path: /ws
+    # For clients with `smux`; on shadowsocks, vmess, vless, trojan, hysteria2, tuic and shadowquic.
+    mux-option:
+      # Take only clients that pad.
+      padding: false
+      # Send at a fixed speed, for clients that ask. Linux and Android only, with the tcp-brutal
+      # module.
+      brutal: {enabled: false, up: "", down: ""}
+      #brutal: {enabled: true, up: 100 Mbps, down: 100 Mbps}
+  # XHTTP, on vless. The keys are those of a node's `xhttp-opts`, and must be the same there.
+  - name: XHTTP
+    type: vless
+    port: 10448
+    listen: 127.0.0.1
+    users:
+      - {username: alice, uuid: 00000000-0000-4000-8000-000000000001}
+    certificate: certs/server.crt
+    private-key: certs/server.key
+    xhttp-config:
+      path: /
+      host: ""
+      mode: auto                    # takes every mode; or only stream-one, stream-up, packet-up
+      x-padding-bytes: 100-1000
+      x-padding-obfs-mode: false
+      x-padding-placement: queryInHeader
+      x-padding-key: x_padding
+      x-padding-header: X-Padding
+      x-padding-method: ""
+      session-placement: path
+      session-key: ""
+      seq-placement: path
+      seq-key: ""
+      uplink-data-placement: body   # auto takes every place
+      uplink-data-key: ""
+      sc-max-each-post-bytes: "1000000"
+      # Uploads that may wait for an earlier one.
+      sc-max-buffered-posts: "30"
+      # Seconds between signs of life in stream-up.
+      sc-stream-up-server-secs: 20-80
+      # Leave out the header that marks downloads as an event stream.
+      no-sse-header: false
+
+  # --- Redirected traffic ---
+
+  # As the top-level `redir-port`.
+  - name: redir
+    type: redir
+    port: 7894
+    listen: 127.0.0.1
+  # As the top-level `tproxy-port`.
+  - name: tproxy
+    type: tproxy
+    port: 7895
+    listen: 127.0.0.1
+    udp: true
+  # Sends everything to one target, as `tunnels` does.
+  - name: tunnel
+    type: tunnel
+    port: 6553
+    listen: 127.0.0.1
+    network: [tcp, udp]
+    target: 192.0.2.53:53
+
+  # --- Shadowsocks: also `shadow-tls`, `jls-config` and `mux-option` ---
+
+  - name: shadowsocks
+    type: shadowsocks
+    port: 8388
+    listen: 127.0.0.1
+    cipher: 2022-blake3-aes-128-gcm # as in the ss node
+    password: AAAAAAAAAAAAAAAAAAAAAA==
+    # Passwords by user, for the 2022 AES ciphers. A client's password is then
+    # `<password>:<user's password>`.
+    #users: {alice: AAAAAAAAAAAAAAAAAAAAAA==}
+    udp: true
+    simple-obfs: {enable: false, mode: http}  # or tls
+
+  # --- Snell: also `shadow-tls` and `jls-config` ---
+
+  - name: snell
+    type: snell
+    port: 44046
+    listen: 127.0.0.1
+    psk: long-password
+    version: 4                      # 1 to 6
+    udp: true
+    #obfs-opts: {mode: http, host: ""}  # or tls; versions 1 to 5
+  - name: snell v6
+    type: snell
+    port: 44047
+    listen: 127.0.0.1
+    psk: long-password
+    version: 6
+    mode: default                   # or unshaped, unsafe-raw
+
+  # --- VMess and VLESS: also the TLS, transport and `mux-option` keys ---
+
+  - name: vmess
+    type: vmess
+    port: 10086
+    listen: 127.0.0.1
+    users:
+      # `alterId` must be 0 for clients to connect.
+      - {username: alice, uuid: 00000000-0000-4000-8000-000000000001, alterId: 0}
+  - name: vless
+    type: vless
+    port: 10087
+    listen: 127.0.0.1
+    users:
+      - {username: alice, uuid: 00000000-0000-4000-8000-000000000001, flow: ""}
+    # Encryption of VLESS itself; the client's `encryption` is made with it. Empty or none is off.
+    decryption: ""
+    # vless, trojan and anytls stay closed without TLS or something in its place, unless this is
+    # true. For use behind a proxy that adds TLS.
+    allow-insecure: true            # false when left out
+
+  # --- Trojan: also the TLS, transport and `mux-option` keys ---
+
+  - name: trojan
+    type: trojan
+    port: 10088
+    listen: 127.0.0.1
+    users:
+      - {username: alice, password: password}
+    certificate: certs/server.crt
+    private-key: certs/server.key
+    allow-insecure: false
+    # The extra Shadowsocks layer, as `ss-opts` in the node.
+    ss-option: {enabled: false, method: aes-128-gcm, password: ""}
+
+  # --- AnyTLS: also the TLS keys ---
+
+  - name: anytls
+    type: anytls
+    port: 10089
+    listen: 127.0.0.1
+    users: {alice: password}
+    certificate: certs/server.crt
+    private-key: certs/server.key
+    allow-insecure: false
+    # How clients pad, as text in AnyTLS's own form. Empty uses the usual scheme.
+    padding-scheme: ""
+
+  # --- Hysteria 2: also the TLS keys and `mux-option` ---
+
+  - name: hysteria2
+    type: hysteria2
+    port: 10090
+    listen: 127.0.0.1
+    users: {alice: password}
+    alpn: [h3]
+    # What to show others: nothing, files in the home directory as file://site, or another website.
+    masquerade: ""
+    #masquerade: https://www.example.com
+    # Most to send to and take from each client; the client's own speeds are used up to that. Empty
+    # is no limit.
+    up: ""
+    down: ""
+    # Let the server find the speed, whatever the client says.
+    ignore-client-bandwidth: false
+    # The rest is as in the node.
+    obfs: ""
+    #obfs: gecko
+    #obfs-password: password
+    #obfs-min-packet-size: 512
+    #obfs-max-packet-size: 1200
+    bbr-profile: standard
+    cwnd: 0
+    udp-mtu: 0
+    initial-stream-receive-window: 0
+    max-stream-receive-window: 0
+    initial-connection-receive-window: 0
+    max-connection-receive-window: 0
+    # Be reached through a meeting point, without a public address. `proxy` is the node or group to
+    # reach it through.
+    #realm-opts:
+    #  enable: true
+    #  server-url: https://realm.example.com
+    #  token: token
+    #  realm-id: home
+    #  stun-servers: [stun.example.com:3478]
+    #  proxy: ""
+    #  sni: ""
+    #  skip-cert-verify: false
+    #  name-cert-verify: ""
+    #  fingerprint: ""
+    #  alpn: [h2]
+    #  certificate: certs/client.crt
+    #  private-key: certs/client.key
+  # The meeting point itself; also the TLS keys.
+  - name: hysteria2-realm
+    type: hysteria2-realm
+    port: 10091
+    listen: 127.0.0.1
+    token: token
+    # Most servers it keeps, in all and for each address.
+    max-realms: 65536
+    max-realms-per-ip: 4
+    # Names servers may take, as a regular expression.
+    realm-name-pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    # Header with the client's address, when behind a reverse proxy.
+    trusted-proxy-header: ""
+    #trusted-proxy-header: X-Forwarded-For
+
+  # --- TUIC: also the TLS keys and `mux-option` ---
+
+  - name: tuic
+    type: tuic
+    port: 10092
+    listen: 127.0.0.1
+    # Users of version 5, by UUID, and tokens of version 4.
+    users: {00000000-0000-4000-8000-000000000001: password}
+    #token: [token]
+    alpn: [h3]
+    # As in the node.
+    congestion-controller: cubic
+    bbr-profile: standard
+    cwnd: 0
+    # Milliseconds a silent client is kept, and a new one has to sign in.
+    max-idle-time: 15000
+    authentication-timeout: 1000
+    max-udp-relay-packet-size: 1500
+
+  # --- Mieru ---
+
+  - name: mieru
+    type: mieru
+    port: 10093
+    listen: 127.0.0.1
+    transport: TCP                  # or UDP
+    users: {alice: password}
+    traffic-pattern: ""
+    # Turn away clients that do not say which user they are.
+    user-hint-is-mandatory: false
+    # Seconds a silent TCP connection is kept, at least 60. 0 keeps it.
+    tcp-idle-timeout: 0
+
+  # --- ShadowQUIC: also `mux-option` ---
+
+  - name: shadowquic
+    type: shadowquic
+    port: 10094
+    listen: 127.0.0.1
+    users:
+      - {username: alice, password: password}
+    # The website others see, the name clients ask for, the node or group to reach it through, and
+    # bytes a second for others, 0 for no limit.
+    jls-upstream: {addr: "www.example.com:443", sni: www.example.com, proxy: "", rate-limit: 0}
+    alpn: [h3]
+    quic-versions: [v1]
+    # Accepted, but clients still wait for the handshake: see compatibility.md#partial-support.
+    zero-rtt: false
+    # As in hysteria2.
+    up: ""
+    down: ""
+    ignore-client-bandwidth: false
+    # As in tuic.
+    congestion-controller: cubic
+    bbr-profile: standard
+    cwnd: 0
+    max-idle-time: 30000
+    max-datagram-frame-size: 1400
+    recv-window-conn: 0
+    recv-window: 0
+    disable-mtu-discovery: false
+
+  # --- NaiveProxy and TrustTunnel: also the TLS keys ---
+
+  - name: naive
+    type: naive
+    port: 10095
+    listen: 127.0.0.1
+    users:
+      - {username: alice, password: password}
+    # Without a certificate it takes plain HTTP, for a reverse proxy that adds TLS.
+    certificate: certs/server.crt
+    private-key: certs/server.key
+    network: [tcp]                  # udp is HTTP/3
+    # For HTTP/3, as in tuic.
+    congestion-controller: cubic
+    bbr-profile: standard
+    cwnd: 0
+  - name: trusttunnel
+    type: trusttunnel
+    port: 10096
+    listen: 127.0.0.1
+    users:
+      - {username: alice, password: password}
+    certificate: certs/server.crt   # needed
+    private-key: certs/server.key
+    network: [tcp]
+    congestion-controller: cubic
+    bbr-profile: standard
+    cwnd: 0
+
+# Ports that lead to one target, as `network,address,target[,node or group]` or as a map. Android
+# skips ports below 1024.
+tunnels:
+  - tcp/udp,127.0.0.1:6554,192.0.2.53:53,Proxy
+  - network: [tcp]
+    address: 127.0.0.1:6555
+    target: www.example.com:80
+    proxy: ""
+
+# The older way to open a Shadowsocks, a VMess and a TUIC server; `listeners` can do more.
+#ss-config: ss://aes-128-gcm:password@127.0.0.1:8389
+#vmess-config: vmess://alice:00000000-0000-4000-8000-000000000001@127.0.0.1:10097
+# The keys are those of the `tuic` listener. `listen` takes several addresses, joined with commas.
+#tuic-server:
+#  enable: true
+#  listen: 127.0.0.1:10098
+#  users: {00000000-0000-4000-8000-000000000001: password}
+#  token: []
+#  certificate: certs/server.crt
+#  private-key: certs/server.key
+#  alpn: [h3]
+#  congestion-controller: cubic
+#  cwnd: 0
+#  max-idle-time: 15000
+#  authentication-timeout: 1000
+#  max-udp-relay-packet-size: 1500
+
+# --------------------------------------------------------------------------------------------------
+# MITM: rewriting HTTP and running scripts
+# --------------------------------------------------------------------------------------------------
+
+# Not in mihomo. Reads HTTP traffic, to rewrite it or run scripts on it:
+#   HTTPS                only of the hosts in `hostname`. The device must trust the certificate
+#                        authority Concord makes in the home directory.
+#   plain HTTP, port 80  of every host, once there is a rewrite, an answer or an HTTP script here
+#                        or in a module, or a URL-REGEX or USER-AGENT rule. Only hosts left out
+#                        with `-` are not read.
+#   plain HTTP, others   only of the hosts in `hostname`.
+# So a line reaches any site on port 80 that its pattern matches: write the host into the pattern.
+#
+# The lines are written as in Surge; blank ones and those starting with `#` are skipped. Files they
+# name are in `mitm/resources` of the home directory. The pattern a line starts with is a regular
+# expression for the whole URL.
+mitm:
+  enable: false
+
+  # Decrypt the HTTPS of the hosts in `hostname`. When false only plain HTTP is read.
+  decrypt-tls: true
+
+  # Hosts to read. `*` and `?` stand for text, and `<ip-address>`, `<ipv4-address>`,
+  # `<ipv6-address>` and `<simple-hostname>` for kinds of host. A leading `-` leaves a host out. The
+  # first entry that matches decides, so put what to leave out before the wider entry.
+  # Without a port an entry is for 80 and 443, and for any port where the host's name was found by
+  # the sniffer; with `-` it is for every port. `:8443` limits it to that port, `:0` is any port.
+  hostname: []
+  #hostname: ["-login.example.com", "*.example.com", "api.example.net:8443"]
+
+  # Entries taken out of `hostname` again, those of modules included.
+  hostname-disabled: []
+
+  # Clients to read, as addresses or ranges; a leading `-` leaves one out, wherever it stands in the
+  # list. Empty is all of them.
+  client-source-address: []
+  #client-source-address: [192.168.1.0/24, "-192.168.1.5"]
+
+  # Block QUIC to these hosts, so that apps use HTTPS that can be read.
+  auto-quic-block: true
+
+  # Offer HTTP/2 to apps.
+  h2: false
+
+  # Accept any certificate of the real servers, of all of them or of these hosts. Unsafe. Hosts
+  # are written as in `hostname`, but without a port an entry is only ever for 80 and 443.
+  skip-server-cert-verify: false
+  skip-server-cert-verify-hostname: []
+  #skip-server-cert-verify-hostname: ["-login.example.com", "*.example.com"]
+
+  # SHA-256 of the authority to decrypt with. With another in place, HTTPS is left alone. Empty
+  # takes the one there is.
+  ca-fingerprint: ""
+
+  # --- Rewriting ---
+
+  # A line can also ask for something in the headers, given after its first pattern:
+  # `request-head <pattern>`, and in lines for responses `response-head <pattern>` too. The pattern
+  # is matched against the request or status line and all headers together. `url-rewrite` writes it
+  # as `<pattern> <headers pattern> url-and-header ...`. Put a field with spaces in double quotes,
+  # and the whole line in single quotes when it has `: ` or ` #`.
+
+  # Send requests elsewhere or refuse them: `<pattern> <new URL> <type>`. `header` asks the new URL
+  # without telling the app, `302` and `307` redirect it. `reject` refuses; reject-200, reject-img,
+  # reject-dict and reject-array answer with something empty.
+  url-rewrite: []
+  #url-rewrite:
+  #  - ^http://www\.example\.com/old http://www.example.com/new 302
+  #  - ^https://api\.example\.com/v1/(.*) https://api.example.net/v1/$1 header
+  #  - ^https://ads\.example\.com/ _ reject
+  #  - '^https://www\.example\.com/ "(?i)user-agent: example" url-and-header reject'
+
+  # Change headers: `http-request` or `http-response`, a pattern, an action, a header and its value.
+  # `header-text-replace` takes a pattern and its replacement instead, for the request or status
+  # line and all headers together.
+  header-rewrite: []
+  #header-rewrite:
+  #  - http-request ^https://example\.com/ header-add X-Example 1
+  #  - http-request ^https://example\.com/ header-replace User-Agent Example/1.0
+  #  - http-request ^https://example\.com/ header-replace-regex Cookie id=\d+ id=0
+  #  - http-response ^https://example\.com/ header-del Set-Cookie
+  #  - http-request ^https://example\.com/ header-text-replace Example/\d+ Example/2
+  #  - http-response ^https://example\.com/ response-head (?i)text/html header-del ETag
+
+  # Change bodies: by regular expression and replacement, of which there may be several, or with a
+  # jq expression for JSON.
+  body-rewrite: []
+  #body-rewrite:
+  #  - http-response ^https://example\.com/page "old text" "new text"
+  #  - http-response-jq ^https://api\.example\.com/user '.vip = true'
+  #  - http-request-jq ^https://api\.example\.com/log 'del(.device)'
+  #  - http-response ^https://example\.com/ response-head (?i)text/html "old text" "new text"
+  #  - http-response-jq ^https://api\.example\.com/ request-head (?i)x-test '.test = true'
+
+  # Answer without asking the server. `data-type` is file, text, json, base64 or tiny-gif.
+  map-local: []
+  #map-local:
+  #  - ^https://api\.example\.com/ads data-type=json data="{}" status-code=200
+  #  - ^https://example\.com/app\.js data-type=file data="app.js" header="X-Example:1"
+  #  - ^https://api\.example\.com/ request-head (?i)x-test data-type=json data="{}"
+
+  # Replace the body of requests. As above, without `status-code`.
+  request-body-mock: []
+  #request-body-mock:
+  #  - ^https://api\.example\.com/report data-type=json data="{}"
+  #  - ^https://api\.example\.com/log request-head (?i)x-test data-type=json data="{}"
+
+  # --- Scripts ---
+
+  # `<name> = type=<type>,script-path=<file>,...`. Types and their own keys:
+  #   http-request, http-response  `pattern`; `request-head`, and `response-head` for responses;
+  #                                `requires-body`, `binary-body-mode`, `full-header-mode` as true
+  #                                or false; `max-size` in bytes for the body: 0 is
+  #                                `limits.max-body-size`, -1 as much as scripts can take
+  #   cron                         `cronexp`
+  #   event                        `event-name`: engine-started, network-changed, profile-reloaded
+  #   rule, dns                    for SCRIPT rules, and for `script:` in `hosts`
+  #   generic                      run by hand
+  # All take `timeout` in seconds, and `argument` or `argument-json` to pass on to the script.
+  script: []
+  #script:
+  #  - pick = type=rule,script-path=pick.js
+  #  - corp = type=dns,script-path=corp.js,timeout=3
+  #  - >-
+  #    answer = type=http-response,pattern=^https://api\.example\.com/,
+  #    script-path=answer.js,requires-body=true,response-head=(?i)application/json,max-size=-1
+  #  - daily = type=cron,cronexp="0 8 * * *",script-path=daily.js,timeout=60
+  #  - moved = type=event,event-name=network-changed,script-path=moved.js,argument=home
+  #  - tool = type=generic,script-path=tool.js
+
+  # --- Modules ---
+
+  # Surge modules, applied in this order after the lines above.
+  modules: []
+  #modules:
+  #  - name: Example                # must be unique
+  #    path: modules/example.sgmodule  # in `mitm` of the home directory
+  #    enabled: true
+  #    # Values for the arguments the module declares.
+  #    arguments: {region: us}
+  #    # Which file in `mitm/resources` stands for a path the module names.
+  #    attachments: {scripts/example.js: example.js}
+  #    # User-Agent for what it downloads, instead of `global-ua`.
+  #    user-agent: Example/1.0
+  #  - name: Written here
+  #    text: |
+  #      [URL Rewrite]
+  #      ^https://ads\.example\.com/ _ reject
+
+  # The nodes or groups that policy names in modules stand for.
+  module-policy: {}
+  #module-policy: {PROXY: Proxy}
+
+  # What modules that ask for the device's language and system are told.
+  module-language: ""
+  #module-language: en
+  module-system-version: ""
+  #module-system-version: Version 17.4.1 (Build 21E236)
+
+  # Limits on memory and work. 0 keeps the default: see usage.md#mitm-resource-limits.
+  limits:
+    max-body-size: 0
+    body-buffer: 0
+    certificate-cache: 0
+    max-sessions: 0
+    script-concurrency: 0
+    script-memory: 0
+    capture-entries: 0
+    capture-bytes: 0

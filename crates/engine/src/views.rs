@@ -75,6 +75,14 @@ pub struct RuleView {
 }
 
 #[derive(Clone, Debug)]
+pub struct ListedRule {
+    pub index: usize,
+    pub kind: &'static str,
+    pub payload: String,
+    pub target: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct ValidationIssue {
     pub index: usize,
     pub message: String,

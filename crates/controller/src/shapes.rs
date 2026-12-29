@@ -973,6 +973,7 @@ pub(crate) mod tests {
             kind: "Selector".into(),
             now: Some("b".into()),
             all: Some(vec!["b".into(), "a".into()]),
+            more: None,
             test_url: String::new(),
             expected_status: None,
             fixed: None,

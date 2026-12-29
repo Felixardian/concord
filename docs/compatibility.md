@@ -73,7 +73,8 @@ would change routing or widen exposure are never ignored silently, and keys that
 A top-level, `dns`, `tun`, `sniffer`, `ntp`, `geox-url` or `profile` key that mihomo does not have is ignored with an
 `unknown_key` entry at `info`, where mihomo ignores it silently. A key whose value defines a YAML anchor, such as
 `rule-anchor:` holding `domain: &domain {...}` for rule providers to merge, is a template and is ignored silently, as in
-mihomo; a key that only uses one, such as `copy: *domain`, is still unknown.
+mihomo; a key that only uses one, such as `copy: *domain`, is still unknown. A key that a `listeners` entry does not
+have is ignored without an entry, as in mihomo.
 
 ## Deliberate Differences
 
@@ -745,7 +746,9 @@ paths, fields, status codes, `Authorization: Bearer` secret and CORS. The differ
   skipped with a warning: they are unnecessary because `mesh.tailscale` resolves MagicDNS names and split-DNS suffixes
   automatically from the node's effective DNS snapshot. A list, such as `nameserver` or one `nameserver-policy` entry, left with no other server
   answers REFUSED, and a `nameserver` left so drops `fallback` as well, so those names do not go to another resolver.
-- **Accepted without effect:** `inbound-tfo` (a non-empty value is noted at `info`).
+- **Accepted without effect:** `inbound-tfo` (a non-empty value is noted at `info`), and `certificate`, `private-key`,
+  `client-auth-type`, `client-auth-cert` and `ech-key` of the top-level `tls`, which mihomo uses for
+  `external-controller-tls` (noted at `info`). The certificates in `tls.custom-certificates` are applied.
 - **Deprecated fingerprint names:** `chrome_psk`, the other `chrome_*` variants and `randomized` are read as `chrome`
   and `random`, noted at `info`.
 - **TProxy UDP** does not carry DSCP.
