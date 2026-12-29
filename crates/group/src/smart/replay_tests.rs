@@ -455,9 +455,6 @@ impl<'a> Sim<'a> {
         if !probe.is_empty() {
             self.schedule(t + 300, Event::Probe(Some(probe)));
         }
-        if actions.probe_all {
-            self.schedule(t + 300, Event::Probe(Some((0..self.names.len()).collect())));
-        }
         if let Some((token, suspect, witness)) = arbitrate {
             self.schedule(t + 300, Event::Arbitrated(token, suspect, witness));
         }

@@ -307,13 +307,6 @@ pub(crate) fn run(group: &Arc<Group>, actions: Actions) {
     if actions.refresh {
         shared.request_refresh();
     }
-    if actions.probe_all {
-        let group = group.clone();
-        let outbounds = outbounds.clone();
-        shared.tasks.spawn(async move {
-            join_all(group.checks().map(|check| check.check(&outbounds))).await;
-        });
-    }
     if !actions.probe.is_empty() {
         let group = group.clone();
         let outbounds = outbounds.clone();

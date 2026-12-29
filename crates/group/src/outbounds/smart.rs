@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use concord_common::{CoreError, FlowMeta, Network, is_refused};
 use concord_platform::is_local_exhaustion;
+use futures_util::future::join_all;
 
 use super::{Chains, Outbounds, Passed, Resolved, Route, non_route};
-use crate::group::{Group, Members, Touch};
+use crate::group::{Group, Members, Policy, Touch};
 use crate::node::Node;
 use crate::smart::{FailKind, Owner, SmartFlow, Stamp, run};
 use crate::strategy::destination_key;
@@ -184,15 +185,43 @@ impl Outbounds {
     }
 
     pub fn network_changed(&self) {
-        let resets: Vec<_> = self.shared.network.advance(|| {
-            self.groups
-                .iter()
-                .filter_map(|group| Some((group, group.smart()?.state().reset_network())))
-                .collect()
-        });
-        for (group, actions) in resets {
-            run(group, actions);
+        self.move_network(|| ());
+    }
+
+    /// The device moved to another interface: its sessions go before a test can start on the new one.
+    pub fn reset_network(&self) {
+        self.move_network(|| self.reset_sessions());
+        self.link_changed();
+        for group in &self.groups {
+            if matches!(group.policy(), Policy::UrlTest { .. } | Policy::Fallback) {
+                group.checks().for_each(|check| check.retest());
+            }
         }
+    }
+
+    fn move_network(&self, clear: impl FnOnce()) {
+        let epoch = self.shared.network.advance(|| {
+            clear();
+            for owner in self.groups.iter().filter_map(|group| group.smart()) {
+                owner.state().reset_network();
+            }
+        });
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        if !self.groups.iter().any(|group| group.is_smart()) {
+            return;
+        }
+        self.shared.request_refresh();
+        self.shared.tasks.spawn(async move {
+            let smart = me.groups.iter().filter(|group| group.is_smart());
+            let checks = smart.flat_map(|group| group.checks());
+            tokio::select! {
+                biased;
+                () = me.shared.network.left(epoch) => {}
+                _ = join_all(checks.map(|check| check.check(&me))) => {}
+            }
+        });
     }
 
     pub fn smart_retryable(err: &io::Error) -> bool {

@@ -164,6 +164,13 @@ impl Check {
         }
     }
 
+    /// A round now, for a schedule whose next tick would run one.
+    pub(crate) fn retest(&self) {
+        if self.period().is_some() && !self.skip_for_laziness() {
+            self.kick.notify_one();
+        }
+    }
+
     /// Until a provider behind a listed group loads, that group may be tested as its empty fallback.
     fn nested_loads(&self) -> Vec<CancellationToken> {
         let mut pending: Vec<Node> = self.static_list().map_or_else(Vec::new, |own| own.to_vec());
@@ -322,7 +329,8 @@ impl Check {
 
     /// Callers arriving while a round runs wait for it and share its result,
     /// and one arriving within a second of its end reuses it; a round that
-    /// started before the nodes were replaced, or that `forget_round` cleared, does not count.
+    /// started before the nodes were replaced, or that `forget_round` cleared, does not count,
+    /// and one the network changed under runs again.
     pub async fn check(&self, owner: &Outbounds) {
         loop {
             let (version, nodes) = self.nodes();
@@ -341,6 +349,9 @@ impl Check {
                     memo.network = owner.run_round(self, version, nodes).await;
                     memo.version = version;
                     memo.at = Some(Instant::now());
+                    if memo.network != owner.shared.network.current() {
+                        continue;
+                    }
                 }
             }
             if self.version() == version {

@@ -570,23 +570,26 @@ impl Engine {
     /// A DNS connection opened over the network the device left may stay open and never answer,
     /// so the upstream connections go with the cached answers.
     pub fn network_changed(&self) {
+        self.forget_network();
+        if let Some(outbounds) = self.outbounds() {
+            outbounds.network_changed();
+        }
+    }
+
+    fn forget_network(&self) {
         self.env.platform.network_changed();
         self.reset_resolver_connections();
         self.clear_dns_cache();
         self.mitm.network_changed();
-        if let Some(outbounds) = self.outbounds() {
-            outbounds.network_changed();
-        }
     }
 
     /// `handleResetNetwork`: connections over a network the device has left would
     /// hang until TCP gives up on them, the probes among them, so the epoch moves.
     pub fn reset_network(&self) {
         self.close_all_connections();
-        self.network_changed();
+        self.forget_network();
         if let Some(outbounds) = self.outbounds() {
-            outbounds.reset_sessions();
-            outbounds.link_changed();
+            outbounds.reset_network();
         }
         self.route.reset();
     }

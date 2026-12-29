@@ -86,7 +86,6 @@ pub(crate) struct Arbitrate {
 pub(crate) struct Actions {
     pub probe: Vec<Arc<str>>,
     pub arbitrate: Option<Arbitrate>,
-    pub probe_all: bool,
     pub revoke_pin: bool,
     pub refresh: bool,
 }
@@ -105,7 +104,6 @@ impl Actions {
         if self.arbitrate.is_none() {
             self.arbitrate = other.arbitrate;
         }
-        self.probe_all |= other.probe_all;
         self.revoke_pin |= other.revoke_pin;
         self.refresh |= other.refresh;
     }
@@ -380,14 +378,9 @@ impl SmartState {
         })
     }
 
-    pub fn reset_network(&self) -> Actions {
+    pub fn reset_network(&self) {
         let mut book = lock(&self.book);
         book.reset(self.flows.load(Ordering::Relaxed));
-        Actions {
-            probe_all: true,
-            refresh: true,
-            ..Actions::default()
-        }
     }
 
     /// How long until the choice a read-only pick without a site makes can change with time alone: the soonest

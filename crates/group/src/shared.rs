@@ -19,23 +19,35 @@ const LOOP_REPORT_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Which network the outbounds are on, so a test started on an earlier one can be told apart.
 #[derive(Default)]
-pub(crate) struct NetworkEpoch(Mutex<u64>);
+pub(crate) struct NetworkEpoch {
+    epoch: Mutex<u64>,
+    moved: Notify,
+}
 
 impl NetworkEpoch {
     pub fn current(&self) -> u64 {
-        *lock(&self.0)
+        *lock(&self.epoch)
     }
 
-    /// `reset` runs before anything can publish on the new epoch.
-    pub fn advance<T>(&self, reset: impl FnOnce() -> T) -> T {
-        let mut epoch = lock(&self.0);
+    /// Returns the new epoch. `reset` runs before anything can start or publish on it.
+    pub fn advance(&self, reset: impl FnOnce()) -> u64 {
+        let mut epoch = lock(&self.epoch);
         *epoch += 1;
-        reset()
+        reset();
+        self.moved.notify_waiters();
+        *epoch
+    }
+
+    pub async fn left(&self, epoch: u64) {
+        let moved = self.moved.notified();
+        if self.current() == epoch {
+            moved.await;
+        }
     }
 
     /// Runs `publish` while the network is still `epoch`, which cannot move until it returns.
     pub fn publish_on<T>(&self, epoch: u64, publish: impl FnOnce() -> T) -> Option<T> {
-        let current = lock(&self.0);
+        let current = lock(&self.epoch);
         (*current == epoch).then(publish)
     }
 }
@@ -126,7 +138,7 @@ mod tests {
 
     impl NetworkEpoch {
         pub(crate) fn is_held(&self) -> bool {
-            self.0.try_lock().is_err()
+            self.epoch.try_lock().is_err()
         }
     }
 
@@ -134,7 +146,9 @@ mod tests {
     fn the_epoch_cannot_move_during_a_publication_or_be_read_during_a_reset() {
         let network = NetworkEpoch::default();
         assert_eq!(network.publish_on(0, || network.is_held()), Some(true));
-        assert!(network.advance(|| network.is_held()));
+        let mut held = false;
+        network.advance(|| held = network.is_held());
+        assert!(held);
         assert_eq!(network.publish_on(0, || ()), None);
     }
 }

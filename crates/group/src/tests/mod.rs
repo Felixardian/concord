@@ -7,6 +7,7 @@ mod groups;
 mod idle;
 mod providers;
 mod public_suffix;
+mod retest;
 mod selection_alg;
 mod smart;
 mod smart_clock;
@@ -51,6 +52,7 @@ pub struct Behavior {
     pub requests: AtomicUsize,
     pub last_request: Mutex<String>,
     pub dialer: Mutex<Option<String>>,
+    pub on_reset: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl Default for Behavior {
@@ -64,6 +66,7 @@ impl Default for Behavior {
             requests: AtomicUsize::new(0),
             last_request: Mutex::new(String::new()),
             dialer: Mutex::new(None),
+            on_reset: Mutex::new(None),
         }
     }
 }
@@ -113,6 +116,12 @@ impl FakeNode {
 impl Outbound for FakeNode {
     fn info(&self) -> &OutboundInfo {
         &self.info
+    }
+
+    fn reset_sessions(&self) {
+        if let Some(hook) = lock(&self.behavior.on_reset).as_ref() {
+            hook();
+        }
     }
 
     fn link_changed(&self) {

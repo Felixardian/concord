@@ -448,7 +448,7 @@ fn a_read_only_pick_changes_nothing() {
 }
 
 #[test]
-fn reset_network_clears_everything_and_asks_for_a_full_round() {
+fn reset_network_clears_everything() {
     let state = state();
     let t0 = base();
     let names = names(&["a", "b"]);
@@ -456,8 +456,7 @@ fn reset_network_clears_everything_and_asks_for_a_full_round() {
     pick(&state, t0, Some("x"), &cands);
     eject(&state, t0, "a");
     timeout(&state, t0, "b", false);
-    let actions = state.reset_network();
-    assert!(actions.probe_all);
+    state.reset_network();
     assert_eq!(state.book_sites(), 0);
     assert!(left(&state, "a", t0).is_zero());
     assert_eq!(penalty(&state, "a", t0), 0.0);

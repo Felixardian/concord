@@ -145,6 +145,20 @@ async fn a_provider_round_that_outlives_a_network_change_is_replaced_by_a_new_on
     assert_eq!(delays, [20]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn repeated_network_changes_leave_one_smart_round() {
+    let (tasks, tracker, _stop) = tracked();
+    let rig = Rig::tracked(&group("smart"), tasks);
+    rig.book.get("a").set_delay(OLD);
+    for _ in 0..20 {
+        rig.out.network_changed();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(tracker.len(), 1, "each change left its round behind");
+    outlast_old_probe().await;
+    assert_eq!(delay_events(&rig, "a").len(), 1);
+}
+
 async fn smart_probe_outlives_a_network_change(actions: Actions) {
     let rig = slow_rig(&group("smart"));
     let group = rig.out.group("g").unwrap();

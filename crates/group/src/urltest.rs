@@ -276,12 +276,29 @@ impl Outbounds {
         tracing::error!("delay test: {name:?} is not part of the applied config");
     }
 
-    /// Returns the network epoch the round ran on.
+    /// Returns the network epoch the round ran on. A change of network ends it early.
     pub(crate) async fn run_round(&self, check: &Check, version: u32, nodes: Vec<Node>) -> u64 {
         let timeout = check
             .timeout()
             .unwrap_or_else(|| self.shared.default_timeout());
         let epoch = self.shared.network.current();
+        tokio::select! {
+            biased;
+            () = self.shared.network.left(epoch) => {}
+            () = self.test_plan(check, version, &nodes, timeout, epoch) => {}
+        }
+        self.shared.request_refresh();
+        epoch
+    }
+
+    async fn test_plan(
+        &self,
+        check: &Check,
+        version: u32,
+        nodes: &[Node],
+        timeout: Duration,
+        epoch: u64,
+    ) {
         for row in check.plan() {
             let (url, expected) = (&row.url, &row.expected);
             let selected = nodes.iter().filter(|node| row.matches(node.name()));
@@ -304,7 +321,5 @@ impl Outbounds {
             let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
             self.feed_smart(url, &results, epoch);
         }
-        self.shared.request_refresh();
-        epoch
     }
 }
