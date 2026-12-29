@@ -470,7 +470,7 @@ fn xhttp_dial(
     tls: &TlsOpts,
     (server, port): (&str, u16),
     ctx: &BuildCtx,
-    period: i32,
+    period: i64,
 ) -> Result<(XhttpDial, bool), BuildError> {
     if tls.alpn.len() == 1 && tls.alpn.first().is_some_and(|alpn| alpn == "h3") {
         return Ok((
@@ -505,7 +505,7 @@ fn xhttp_dial(
     ))
 }
 
-fn reuse_keep_alive(reuse: &Option<XhttpReuse>) -> i32 {
+fn reuse_keep_alive(reuse: &Option<XhttpReuse>) -> i64 {
     reuse.as_ref().map_or(0, |reuse| reuse.h_keep_alive_period)
 }
 

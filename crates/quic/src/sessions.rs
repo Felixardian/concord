@@ -151,8 +151,8 @@ impl<A: AddrCost> State<A> {
             }
             keep
         });
-        let room = limits.max_defrag_bytes.saturating_sub(held);
-        let cost = piece_cost(&part);
+        let mut need = piece_cost(&part);
+        let mut own = 0;
         if let Some(entry) = self.pending.get_mut(&key) {
             entry.touched = now;
             if entry.pieces.iter().any(|(index, _)| *index == part.index) {
@@ -162,27 +162,30 @@ impl<A: AddrCost> State<A> {
                 self.pending.remove(&key);
                 return None;
             }
-            if cost > room {
-                return None;
-            }
-            entry.push(part);
+            own = entry.held();
         } else {
-            if self.pending.len() >= limits.max_defrag_entries
-                || size_of::<Pending<A>>() + cost > room
-            {
-                return None;
-            }
-            let mut entry = Pending {
-                total,
-                pieces: Vec::new(),
-                payload_bytes: 0,
-                addr: None,
-                touched: now,
-            };
-            entry.push(part);
-            self.pending.insert(key, entry);
+            need += size_of::<Pending<A>>();
         }
-        if self.pending.get(&key)?.pieces.len() < usize::from(total) {
+        if own + need > limits.max_defrag_bytes {
+            return None;
+        }
+        // A lossy link leaves packets that never complete, so the stalest give way to progress.
+        while held + need > limits.max_defrag_bytes
+            || (own == 0 && self.pending.len() >= limits.max_defrag_entries)
+        {
+            let others = self.pending.iter().filter(|(id, _)| **id != key);
+            let (&stalest, _) = others.min_by_key(|(_, entry)| entry.touched)?;
+            held -= self.pending.remove(&stalest)?.held();
+        }
+        let entry = self.pending.entry(key).or_insert_with(|| Pending {
+            total,
+            pieces: Vec::new(),
+            payload_bytes: 0,
+            addr: None,
+            touched: now,
+        });
+        entry.push(part);
+        if entry.pieces.len() < usize::from(total) {
             return None;
         }
         self.pending.remove(&key)
@@ -562,7 +565,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn defrag_enforces_entry_and_byte_quotas_and_expires_across_sessions() {
+    async fn incomplete_packets_expire_across_sessions_and_leave_with_theirs() {
         let sessions = Sessions::<&'static str>::with_limits(SessionLimits {
             max_sessions: 4,
             max_defrag_entries: 2,
@@ -572,14 +575,8 @@ mod tests {
         let (s1, mut i1) = sessions.register(|_| Some(1)).unwrap();
         let (s2, _i2) = sessions.register(|_| Some(2)).unwrap();
 
-        // Fill connection-level defrag entry cap (2) across two sessions.
         sessions.deliver(s1, piece_id(1, 0, 2, Some("a"), b"aa"), resolve);
         sessions.deliver(s2, piece_id(1, 0, 2, Some("b"), b"bb"), resolve);
-        assert_eq!(pending(&sessions), 2);
-
-        // Third concurrent fragmented packet is rejected by entry cap.
-        sessions.deliver(s1, piece_id(2, 0, 2, Some("c"), b"cc"), resolve);
-        sessions.deliver(s1, piece_id(2, 1, 2, None, b"dd"), resolve);
         assert_eq!(pending(&sessions), 2);
 
         // Duplicate fragment at 8s refreshes s1's idle deadline (matching upstream WithUpdateAgeOnGet),
@@ -587,8 +584,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(8)).await;
         sessions.deliver(s1, piece_id(1, 0, 2, Some("a"), b"aa"), resolve);
 
-        // At 11s (> DEFRAG_TTL = 10s), untouched s2 expires while s1 stays alive until t=18s,
-        // freeing one entry slot for a fresh packet.
+        // At 11s (> DEFRAG_TTL = 10s), untouched s2 expires while s1 stays alive until t=18s.
         tokio::time::advance(Duration::from_secs(3)).await;
         sessions.deliver(s1, piece_id(3, 0, 2, Some("d"), b"hi"), resolve);
         assert_eq!(pending(&sessions), 2);
@@ -643,6 +639,52 @@ mod tests {
         assert!(recv(&mut inbox).await.is_none());
         assert_eq!(pending(&sessions), 0);
         assert_eq!(held(&sessions), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_table_drops_its_stalest_packet_for_a_new_one() {
+        let sessions = Sessions::<&'static str>::default();
+        let (lossy, _inbox) = sessions.register(|_| Some(1)).unwrap();
+        let (sid, mut inbox) = sessions.register(|_| Some(2)).unwrap();
+        for packet in 0..128 {
+            sessions.deliver(lossy, piece_id(packet, 0, 2, Some("a"), b"lost"), resolve);
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        sessions.deliver(lossy, piece_id(0, 0, 2, Some("a"), b"lost"), resolve);
+        assert_eq!(pending(&sessions), 128);
+
+        sessions.deliver(sid, piece_id(1, 0, 2, Some("b"), b"he"), resolve);
+        sessions.deliver(sid, piece_id(1, 1, 2, None, b"re"), resolve);
+        let (_, data) = queued(&mut inbox).unwrap();
+        assert_eq!(&data[..], b"here");
+        let state = lock(&sessions.inner.state);
+        assert_eq!(state.pending.len(), 127);
+        assert!(!state.pending.contains_key(&(lossy, 1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_byte_budget_makes_room_for_new_and_held_packets() {
+        const BIG: &[u8] = &[0; 30_000];
+        let sessions = Sessions::<&'static str>::default();
+        let (lossy, _inbox) = sessions.register(|_| Some(1)).unwrap();
+        let (sid, mut inbox) = sessions.register(|_| Some(2)).unwrap();
+        sessions.deliver(sid, piece_id(1, 0, 2, Some("b"), BIG), resolve);
+        for packet in 0..16 {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            sessions.deliver(lossy, piece_id(packet, 0, 2, Some("a"), BIG), resolve);
+        }
+        assert_eq!(pending(&sessions), 17);
+
+        sessions.deliver(sid, piece_id(1, 1, 2, None, BIG), resolve);
+        let (_, held_packet) = queued(&mut inbox).unwrap();
+        assert_eq!(held_packet.len(), 2 * BIG.len());
+
+        sessions.deliver(lossy, piece_id(16, 0, 2, Some("a"), BIG), resolve);
+        sessions.deliver(sid, piece_id(2, 0, 2, Some("b"), BIG), resolve);
+        sessions.deliver(sid, piece_id(2, 1, 2, None, BIG), resolve);
+        let (_, new_packet) = queued(&mut inbox).unwrap();
+        assert_eq!(new_packet.len(), 2 * BIG.len());
+        assert!(held(&sessions) <= MAX_DEFRAG_BYTES);
     }
 
     #[test]
@@ -722,90 +764,19 @@ mod tests {
         assert_eq!(held(&sessions), 0);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn quota_rejected_fragment_still_refreshes_existing_entry_for_retransmit() {
-        let one_entry = size_of::<Pending<&'static str>>() + 2 * size_of::<(u8, Bytes)>() + 4;
-        // Budget holds two 4-byte pending packets (A and B), but not A's 64-byte second piece while B lives.
-        let limit = one_entry * 2 + 16;
+    #[tokio::test]
+    async fn a_piece_larger_than_the_budget_pushes_nothing_out() {
         let sessions = Sessions::<&'static str>::with_limits(SessionLimits {
-            max_sessions: 4,
-            max_defrag_entries: 4,
-            max_defrag_bytes: limit,
-            max_packet_bytes: 256,
+            max_defrag_bytes: 1024,
+            ..SessionLimits::default()
         });
-        let (sa, mut inbox_a) = sessions.register(|_| Some(1)).unwrap();
-        let (sb, _inbox_b) = sessions.register(|_| Some(2)).unwrap();
-
-        sessions.deliver(
-            sa,
-            Fragment {
-                packet: 1,
-                index: 0,
-                total: 2,
-                addr: Some("a"),
-                data: Bytes::from_static(b"head"),
-            },
-            resolve,
-        );
-        sessions.deliver(
-            sb,
-            Fragment {
-                packet: 1,
-                index: 0,
-                total: 2,
-                addr: Some("b"),
-                data: Bytes::from_static(b"hold"),
-            },
-            resolve,
-        );
-        let used_before = held(&sessions);
-        // A new packet that does not fit the byte budget opens no entry.
-        sessions.deliver(sb, piece_id(2, 0, 2, Some("c"), b"c"), resolve);
-        assert_eq!(pending(&sessions), 2);
-
-        tokio::time::advance(Duration::from_secs(8)).await;
-        // Valid new piece for A exceeds remaining byte quota: dropped without growing A, yet refreshes A's TTL.
-        sessions.deliver(
-            sa,
-            Fragment {
-                packet: 1,
-                index: 1,
-                total: 2,
-                addr: None,
-                data: Bytes::from(vec![b'x'; 64]),
-            },
-            resolve,
-        );
-        assert_eq!(held(&sessions), used_before);
-        assert_eq!(pending(&sessions), 2);
-
-        // Release B at t=9s so byte quota becomes available.
-        tokio::time::advance(Duration::from_secs(1)).await;
-        sessions.remove(sb);
-
-        // At t=11s (> 10s since t=0, only 3s since t=8s rejected arrival), retransmitted piece completes A.
-        tokio::time::advance(Duration::from_secs(2)).await;
-        sessions.deliver(
-            sa,
-            Fragment {
-                packet: 1,
-                index: 1,
-                total: 2,
-                addr: None,
-                data: Bytes::from(vec![b'x'; 64]),
-            },
-            resolve,
-        );
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        let (addr, payload) = match inbox_a.poll_recv(&mut cx) {
-            Poll::Ready(Some(item)) => item,
-            other => {
-                panic!("expected reassembled packet after quota-rejected refresh, got {other:?}")
-            }
-        };
-        assert_eq!(addr, Address::new("a", 53));
-        assert_eq!(payload.len(), 68);
-        assert_eq!(&payload[..4], b"head");
+        let (sid, mut inbox) = sessions.register(|_| Some(1)).unwrap();
+        sessions.deliver(sid, piece_id(1, 0, 2, Some("a"), b"he"), resolve);
+        sessions.deliver(sid, piece_id(2, 0, 2, Some("b"), &[0; 1024]), resolve);
+        sessions.deliver(sid, piece_id(1, 1, 2, None, b"re"), resolve);
+        let (_, data) = queued(&mut inbox).unwrap();
+        assert_eq!(&data[..], b"here");
+        assert_eq!(held(&sessions), 0);
     }
 
     #[test]

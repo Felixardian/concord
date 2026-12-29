@@ -131,11 +131,11 @@ impl Transport {
         Arc::new(Self::H3(H3Transport::new(dial, tasks)))
     }
 
-    /// `period` is `h-keep-alive-period`: 0 keeps Chrome's 45 s, and a negative one sends no PING.
+    /// `period` is `h-keep-alive-period`: 0 keeps Chrome's 45 s.
     pub fn within(
         http1: bool,
         dial: DialFn,
-        period: i32,
+        period: i64,
         tasks: Tasks,
         windows: Option<concord_common::H2WindowLimit>,
         stream_window: u32,
@@ -146,7 +146,10 @@ impl Transport {
         }
         let keep_alive = match period {
             0 => Some(CHROME_H2_KEEP_ALIVE),
-            period => u64::try_from(period).ok().map(Duration::from_secs),
+            // Past `u32` the timer's deadline could overflow.
+            period => u64::try_from(period)
+                .ok()
+                .map(|secs| Duration::from_secs(secs.min(u32::MAX.into()))),
         };
         Arc::new(Transport::H2(H2Transport {
             dial,
@@ -482,6 +485,24 @@ mod tests {
             )
         });
         (ReuseManager::new(&reuse, maker).unwrap(), made)
+    }
+
+    #[tokio::test]
+    async fn a_negative_period_sends_no_ping() {
+        for (period, seconds) in [
+            (0, Some(45)),
+            (30, Some(30)),
+            (-1, None),
+            (i64::MAX, Some(u64::from(u32::MAX))),
+        ] {
+            let dial: DialFn = Arc::new(|| Box::pin(async { Err(io::Error::other("unused")) }));
+            let tasks = concord_common::Tasks::current(Default::default(), Default::default());
+            let made = Transport::within(false, dial, period, tasks, None, 0, Arc::default());
+            let Transport::H2(h2) = &*made else {
+                panic!("{period}: not HTTP/2");
+            };
+            assert_eq!(h2.keep_alive, seconds.map(Duration::from_secs), "{period}");
+        }
     }
 
     #[tokio::test]

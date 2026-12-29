@@ -474,6 +474,7 @@ fn an_integer_written_as_a_float_is_read_and_text_keeps_its_spelling() {
         ("1e3", 1000),
         ("\"30.0\"", 30),
         ("-1", -1),
+        ("2147483648", 2_147_483_648),
     ] {
         let profile = load(written).unwrap_or_else(|err| panic!("{written}: {err}"));
         let [ss, vless] = profile.proxies.as_slice() else {

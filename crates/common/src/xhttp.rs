@@ -233,7 +233,7 @@ pub struct XhttpReuse {
     pub h_max_request_times: String,
     pub h_max_reusable_secs: String,
     /// In seconds, 0 for the default and negative for none.
-    pub h_keep_alive_period: i32,
+    pub h_keep_alive_period: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

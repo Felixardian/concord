@@ -17,7 +17,7 @@ pub(super) fn dial(
     tls: &TlsOpts,
     (server, port): (&str, u16),
     ctx: &BuildCtx,
-    period: i32,
+    period: i64,
 ) -> Result<QuicDialFn, BuildError> {
     if !tls.enabled {
         return Err(BuildError::invalid("xhttp HTTP/3 requires TLS"));
@@ -85,7 +85,7 @@ struct H3Settings {
 }
 
 impl H3Settings {
-    fn new(period: i32) -> Self {
+    fn new(period: i64) -> Self {
         Self {
             idle: IDLE_TIMEOUT,
             keep_alive: match period {
@@ -114,7 +114,7 @@ impl H3Settings {
     }
 }
 
-fn h3_transport(period: i32) -> Result<quinn::TransportConfig, BuildError> {
+fn h3_transport(period: i64) -> Result<quinn::TransportConfig, BuildError> {
     H3Settings::new(period).transport()
 }
 
