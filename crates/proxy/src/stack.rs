@@ -14,7 +14,7 @@ mod stream;
 use buffers::tcp_config;
 pub use concord_netstack::TcpBufferCeilings;
 use direct::{Direct, RxSource};
-pub use direct::{DirectRx, RxReturn};
+pub use direct::{DirectRx, RxReturn, StackSend};
 use egress::TxState;
 pub use egress::{GSO_MAX_SEGMENTS, OUTBOUND_QUEUE, Outbound, StackRecv, TAILSCALE_MTU};
 pub use inbound::Retired;
@@ -35,8 +35,8 @@ use concord_common::{Stream, Tasks};
 use concord_netstack::frag::Reassembler;
 use concord_netstack::wire::{IpView, L4Kind, Parsed, build_echo_reply, parse_packet, parse_udp};
 use concord_netstack::{Admit, Egress, Gather, NetReadHalf, NetWriteHalf, TcpStack};
-use gotatun::packet::{Ip, Packet};
-use gotatun::tun::{IpSend, MtuWatcher};
+use gotatun::packet::Packet;
+use gotatun::tun::MtuWatcher;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
@@ -324,34 +324,24 @@ pub struct Wired {
     pub rx_return: RxReturn,
 }
 
-#[derive(Clone)]
-pub struct StackSend {
-    tx: mpsc::Sender<Packet>,
-}
-
-impl StackSend {
-    /// Queues `packet` for the stack without waiting; a full queue drops it.
-    pub(crate) fn offer(&self, packet: Packet) {
-        let _ = self.tx.try_send(packet);
-    }
-}
-
-impl IpSend for StackSend {
-    async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
-        self.tx
-            .send(packet.into_bytes())
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
-    }
-}
-
 impl Stack {
     pub fn start_within(
         config: &StackConfig,
         buffers: Option<TcpBufferCeilings>,
         tasks: &Tasks,
     ) -> Wired {
-        Stack::wire(config, buffers, tasks, None)
+        Stack::wire(config, 0, buffers, tasks, None)
+    }
+
+    /// [`start_within`](Self::start_within) for a carrier that frames a packet where it lies: each
+    /// one [`StackRecv::recv_many`] returns has `headroom` bytes of room before its IP header.
+    pub(crate) fn start_framed(
+        config: &StackConfig,
+        headroom: usize,
+        buffers: Option<TcpBufferCeilings>,
+        tasks: &Tasks,
+    ) -> Wired {
+        Stack::wire(config, headroom, buffers, tasks, None)
     }
 
     pub fn start_with_rx(
@@ -360,11 +350,12 @@ impl Stack {
         tasks: &Tasks,
         direct_rx: Option<Box<dyn DirectRx>>,
     ) -> Wired {
-        Stack::wire(config, buffers, tasks, direct_rx)
+        Stack::wire(config, 0, buffers, tasks, direct_rx)
     }
 
     fn wire(
         config: &StackConfig,
+        headroom: usize,
         buffers: Option<TcpBufferCeilings>,
         tasks: &Tasks,
         direct_rx: Option<Box<dyn DirectRx>>,
@@ -407,7 +398,7 @@ impl Stack {
                 v6: config.addrs.iter().copied().find(IpAddr::is_ipv6),
                 rx: VecDeque::new(),
                 direct,
-                tx: TxState::new(gso_pool.clone(), config.mtu, config.gso),
+                tx: TxState::new(gso_pool.clone(), config.mtu, config.gso, headroom),
                 next_port: rand::random_range(EPHEMERAL_START..=EPHEMERAL_END),
                 send_wakers: Waiters::default(),
             }),

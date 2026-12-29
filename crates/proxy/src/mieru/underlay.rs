@@ -1,6 +1,7 @@
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
@@ -9,8 +10,9 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use concord_common::{BoxRead, BoxStream, BoxWrite, Tasks};
 use rand::RngExt;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio_util::io::poll_read_buf;
 use tokio_util::sync::{CancellationToken, PollSender};
 
 use super::cipher::{Opener, Sealer};
@@ -566,7 +568,11 @@ impl FrameWriter {
             });
         }
         write_noting(sink, &self.batch, &wrote).await?;
-        sink.flush().await
+        sink.flush().await?;
+        if queue.is_empty() {
+            self.batch = Vec::new();
+        }
+        Ok(())
     }
 }
 
@@ -676,8 +682,16 @@ pub(crate) async fn fill(
     on_read: &(dyn Fn() + Sync),
 ) -> io::Result<()> {
     while buf.len() < len {
-        buf.reserve(len - buf.len());
-        if io.read_buf(buf).await? == 0 {
+        let read = poll_fn(|cx| {
+            let first = if buf.capacity() == 0 { 8 * 1024 } else { 0 };
+            buf.reserve(first.max(len - buf.len()));
+            let read = poll_read_buf(Pin::new(&mut *io), cx, buf);
+            if read.is_pending() && buf.is_empty() {
+                *buf = BytesMut::new();
+            }
+            read
+        });
+        if read.await? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         on_read();
@@ -699,7 +713,7 @@ pub(crate) struct Segment {
 
 impl Reader {
     pub(super) fn new(io: BoxRead, key: &[u8; 32]) -> Reader {
-        Self::resume(io, BytesMut::with_capacity(8 * 1024), Opener::new(key))
+        Self::resume(io, BytesMut::new(), Opener::new(key))
     }
 
     pub(crate) fn resume(io: BoxRead, buf: BytesMut, opener: Opener) -> Reader {
@@ -1227,5 +1241,55 @@ mod writer_tests {
         assert_eq!(insert().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         sessions.written(1);
         insert().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_freed_once_nothing_more_is_queued() {
+        let mut writer = FrameWriter::new(&[7; 32], "alice", Arc::new(pattern(false, false)));
+        let mut sink: BoxWrite = Box::new(Writes(Log::default()));
+        let (tx, mut queue) = mpsc::channel(BATCH);
+        let sessions = Sessions::new();
+        sessions.insert(1, mpsc::channel(1).0, true).unwrap();
+        let data = || Out::Data {
+            id: 1,
+            data: vec![1; 1000],
+        };
+        // One more than a batch takes.
+        for _ in 0..BATCH {
+            tx.try_send(data()).ok().unwrap();
+        }
+        let mut next = Some(data());
+        for left in [1, 0] {
+            let encode = |writer: &mut FrameWriter, frame| {
+                encode_out(writer, &meta::CLIENT, &sessions, frame)
+            };
+            writer
+                .write_batch(&mut sink, &mut queue, next.take().unwrap(), encode, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(queue.len(), left);
+            assert_eq!(writer.batch.capacity() > 0, left > 0);
+            next = queue.try_recv().ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_reader_holds_nothing_and_half_a_segment_stays() {
+        fn poll_fill(io: &mut BoxRead, buf: &mut BytesMut) -> Poll<io::Result<()>> {
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            std::pin::pin!(fill(io, buf, 8, &|| {})).poll(&mut cx)
+        }
+
+        let (near, mut far) = tokio::io::duplex(64);
+        let mut io: BoxRead = Box::new(near);
+        let mut buf = BytesMut::with_capacity(32 * 1024);
+        assert!(poll_fill(&mut io, &mut buf).is_pending());
+        assert_eq!(buf.capacity(), 0);
+        far.write_all(b"half").await.unwrap();
+        assert!(poll_fill(&mut io, &mut buf).is_pending());
+        assert_eq!(&buf[..], b"half");
+        far.write_all(b"rest").await.unwrap();
+        assert!(matches!(poll_fill(&mut io, &mut buf), Poll::Ready(Ok(()))));
+        assert_eq!(&buf[..], b"halfrest");
     }
 }

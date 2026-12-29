@@ -590,10 +590,11 @@ mod tests {
     use concord_tls::JlsAuth;
 
     use super::super::tests::{
-        alloc, build_jls_quic_ch, client_tp, make_jls_quic_shared, make_test_forwarder,
-        seal_client_hello, server_tp,
+        build_jls_quic_ch, client_tp, make_jls_quic_shared, make_test_forwarder, seal_client_hello,
+        server_tp,
     };
     use super::*;
+    use crate::testing::alloc;
 
     #[tokio::test]
     async fn closed_session_read_handshake_short_circuits_before_tls_and_replay() {

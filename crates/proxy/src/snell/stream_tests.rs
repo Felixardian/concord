@@ -4,7 +4,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::super::v6_frame::{self, Mode};
 use super::*;
-use crate::testing::{pattern, read_with, refused, trickle};
+use crate::testing::{
+    Gate, assert_flush_frees, assert_shutdown_resumes, pattern, poll_write, read_with, refused,
+    trickle,
+};
 
 const PSK: &[u8] = b"snell-v6-test-psk-0123456789";
 const CLASSIC: [Scheme; 3] = [Scheme::Chacha, Scheme::Aes, Scheme::V4];
@@ -143,6 +146,7 @@ async fn an_idle_stream_holds_no_read_buffer_and_half_a_frame_keeps_it() {
     assert_eq!(&got, b"hello");
     waits(&mut stream).await;
     assert_eq!(stream.incoming.input.capacity(), 0);
+    assert_eq!(stream.incoming.plain.capacity(), 0);
 
     wire.clear();
     sealer.seal_chunk(&mut wire, b"again").unwrap();
@@ -153,4 +157,33 @@ async fn an_idle_stream_holds_no_read_buffer_and_half_a_frame_keeps_it() {
     far.write_all(rest).await.unwrap();
     stream.read_exact(&mut got).await.unwrap();
     assert_eq!(&got, b"again");
+}
+
+#[test]
+fn an_idle_stream_holds_no_write_buffer_and_loses_no_sealed_byte() {
+    for scheme in CLASSIC {
+        let (sealer, mut opener) = classic(scheme);
+        let gate = Gate::new();
+        let mut stream = SnellStream::with_codecs(gate.clone(), sealer, classic(scheme).1);
+        let data = pattern(5000);
+        for flushed in [true, false] {
+            gate.set(100, true);
+            let written = poll_write(&mut stream, &data);
+            assert!(matches!(written, Poll::Ready(Ok(5000))));
+            if flushed {
+                assert_flush_frees(&gate, &mut stream, data.len());
+            } else {
+                assert_shutdown_resumes(&gate, &mut stream, data.len());
+            }
+        }
+        let mut input = BytesMut::from(&gate.written()[..]);
+        let mut got = Vec::new();
+        while let Some(len) = opener.frame(&mut input).unwrap().filter(|len| *len > 0) {
+            let mut plain = vec![0; len];
+            opener.open_body(&mut input, &mut plain).unwrap();
+            got.extend(plain);
+        }
+        assert!(got == [&data[..], &data].concat(), "{scheme:?}");
+        assert!(input.is_empty());
+    }
 }

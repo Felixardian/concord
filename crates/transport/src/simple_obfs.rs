@@ -396,8 +396,7 @@ impl WriteLayer for TlsWrite {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -619,6 +618,7 @@ mod tests {
             write.poll_flush(&mut io, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(write.out.capacity(), 0);
 
         let mut want = vec![0x16, 0x03, 0x01, 0, 10];
         want.extend_from_slice(b"FIRST-LONG");

@@ -73,7 +73,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HeadFirst<S> {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         std::task::ready!(this.poll_commit_head(cx))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        this.out.poll_flush(&mut this.inner, cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -466,6 +466,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
+    use crate::testing::{Gate, assert_flush_frees, poll_write};
 
     struct OwnedReply {
         inner: tokio::io::DuplexStream,
@@ -1256,5 +1257,16 @@ mod tests {
         ));
         assert_eq!(flush_only.get_mut().written, b"HEAD");
         assert_eq!(flush_only.get_mut().flushes, 1);
+    }
+
+    #[test]
+    fn the_first_write_is_freed_once_flushed() {
+        let gate = Gate::new();
+        let mut stream = HeadFirst::new(gate.clone(), b"HEAD".to_vec());
+        gate.set(100, true);
+        let written = poll_write(&mut stream, &[7; 4000]);
+        assert!(matches!(written, Poll::Ready(Ok(4000))));
+        assert_flush_frees(&gate, &mut stream, 4000);
+        assert!(gate.written() == [&b"HEAD"[..], &[7; 4000][..]].concat());
     }
 }

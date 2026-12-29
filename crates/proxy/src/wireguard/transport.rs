@@ -363,12 +363,49 @@ impl WireRecv {
     }
 }
 
+/// Where a batch is received. Each datagram goes straight into the packet handed on, and only
+/// what is longer than a pool packet into the batch.
+#[derive(Default)]
+pub(super) struct Incoming {
+    batch: RecvBatch,
+    empty: Vec<Packet>,
+}
+
+impl Incoming {
+    fn recv(&mut self, socket: &UdpSocket, pool: &PacketBufPool) -> io::Result<()> {
+        while self.empty.len() < self.batch.want() {
+            self.empty.push(pool.get());
+        }
+        UdpBatch::recv_split(socket, &mut self.batch, &mut self.empty)
+    }
+
+    fn take(&mut self, packets: &mut Vec<(Packet, SocketAddr)>) {
+        let head = self.empty.first().map_or(0, |packet| packet.len());
+        for (index, len, rest, from) in self.batch.split_iter(head) {
+            let (Some(slot), &Address::Socket(from)) = (self.empty.get_mut(index), from) else {
+                continue;
+            };
+            let mut packet = std::mem::take(slot);
+            packet.truncate(len);
+            if !rest.is_empty() {
+                let mut whole = BytesMut::with_capacity(len);
+                whole.extend_from_slice(&packet);
+                whole.extend_from_slice(rest);
+                packet = Packet::from_bytes(whole);
+            }
+            clear_reserved(&mut packet);
+            packets.push((packet, from));
+        }
+        self.empty.retain(|packet| !packet.is_empty());
+    }
+}
+
 impl UdpRecv for WireRecv {
-    type RecvManyBuf = RecvBatch;
+    type RecvManyBuf = Incoming;
 
     async fn recv_many_from(
         &mut self,
-        batch: &mut Self::RecvManyBuf,
+        incoming: &mut Self::RecvManyBuf,
         pool: &mut PacketBufPool,
         packets: &mut Vec<(Packet, SocketAddr)>,
     ) -> io::Result<()> {
@@ -380,7 +417,7 @@ impl UdpRecv for WireRecv {
                 for socket in sockets {
                     while let Poll::Ready(ready) = socket.poll_recv_ready(cx) {
                         ready?;
-                        match UdpBatch::recv(socket, batch) {
+                        match incoming.recv(socket, pool) {
                             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                             other => return Poll::Ready(other),
                         }
@@ -390,14 +427,7 @@ impl UdpRecv for WireRecv {
             })
             .await
             .inspect_err(|_| self.broken.trip())?;
-            for (data, from) in batch.iter() {
-                let &Address::Socket(from) = from else {
-                    continue;
-                };
-                let mut packet = copied(pool, data);
-                clear_reserved(&mut packet);
-                packets.push((packet, from));
-            }
+            incoming.take(packets);
         } else {
             packets.push(self.recv_from(pool).await?);
         }
@@ -586,7 +616,7 @@ mod tests {
         for tag in 0..4u8 {
             theirs.send_to(&[4, 7, 8, 9, tag], our_addr).await.unwrap();
         }
-        let mut batch = RecvBatch::default();
+        let mut batch = Incoming::default();
         let mut pool = PacketBufPool::new(8);
         let mut packets = Vec::new();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -605,10 +635,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_batch_is_handed_on_in_the_packets_it_was_received_into() {
+        let from = SocketAddr::from(([198, 51, 100, 10], 51820));
+        let pool: PacketBufPool = PacketBufPool::new(4);
+        let mut incoming = Incoming::default();
+        incoming.batch.prepare()[2 * concord_common::packet::RECV_SLOT..][..100].fill(9);
+        let lens = [5, 4096, 4196];
+        incoming
+            .batch
+            .received(3, |index| (lens[index], Some(from)));
+        for _ in 0..4 {
+            let mut packet = pool.get();
+            packet.fill(7);
+            packet[0] = 4;
+            incoming.empty.push(packet);
+        }
+        let at: Vec<_> = incoming
+            .empty
+            .iter()
+            .map(|packet| packet.as_ptr())
+            .collect();
+
+        let mut packets = Vec::new();
+        incoming.take(&mut packets);
+
+        let mut whole = vec![7; 4196];
+        whole[..4].copy_from_slice(&[4, 0, 0, 0]);
+        whole[4096..].fill(9);
+        assert_eq!(packets.len(), 3);
+        for ((packet, source), len) in packets.iter().zip(lens) {
+            assert_eq!((&packet[..], *source), (&whole[..len], from));
+        }
+        assert_eq!([packets[0].0.as_ptr(), packets[1].0.as_ptr()], at[..2]);
+        assert_eq!(incoming.empty.len(), 1, "an unused packet is kept");
+    }
+
     async fn received(recv: &mut WireRecv) -> (Packet, SocketAddr) {
         let mut packets = Vec::new();
         let mut pool = PacketBufPool::new(1);
-        let mut batch = RecvBatch::default();
+        let mut batch = Incoming::default();
         let receiving = recv.recv_many_from(&mut batch, &mut pool, &mut packets);
         tokio::time::timeout(std::time::Duration::from_secs(10), receiving)
             .await
@@ -646,7 +712,7 @@ mod tests {
         theirs.send_to(&[4, 0, 0, 0, 9], to).await.unwrap();
         let mut packets = Vec::new();
         let mut pool = PacketBufPool::new(1);
-        let mut batch = RecvBatch::default();
+        let mut batch = Incoming::default();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while !packets
                 .iter()

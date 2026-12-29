@@ -301,9 +301,7 @@ impl WriteLayer for HeadFirst {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self;
-        ready!(this.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -352,6 +350,7 @@ mod tests {
             write.poll_flush(&mut io, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(write.out.capacity(), 0);
         assert_eq!(io.written, b"HDR:FIRST-LONGHI");
     }
 }

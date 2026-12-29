@@ -434,7 +434,12 @@ impl DecryptedReader {
     {
         let length_len = 2 + self.method.tag_len();
 
-        let n = ready!(self.poll_read_exact(cx, stream, length_len))?;
+        let read = self.poll_read_exact(cx, stream, length_len);
+        // Concord: nothing of the next chunk has come, so what the last one needed is freed.
+        if read.is_pending() && self.buffer.is_empty() && self.buffer.capacity() > length_len {
+            self.buffer = BytesMut::with_capacity(length_len);
+        }
+        let n = ready!(read)?;
         if n == 0 {
             return Ok(None).into();
         }
@@ -679,6 +684,13 @@ impl EncryptedWriter {
         }
         self.buffer = BytesMut::new();
         true
+    }
+
+    // Concord: an idle writer holds no buffer; unsent bytes stay.
+    pub fn release_buffer(&mut self) {
+        if self.can_encrypt_in_place() {
+            self.buffer = BytesMut::new();
+        }
     }
 
     /// Set request salt (for server stream type)

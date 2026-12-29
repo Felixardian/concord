@@ -1,10 +1,16 @@
+use std::task::Poll;
 use std::time::SystemTime;
 
 use shadowsocks::crypto::v1::Cipher;
 use shadowsocks::crypto::v2::tcp::TcpCipher;
+use shadowsocks::relay::tcprelay::ProxyServerStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
-use crate::testing::{pattern, read_with, refused, trickle};
+use crate::testing::{
+    Gate, assert_flush_frees, assert_shutdown_resumes, pattern, poll_flush, poll_write, read_with,
+    refused, trickle, wait_for_read,
+};
 
 const KEY16: &str = "AAECAwQFBgcICQoLDA0ODw==";
 const KEY32: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -106,5 +112,91 @@ async fn an_altered_chunk_is_opened_in_the_callers_memory_and_never_reported() {
             assert_eq!(refused.filled, 0, "{method}: {}", refused.error);
             assert_eq!(refused.touched, touched, "{method} {size}");
         }
+    }
+}
+
+#[tokio::test]
+async fn an_idle_reader_frees_its_chunk_and_keeps_half_of_the_next() {
+    for (method, password) in NODES {
+        let kind = parse_method(method).unwrap();
+        let key = SsKey::new(kind, password).unwrap();
+        let data = pattern(0x3FFF);
+        let first = sealed(&key, &[&data]).len();
+        let wire = sealed(&key, &[&data, b"again"]);
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let mut stream = CryptoIo::new(near, &key, client_context(kind));
+        far.write_all(&wire[..first]).await.unwrap();
+        let mut got = vec![0; data.len()];
+        for part in got.chunks_mut(700) {
+            stream.read_exact(part).await.unwrap();
+        }
+        assert!(got == data, "{method}");
+        let freed = wait_for_read(&mut stream);
+        assert!(freed > 16_000, "{method} freed {freed}");
+
+        // Inside the length, then inside the payload.
+        far.write_all(&wire[first..first + 10]).await.unwrap();
+        wait_for_read(&mut stream);
+        far.write_all(&wire[first + 10..first + 21]).await.unwrap();
+        wait_for_read(&mut stream);
+        far.write_all(&wire[first + 21..]).await.unwrap();
+        let mut again = [0; 5];
+        stream.read_exact(&mut again).await.unwrap();
+        assert_eq!(&again, b"again", "{method}");
+    }
+}
+
+/// Writes a chunk and more, so that the stream holds the rest back.
+fn write_burst(gate: &Gate, client: &mut ClientStream<Gate>, data: &[u8], chunk: usize) {
+    gate.set(usize::MAX, true);
+    for part in [&data[..chunk], &data[chunk..]] {
+        let written = poll_write(client, part);
+        assert!(matches!(written, Poll::Ready(Ok(n)) if n == part.len()));
+    }
+}
+
+#[tokio::test]
+async fn an_idle_writer_frees_its_chunk_and_no_sealed_byte_is_lost() {
+    for (method, password) in NODES {
+        let kind = parse_method(method).unwrap();
+        let key = SsKey::new(kind, password).unwrap();
+        let gate = Gate::new();
+        let mut client = ClientStream::new(
+            gate.clone(),
+            new_context(),
+            &key,
+            &Address::new("example.test", 443),
+        );
+        let chunk = chunk_payload(kind);
+        let data = pattern(chunk + 3000);
+        // What is sealed still waits for room when the stream below has nothing left to flush.
+        let write_in_two = |client: &mut ClientStream<Gate>, data: &[u8]| {
+            gate.set(3, true);
+            assert!(poll_write(client, data).is_pending());
+            assert!(poll_flush(client).is_ready());
+            gate.set(usize::MAX, true);
+            let written = poll_write(client, data);
+            assert!(matches!(written, Poll::Ready(Ok(n)) if n == data.len()));
+        };
+        write_in_two(&mut client, b"first");
+        write_burst(&gate, &mut client, &data, chunk);
+        assert_flush_frees(&gate, &mut client, chunk);
+        write_in_two(&mut client, b"again");
+
+        write_burst(&gate, &mut client, &data, chunk);
+        assert_shutdown_resumes(&gate, &mut client, chunk);
+
+        let (mut near, far) = tokio::io::duplex(1 << 20);
+        near.write_all(&gate.written()).await.unwrap();
+        near.shutdown().await.unwrap();
+        let context = SsContext::new_shared(ServerType::Server);
+        let mut server = ProxyServerStream::from_stream(context, far, kind, key.key());
+        server.handshake().await.unwrap();
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        assert!(
+            got == [&b"first"[..], &data, b"again", &data].concat(),
+            "{method}"
+        );
     }
 }

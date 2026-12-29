@@ -12,7 +12,7 @@ use tokio::time::{Instant, sleep_until};
 use super::config::Config;
 use super::data::{DataKey, Keys};
 use super::keys::{ClientRecord, Credentials, parse_server};
-use super::link::{Link, Reader};
+use super::link::{LENGTH_PREFIX, Link, Reader};
 use super::push::{AUTH_PENDING_MAX, Inbox, Message, PUSH_REQUEST, PushReply};
 use super::reliable::Reliable;
 use super::wire::{
@@ -163,7 +163,7 @@ impl Control {
                 self.send_pid += 1;
                 wrap.seal(&header, self.send_pid, self.send_time, &plain)?
             }
-            None => [&header[..], &plain].concat(),
+            None => [&[0; LENGTH_PREFIX][..], &header, &plain].concat(),
         };
         if packet.op == HARD_RESET_CLIENT_V3
             && packet.message_id == 0
@@ -171,7 +171,7 @@ impl Control {
         {
             out.extend_from_slice(wrapped);
         }
-        self.link.send(&out).await
+        self.link.send(out).await
     }
 
     async fn send_message(&mut self, op: u8, payload: Vec<u8>) -> io::Result<()> {

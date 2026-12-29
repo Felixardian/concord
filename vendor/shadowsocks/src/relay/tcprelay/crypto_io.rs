@@ -233,6 +233,17 @@ impl EncryptedWriter {
         }
     }
 
+    // Concord: called once a flush has sent everything.
+    fn release_buffer(&mut self) {
+        match self {
+            #[cfg(feature = "aead-cipher")]
+            Self::Aead(writer) => writer.release_buffer(),
+            #[cfg(feature = "aead-cipher-2022")]
+            Self::Aead2022(writer) => writer.release_buffer(),
+            _ => {}
+        }
+    }
+
     /// Create a new writer for writing encrypted data
     pub fn with_identity(
         stream_ty: StreamType,
@@ -742,7 +753,9 @@ impl<W: AsyncWrite + Unpin> CryptoWriteHalf<W> {
     /// Polls `flush` on the underlying stream
     #[inline]
     pub fn poll_flush(&mut self, cx: &mut task::Context<'_>) -> Poll<ProtocolResult<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx).map_err(Into::into)
+        ready!(Pin::new(&mut self.stream).poll_flush(cx))?;
+        self.enc.release_buffer();
+        Ok(()).into()
     }
 
     /// Polls `shutdown` on the underlying stream
@@ -759,7 +772,9 @@ where
     /// Polls `flush` on the underlying stream
     #[inline]
     pub fn poll_flush(&mut self, cx: &mut task::Context<'_>) -> Poll<ProtocolResult<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx).map_err(Into::into)
+        ready!(Pin::new(&mut self.stream).poll_flush(cx))?;
+        self.enc.release_buffer();
+        Ok(()).into()
     }
 
     /// Polls `shutdown` on the underlying stream

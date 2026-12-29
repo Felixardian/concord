@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use bytes::Buf;
+use bytes::{Buf, BytesMut};
 use concord_common::{DialCx, Tasks};
 use concord_platform::UDP_BATCH;
 use gotatun::packet::{Packet, PacketBufPool};
@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::config::Config;
 use super::control::Control;
-use super::data::Keys;
+use super::data::{HEADROOM, Keys};
 use super::link::{self, Link, Reader};
 use super::push::PushReply;
 use super::wire::{PING, is_control, is_data, key_id, opcode};
@@ -106,12 +106,13 @@ impl Tunnel {
             push.peer_id
         );
         let (ping, ping_restart) = keepalive_timers(config, push);
-        let wired = Stack::start_within(
+        let wired = Stack::start_framed(
             &StackConfig {
                 addrs: push.prefixes.iter().map(|prefix| prefix.ip()).collect(),
                 mtu: config.mtu,
                 gso: false,
             },
+            HEADROOM,
             config.tcp_buffers,
             tasks,
         );
@@ -195,27 +196,20 @@ pub(super) fn lzo_prefix(lzo: bool) -> &'static [u8] {
 
 async fn send(mut outgoing: StackRecv, wiring: Arc<Wiring>) -> io::Result<()> {
     let mut packets: Vec<Packet> = Vec::with_capacity(UDP_BATCH);
-    let mut sealed: Vec<Vec<u8>> = Vec::new();
     let prefix = lzo_prefix(wiring.lzo);
     loop {
         packets.clear();
         outgoing.recv_many(&mut packets, UDP_BATCH).await?;
-        if sealed.len() < packets.len() {
-            sealed.resize_with(packets.len(), Vec::new);
-        }
         {
             let keys = wiring.keys.load();
             let Some(key) = keys.sender(std::time::Instant::now()) else {
                 continue;
             };
-            for (packet, out) in packets.iter().zip(sealed.iter_mut()) {
-                key.seal(prefix, packet, out)?;
+            for packet in &mut packets {
+                key.seal(prefix, packet.buf_mut())?;
             }
         }
-        wiring
-            .link
-            .send_all(sealed.get(..packets.len()).unwrap_or_default())
-            .await?;
+        wiring.link.send_all(&mut packets).await?;
         wiring.activity.mark(&wiring.activity.sent);
     }
 }
@@ -324,7 +318,6 @@ async fn keepalive(
     restart: Option<Duration>,
 ) -> io::Result<()> {
     let prefix = lzo_prefix(wiring.lzo);
-    let mut out = Vec::new();
     loop {
         let now = Instant::now();
         let mut wake: Option<Instant> = None;
@@ -341,15 +334,18 @@ async fn keepalive(
         if let Some(ping) = ping {
             let due = wiring.activity.at(&wiring.activity.sent) + ping;
             if now >= due {
-                out.clear();
+                let mut out = None;
                 {
                     let keys = wiring.keys.load();
                     if let Some(key) = keys.sender(now.into_std()) {
-                        key.seal(prefix, &PING, &mut out)?;
+                        let mut ping = BytesMut::zeroed(HEADROOM);
+                        ping.extend_from_slice(&PING);
+                        key.seal(prefix, &mut ping)?;
+                        out = Some(Packet::from_bytes(ping));
                     }
                 }
-                if !out.is_empty() {
-                    wiring.link.send(&out).await?;
+                if let Some(ping) = out {
+                    wiring.link.send_all(&mut [ping]).await?;
                 }
                 wiring.activity.mark(&wiring.activity.sent);
                 continue;

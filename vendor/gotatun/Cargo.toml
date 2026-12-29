@@ -93,7 +93,7 @@ path = "src/lib.rs"
 version = "0.6.1"
 
 [dependencies.aws-lc-rs]
-version = "1.16.2"
+version = "1.19"
 optional = true
 
 [dependencies.base64]

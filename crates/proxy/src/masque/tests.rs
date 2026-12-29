@@ -314,6 +314,28 @@ async fn masque_capsules_have_exact_bytes_and_skip_unknown_types_without_bufferi
 }
 
 #[tokio::test]
+async fn masque_a_received_datagram_becomes_the_packet_unless_its_memory_is_shared() {
+    let (client, server, _client_ep, _server_ep) = crate::tuic::udp::test_quic_pair(|_| {}).await;
+    let pool: PacketBufPool = PacketBufPool::new(0);
+    for shared in [false, true] {
+        server
+            .send_datagram(Bytes::from_static(b"\0\0\x45 packet"))
+            .unwrap();
+        let datagram = tokio::time::timeout(Duration::from_secs(10), client.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let other = shared.then(|| datagram.clone());
+        let at = datagram[2..].as_ptr();
+        let packet = tunnel::ip_packet(datagram, 2, &pool);
+        assert_eq!(&packet[..], b"\x45 packet");
+        let batched = cfg!(any(target_os = "linux", target_os = "android"));
+        assert_eq!(packet.as_ptr() == at, !shared && !batched);
+        assert!(other.is_none_or(|other| other[..] == b"\0\0\x45 packet"[..]));
+    }
+}
+
+#[tokio::test]
 async fn masque_reset_and_close_wake_parked_udp_readers() {
     for network in ["h3", "h2"] {
         let server = if network == "h2" {

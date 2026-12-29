@@ -6,17 +6,20 @@
 
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use concord_config::proxy::OpenVpnOpts;
-use gotatun::packet::PacketBufPool;
+use gotatun::packet::{Packet, PacketBufPool};
 
 use super::config::{Config, static_key, tls_crypt_v2};
-use super::data::{Cipher, DataKey, Keys};
+use super::data::{Cipher, DataKey, HEADROOM, Keys};
 use super::keys::{Digest, KeyMaterial, options_string, parse_server, peer_info};
+use super::link::{LENGTH_PREFIX, Link};
 use super::push::{Inbox, Message, PushReply};
 use super::reliable::Reliable;
 use super::tunnel::{Opened, keepalive_timers, lzo_prefix, open_data};
 use super::wire::{ACK, CONTROL, ControlPacket, PING, SessionId, next_key_id};
 use super::wrap::{Replay, Wrap};
+use crate::util::lock;
 
 mod client_cert;
 mod vectors;
@@ -365,6 +368,14 @@ fn pair(cipher: &str, digest: Digest, peer_id: u32) -> (DataKey, DataKey) {
     (client, server)
 }
 
+/// `payload` sealed as it goes on the wire.
+fn sealed(key: &DataKey, prefix: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut packet = BytesMut::zeroed(HEADROOM);
+    packet.extend_from_slice(payload);
+    key.seal(prefix, &mut packet).unwrap();
+    packet[LENGTH_PREFIX..].to_vec()
+}
+
 fn open(key: &DataKey, packet: &[u8]) -> Option<Vec<u8>> {
     let mut out = vec![0; packet.len()];
     let (start, end) = key.open(packet, &mut out).ok()?;
@@ -382,20 +393,128 @@ fn data_round_trips_every_cipher_and_rejects_replays() {
     ] {
         for peer_id in [3, super::push::PEER_ID_UNSET] {
             let (client, server) = pair(cipher, Digest::Sha256, peer_id);
-            let mut sealed = Vec::new();
-            client.seal(&[], b"hello", &mut sealed).unwrap();
+            let packet = sealed(&client, &[], b"hello");
             assert_eq!(
-                open(&server, &sealed).as_deref(),
+                open(&server, &packet).as_deref(),
                 Some(&b"hello"[..]),
                 "{cipher}"
             );
-            assert!(open(&server, &sealed).is_none(), "{cipher} replay");
-            let mut later = Vec::new();
-            client.seal(&[], b"again", &mut later).unwrap();
+            assert!(open(&server, &packet).is_none(), "{cipher} replay");
+            let mut later = sealed(&client, &[], b"again");
             let last = later.len() - 1;
             later[last] ^= 1;
             assert!(open(&server, &later).is_none(), "{cipher} tamper");
         }
+    }
+}
+
+#[test]
+fn a_packet_is_sealed_in_its_own_buffer() {
+    for cipher in ["AES-128-GCM", "CHACHA20-POLY1305", "AES-128-CBC"] {
+        for prefix in [&[][..], lzo_prefix(true)] {
+            let (client, server) = pair(cipher, Digest::Sha256, 1);
+            let mut packet = BytesMut::with_capacity(HEADROOM + 1400 + 16);
+            packet.resize(HEADROOM, 0);
+            packet.resize(HEADROOM + 1400, 7);
+            let room = packet[..HEADROOM].as_ptr_range();
+            client.seal(prefix, &mut packet).unwrap();
+            assert!(room.contains(&packet.as_ptr()), "{cipher} {prefix:?}");
+            let opened = open(&server, &packet[LENGTH_PREFIX..]).unwrap();
+            assert_eq!(opened, [prefix, &[7; 1400]].concat(), "{cipher}");
+        }
+    }
+}
+
+/// A stream that takes `step` bytes at a time and is not ready before each.
+struct Slow {
+    vectored: bool,
+    step: usize,
+    ready: bool,
+    seen: std::sync::Arc<std::sync::Mutex<Seen>>,
+}
+
+#[derive(Default)]
+struct Seen {
+    bytes: Vec<u8>,
+    from: Vec<usize>,
+}
+
+impl tokio::io::AsyncWrite for Slow {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.poll_write_vectored(cx, &[std::io::IoSlice::new(buf)])
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.ready = !self.ready;
+        if self.ready {
+            cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
+        }
+        let step = self.step;
+        let mut seen = lock(&self.seen);
+        seen.from.push(bufs[0].as_ptr().addr());
+        let taken: Vec<u8> = bufs
+            .iter()
+            .flat_map(|buf| buf.iter().copied())
+            .take(step)
+            .collect();
+        seen.bytes.extend_from_slice(&taken);
+        std::task::Poll::Ready(Ok(taken.len()))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.vectored
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn tcp_frames_survive_short_writes_and_are_not_joined_where_the_stream_is_vectored() {
+    for vectored in [true, false] {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Seen::default()));
+        let link = Link::Tcp(tokio::sync::Mutex::new(Box::new(Slow {
+            vectored,
+            step: 3,
+            ready: false,
+            seen: seen.clone(),
+        })));
+        let mut packets: Vec<Packet> = [&b"\0\0first"[..], b"\0\0", b"\0\0third one"]
+            .map(|framed| Packet::from_bytes(BytesMut::from(framed)))
+            .into();
+        link.send_all(&mut packets).await.unwrap();
+        let mut control = Vec::with_capacity(64);
+        control.extend_from_slice(b"\0\0control");
+        let at = control.as_ptr().addr();
+        link.send(control).await.unwrap();
+
+        let seen = lock(&seen);
+        assert_eq!(seen.bytes, b"\0\x05first\0\0\0\x09third one\0\x07control");
+        assert_eq!(seen.from.contains(&packets[2].as_ptr().addr()), vectored);
+        assert!(
+            seen.from.contains(&at),
+            "a control packet is written as built"
+        );
     }
 }
 
@@ -405,32 +524,29 @@ fn pings_carry_the_comp_lzo_header() {
     let keys = Keys::first(std::sync::Arc::new(server));
     let pool = PacketBufPool::new(0);
     let now = Instant::now();
-    let mut sealed = Vec::new();
-    client.seal(lzo_prefix(true), &PING, &mut sealed).unwrap();
-    let mut seen = vec![0; sealed.len()];
-    let (start, _) = keys.primary.open(&sealed, &mut seen).unwrap();
+    let ping = sealed(&client, lzo_prefix(true), &PING);
+    let mut seen = vec![0; ping.len()];
+    let (start, _) = keys.primary.open(&ping, &mut seen).unwrap();
     assert_eq!(seen[start], 0xFA);
-    client.seal(lzo_prefix(true), &PING, &mut sealed).unwrap();
+    let ping = sealed(&client, lzo_prefix(true), &PING);
     assert!(matches!(
-        open_data(&sealed, &keys, true, &pool, now),
+        open_data(&ping, &keys, true, &pool, now),
         Some(Opened::Nothing)
     ));
 
-    client
-        .seal(lzo_prefix(true), b"\x45packet", &mut sealed)
-        .unwrap();
-    let Some(Opened::Packet(packet)) = open_data(&sealed, &keys, true, &pool, now) else {
+    let framed = sealed(&client, lzo_prefix(true), b"\x45packet");
+    let Some(Opened::Packet(packet)) = open_data(&framed, &keys, true, &pool, now) else {
         panic!("a framed packet opens");
     };
     assert_eq!(&packet[..], b"\x45packet");
 
-    client.seal(&[0x2a], b"bad header", &mut sealed).unwrap();
+    let mut bad = sealed(&client, &[0x2a], b"bad header");
     assert!(matches!(
-        open_data(&sealed, &keys, true, &pool, now),
+        open_data(&bad, &keys, true, &pool, now),
         Some(Opened::Nothing)
     ));
-    sealed[1] ^= 0xff;
-    assert!(open_data(&sealed, &keys, true, &pool, now).is_none());
+    bad[1] ^= 0xff;
+    assert!(open_data(&bad, &keys, true, &pool, now).is_none());
 }
 
 #[test]
@@ -475,13 +591,14 @@ fn wrappers_round_trip_between_the_two_ends() {
         ),
     ] {
         let sealed = client.seal(&header, 7, 1_714_567_890, b"hello").unwrap();
-        let opened = server.open(&sealed).unwrap();
+        let sealed = &sealed[LENGTH_PREFIX..];
+        let opened = server.open(sealed).unwrap();
         assert_eq!(
             (opened.header, opened.packet_id, opened.time),
             (header, 7, 1_714_567_890)
         );
         assert_eq!(opened.plain, b"hello");
-        let mut tampered = sealed.clone();
+        let mut tampered = sealed.to_vec();
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         assert!(server.open(&tampered).is_err());

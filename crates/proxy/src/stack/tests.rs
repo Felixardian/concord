@@ -11,6 +11,7 @@ use concord_netstack::wire::{
     FLAG_ACK, FLAG_SYN, L4Checksum, PROTO_ICMP, PROTO_ICMPV6, Parsed, TcpHeader, TcpOptions,
     emit_ip, emit_tcp, finish, parse_packet, parse_tcp, parse_udp, pseudo_header, sum_bytes,
 };
+use gotatun::tun::IpSend;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 

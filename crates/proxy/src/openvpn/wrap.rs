@@ -8,6 +8,7 @@ use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::iv::FixedLength;
 
 use super::keys::{Digest, KEY_HALF};
+use super::link::LENGTH_PREFIX;
 use super::wire::{HEADER_LEN, Reader, malformed};
 
 pub(super) const STATIC_KEY_LEN: usize = 256;
@@ -155,6 +156,7 @@ impl Wrap {
         }
     }
 
+    /// The sealed packet, after `LENGTH_PREFIX` bytes for the link.
     pub(super) fn seal(
         &self,
         header: &[u8; HEADER_LEN],
@@ -163,10 +165,11 @@ impl Wrap {
         plain: &[u8],
     ) -> io::Result<Vec<u8>> {
         let pid = pid_bytes(packet_id, time);
+        let room = &[0; LENGTH_PREFIX][..];
         match self {
             Wrap::Auth { digest, send, .. } => {
                 let tag = digest.mac(send, &[&pid, header, plain]);
-                Ok([&header[..], &tag, &pid, plain].concat())
+                Ok([room, header, &tag, &pid, plain].concat())
             }
             Wrap::Crypt {
                 send_cipher,
@@ -176,7 +179,7 @@ impl Wrap {
                 let tag = Digest::Sha256.mac(send_hmac, &[header, &pid, plain]);
                 let mut body = plain.to_vec();
                 ctr_encrypt(send_cipher, &tag, &mut body)?;
-                Ok([&header[..], &pid, &tag, &body].concat())
+                Ok([room, header, &pid, &tag, &body].concat())
             }
         }
     }

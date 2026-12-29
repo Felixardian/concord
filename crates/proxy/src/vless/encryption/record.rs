@@ -133,7 +133,9 @@ impl Encrypted {
 }
 
 impl EncryptedRead {
+    /// The stream under the records, none of which is read once this is used.
     pub(crate) fn raw_mut(&mut self) -> &mut (dyn AsyncRead + Send + Unpin + 'static) {
+        self.wire = Vec::new();
         &mut self.io
     }
     pub(crate) fn has_pending_plaintext(&self) -> bool {
@@ -264,8 +266,15 @@ impl AsyncRead for EncryptedRead {
                     .get_mut(this.have..this.needed)
                     .ok_or_else(|| invalid("invalid record cursor"))?;
                 let mut read = ReadBuf::new(tail);
-                ready!(Pin::new(&mut this.io).poll_read(cx, &mut read))?;
+                let polled = Pin::new(&mut this.io).poll_read(cx, &mut read);
                 let n = read.filled().len();
+                if polled.is_pending()
+                    && this.at_record_boundary()
+                    && this.wire.len() > RECORD_HEADER_LEN
+                {
+                    this.wire = vec![0; RECORD_HEADER_LEN];
+                }
+                ready!(polled)?;
                 if n == 0 {
                     if matches!(this.state, ReadState::Header) && this.have == 0 {
                         return Poll::Ready(Ok(()));
@@ -331,8 +340,7 @@ impl AsyncWrite for EncryptedWrite {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.out.poll_drain(&mut this.io, cx))?;
-        Pin::new(&mut this.io).poll_flush(cx)
+        this.out.poll_flush(&mut this.io, cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -383,8 +391,12 @@ mod tests {
     use std::sync::Mutex;
 
     use concord_common::sync::lock;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::testing::{
+        Gate, assert_flush_frees, assert_shutdown_resumes, pattern, poll_write, wait_for_read,
+    };
 
     #[test]
     fn encrypted_write_cancelled_with_same_length_replacement_delivers_both_records() {
@@ -464,5 +476,88 @@ mod tests {
             plain.extend_from_slice(&body[..n]);
         }
         assert_eq!(plain, b"AAAABBBB");
+    }
+
+    #[test]
+    fn an_idle_writer_holds_no_record_and_loses_none() {
+        let united: Arc<[u8]> = Arc::from(&[0x33u8; 32][..]);
+        let iv = [0x44u8; 16];
+        let gate = Gate::new();
+        let mut writer = EncryptedWrite {
+            io: MaskedWrite::new(Box::new(gate.clone()), None),
+            aead: Aead::new(&iv, &united, true).unwrap(),
+            united: united.clone(),
+            prewrite: Vec::new(),
+            out: Outgoing::new(),
+        };
+        let data = pattern(4000);
+        let mut sealer = Aead::new(&iv, &united, true).unwrap();
+        let mut expected = Vec::new();
+        for flushed in [true, false] {
+            gate.set(100, true);
+            let written = poll_write(&mut writer, &data);
+            assert!(matches!(written, Poll::Ready(Ok(4000))));
+            seal_record(&mut sealer, &united, &mut Vec::new(), &mut expected, &data).unwrap();
+            if flushed {
+                assert_flush_frees(&gate, &mut writer, data.len());
+            } else {
+                assert_shutdown_resumes(&gate, &mut writer, data.len());
+            }
+        }
+        assert!(gate.written() == expected);
+    }
+
+    #[tokio::test]
+    async fn a_reader_between_records_keeps_a_headers_room_and_half_a_record_stays() {
+        let united: Arc<[u8]> = Arc::from(&[0x33u8; 32][..]);
+        let iv = [0x44u8; 16];
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let mut reader = EncryptedRead {
+            io: MaskedRead {
+                inner: Box::new(near),
+                mask: None,
+            },
+            aead: Some(Aead::new(&iv, &united, true).unwrap()),
+            united: united.clone(),
+            aes: true,
+            random: false,
+            resume: None,
+            state: ReadState::Header,
+            wire: vec![0; RECORD_HEADER_LEN],
+            needed: RECORD_HEADER_LEN,
+            plain_len: 0,
+            have: 0,
+            header: [0; RECORD_HEADER_LEN],
+            position: 0,
+            failed: false,
+        };
+        let mut sealer = Aead::new(&iv, &united, true).unwrap();
+        let mut record = |data: &[u8]| {
+            let mut out = Vec::new();
+            seal_record(&mut sealer, &united, &mut Vec::new(), &mut out, data).unwrap();
+            out
+        };
+        let data = pattern(5000);
+        far.write_all(&record(&data)).await.unwrap();
+        let mut got = vec![0; data.len()];
+        for part in got.chunks_mut(700) {
+            reader.read_exact(part).await.unwrap();
+        }
+        assert!(got == data);
+        wait_for_read(&mut reader);
+        assert_eq!(reader.wire.capacity(), RECORD_HEADER_LEN);
+
+        let again = record(b"again");
+        for part in [&again[..3], &again[3..12]] {
+            far.write_all(part).await.unwrap();
+            wait_for_read(&mut reader);
+        }
+        far.write_all(&again[12..]).await.unwrap();
+        let mut got = [0; 5];
+        reader.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"again");
+
+        reader.raw_mut();
+        assert_eq!(reader.wire.capacity(), 0);
     }
 }

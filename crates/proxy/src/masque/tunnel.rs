@@ -1,11 +1,11 @@
 use std::io;
 use std::sync::Arc;
 
-use bytes::BytesMut;
+use bytes::{Buf, Bytes, BytesMut};
 use concord_common::{BoxRead, BoxStream, BoxWrite, DialCx, Tasks};
 use concord_netstack::icmp;
 use gotatun::packet::{Packet, PacketBufPool};
-use gotatun::tun::{IpRecv, IpSend};
+use gotatun::tun::IpSend;
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::{CancellationToken, ReusableBoxFuture};
 
@@ -57,12 +57,13 @@ impl Tunnel {
         };
         let mtu = config.mtu;
         let tasks = &config.link.tasks;
-        let wired = Stack::start_within(
+        let wired = Stack::start_framed(
             &StackConfig {
                 addrs: config.addrs.clone(),
                 mtu,
                 gso: false,
             },
+            datagram::HEADER_MAX,
             config.tcp_buffers,
             tasks,
         );
@@ -253,11 +254,11 @@ pub(super) async fn send_h3(
     id: u64,
 ) -> io::Result<()> {
     let header = datagram::header_len(id)?;
-    let mut pool: PacketBufPool = PacketBufPool::new(0);
+    let mut packets = Vec::with_capacity(1);
     loop {
-        for packet in outgoing.recv(&mut pool).await? {
-            let mut packet = packet.into_bytes();
-            if !capsule::decrement_hop(&mut packet) {
+        outgoing.recv_many(&mut packets, 1).await?;
+        for mut packet in packets.drain(..) {
+            if !forwardable(&mut packet) {
                 continue;
             }
             datagram::encode(id, packet.buf_mut())?;
@@ -288,22 +289,48 @@ fn packet_too_big(packet: &[u8], limit: usize, header: usize) -> Option<Packet> 
     Some(Packet::from_bytes(buf))
 }
 
+fn forwardable(packet: &mut Packet) -> bool {
+    packet
+        .get_mut(datagram::HEADER_MAX..)
+        .is_some_and(capsule::decrement_hop)
+}
+
+/// The IP packet from `start` on in `datagram`. Linux and Android receive a run of datagrams into
+/// one allocation, and a packet kept in place there would hold all of it.
+pub(super) fn ip_packet(datagram: Bytes, start: usize, pool: &PacketBufPool) -> Packet {
+    let datagram = if cfg!(any(target_os = "linux", target_os = "android")) {
+        datagram
+    } else {
+        match datagram.try_into_mut() {
+            Ok(mut own) => {
+                own.advance(start.min(own.len()));
+                return Packet::from_bytes(own);
+            }
+            Err(shared) => shared,
+        }
+    };
+    let mut packet = pool.get();
+    packet.buf_mut().clear();
+    packet
+        .buf_mut()
+        .extend_from_slice(datagram.get(start..).unwrap_or_default());
+    packet
+}
+
 async fn recv_h3(mut incoming: StackSend, client: &Client, id: u64) -> io::Result<()> {
     let pool: PacketBufPool = PacketBufPool::new(0);
     loop {
-        let packet = client
+        let received = client
             .quic
             .conn
             .read_datagram()
             .await
             .map_err(io::Error::other)?;
-        let Ok(Some(payload)) = datagram::decode(id, &packet) else {
+        let Ok(Some(payload)) = datagram::decode(id, &received) else {
             continue;
         };
-        let mut packet = pool.get();
-        packet.buf_mut().resize(payload.len(), 0);
-        packet.copy_from_slice(payload);
-        if let Ok(packet) = packet.try_into_ip() {
+        let start = received.len() - payload.len();
+        if let Ok(packet) = ip_packet(received, start, &pool).try_into_ip() {
             incoming.send(packet).await?;
         }
     }
@@ -313,11 +340,11 @@ async fn send_h2(
     mut outgoing: StackRecv,
     write: &mut (impl tokio::io::AsyncWrite + Unpin),
 ) -> io::Result<()> {
-    let mut pool: PacketBufPool = PacketBufPool::new(0);
+    let mut packets = Vec::with_capacity(1);
     loop {
-        for packet in outgoing.recv(&mut pool).await? {
-            let mut packet = packet.into_bytes();
-            if capsule::decrement_hop(&mut packet) {
+        outgoing.recv_many(&mut packets, 1).await?;
+        for mut packet in packets.drain(..) {
+            if forwardable(&mut packet) {
                 capsule::encode(0, packet.buf_mut())?;
                 tokio::io::AsyncWriteExt::write_all(write, &packet).await?;
                 tokio::io::AsyncWriteExt::flush(write).await?;

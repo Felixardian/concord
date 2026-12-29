@@ -25,6 +25,8 @@ pub(crate) struct Wire {
     pub written: Vec<u8>,
     pub write_err: Option<io::ErrorKind>,
     pub input: VecDeque<u8>,
+    /// Leaves every flush `Pending`.
+    pub flush_waits: bool,
 }
 
 /// A stream whose test decides what each write takes and sees the address it came from.
@@ -83,6 +85,9 @@ impl AsyncWrite for WireGate {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.lock().flush_waits {
+            return Poll::Pending;
+        }
         Poll::Ready(Ok(()))
     }
 

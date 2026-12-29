@@ -439,6 +439,10 @@ impl Default for RecvBatch {
 }
 
 impl RecvBatch {
+    pub fn want(&self) -> usize {
+        self.want.min(self.cap)
+    }
+
     /// Empties the batch and returns the slots the next receive may fill, `RECV_SLOT`
     /// bytes each.
     pub fn prepare(&mut self) -> &mut [u8] {
@@ -448,7 +452,7 @@ impl RecvBatch {
             self.slots = vec![0u8; RECV_MAX * RECV_SLOT].into_boxed_slice();
         }
         self.filled = 0;
-        self.prepared = self.want.min(self.cap);
+        self.prepared = self.want();
         self.slots
             .get_mut(..self.prepared * RECV_SLOT)
             .unwrap_or_default()
@@ -513,6 +517,21 @@ impl RecvBatch {
                 named
             });
         }
+    }
+
+    /// For datagrams whose first `head` bytes went to buffers of the caller's: the buffer's
+    /// index, the whole length, the bytes past `head`, and the source.
+    pub fn split_iter(
+        &self,
+        head: usize,
+    ) -> impl Iterator<Item = (usize, usize, &[u8], &Address)> + '_ {
+        (0..self.filled).filter_map(move |index| {
+            let from = self.from.get(index)?.as_ref()?;
+            let len = *self.lens.get(index)?;
+            let start = index * RECV_SLOT;
+            let rest = self.slots.get(start..start + len.saturating_sub(head))?;
+            Some((index, len, rest, from))
+        })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &Address)> + '_ {

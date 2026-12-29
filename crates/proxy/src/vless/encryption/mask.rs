@@ -118,8 +118,7 @@ impl AsyncWrite for MaskedWrite {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.out.poll_drain(&mut this.inner, cx))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        this.out.poll_flush(&mut this.inner, cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -132,6 +131,9 @@ impl AsyncWrite for MaskedWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{
+        Gate, assert_flush_frees, assert_shutdown_resumes, pattern, poll_write as write,
+    };
 
     #[test]
     fn header_mask_survives_every_fragment_boundary_and_skips_bodies() {
@@ -157,6 +159,26 @@ mod tests {
             }
             assert_eq!(decoded, wire);
         }
+    }
+
+    #[test]
+    fn an_idle_writer_holds_no_masked_bytes_and_loses_none() {
+        let gate = Gate::new();
+        let mask = HeaderMask::new(b"key", [7; 16], 0);
+        let mut writer = MaskedWrite::new(Box::new(gate.clone()), Some(mask));
+        let data = pattern(4000);
+        for flushed in [true, false] {
+            gate.set(100, true);
+            assert!(matches!(write(&mut writer, &data), Poll::Ready(Ok(4000))));
+            if flushed {
+                assert_flush_frees(&gate, &mut writer, data.len());
+            } else {
+                assert_shutdown_resumes(&gate, &mut writer, data.len());
+            }
+        }
+        let mut decoded = gate.written();
+        HeaderMask::new(b"key", [7; 16], 0).apply(&mut decoded, true);
+        assert!(decoded == [&data[..], &data].concat());
     }
 }
 

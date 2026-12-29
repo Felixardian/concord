@@ -172,8 +172,7 @@ impl WriteLayer for V2Write {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -288,6 +287,9 @@ impl ReadLayer for V3Read {
                     buf.put_slice(chunk);
                 }
                 self.pos += take;
+                if self.pos == self.pending.len() {
+                    self.pending = Vec::new();
+                }
                 return Poll::Ready(Ok(()));
             }
             let frame = match ready!(self.frames.poll_frame(io, cx)) {
@@ -390,8 +392,7 @@ impl WriteLayer for V3Write {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         self.queue_alert_if_raised();
-        ready!(self.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -561,6 +562,7 @@ mod tests {
             v2.poll_flush(&mut io2, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(v2.out.capacity(), 0);
         let mut want2 = Vec::new();
         want2.extend_from_slice(&record_header(18));
         want2.extend_from_slice(b"PREFIX12FIRST-LONG");
@@ -584,6 +586,7 @@ mod tests {
             v3.poll_flush(&mut io3, &mut cx),
             Poll::Ready(Ok(()))
         ));
+        assert_eq!(v3.out.capacity(), 0);
         let mut mac = new_hmac(b"k");
         let rec1_len = HEADER + HMAC_SIZE + 10;
         assert!(verify_record(&io3.written[..rec1_len], &mut mac, true));
@@ -1042,5 +1045,24 @@ mod tests {
         assert_eq!(written[..records.len()], records);
         assert_eq!(written[records.len()], ALERT);
         assert_eq!(written.len(), records.len() + ALERT_RECORD);
+    }
+
+    #[test]
+    fn a_v3_record_is_freed_once_all_of_it_is_read() {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut reader = io::Cursor::new(make_v3_frame(b"k", &payload(3000)));
+        let (mut v3, _alert) = v3_read_pair();
+        let mut got = Vec::new();
+        for left in [1000, 0] {
+            let mut storage = [0u8; 2000];
+            let mut buf = ReadBuf::new(&mut storage);
+            assert!(matches!(
+                v3.poll_read(&mut reader, &mut cx, &mut buf),
+                Poll::Ready(Ok(()))
+            ));
+            got.extend_from_slice(buf.filled());
+            assert_eq!(v3.pending.capacity() > 0, left > 0);
+        }
+        assert_eq!(got, payload(3000));
     }
 }

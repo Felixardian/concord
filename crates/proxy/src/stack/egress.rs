@@ -45,11 +45,17 @@ pub(super) struct TxState {
     pub(super) gso_pool: Arc<Mutex<Vec<Packet>>>,
     pub(super) mtu: usize,
     pub(super) gso: bool,
+    headroom: usize,
     ident: u32,
 }
 
 impl TxState {
-    pub(super) fn new(gso_pool: Arc<Mutex<Vec<Packet>>>, mtu: usize, gso: bool) -> Self {
+    pub(super) fn new(
+        gso_pool: Arc<Mutex<Vec<Packet>>>,
+        mtu: usize,
+        gso: bool,
+        headroom: usize,
+    ) -> Self {
         Self {
             queue: VecDeque::new(),
             units: 0,
@@ -57,6 +63,7 @@ impl TxState {
             gso_pool,
             mtu,
             gso,
+            headroom,
             ident: rand::random(),
         }
     }
@@ -109,18 +116,19 @@ impl TxState {
     }
 
     fn enqueue(&mut self, segment: u16, build: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> bool {
+        let start = self.headroom;
         let (room, mut packet) = if segment > 0 {
             let room = usize::from(u16::MAX);
             let mut packet = lock(&self.gso_pool).pop().unwrap_or_default();
-            packet.buf_mut().resize(room, 0);
+            packet.buf_mut().resize(start + room, 0);
             (room, packet)
         } else {
             let mut packet = self.pool.get();
-            packet.buf_mut().resize(self.mtu, 0);
+            packet.buf_mut().resize(start + self.mtu, 0);
             (self.mtu, packet)
         };
-        if let Some(len) = packet.get_mut(..room).and_then(build) {
-            packet.truncate(len);
+        if let Some(len) = packet.get_mut(start..start + room).and_then(build) {
+            packet.truncate(start + len);
             let units = if segment > 0 {
                 let cap = packet.buf_mut().capacity();
                 u16::try_from(cap.div_ceil(self.mtu.max(1)).max(1)).unwrap_or(u16::MAX)

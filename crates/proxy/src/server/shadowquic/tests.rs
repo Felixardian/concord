@@ -18,8 +18,6 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-pub(super) mod alloc;
-
 use super::forwarder::{
     AUTH_CAPTURE_TTL, FALLBACK_QUEUE, FORWARD_IDLE_TIMEOUT, JlsForwarder, LOCAL_CID_LEN,
     MAX_CAPTURE_BYTES, MAX_TABLE_ENTRIES, MAX_TABLE_ENTRIES_PER_CLIENT, MIN_QUIC_INITIAL_LEN,

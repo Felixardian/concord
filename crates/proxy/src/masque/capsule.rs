@@ -1,9 +1,11 @@
 use std::io;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use quinn_proto::VarInt;
 use quinn_proto::coding::Codec;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use super::datagram::HEADER_MAX;
 
 pub(super) async fn varint(read: &mut (impl AsyncRead + Unpin)) -> io::Result<u64> {
     let first = read.read_u8().await?;
@@ -26,16 +28,16 @@ pub(super) async fn skip(read: &mut (impl AsyncRead + Unpin), length: u64) -> io
     Ok(())
 }
 
-pub(super) fn encode(kind: u32, payload: &mut bytes::BytesMut) -> io::Result<()> {
+/// Frames the packet that starts at `HEADER_MAX` in `packet`.
+pub(super) fn encode(kind: u32, packet: &mut BytesMut) -> io::Result<()> {
     let mut raw = [0; 16];
     let mut room = raw.as_mut_slice();
     VarInt::from_u32(kind).encode(&mut room);
-    VarInt::from_u64(payload.len() as u64)
+    VarInt::from_u64(packet.len().saturating_sub(HEADER_MAX) as u64)
         .map_err(io::Error::other)?
         .encode(&mut room);
     let used = 16 - room.len();
-    prepend(payload, raw.get(..used).unwrap_or_default());
-    Ok(())
+    prepend(packet, raw.get(..used).unwrap_or_default())
 }
 
 pub(super) async fn send(
@@ -68,12 +70,15 @@ pub(super) fn routes() -> Bytes {
     body.into()
 }
 
-pub(super) fn prepend(buf: &mut bytes::BytesMut, head: &[u8]) {
-    let len = buf.len();
-    buf.resize(len + head.len(), 0);
-    buf.copy_within(..len, head.len());
-    let (front, _) = buf.split_at_mut(head.len());
-    front.copy_from_slice(head);
+pub(super) fn prepend(packet: &mut BytesMut, head: &[u8]) -> io::Result<()> {
+    let start = HEADER_MAX.saturating_sub(head.len());
+    packet
+        .get_mut(start..HEADER_MAX)
+        .filter(|slot| slot.len() == head.len())
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .copy_from_slice(head);
+    packet.advance(start);
+    Ok(())
 }
 
 pub(super) fn decrement_hop(packet: &mut [u8]) -> bool {

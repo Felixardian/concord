@@ -11,8 +11,10 @@ use aws_lc_rs::cipher::{
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::hmac;
 use aws_lc_rs::iv::FixedLength;
+use bytes::{Buf, BytesMut};
 
 use super::keys::{Digest, KEY_HALF, KeyMaterial};
+use super::link::LENGTH_PREFIX;
 use super::push::PEER_ID_UNSET;
 use super::wire::{DATA_V1, DATA_V2, KEY_ID_MASK, malformed};
 use crate::util::lock;
@@ -21,6 +23,7 @@ const TAG_LEN: usize = 16;
 const PID_LEN: usize = 4;
 const BLOCK: usize = 16;
 const IMPLICIT_IV: usize = 8;
+pub(super) const HEADROOM: usize = LENGTH_PREFIX + 4 + KEY_HALF + BLOCK + PID_LEN + 1;
 /// mihomo's `dataPacketIDRekeyThreshold`, OpenVPN's packet_id_close_to_wrapping: the client
 /// cannot start a rekey, so the tunnel ends here instead of nearing a nonce reuse.
 const SEND_PID_LIMIT: u32 = 0xFF00_0000;
@@ -231,26 +234,46 @@ impl DataKey {
         Ok(pid + 1)
     }
 
-    /// Writes the sealed packet for `prefix` then `payload` into `out`, replacing what it held.
-    pub(super) fn seal(&self, prefix: &[u8], payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    /// Seals the payload that starts at `HEADROOM` in `packet`, `prefix` before it, where it
+    /// lies. `packet` then holds the sealed packet after `LENGTH_PREFIX` bytes for the link.
+    pub(super) fn seal(&self, prefix: &[u8], packet: &mut BytesMut) -> io::Result<()> {
+        let failed = || io::Error::other("OpenVPN data seal failed");
         let pid = self.next_pid()?.to_be_bytes();
-        out.clear();
-        out.extend_from_slice(self.header());
+        let head = self.header_len
+            + match &self.crypt {
+                Crypt::Aead { .. } => PID_LEN + TAG_LEN,
+                Crypt::Cbc { mac_len, .. } => mac_len + BLOCK + PID_LEN,
+            };
+        let plain = HEADROOM.saturating_sub(prefix.len());
+        let start = plain.checked_sub(LENGTH_PREFIX + head).ok_or_else(failed)?;
+        packet
+            .get_mut(plain..HEADROOM)
+            .ok_or_else(failed)?
+            .copy_from_slice(prefix);
+        packet.advance(start);
+        if let Crypt::Cbc { .. } = &self.crypt {
+            let pad = BLOCK - (packet.len() - LENGTH_PREFIX - head + PID_LEN) % BLOCK;
+            packet.resize(packet.len() + pad, u8::try_from(pad).unwrap_or(0));
+        }
+        let (_, out) = packet.split_at_mut(LENGTH_PREFIX);
+        out.split_at_mut(self.header_len)
+            .0
+            .copy_from_slice(self.header());
         match &self.crypt {
             Crypt::Aead { send, send_iv, .. } => {
-                out.extend_from_slice(&pid);
-                out.extend_from_slice(&[0; TAG_LEN]);
-                out.extend_from_slice(prefix);
-                out.extend_from_slice(payload);
-                let (head, body) = out.split_at_mut(self.header_len + PID_LEN + TAG_LEN);
-                let (authenticated, tag_slot) = head.split_at_mut(self.header_len + PID_LEN);
+                let (authenticated, sealed) = out.split_at_mut(self.header_len + PID_LEN);
+                let (tag_slot, body) = sealed.split_at_mut(TAG_LEN);
+                authenticated
+                    .split_at_mut(self.header_len)
+                    .1
+                    .copy_from_slice(&pid);
                 let tag = send
                     .seal_in_place_separate_tag(
                         nonce(send_iv, u32::from_be_bytes(pid)),
                         Aad::from(aad(authenticated, self.header_len)),
                         body,
                     )
-                    .map_err(|_| io::Error::other("OpenVPN data seal failed"))?;
+                    .map_err(|_| failed())?;
                 tag_slot.copy_from_slice(tag.as_ref());
             }
             Crypt::Cbc {
@@ -259,21 +282,15 @@ impl DataKey {
                 mac_len,
                 ..
             } => {
+                let (head, signed) = out.split_at_mut(self.header_len + mac_len);
+                let (_, mac) = head.split_at_mut(self.header_len);
+                let (iv_slot, ciphertext) = signed.split_at_mut(BLOCK);
                 let mut iv = [0; BLOCK];
                 rand::fill(&mut iv);
-                out.resize(self.header_len + mac_len, 0);
-                out.extend_from_slice(&iv);
-                out.extend_from_slice(&pid);
-                out.extend_from_slice(prefix);
-                out.extend_from_slice(payload);
-                let plain = PID_LEN + prefix.len() + payload.len();
-                let pad = BLOCK - plain % BLOCK;
-                out.resize(out.len() + pad, u8::try_from(pad).unwrap_or(0));
-                let (head, signed) = out.split_at_mut(self.header_len + mac_len);
-                let (_, ciphertext) = signed.split_at_mut(BLOCK);
+                iv_slot.copy_from_slice(&iv);
+                ciphertext.split_at_mut(PID_LEN).0.copy_from_slice(&pid);
                 send.less_safe_encrypt(ciphertext, EncryptionContext::Iv128(FixedLength::from(iv)))
-                    .map_err(|_| io::Error::other("OpenVPN data seal failed"))?;
-                let (_, mac) = head.split_at_mut(self.header_len);
+                    .map_err(|_| failed())?;
                 send_mac.sign(signed, mac);
             }
         }

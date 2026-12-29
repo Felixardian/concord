@@ -288,6 +288,18 @@ impl StreamBuffer {
         lock(&SHARED).len()
     }
 
+    /// Pooled storage whose view is `len` bytes of whatever an earlier user left there.
+    pub fn stale(len: usize) -> Self {
+        let options = ReadBufferOptions {
+            capacity: len,
+            front: 0,
+            rear: 0,
+        };
+        let mut buffer = options.take();
+        buffer.end = len;
+        buffer
+    }
+
     /// Moves the storage and view without allocating; leaves an empty value with no storage.
     pub fn take_owned(&mut self) -> Self {
         std::mem::take(self)
@@ -855,5 +867,17 @@ mod tests {
             let mut again = room(writer.compose_writer(head));
             assert_eq!(again.spare_mut().as_ptr(), at, "the pool takes it back");
         }
+    }
+
+    #[test]
+    fn stale_storage_is_wholly_in_view_and_comes_from_the_pool() {
+        let mut first = StreamBuffer::stale(16 * 1024);
+        assert_eq!(first.len(), 16 * 1024);
+        first.as_mut_slice().fill(7);
+        let at = first.as_slice().as_ptr();
+        drop(first);
+        let second = StreamBuffer::stale(16 * 1024);
+        assert_eq!(second.as_slice().as_ptr(), at);
+        assert_eq!(second.len(), 16 * 1024);
     }
 }

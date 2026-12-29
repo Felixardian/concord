@@ -4,7 +4,7 @@ use bytes::BytesMut;
 use quinn_proto::VarInt;
 use quinn_proto::coding::Codec;
 
-const HEADER_MAX: usize = 9;
+pub(super) const HEADER_MAX: usize = 9;
 
 fn quarter_id(stream_id: u64) -> io::Result<VarInt> {
     if stream_id > VarInt::MAX.into_inner() || !stream_id.is_multiple_of(4) {
@@ -23,6 +23,7 @@ pub(super) fn header_len(stream_id: u64) -> io::Result<usize> {
     Ok(HEADER_MAX - room.len() + 1)
 }
 
+/// Frames the packet that starts at `HEADER_MAX` in `packet`.
 pub(super) fn encode(stream_id: u64, packet: &mut BytesMut) -> io::Result<()> {
     let quarter = quarter_id(stream_id)?;
     let mut header = [0; HEADER_MAX];
@@ -30,8 +31,7 @@ pub(super) fn encode(stream_id: u64, packet: &mut BytesMut) -> io::Result<()> {
     quarter.encode(&mut available);
     VarInt::from_u32(0).encode(&mut available);
     let used = HEADER_MAX - available.len();
-    super::capsule::prepend(packet, header.get(..used).unwrap_or_default());
-    Ok(())
+    super::capsule::prepend(packet, header.get(..used).unwrap_or_default())
 }
 
 pub(super) fn decode(stream_id: u64, mut packet: &[u8]) -> io::Result<Option<&[u8]>> {
@@ -72,12 +72,19 @@ mod tests {
             ),
         ] {
             let payload = b"\x45\x00ip packet";
-            let mut packet = BytesMut::from(payload.as_slice());
+            let mut packet = BytesMut::zeroed(HEADER_MAX);
+            packet.extend_from_slice(payload);
+            let end = packet.as_ptr_range().end;
             encode(stream, &mut packet).unwrap();
             assert_eq!(header_len(stream).unwrap(), header.len());
             let mut expected = header;
             expected.extend_from_slice(payload);
             assert_eq!(packet.as_ref(), expected);
+            assert_eq!(
+                packet.as_ptr_range().end,
+                end,
+                "the payload stays where it was"
+            );
             assert_eq!(
                 decode(stream, expected.as_slice()).unwrap(),
                 Some(payload.as_slice())

@@ -453,7 +453,7 @@ impl WriteSide {
     ) -> Poll<io::Result<()>> {
         ready!(self.poll_ctrl(io, cx))?;
         ready!(self.poll_data(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -1743,5 +1743,21 @@ mod tests {
             );
         }
         assert_eq!(gate.lock().written.len(), 6);
+    }
+
+    #[test]
+    fn a_flushed_stream_holds_no_frame() {
+        let wire = WireGate::default();
+        let mut client = WsStream::new(wire.clone(), true);
+        wire.turns(&[10, 0, 0]);
+        assert!(matches!(
+            write(&mut client, &payload(5000)),
+            Poll::Ready(Ok(5000))
+        ));
+        assert!(flush(&mut client).is_pending());
+        assert!(!client.write.out.is_empty());
+        assert!(matches!(flush(&mut client), Poll::Ready(Ok(()))));
+        assert_eq!(client.write.out.capacity(), 0);
+        assert_eq!(wire.lock().written.len(), 8 + 5000);
     }
 }

@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
+use std::io;
 use std::sync::Arc;
 
-use gotatun::packet::Packet;
+use gotatun::packet::{Ip, Packet};
+use gotatun::tun::IpSend;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 /// Receives the exclusive `DirectRx` back once `Stack`'s driver exits and closes it.
@@ -43,6 +45,27 @@ impl Direct {
     pub(super) fn close_and_return(mut self) {
         self.source.close();
         let _ = self.return_tx.send(Some(self.source));
+    }
+}
+
+#[derive(Clone)]
+pub struct StackSend {
+    pub(super) tx: mpsc::Sender<Packet>,
+}
+
+impl StackSend {
+    /// Queues `packet` for the stack without waiting; a full queue drops it.
+    pub(crate) fn offer(&self, packet: Packet) {
+        let _ = self.tx.try_send(packet);
+    }
+}
+
+impl IpSend for StackSend {
+    async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
+        self.tx
+            .send(packet.into_bytes())
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
     }
 }
 

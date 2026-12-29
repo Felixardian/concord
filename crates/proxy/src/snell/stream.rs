@@ -184,7 +184,9 @@ impl<E: Encode> Outgoing<E> {
         io: &mut W,
     ) -> Poll<io::Result<()>> {
         ready!(self.drain(cx, io))?;
-        Pin::new(io).poll_flush(cx)
+        ready!(Pin::new(io).poll_flush(cx))?;
+        self.out = Vec::new();
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin>(
@@ -260,6 +262,9 @@ impl<D: Decode> Incoming<D> {
         let take = self.plain.len().min(buf.remaining());
         buf.put_slice(self.plain.get(..take).unwrap_or_default());
         self.plain.advance(take);
+        if self.plain.is_empty() {
+            self.plain = BytesMut::new();
+        }
         Poll::Ready(Ok(()))
     }
 }

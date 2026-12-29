@@ -5170,4 +5170,18 @@ mod tests {
         assert_eq!(session.peer_version(), 2);
         assert!(ctrl.max_read_buf.load(Ordering::Acquire) <= 4096);
     }
+
+    #[tokio::test]
+    async fn a_frame_goes_back_to_the_pool_once_all_of_it_is_read() {
+        let (mut stream, _queue, _sender) = queued_stream();
+        *stream.test_frame() = relay_buffer(0, &[7; 3000]);
+        let mut got = [0; 3000];
+        let (first, rest) = got.split_at_mut(1000);
+        stream.read_exact(first).await.unwrap();
+        assert_eq!(stream.test_frame().len(), 2000);
+        stream.read_exact(rest).await.unwrap();
+        let frame = stream.test_frame();
+        assert_eq!(frame.headroom() + frame.len() + frame.tailroom(), 0);
+        assert_eq!(got, [7; 3000]);
+    }
 }

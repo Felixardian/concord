@@ -260,6 +260,8 @@ impl FrameWriter {
             }
             *unflushed = true;
         }
+        *frame = Vec::new();
+        *off = 0;
         if flush.is_some() {
             if *unflushed {
                 ready!(Pin::new(&mut *io).poll_flush(cx))?;
@@ -275,12 +277,10 @@ impl FrameWriter {
         match item {
             Poll::Ready(Some(Item::Data(next, place))) => {
                 *frame = next;
-                *off = 0;
                 *spent = Some(place);
             }
             Poll::Ready(Some(Item::Control(next))) => {
                 *frame = next;
-                *off = 0;
             }
             Poll::Ready(Some(Item::Flush(done))) => *flush = Some(done),
             Poll::Ready(None) | Poll::Pending if *unflushed => {
@@ -344,5 +344,37 @@ impl FrameWriter {
 
     pub(super) fn close(&self) {
         self.finish(self.seal());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire_gate::WireGate;
+
+    #[test]
+    fn a_frame_stays_while_half_of_it_waits_and_is_freed_once_written() {
+        let wire = WireGate::default();
+        let writer = FrameWriter::new(Box::new(wire.clone()));
+        let mut want = Vec::new();
+        put_frame(&mut want, 2, 3, &[7; 1000]);
+        let queue = || writer.send_control(|frame| frame.extend_from_slice(&want));
+        queue().unwrap();
+        wire.turns(&[10, 0]);
+        wire.lock().flush_waits = true;
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(writer.drive(&mut cx).is_pending());
+        assert_eq!(lock(&writer.out).frame, want);
+        assert!(writer.drive(&mut cx).is_pending());
+        assert_eq!(lock(&writer.out).frame.capacity(), 0);
+        assert!(lock(&writer.out).unflushed);
+        assert_eq!(wire.lock().written, want);
+
+        wire.lock().flush_waits = false;
+        queue().unwrap();
+        wire.turns(&[10, 0]);
+        assert!(writer.poll_shutdown(&mut cx).is_pending());
+        assert!(matches!(writer.poll_shutdown(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(wire.lock().written, [&want[..], &want].concat());
     }
 }

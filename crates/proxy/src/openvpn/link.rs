@@ -1,20 +1,24 @@
 use std::future::poll_fn;
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 
+use bytes::{Bytes, BytesMut};
 use concord_common::{
     Address, BoxRead, BoxWrite, Datagram, DialCx, PacketBuf, PacketSession, RecvBatch, SockOpts,
     recv_packet, send_packet,
 };
 use concord_platform::{UDP_BATCH, UdpBatch, is_unconnected_icmp_report};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use gotatun::packet::Packet;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
 use crate::node::{Egress, resolve_server};
 
 const FRAME_LIMIT: usize = u16::MAX as usize;
+pub(super) const LENGTH_PREFIX: usize = 2;
 const TCP_BUFFER: usize = 2 * (2 + FRAME_LIMIT);
 
 /// The connection to the OpenVPN server, the sending side. UDP send errors drop the
@@ -104,11 +108,14 @@ impl Link {
         matches!(self, Link::Tcp(_))
     }
 
-    pub(super) async fn send(&self, packet: &[u8]) -> io::Result<()> {
-        self.send_all(std::slice::from_ref(&packet)).await
+    pub(super) async fn send(&self, packet: Vec<u8>) -> io::Result<()> {
+        let packet = BytesMut::from(Bytes::from(packet));
+        self.send_all(&mut [Packet::from_bytes(packet)]).await
     }
 
-    pub(super) async fn send_all<P: AsRef<[u8]>>(&self, packets: &[P]) -> io::Result<()> {
+    /// Sends what each of `packets` holds after its first `LENGTH_PREFIX` bytes, which are the
+    /// link's to fill in.
+    pub(super) async fn send_all(&self, packets: &mut [Packet]) -> io::Result<()> {
         match self {
             Link::Udp {
                 socket,
@@ -119,7 +126,7 @@ impl Link {
                     send_batch(socket, *peer, batch, packets).await;
                 } else {
                     for packet in packets {
-                        let _ = socket.send_to(packet.as_ref(), *peer).await;
+                        let _ = socket.send_to(unframed(packet), *peer).await;
                     }
                 }
                 Ok(())
@@ -127,43 +134,63 @@ impl Link {
             Link::Session { session, peer } => {
                 for packet in packets {
                     let mut out = PacketBuf::with_headroom(session.headroom());
-                    out.extend_from_slice(packet.as_ref());
+                    out.extend_from_slice(unframed(packet));
                     send_packet(&**session, &mut out, peer).await?;
                 }
                 Ok(())
             }
             Link::Tcp(write) => {
-                let mut frames =
-                    Vec::with_capacity(packets.iter().map(|p| p.as_ref().len() + 2).sum());
-                for packet in packets {
-                    let packet = packet.as_ref();
-                    let len = u16::try_from(packet.len()).map_err(|_| {
+                for packet in &mut *packets {
+                    let len = u16::try_from(unframed(packet).len()).map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidInput, "OpenVPN TCP packet too large")
                     })?;
-                    frames.extend_from_slice(&len.to_be_bytes());
-                    frames.extend_from_slice(packet);
+                    if let Some(slot) = packet.first_chunk_mut::<LENGTH_PREFIX>() {
+                        *slot = len.to_be_bytes();
+                    }
                 }
                 let mut write = write.lock().await;
-                write.write_all(&frames).await?;
+                write_frames(&mut *write, packets).await?;
                 write.flush().await
             }
         }
     }
 }
 
-async fn send_batch<P: AsRef<[u8]>>(
-    socket: &UdpSocket,
-    peer: SocketAddr,
-    batch: &UdpBatch,
-    packets: &[P],
-) {
+fn unframed(packet: &Packet) -> &[u8] {
+    packet.get(LENGTH_PREFIX..).unwrap_or_default()
+}
+
+async fn write_frames(write: &mut (impl AsyncWrite + Unpin), frames: &[Packet]) -> io::Result<()> {
+    if let [frame] = frames {
+        return write.write_all(frame).await;
+    }
+    if !write.is_write_vectored() {
+        let mut joined = Vec::with_capacity(frames.iter().map(|frame| frame.len()).sum());
+        for frame in frames {
+            joined.extend_from_slice(frame);
+        }
+        return write.write_all(&joined).await;
+    }
+    let mut slices: Vec<_> = frames.iter().map(|frame| IoSlice::new(frame)).collect();
+    let mut rest = slices.as_mut_slice();
+    while !rest.is_empty() {
+        let written = poll_fn(|cx| Pin::new(&mut *write).poll_write_vectored(cx, rest)).await?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        IoSlice::advance_slices(&mut rest, written);
+    }
+    Ok(())
+}
+
+async fn send_batch(socket: &UdpSocket, peer: SocketAddr, batch: &UdpBatch, packets: &[Packet]) {
     let mut rest = packets;
     while !rest.is_empty() {
         let datagrams: Vec<Datagram<'_>> = rest
             .iter()
             .take(UDP_BATCH)
             .map(|packet| Datagram {
-                payload: packet.as_ref(),
+                payload: unframed(packet),
                 dst: peer,
             })
             .collect();

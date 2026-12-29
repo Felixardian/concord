@@ -68,6 +68,9 @@ impl Inbox {
             let take = self.pending.len().min(out.remaining());
             out.put_slice(self.pending.as_slice().get(..take).unwrap_or_default());
             self.pending.consume(take)?;
+            if self.pending.is_empty() {
+                self.pending = StreamBuffer::default();
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -440,5 +443,16 @@ impl Stream for AnyTlsStream {
             }),
             Box::new(WriteHalf { outbox, closer }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl AnyTlsStream {
+        pub(in crate::anytls) fn test_frame(&mut self) -> &mut StreamBuffer {
+            &mut self.inbox.pending
+        }
     }
 }

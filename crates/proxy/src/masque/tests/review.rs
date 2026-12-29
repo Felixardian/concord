@@ -512,12 +512,13 @@ async fn masque_send_h3_answers_an_oversized_packet_with_the_clients_datagram_li
         recv: outgoing,
         driver: _driver,
         ..
-    } = Stack::start_within(
+    } = Stack::start_framed(
         &StackConfig {
             addrs: vec!["10.8.0.2".parse().unwrap(), "fd08::2".parse().unwrap()],
             mtu: 9000,
             gso: false,
         },
+        super::datagram::HEADER_MAX,
         None,
         &crate::testing::test_tasks(),
     );
@@ -580,12 +581,13 @@ async fn masque_send_h3_answers_a_datagram_quinn_refuses_after_the_limit_admitte
         recv: outgoing,
         driver: _driver,
         ..
-    } = Stack::start_within(
+    } = Stack::start_framed(
         &StackConfig {
             addrs: vec!["10.8.0.2".parse().unwrap(), "fd08::2".parse().unwrap()],
             mtu: 9000,
             gso: false,
         },
+        super::datagram::HEADER_MAX,
         None,
         &crate::testing::test_tasks(),
     );

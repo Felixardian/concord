@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 
+use concord_common::stream_buffer::StreamBuffer;
 use concord_common::waiters::{Ticket, Waiters};
 use concord_common::{Address, BoxRead, BoxStream, BoxWrite, PacketBuf, PacketSession, Tasks};
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
@@ -113,7 +114,7 @@ impl<S> Drop for StreamOutbox<S> {
 struct Reader<D> {
     io: BoxRead,
     decoder: D,
-    buf: Vec<u8>,
+    buf: StreamBuffer,
     start: usize,
     end: usize,
 }
@@ -154,7 +155,7 @@ impl<E: Encoder, D: Decoder> StreamSession<E, D> {
             reader: Mutex::new(Reader {
                 io: read,
                 decoder,
-                buf: vec![0; INITIAL_READ_BUFFER],
+                buf: StreamBuffer::default(),
                 start: 0,
                 end: 0,
             }),
@@ -248,6 +249,7 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
             if reader.end > reader.start {
                 let input = reader
                     .buf
+                    .as_mut_slice()
                     .get_mut(reader.start..reader.end)
                     .unwrap_or_default();
                 match reader.decoder.decode(input)? {
@@ -272,14 +274,22 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
             if reader.start == reader.end {
                 reader.start = 0;
                 reader.end = 0;
+                if reader.buf.is_empty() {
+                    reader.buf = StreamBuffer::stale(INITIAL_READ_BUFFER);
+                }
             } else if reader.end == reader.buf.len() {
                 if reader.start > 0 {
-                    reader.buf.copy_within(reader.start..reader.end, 0);
+                    reader
+                        .buf
+                        .as_mut_slice()
+                        .copy_within(reader.start..reader.end, 0);
                     reader.end -= reader.start;
                     reader.start = 0;
                 } else if reader.buf.len() < MAX_READ_BUFFER {
-                    let grown = reader.buf.len() * 2;
-                    reader.buf.resize(grown, 0);
+                    let mut grown = StreamBuffer::stale(reader.buf.len() * 2);
+                    let (held, _) = grown.as_mut_slice().split_at_mut(reader.end);
+                    held.copy_from_slice(reader.buf.as_slice());
+                    reader.buf = grown;
                 } else {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -288,10 +298,14 @@ impl<E: Encoder, D: Decoder> PacketSession for StreamSession<E, D> {
                 }
             }
             let end = reader.end;
-            let space = reader.buf.get_mut(end..).unwrap_or_default();
-            let mut read = ReadBuf::new(space);
-            ready!(Pin::new(&mut reader.io).poll_read(cx, &mut read))?;
+            let space = reader.buf.as_mut_slice().get_mut(end..);
+            let mut read = ReadBuf::new(space.unwrap_or_default());
+            let polled = Pin::new(&mut reader.io).poll_read(cx, &mut read);
             let n = read.filled().len();
+            if polled.is_pending() && end == 0 {
+                reader.buf = StreamBuffer::default();
+            }
+            ready!(polled)?;
             if n == 0 {
                 return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
             }
@@ -1135,5 +1149,54 @@ pub(super) mod tests {
                 held.0.load(Ordering::Relaxed) == 1 && Arc::strong_count(held) == 1
             }));
         }
+    }
+
+    #[tokio::test]
+    async fn an_idle_session_holds_no_read_buffer_and_half_a_datagram_stays() {
+        let (near, mut far) = duplex(64 * 1024);
+        let session = StreamSession::new(
+            Box::new(near),
+            LenPrefix,
+            LenPrefix,
+            remote(),
+            &crate::testing::test_tasks(),
+        );
+        let held_while_waiting = || {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut out = PacketBuf::with_headroom(0);
+            assert!(session.poll_recv(&mut cx, &mut out).is_pending());
+            lock(&session.reader).buf.len()
+        };
+        assert_eq!(held_while_waiting(), 0);
+
+        let big = crate::testing::pattern(40_000);
+        far.write_all(&40_000u16.to_be_bytes()).await.unwrap();
+        far.write_all(&big[..20_000]).await.unwrap();
+        assert_eq!(held_while_waiting(), 2 * INITIAL_READ_BUFFER);
+        far.write_all(&big[20_000..]).await.unwrap();
+        let (packet, _) = recv_packet(&session).await.unwrap();
+        assert!(packet.as_slice() == big);
+        assert_eq!(held_while_waiting(), 0);
+
+        // The second datagram starts behind the first and runs over the buffer's end.
+        let frames = [
+            &[0, 100][..],
+            &big[..100],
+            &16_300u16.to_be_bytes(),
+            &big[..16_300],
+        ];
+        far.write_all(&frames.concat()).await.unwrap();
+        for len in [100, 16_300] {
+            let (packet, _) = recv_packet(&session).await.unwrap();
+            assert!(packet.as_slice() == &big[..len]);
+        }
+        assert_eq!(held_while_waiting(), 0);
+
+        far.write_all(b"\0").await.unwrap();
+        assert_eq!(held_while_waiting(), INITIAL_READ_BUFFER);
+        far.write_all(b"\x02ok").await.unwrap();
+        let (packet, _) = recv_packet(&session).await.unwrap();
+        assert_eq!(packet.as_slice(), b"ok");
+        assert_eq!(held_while_waiting(), 0);
     }
 }

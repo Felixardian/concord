@@ -106,8 +106,7 @@ impl<E: Encode> WriteLayer for Encoding<E> {
         io: &mut W,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        ready!(self.out.poll_drain(io, cx))?;
-        Pin::new(io).poll_flush(cx)
+        self.out.poll_flush(io, cx)
     }
 
     fn poll_shutdown<W: AsyncWrite + Unpin + ?Sized>(
@@ -117,5 +116,45 @@ impl<E: Encode> WriteLayer for Encoding<E> {
     ) -> Poll<io::Result<()>> {
         ready!(self.out.poll_drain(io, cx))?;
         Pin::new(io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Gate, assert_flush_frees, assert_shutdown_resumes, pattern, poll_write};
+
+    struct Plain;
+
+    impl Encode for Plain {
+        fn encode(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
+            out.extend_from_slice(data);
+            Ok(())
+        }
+    }
+
+    impl Decode for Plain {
+        fn decode(&mut self, input: &mut BytesMut, decoded: &mut BytesMut) -> io::Result<()> {
+            decoded.unsplit(input.split());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_idle_stream_holds_no_write_buffer_and_loses_nothing() {
+        let gate = Gate::new();
+        let mut stream = codec(gate.clone(), Plain, Plain);
+        let data = pattern(4000);
+        for flushed in [true, false] {
+            gate.set(100, true);
+            let written = poll_write(&mut stream, &data);
+            assert!(matches!(written, Poll::Ready(Ok(4000))));
+            if flushed {
+                assert_flush_frees(&gate, &mut stream, data.len());
+            } else {
+                assert_shutdown_resumes(&gate, &mut stream, data.len());
+            }
+        }
+        assert!(gate.written() == [&data[..], &data].concat());
     }
 }
