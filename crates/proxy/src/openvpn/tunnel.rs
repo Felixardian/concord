@@ -358,3 +358,6 @@ async fn keepalive(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

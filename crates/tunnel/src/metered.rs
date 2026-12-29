@@ -1,10 +1,11 @@
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
 use concord_common::packet::{PacketBuf, PacketSession, UdpTarget};
 use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
+use concord_common::sync::lock;
 use concord_common::waiters::Ticket;
 use concord_common::{Address, BoxRead, BoxStream, BoxWrite, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -127,10 +128,34 @@ impl Stream for Metered<BoxStream> {
 }
 
 pub(crate) struct MeteredSession {
-    pub inner: Arc<dyn PacketSession>,
-    pub registration: Registration,
+    inner: Arc<dyn PacketSession>,
+    registration: Registration,
     /// Sends to the original target must keep the address and exit permission chosen together.
-    pub aimed: (Address, UdpTarget<Address>),
+    aimed: (Address, UdpTarget<Address>),
+    cancelled: Mutex<Pin<Box<WaitForCancellationFutureOwned>>>,
+}
+
+impl MeteredSession {
+    pub(crate) fn new(
+        inner: Arc<dyn PacketSession>,
+        registration: Registration,
+        aimed: (Address, UdpTarget<Address>),
+    ) -> Self {
+        let cancel = registration.tracked().record.cancel.clone();
+        MeteredSession {
+            inner,
+            registration,
+            aimed,
+            cancelled: Mutex::new(Box::pin(cancel.cancelled_owned())),
+        }
+    }
+
+    fn check_closed(&self) -> io::Result<()> {
+        if self.registration.tracked().record.is_closed() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
+    }
 }
 
 impl PacketSession for MeteredSession {
@@ -141,6 +166,7 @@ impl PacketSession for MeteredSession {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
+        self.check_closed()?;
         let bytes = pkt.len() as u64;
         let (original, target) = &self.aimed;
         let sent = ready!(if dst != original {
@@ -166,6 +192,7 @@ impl PacketSession for MeteredSession {
         payload: &[u8],
         dst: &Address,
     ) -> Poll<io::Result<()>> {
+        self.check_closed()?;
         let (original, target) = &self.aimed;
         let sent = ready!(if dst != original {
             self.inner.poll_send_slice(cx, ticket, copy, payload, dst)
@@ -184,7 +211,11 @@ impl PacketSession for MeteredSession {
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        let received = ready!(self.inner.poll_recv(cx, buf));
+        self.check_closed()?;
+        let Poll::Ready(received) = self.inner.poll_recv(cx, buf) else {
+            ready!(lock(&self.cancelled).as_mut().poll(cx));
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        };
         if received.is_ok() {
             self.registration.tracked().downloaded(buf.len() as u64);
         }
@@ -202,10 +233,8 @@ impl PacketSession for MeteredSession {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use concord_common::sync::lock;
     use concord_common::{
         FlowMeta, InboundInfo, InboundKind, Network, NullSink, PacketSessionExt as _,
     };
@@ -261,11 +290,7 @@ mod tests {
             false,
             0,
         ));
-        MeteredSession {
-            inner,
-            registration: table.register(record, 0),
-            aimed,
-        }
+        MeteredSession::new(inner, table.register(record, 0), aimed)
     }
 
     /// Refuses its first two polls, then keeps where each payload lay and went, with the exit
@@ -363,6 +388,39 @@ mod tests {
                 assert_eq!(sent, payload.len() as u64);
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_the_connection_ends_a_waiting_receive_and_refuses_later_sends() {
+        let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+        let server = Address::new("192.0.2.1", 853);
+        let target = UdpTarget {
+            addr: server.clone(),
+            exit: false,
+        };
+        let session = metered(&table, Arc::new(Kept::default()), (server.clone(), target));
+        let session = Arc::new(session);
+        let patience = std::time::Duration::from_secs(60);
+
+        // A task of its own, so that nothing but the close wakes it.
+        let receiving = session.clone();
+        let receive = tokio::spawn(async move {
+            let mut buf = PacketBuf::from_slice(b"");
+            std::future::poll_fn(|cx| receiving.poll_recv(cx, &mut buf)).await
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        session.registration.tracked().record.close();
+        let received = tokio::time::timeout(patience, receive).await;
+        let ended = received
+            .expect("the receive waits on")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(ended.kind(), io::ErrorKind::ConnectionAborted);
+
+        let mut pkt = PacketBuf::from_slice(b"query");
+        let sent = tokio::time::timeout(patience, session.send(&mut pkt, &server)).await;
+        let refused = sent.expect("the send waits on").unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionAborted);
     }
 
     #[tokio::test]

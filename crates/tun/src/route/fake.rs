@@ -75,6 +75,8 @@ pub struct Recorder {
     pub unlisted: bool,
     pub gate: Option<Arc<Gate>>,
     pub sweep_hold: Option<Arc<SweepHold>>,
+    /// Fires for each rule another program deletes.
+    pub deleted: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
@@ -113,6 +115,17 @@ impl RouteBackend for Recorder {
             hold: self.sweep_hold.clone(),
         };
         sweep(&mut table, priorities).await
+    }
+
+    fn rule_deletions(&mut self, _priorities: Vec<u32>) -> io::Result<BoxStream<'static, ()>> {
+        let deleted = Arc::clone(&self.deleted);
+        Ok(Box::pin(futures_util::stream::unfold(
+            deleted,
+            async |deleted| {
+                deleted.notified().await;
+                Some(((), deleted))
+            },
+        )))
     }
 }
 

@@ -706,8 +706,8 @@ impl AsyncWrite for TcpConn {
 
 impl Stream for TcpConn {
     concord_common::stream_policy!(stream;
-        forward: direct;
-        default: into_split, read_requirements, write_requirements, poll_read_buffer, poll_write_buffer,
+        forward: direct, poll_read_buffer;
+        default: into_split, read_requirements, write_requirements, poll_write_buffer,
             tcp, peer_addr, needs_handshake, into_tcp, write_closed);
 }
 

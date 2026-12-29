@@ -153,9 +153,6 @@ pub(crate) async fn associate_inner(
         .table
         .register_under(record, own.closing)
         .ok_or_else(closed_while_dialing)?;
-    Ok(Arc::new(MeteredSession {
-        inner: session,
-        registration,
-        aimed: (own.target.clone(), sent),
-    }))
+    let aimed = (own.target.clone(), sent);
+    Ok(Arc::new(MeteredSession::new(session, registration, aimed)))
 }

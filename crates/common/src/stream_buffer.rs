@@ -23,7 +23,7 @@ thread_local! {
 // Tasks can return a buffer on another worker; use PacketBuf's bounded overflow policy.
 static SHARED: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
 
-fn cached(size: usize) -> Option<Box<[u8]>> {
+pub fn cached(size: usize) -> Option<Box<[u8]>> {
     let take = |buffers: &mut Vec<Box<[u8]>>| {
         buffers
             .iter()
@@ -226,6 +226,41 @@ impl ReadBufferOptions {
             .filter(|n| *n <= isize::MAX as usize)
             .ok_or(io::ErrorKind::InvalidInput)?;
         Ok(Self { capacity, ..self }.take())
+    }
+
+    pub fn margins(&self) -> (usize, usize) {
+        (self.front, self.rear)
+    }
+
+    pub fn limit(&self) -> usize {
+        self.capacity - self.front - self.rear
+    }
+
+    /// Gives `storage` back when the writer cannot take all of `view` at once and in place.
+    pub fn adopt(
+        self,
+        storage: Box<[u8]>,
+        view: std::ops::Range<usize>,
+    ) -> Result<StreamBuffer, Box<[u8]>> {
+        let capacity = storage.len();
+        if view.len() > self.limit()
+            || view.start < self.front
+            || capacity
+                .checked_sub(view.end)
+                .is_none_or(|rear| rear < self.rear)
+        {
+            return Err(storage);
+        }
+        Ok(StreamBuffer {
+            shared: Bytes::new(),
+            held: 0,
+            class: Some(capacity),
+            start: view.start,
+            end: view.end,
+            read_limit: capacity - self.rear,
+            capacity,
+            storage: Some(storage),
+        })
     }
 
     /// Whether a buffer read before these options were known leaves the writer its room.

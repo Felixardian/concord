@@ -10,6 +10,9 @@ mod shutdown_tests;
 #[allow(clippy::unwrap_used, reason = "test setup and assertions")]
 mod sweep_tests;
 mod tx;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test setup and assertions")]
+mod tx_tests;
 
 use std::collections::VecDeque;
 use std::future::{pending, poll_fn};
@@ -47,7 +50,7 @@ const RX_BATCH_START: usize = 8;
 const ROUND_READ_BYTES: usize = 1 << 20;
 const SWEEP_INTERVAL: u64 = 30_000_000;
 const RX_BUFFER: usize = 65_536 + 10;
-/// How long the device stays quiet before a grown read buffer goes back.
+/// How long the device stays quiet before a grown read buffer and grown transmit slots go back.
 const RX_IDLE: u64 = if cfg!(target_os = "ios") {
     250_000
 } else {
@@ -217,7 +220,7 @@ async fn drive<D: Device>(
         let delay = driver.read_retry;
         tracing::debug!(%error, ?delay, "retrying tun read");
         let give_back = async {
-            while let Some(due) = driver.retire_rx(driver.tcp.now()) {
+            while let Some(due) = driver.retire_buffers(driver.tcp.now()) {
                 tokio::time::sleep_until(driver.tcp.instant_at(due)).await;
             }
             pending::<()>().await;
@@ -421,8 +424,8 @@ impl<D: Device> Driver<D> {
         if busy {
             cx.waker().wake_by_ref();
         } else {
-            let rx_due = self.retire_rx(now);
-            self.arm_timer(cx, [deadline, rx_due]);
+            let retire_due = self.retire_buffers(now);
+            self.arm_timer(cx, [deadline, retire_due]);
         }
         Poll::Pending
     }
@@ -431,10 +434,10 @@ impl<D: Device> Driver<D> {
         self.next_sweep.get_or_insert(now + SWEEP_INTERVAL);
     }
 
-    fn arm_timer(&mut self, cx: &mut Context<'_>, [tcp, rx]: [Option<u64>; 2]) {
+    fn arm_timer(&mut self, cx: &mut Context<'_>, [tcp, retire]: [Option<u64>; 2]) {
         let next = [
             tcp,
-            rx,
+            retire,
             self.fragments.next_deadline(),
             self.blocked_frame.as_ref().map(|frame| frame.deadline),
             self.next_sweep,

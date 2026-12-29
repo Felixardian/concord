@@ -8,7 +8,7 @@ use crate::wire::{FLAG_ACK, FLAG_RST, TcpSegment};
 const MSS: usize = 1460;
 
 /// An established connection this side opened; returns its first unsent sequence and the peer's.
-fn established(stack: &mut TcpStack, out: &mut Wire) -> (NetStream, u32, u32) {
+pub(super) fn established(stack: &mut TcpStack, out: &mut Wire) -> (NetStream, u32, u32) {
     let (local, remote) = addrs();
     let stream = stack.connect(local, remote, Congestion::Cubic).unwrap();
     stack.poll(out);

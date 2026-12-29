@@ -75,7 +75,7 @@ struct Handed {
 
 /// Leaves every datagram where it was read, or in the buffer it came with.
 #[derive(Default)]
-struct Keeping {
+pub(super) struct Keeping {
     handed: Mutex<Vec<Handed>>,
     /// What each datagram holds when it is sent.
     seen: Mutex<Vec<Vec<u8>>>,
@@ -128,7 +128,7 @@ fn driver(sink: &Arc<Keeping>) -> Driver<Script> {
     driver_on(Script(Mutex::default()), sink)
 }
 
-fn driver_on<D: Device>(dev: D, sink: &Arc<Keeping>) -> Driver<D> {
+pub(super) fn driver_on<D: Device>(dev: D, sink: &Arc<Keeping>) -> Driver<D> {
     Driver::new(
         StackOptions::new(Tasks::current(Default::default(), Default::default())),
         QueueBudget::split(&crate::StackLimits::default(), 1)
@@ -338,14 +338,14 @@ async fn a_read_that_fails_after_a_rebuilt_datagram_was_sent_still_ends_the_roun
     assert_eq!(*lock(&sink.sent), [1, 0]);
 }
 
-const QUIET: Duration = Duration::from_micros(RX_IDLE);
-const TICK: Duration = Duration::from_millis(1);
+pub(super) const QUIET: Duration = Duration::from_micros(RX_IDLE);
+pub(super) const TICK: Duration = Duration::from_millis(1);
 
 /// Memory pressure is process-wide: held by each test that sets it or that it would upset.
-static PRESSURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static PRESSURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Default)]
-struct Wakes(AtomicUsize);
+pub(super) struct Wakes(pub(super) AtomicUsize);
 
 impl Wake for Wakes {
     fn wake(self: Arc<Self>) {

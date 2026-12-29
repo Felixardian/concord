@@ -61,7 +61,7 @@ impl<D: Device> Egress for PoolEgress<'_, D> {
             return false;
         };
         if segment > 0 {
-            slot.grow(MAX_FRAME);
+            self.pool.grow(&mut slot, MAX_FRAME);
         }
         match build(&mut slot.buf) {
             Some(len) => {

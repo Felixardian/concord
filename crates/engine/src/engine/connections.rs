@@ -31,7 +31,9 @@ impl Engine {
     }
 
     pub fn connections(&self) -> Vec<Arc<ConnRecord>> {
-        self.table.snapshot()
+        let mut open = self.table.snapshot();
+        open.retain(|record| !record.is_closed());
+        open
     }
 
     pub fn connection_id(&self, seq: u64) -> Option<String> {

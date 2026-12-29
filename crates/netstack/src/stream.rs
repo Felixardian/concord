@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker, ready};
 
+use concord_common::stream_buffer::{self, ReadBufferOptions, StreamBuffer};
 use concord_common::sync::lock;
 use concord_common::{Attached, DirectIo, OwnedTcp};
 use futures_util::task::AtomicWaker;
@@ -12,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::attach::{Handle, Link, PendingAttachment, Socket};
-use crate::buffer::{ByteQueue, ChunkPool};
+use crate::buffer::{ByteQueue, CHUNK, ChunkPool};
 
 const DIRECT_SLICES: usize = 8;
 
@@ -85,6 +86,21 @@ impl SharedState {
         self.send_cap
             .saturating_sub(self.send.len())
             .min(UNSENT_LIMIT.saturating_sub(unsent))
+    }
+
+    /// Whether there is something to read: false once the peer has closed its side.
+    fn poll_readable(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        if !self.recv.is_empty() {
+            return Poll::Ready(Ok(true));
+        }
+        if let Some(kind) = self.error {
+            return Poll::Ready(Err(io::Error::from(kind)));
+        }
+        if self.recv_eof {
+            return Poll::Ready(Ok(false));
+        }
+        self.read_waker = Some(cx.waker().clone());
+        Poll::Pending
     }
 
     pub fn read_recv(&mut self, pool: &ChunkPool, out: &mut [u8]) -> usize {
@@ -245,15 +261,8 @@ fn poll_read_from(
     buf: &mut ReadBuf<'_>,
 ) -> Poll<io::Result<()>> {
     let mut state = shared.lock();
-    if state.recv.is_empty() {
-        if let Some(kind) = state.error {
-            return Poll::Ready(Err(io::Error::from(kind)));
-        }
-        if state.recv_eof {
-            return Poll::Ready(Ok(()));
-        }
-        state.read_waker = Some(cx.waker().clone());
-        return Poll::Pending;
+    if !ready!(state.poll_readable(cx))? {
+        return Poll::Ready(Ok(()));
     }
     let n = state.read_recv(&shared.pool, buf.initialize_unfilled());
     buf.advance(n);
@@ -263,6 +272,44 @@ fn poll_read_from(
         shared.notify();
     }
     Poll::Ready(Ok(()))
+}
+
+/// Hands the relay the front chunk of the queue, and the pool a buffer the relay has free in its
+/// place. What the writer cannot take as it lies is copied.
+fn poll_read_buffer_from(
+    shared: &Shared,
+    cx: &mut Context<'_>,
+    options: ReadBufferOptions,
+) -> Poll<io::Result<StreamBuffer>> {
+    let mut state = shared.lock();
+    state.recv.leave_headroom(options);
+    if !ready!(state.poll_readable(cx))? {
+        return Poll::Ready(Ok(StreamBuffer::default()));
+    }
+    let taken = state.recv.take_front(options);
+    let swapped = taken.is_some();
+    let buffer = match taken {
+        Some(buffer) => {
+            state.recv_consumed += buffer.len() as u64;
+            buffer
+        }
+        None => {
+            let mut buffer = options.take();
+            let n = state.read_recv(&shared.pool, buffer.spare_mut());
+            buffer.advance(n)?;
+            buffer
+        }
+    };
+    state.recv.leave_headroom(options);
+    let notify = state.window_update_due();
+    drop(state);
+    if swapped && let Some(chunk) = stream_buffer::cached(CHUNK) {
+        shared.pool.give(chunk);
+    }
+    if notify {
+        shared.notify();
+    }
+    Poll::Ready(Ok(buffer))
 }
 
 fn poll_write_to(shared: &Shared, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
@@ -365,11 +412,19 @@ impl AsyncWrite for NetWriteHalf {
 }
 
 impl concord_common::Stream for NetStream {
-    concord_common::stream_policy!(own: direct, into_split;
-        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, into_tcp, write_closed);
+    concord_common::stream_policy!(own: direct, into_split, poll_read_buffer;
+        default: read_requirements, write_requirements, poll_write_buffer, tcp, peer_addr, needs_handshake, into_tcp, write_closed);
 
     fn direct(&mut self) -> Option<&mut dyn DirectIo> {
         Some(self)
+    }
+
+    fn poll_read_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        options: ReadBufferOptions,
+    ) -> Poll<io::Result<StreamBuffer>> {
+        poll_read_buffer_from(self.shared(), cx, options)
     }
 
     fn into_split(self: Box<Self>) -> (concord_common::BoxRead, concord_common::BoxWrite) {
@@ -386,15 +441,8 @@ impl DirectIo for NetStream {
     ) -> Poll<io::Result<usize>> {
         let shared = &self.closing.0;
         let mut state = shared.lock();
-        if state.recv.is_empty() {
-            if let Some(kind) = state.error {
-                return Poll::Ready(Err(io::Error::from(kind)));
-            }
-            if state.recv_eof {
-                return Poll::Ready(Ok(0));
-            }
-            state.read_waker = Some(cx.waker().clone());
-            return Poll::Pending;
+        if !ready!(state.poll_readable(cx))? {
+            return Poll::Ready(Ok(0));
         }
         let written = loop {
             ready!(socket.poll_write_ready(cx))?;

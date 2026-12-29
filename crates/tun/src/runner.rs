@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
@@ -5,6 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use concord_common::Tasks;
+use futures_util::stream::BoxStream;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -91,6 +93,10 @@ impl RouteBackend for BoxedBackend {
 
     async fn sweep_rules(&mut self, range: RuleRange) -> io::Result<Swept> {
         (**self).sweep_rules(range).await
+    }
+
+    fn rule_deletions(&mut self, priorities: Vec<u32>) -> io::Result<BoxStream<'static, ()>> {
+        (**self).rule_deletions(priorities)
     }
 }
 
@@ -286,6 +292,13 @@ struct Generation {
 }
 
 impl Generation {
+    async fn keep_rules(&mut self) -> Infallible {
+        match &mut self.session {
+            Some(session) => session.keep_rules().await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// sing-box's order (`lifecycle.go:128-142`). On Linux and macOS the device closes last; a
     /// Windows adapter goes with the stack. Returns how the stack ended.
     async fn close(&mut self) -> io::Result<()> {
@@ -347,7 +360,10 @@ async fn run(handoff: Handoff, starting: impl Future<Output = Result<Live, Start
     };
     // A runner nobody reads still closes: dropping it drops `close`.
     let _ = handoff.0.send(Ok(runner));
-    let _ = closed.await;
+    tokio::select! {
+        _ = closed => {}
+        never = generation.keep_rules() => match never {},
+    }
     let _ = generation.close().await;
     drop(undone);
 }
@@ -706,6 +722,33 @@ mod tests {
         runner.stop().await;
         assert!(done(&finished));
         assert_eq!(undone(&recorder), WHOLE_PLAN_UNDONE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_generation_puts_deleted_rules_back_and_a_stopped_one_does_not() {
+        let recorder = Recorder::default();
+        let runner = start(&options(), recorder.clone()).wait().await.unwrap();
+        let installed = count(&recorder, Op::Add);
+        recorder.deleted.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let restored: Vec<_> = lock(&recorder.log)
+            .iter()
+            .skip(installed + 1)
+            .cloned()
+            .collect();
+        assert!(!restored.is_empty());
+        assert!(
+            restored
+                .iter()
+                .all(|(op, what)| *op == Op::Add && what.starts_with("rule ")),
+            "{restored:?}"
+        );
+
+        recorder.deleted.notify_one();
+        runner.stop().await;
+        let undone = lock(&recorder.log).len();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(lock(&recorder.log).len(), undone);
     }
 
     #[tokio::test]

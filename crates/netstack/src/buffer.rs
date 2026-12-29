@@ -3,6 +3,7 @@ use std::io::{IoSlice, IoSliceMut};
 use std::sync::{Arc, Mutex, Weak};
 
 use concord_common::pressure::under_memory_pressure;
+use concord_common::stream_buffer::{ReadBufferOptions, StreamBuffer};
 use concord_common::sync::lock;
 
 use crate::seq::Seq;
@@ -67,7 +68,7 @@ impl ChunkPool {
             .unwrap_or_else(|| vec![0u8; CHUNK].into_boxed_slice())
     }
 
-    fn give(&self, chunk: Box<[u8]>) {
+    pub(crate) fn give(&self, chunk: Box<[u8]>) {
         if under_memory_pressure() {
             return;
         }
@@ -102,6 +103,8 @@ pub(crate) struct ByteQueue {
     chunks: VecDeque<Box<[u8]>>,
     head: usize,
     len: usize,
+    front: usize,
+    rear: usize,
 }
 
 impl ByteQueue {
@@ -113,14 +116,64 @@ impl ByteQueue {
         self.len == 0
     }
 
+    fn room(&self) -> usize {
+        CHUNK - self.front - self.rear
+    }
+
+    fn locate(&self, pos: usize) -> (usize, usize, usize) {
+        let room = self.room();
+        let within = pos % room;
+        (pos / room, self.front + within, room - within)
+    }
+
+    /// Whether a chunk with this room empties in writes that are all but full.
+    fn holds_whole_writes(options: ReadBufferOptions) -> bool {
+        let (front, rear) = options.margins();
+        let room = CHUNK.saturating_sub(front + rear);
+        let limit = options.limit().min(room);
+        limit > 0 && room.div_ceil(limit) * limit <= CHUNK
+    }
+
+    /// Positions are counted in whole chunks of one room, so the room changes only while none is held.
+    /// A writer that would end each chunk with a short write gets its headroom in the first one only.
+    pub fn leave_headroom(&mut self, options: ReadBufferOptions) {
+        let (front, rear) = options.margins();
+        if !self.chunks.is_empty() || front + rear >= CHUNK {
+            return;
+        }
+        (self.front, self.rear, self.head) = if Self::holds_whole_writes(options) {
+            (front, rear, 0)
+        } else {
+            (0, 0, front)
+        };
+    }
+
+    pub fn take_front(&mut self, options: ReadBufferOptions) -> Option<StreamBuffer> {
+        let (_, start, left) = self.locate(self.head);
+        let len = left.min(self.len);
+        if len < self.len && !Self::holds_whole_writes(options) {
+            return None;
+        }
+        match options.adopt(self.chunks.pop_front()?, start..start + len) {
+            Ok(buffer) => {
+                self.head = 0;
+                self.len -= len;
+                Some(buffer)
+            }
+            Err(chunk) => {
+                self.chunks.push_front(chunk);
+                None
+            }
+        }
+    }
+
     pub fn push(&mut self, pool: &ChunkPool, mut data: &[u8]) {
         while !data.is_empty() {
-            let tail = self.head + self.len;
-            let (index, within) = (tail / CHUNK, tail % CHUNK);
+            let (index, within, left) = self.locate(self.head + self.len);
             if index >= self.chunks.len() {
                 self.chunks.push_back(pool.take());
             }
-            let take = (CHUNK - within).min(data.len());
+            let take = left.min(data.len());
             let (now, rest) = data.split_at(take);
             let Some(dst) = self
                 .chunks
@@ -144,11 +197,11 @@ impl ByteQueue {
         let mut pos = self.head + offset;
         let mut written = 0;
         while written < out.len() {
-            let (index, within) = (pos / CHUNK, pos % CHUNK);
+            let (index, within, left) = self.locate(pos);
             let Some(chunk) = self.chunks.get(index) else {
                 return false;
             };
-            let take = (CHUNK - within).min(out.len() - written);
+            let take = left.min(out.len() - written);
             match (
                 out.get_mut(written..written + take),
                 chunk.get(within..within + take),
@@ -176,8 +229,8 @@ impl ByteQueue {
         let end = pos + len;
         let mut count = 0;
         while pos < end {
-            let (index, within) = (pos / CHUNK, pos % CHUNK);
-            let take = (CHUNK - within).min(end - pos);
+            let (index, within, left) = self.locate(pos);
+            let take = left.min(end - pos);
             let bytes = self.chunks.get(index)?.get(within..within + take)?;
             *out.get_mut(count)? = IoSlice::new(bytes);
             count += 1;
@@ -197,12 +250,13 @@ impl ByteQueue {
             }
             return;
         }
-        while self.head >= CHUNK {
+        let room = self.room();
+        while self.head >= room {
             let Some(chunk) = self.chunks.pop_front() else {
                 break;
             };
             pool.give(chunk);
-            self.head -= CHUNK;
+            self.head -= room;
         }
     }
 
@@ -211,8 +265,8 @@ impl ByteQueue {
         let mut pos = self.head;
         let mut count = 0;
         for slot in out.iter_mut() {
-            let (index, within) = (pos / CHUNK, pos % CHUNK);
-            let take = (CHUNK - within).min(end - pos);
+            let (index, within, left) = self.locate(pos);
+            let take = left.min(end - pos);
             let Some(bytes) = self
                 .chunks
                 .get(index)
@@ -237,20 +291,21 @@ impl ByteQueue {
         out: &mut [IoSliceMut<'a>],
     ) -> usize {
         let tail = self.head + self.len;
+        let (front, room) = (self.front, self.room());
         let mut end = tail;
         for _ in 0..out.len() {
-            end = ((end / CHUNK + 1) * CHUNK).min(tail + max);
+            end = ((end / room + 1) * room).min(tail + max);
         }
-        while self.chunks.len() < end.div_ceil(CHUNK) {
+        while self.chunks.len() < end.div_ceil(room) {
             self.chunks.push_back(pool.take());
         }
         let mut pos = tail;
         let mut count = 0;
-        for (slot, chunk) in out.iter_mut().zip(self.chunks.range_mut(tail / CHUNK..)) {
-            let within = pos % CHUNK;
-            let take = (CHUNK - within).min(end - pos);
+        for (slot, chunk) in out.iter_mut().zip(self.chunks.range_mut(tail / room..)) {
+            let within = pos % room;
+            let take = (room - within).min(end - pos);
             let Some(bytes) = chunk
-                .get_mut(within..within + take)
+                .get_mut(front + within..front + within + take)
                 .filter(|bytes| !bytes.is_empty())
             else {
                 break;
@@ -268,7 +323,7 @@ impl ByteQueue {
     }
 
     pub fn trim(&mut self, pool: &ChunkPool) {
-        while self.chunks.len() > (self.head + self.len).div_ceil(CHUNK) {
+        while self.chunks.len() > (self.head + self.len).div_ceil(self.room()) {
             let Some(chunk) = self.chunks.pop_back() else {
                 break;
             };

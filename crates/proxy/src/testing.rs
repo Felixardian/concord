@@ -24,6 +24,7 @@ use futures_util::task::AtomicWaker;
 #[path = "tests/alloc.rs"]
 pub(crate) mod alloc;
 mod gate;
+mod handover;
 mod idle;
 mod link;
 mod open;
@@ -32,6 +33,7 @@ mod relay;
 pub(crate) use gate::{
     Gate, assert_flush_frees, assert_shutdown_resumes, poll_flush, poll_write, wait_for_read,
 };
+pub(crate) use handover::assert_reads_are_handed_over;
 pub(crate) use idle::{echo_once, lets_go_when_idle};
 pub(crate) use link::link;
 pub(crate) use open::{pattern, read_with, refused, trickle};

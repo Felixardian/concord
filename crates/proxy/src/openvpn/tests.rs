@@ -361,7 +361,7 @@ fn mirrored(material: &KeyMaterial) -> KeyMaterial {
     }
 }
 
-fn pair(cipher: &str, digest: Digest, peer_id: u32) -> (DataKey, DataKey) {
+pub(super) fn pair(cipher: &str, digest: Digest, peer_id: u32) -> (DataKey, DataKey) {
     let cipher = Cipher::parse(cipher).unwrap();
     let client = DataKey::new(&material(), cipher, digest, peer_id, 1).unwrap();
     let server = DataKey::new(&mirrored(&material()), cipher, digest, peer_id, 1).unwrap();

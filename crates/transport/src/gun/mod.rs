@@ -12,7 +12,7 @@ use h2::client::SendRequest;
 use http::{Method, Request, Uri};
 
 use crate::DialFn;
-use crate::h2io::{ClientSlot, H2Body, H2Conn, Incoming, StreamGuard, h2_io_error};
+use crate::h2io::{ClientSlot, H2Body, H2Conn, Incoming, SilenceWatch, StreamGuard, h2_io_error};
 pub(crate) use frame::gun_framed;
 
 const DEFAULT_SERVICE: &str = "GunService";
@@ -159,8 +159,9 @@ impl GunClient {
             .header("user-agent", user_agent)
             .body(())
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        let watch = (self.opts.ping_interval == 0).then(|| SilenceWatch::new(conn.activity()));
         let (response, send) = sender.send_request(request, false).map_err(h2_io_error)?;
-        let body = H2Body::new(send, Incoming::Response(response)).holding((guard, conn));
+        let body = H2Body::new(send, Incoming::Response(response)).holding((guard, conn, watch));
         Ok(gun_framed(body))
     }
 }

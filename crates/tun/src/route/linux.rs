@@ -339,6 +339,7 @@ mod netlink {
 
     use async_trait::async_trait;
     use concord_common::Tasks;
+    use futures_util::stream::BoxStream;
     use futures_util::{Stream, StreamExt};
     use rtnetlink::packet_core::{
         NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload,
@@ -347,7 +348,7 @@ mod netlink {
         RuleAction as NlAction, RuleAttribute, RuleFlags, RuleMessage, RulePortRange, RuleUidRange,
     };
     use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
-    use rtnetlink::{Handle, IpVersion, RouteMessageBuilder};
+    use rtnetlink::{Handle, IpVersion, MulticastGroup, RouteMessageBuilder};
     use socket2::{Domain, Socket, Type};
     use tokio::task::JoinHandle;
 
@@ -359,6 +360,8 @@ mod netlink {
     pub struct NetlinkBackend {
         handle: Handle,
         connection: JoinHandle<()>,
+        tasks: Tasks,
+        watch: Option<JoinHandle<()>>,
     }
 
     impl NetlinkBackend {
@@ -371,6 +374,8 @@ mod netlink {
             Ok(NetlinkBackend {
                 handle,
                 connection: to_drop.spawn(connection),
+                tasks: to_drop,
+                watch: None,
             })
         }
     }
@@ -378,6 +383,9 @@ mod netlink {
     impl Drop for NetlinkBackend {
         fn drop(&mut self) {
             self.connection.abort();
+            if let Some(watch) = &self.watch {
+                watch.abort();
+            }
         }
     }
 
@@ -610,6 +618,25 @@ mod netlink {
 
         async fn sweep_rules(&mut self, range: RuleRange) -> io::Result<Swept> {
             sweep(&mut Rules(&self.handle), range).await
+        }
+
+        fn rule_deletions(&mut self, priorities: Vec<u32>) -> io::Result<BoxStream<'static, ()>> {
+            let (connection, _, messages) = rtnetlink::new_multicast_connection(&[
+                MulticastGroup::Ipv4Rule,
+                MulticastGroup::Ipv6Rule,
+            ])?;
+            self.watch = Some(self.tasks.spawn(connection));
+            Ok(Box::pin(messages.filter_map(move |(message, _)| {
+                let deleted = match message.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelRule(rule)) => {
+                        rule_priority(&rule).is_some_and(|priority| priorities.contains(&priority))
+                    }
+                    // Notifications were dropped; one of them may have been such a deletion.
+                    NetlinkPayload::Overrun(_) => true,
+                    _ => false,
+                };
+                std::future::ready(deleted.then_some(()))
+            })))
         }
     }
 

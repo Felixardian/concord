@@ -21,8 +21,8 @@ mod opening;
 mod slot;
 pub use checked::checked_handshake;
 pub use conn::H2Conn;
-pub(crate) use drive::spawn_checked_connection;
 pub use drive::{Activity, spawn_handshake};
+pub(crate) use drive::{SilenceWatch, spawn_checked_connection};
 pub(crate) use slot::ClientSlot;
 pub use slot::{StreamGuard, reserve_stream};
 

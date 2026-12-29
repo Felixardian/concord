@@ -571,6 +571,7 @@ impl Engine {
         if let Some(outbounds) = self.outbounds() {
             outbounds.network_changed();
         }
+        self.resources.retry_first_loads();
     }
 
     fn forget_network(&self) {
@@ -610,6 +611,7 @@ impl Engine {
         if let Some(outbounds) = self.outbounds() {
             outbounds.reset_network();
         }
+        self.resources.retry_first_loads();
         self.route.reset();
     }
 

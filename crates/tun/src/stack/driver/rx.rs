@@ -82,10 +82,11 @@ impl<D: Device> UdpRound for RxRound<'_, '_, D> {
 }
 
 impl<D: Device> Driver<D> {
-    /// Gives a grown read buffer back once nothing has been read for `RX_IDLE`, or at once
-    /// under memory pressure; until then, returns when that is due.
-    pub(super) fn retire_rx(&mut self, now: u64) -> Option<u64> {
-        if !self.rx_extended {
+    /// Gives a grown read buffer and grown transmit slots back once nothing has been read for
+    /// `RX_IDLE`, or at once under memory pressure; returns when to look next. A slot in use then
+    /// waits another `RX_IDLE`.
+    pub(super) fn retire_buffers(&mut self, now: u64) -> Option<u64> {
+        if !self.rx_extended && !self.pool.has_grown() {
             return None;
         }
         let since = *self.rx_idle_since.get_or_insert(now);
@@ -93,9 +94,14 @@ impl<D: Device> Driver<D> {
         if now < due && !under_memory_pressure() {
             return Some(due);
         }
-        self.rx_buf = SparseBuf::zeroed(self.rx_stride * RX_BATCH);
-        self.rx_extended = false;
-        None
+        if std::mem::take(&mut self.rx_extended) {
+            self.rx_buf = SparseBuf::zeroed(self.rx_stride * RX_BATCH);
+        }
+        if self.pool.has_grown() {
+            self.pool.shrink_free();
+        }
+        self.rx_idle_since = self.pool.has_grown().then_some(now);
+        self.rx_idle_since.map(|since| since + RX_IDLE)
     }
 
     /// `None` when it stopped to have what is held sent; the next call goes on from there.

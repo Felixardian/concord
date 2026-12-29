@@ -3,6 +3,7 @@ use std::future::poll_fn;
 use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
+use crate::testing::assert_reads_are_handed_over;
 
 #[tokio::test]
 async fn a_stream_keeps_an_attached_socket_through_duplex_half_close() {
@@ -49,4 +50,13 @@ async fn a_stream_keeps_an_attached_socket_through_duplex_half_close() {
     assert_eq!(attached.moved(), (bytes, bytes));
     drop(attached);
     drop(stream);
+}
+
+#[tokio::test]
+async fn a_download_reaches_the_writer_in_the_chunk_it_arrived_in() {
+    let (_server, outbound) = setup(json!({})).await;
+    let env = test_env();
+    let cx = DialCx::new(&env, Initiator::Direct, None);
+    let target = Address::new(&SERVER_TUNNEL_IP.to_string(), 7);
+    assert_reads_are_handed_over(outbound.connect(&cx, &target).await.unwrap()).await;
 }

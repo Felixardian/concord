@@ -57,7 +57,7 @@ impl H2Conn {
     /// A GOAWAY already read or spent stream ids rule a stream out, as in x/net/http2's
     /// `CanTakeNewRequest`; the peer's stream limit does not.
     pub fn takes_streams(&self) -> bool {
-        if !self.activity.running() {
+        if !self.activity.running() || self.activity.silent() {
             return false;
         }
         let Ok(mut requests) = self.requests() else {

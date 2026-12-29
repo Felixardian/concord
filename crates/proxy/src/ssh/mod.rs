@@ -28,6 +28,7 @@ use russh::keys::{
 use russh::{Preferred, SshId};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
+use tokio::time::timeout_at;
 
 use self::rsa_key::{RsaSigner, Sign};
 use crate::ctx::{BuildCtx, BuildError};
@@ -79,7 +80,7 @@ struct Ssh {
     key: Option<Key>,
     host_keys: Vec<Vec<u8>>,
     config: Arc<client::Config>,
-    session: SessionSlot<Handle<HostKeys>>,
+    session: Arc<SessionSlot<Handle<HostKeys>>>,
     tasks: Tasks,
 }
 
@@ -252,23 +253,41 @@ impl Outbound for Ssh {
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let handle = self.handle(cx).await?;
+        let asked = handle.clone();
         let host = match dst {
             Address::Domain(host, _) => host.to_string(),
             Address::Socket(addr) => addr.ip().to_string(),
         };
-        let channel = handle
-            .channel_open_direct_tcpip(host, u32::from(dst.port()), "127.0.0.1", 0)
-            .await
-            .map_err(|err| match err {
-                russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed) => {
-                    CoreError::TargetRefused(format!("ssh: {err}")).into()
-                }
-                err => io::Error::other(format!("ssh: {err}")),
-            })?;
-        Ok(Box::new(Forwarded {
-            stream: channel.into_stream(),
-            _session: handle,
-        }))
+        let port = u32::from(dst.port());
+        let open = async move {
+            let channel = handle
+                .channel_open_direct_tcpip(host, port, "127.0.0.1", 0)
+                .await
+                .map_err(|err| match err {
+                    russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed) => {
+                        CoreError::TargetRefused(format!("ssh: {err}")).into()
+                    }
+                    err => io::Error::other(format!("ssh: {err}")),
+                })?;
+            Ok(Forwarded {
+                stream: channel.into_stream(),
+                _session: handle,
+            })
+        };
+        let Some(deadline) = cx.deadline else {
+            return Ok(Box::new(open.await?));
+        };
+        // Outlives a caller that gives up first, as a delay test does just before the deadline.
+        let session = self.session.clone();
+        let opening = self.tasks.spawn_returning(async move {
+            let opened = timeout_at(deadline, open).await;
+            opened.unwrap_or_else(|elapsed| {
+                session.forget(&asked);
+                Err(io::Error::from(elapsed))
+            })
+        });
+        let opened = opening.await.map_err(io::Error::other)?;
+        Ok(Box::new(opened.ok_or(io::ErrorKind::BrokenPipe)??))
     }
 
     async fn associate(
@@ -284,7 +303,7 @@ impl Outbound for Ssh {
     }
 
     fn idle(&self) -> Option<&dyn IdleConnections> {
-        Some(&self.session)
+        Some(&*self.session)
     }
 }
 
@@ -554,7 +573,7 @@ pub(crate) fn build(
         key,
         host_keys: host_keys(opts)?,
         config: Arc::new(config),
-        session: SessionSlot::default(),
+        session: Arc::default(),
         tasks: ctx.tasks.clone(),
     }))
 }

@@ -12,6 +12,10 @@ Concord already takes these from the references; keep them unless the reference 
   `golang.org/x/net v0.35.0` (`http2/transport.go:2221-2230`, `:916-929`). A h2mux stream whose response misses the
   open timeout is reset with a PING, as x/net does for a request it cancels (`:1670-1699`, `:3008-3010`); that PING
   has no deadline of its own, and until it is answered the session takes no new stream ("Deliberate Differences").
+  A gun connection without `ping-interval` sends no PING, as in mihomo (`transport/gun/gun.go:310`) and sing-box
+  (`transport/v2raygrpclite/client.go:56-57`), because grpc-go answers frequent ones with GOAWAY
+  (`internal/transport/http2_server.go:863-920`, grpc `v1.79.1`). To notice that such a connection went silent,
+  Concord gives it no new stream once one ends with nothing read since it opened nor for `HUNG`.
   `h2io::tests::a_ping_waits_a_full_interval_after_the_last_frame_read`,
   `singmux::pool::tests::a_session_that_answers_neither_an_open_nor_a_ping_is_not_picked_again` and
   `singmux::pool::tests::a_session_that_answers_the_ping_after_an_unanswered_open_is_reused` hold it.
@@ -528,6 +532,14 @@ Concord already takes these from the references; keep them unless the reference 
   authenticated owner, as `sing-shadowsocks2/internal/shadowio/reader.go::readBuffer` and `WaitReadBuffer` do. Protocol
   implementations retain their framing and authentication state; scalar AsyncRead remains the default capability
   fallback.
+  A TUN connection hands over the chunk its receive queue filled (`crates/netstack/src/stream.rs`,
+  `poll_read_buffer_from`), where sing-tun `95b95fdbf4fc` copies into the reader's buffer: once when the reader is
+  already waiting, else into its ring and out again (`stack_go_tcp_input.go:660-676`, `stack_go_conn.go:503-545`). The
+  chunks leave the room the last read's writer asked for. What the writer cannot take at once is copied up to its limit
+  as sing-tun does, and the rest of the chunk handed over. Where that would end each chunk with a short write (VMess
+  takes 15000 bytes), chunks are filled whole and a backlog is copied across them: ending its writes at the chunk cost
+  37% more `sendto` calls and 9 to 16% more CPU per GB on an aes-128-gcm upload on a Linux VM. Either way the
+  queue never needs more than one chunk beyond its window.
 - [language-neutral] **A finished protocol header** no longer stands between the relay and the socket, each direction on
   its own. sing-vmess `a0c58542bd9d` lets the reader of a VLESS client go once the reply was read and its writer once
   the request was written (`vless/client.go:160-166`), and the writer of a VLESS server once its reply was

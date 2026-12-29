@@ -3396,3 +3396,47 @@ async fn a_large_local_map_file_applied_again_is_answered_from_the_last_apply() 
     }
     engine.shutdown().await;
 }
+
+/// As an idle DNS session over QUIC is: closed, and still held by what opened it.
+#[tokio::test]
+async fn a_closed_connection_whose_owner_still_holds_it_is_not_listed() {
+    let engine = super::tests::bare_engine();
+    let record = crate::usage::tests::record("dns.example", "node");
+    let held = engine.table.register(record.clone(), 0);
+    assert_eq!(engine.connections().len(), 1);
+    engine.close_connections_by_seq(&[record.seq]);
+    assert!(engine.connections().is_empty());
+    drop(held);
+}
+
+/// The first backoff outlasts the wait for the retries, so only the change can bring a retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_network_change_retries_every_first_download_that_failed() {
+    let (nodes, asked_nodes) = counting_origin("not a provider").await;
+    let (rules, asked_rules) = counting_origin("not a rule set").await;
+    let (asn, asked_asn) = counting_origin("not a database").await;
+    let config = format!(
+        "geox-url:\n  asn: http://{asn}/a\n\
+         proxy-providers:\n  p: {{type: http, url: 'http://{nodes}/p', path: ./p.yaml, interval: 3600}}\n\
+         rule-providers:\n  r: {{type: http, behavior: domain, format: mrs, url: 'http://{rules}/r', \
+         path: ./r.mrs, interval: 3600}}\n\
+         proxy-groups:\n  - {{name: G, type: select, use: [p]}}\n\
+         rules:\n  - RULE-SET,r,G\n  - IP-ASN,13335,G\n  - MATCH,DIRECT\n"
+    );
+    let (engine, _, _home) = super::tests::running(&config).await;
+    let asked = [asked_nodes, asked_rules, asked_asn];
+    let each = |times: usize| {
+        asked
+            .iter()
+            .all(|asked| asked.load(Ordering::SeqCst) >= times)
+    };
+    super::mesh_tests::until("a first download never started", || each(1)).await;
+    let retried = tokio::time::timeout(Duration::from_secs(5), async {
+        while !each(2) {
+            engine.network_changed();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    assert!(retried.await.is_ok(), "{asked:?}");
+    engine.shutdown().await;
+}

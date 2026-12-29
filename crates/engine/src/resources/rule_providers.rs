@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use concord_common::backoff::{Attempt, keep_fresh, retry_until_loaded};
 use concord_common::budget::{ByteBudget, DEFAULT_MRS_INFLATE_LIMIT, DEFAULT_RESOURCE_LIMIT};
+use concord_common::resets::Resets;
 use concord_common::sync::lock;
 use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate, first_load,
@@ -163,6 +164,7 @@ pub(crate) struct RuleProviders {
     events: Arc<dyn EventSink>,
     route: Arc<RouteCounters>,
     etag_support: bool,
+    network: Resets,
 }
 
 impl RuleProviders {
@@ -222,6 +224,7 @@ impl RuleProviders {
             events,
             route,
             etag_support: true,
+            network: Resets::default(),
         })
     }
 
@@ -229,6 +232,11 @@ impl RuleProviders {
     pub fn with_etag_support(mut self, etag_support: bool) -> Self {
         self.etag_support = etag_support;
         self
+    }
+
+    /// Retries at once the first loads that have not succeeded yet.
+    pub fn network_changed(&self) {
+        self.network.bump();
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<RuleProvider>> {
@@ -667,7 +675,11 @@ impl RuleProviders {
         }
         if retry {
             let interval = Duration::from_secs(u64::from(provider.def.interval));
-            retry_until_loaded(interval, stop, || async {
+            let moved = || {
+                let ticket = self.network.ticket();
+                async move { ticket.reset().await }
+            };
+            retry_until_loaded(interval, stop, moved, || async {
                 if self.pull_with_log(provider).await {
                     Attempt::Loaded
                 } else {
