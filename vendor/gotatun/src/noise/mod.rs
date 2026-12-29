@@ -22,7 +22,7 @@ pub mod index_table;
 pub mod rate_limiter;
 
 mod session;
-mod timers;
+pub(crate) mod timers;
 
 // Concord: rand 0.10 names `RngCore` `Rng`.
 use rand::{Rng as RngCore, rngs::StdRng};
@@ -227,7 +227,10 @@ impl<R: RngCore + Send> Tunn<R> {
     /// sending counter has reached `REJECT_AFTER_MESSAGES`.
     pub fn encapsulate_with_session(&mut self, packet: Packet) -> Result<Packet<WgData>, Packet> {
         let current = self.current;
-        if let Some(ref session) = self.sessions[current % N_SESSIONS] {
+        // Concord: the timer task may be late to drop an expired session after a system sleep.
+        if let Some(ref session) = self.sessions[current % N_SESSIONS]
+            && !self.current_session_expired()
+        {
             // Send the packet using an established session
             let packet = session.format_packet_data(packet)?;
             self.timer_tick(TimerName::TimeLastPacketSent);
@@ -409,9 +412,7 @@ impl<R: RngCore + Send> Tunn<R> {
             return None;
         }
 
-        if self.handshake.is_expired() {
-            self.timers.clear();
-        }
+        self.start_handshake_clock();
 
         let starting_new_handshake = !self.handshake.is_in_progress();
 
@@ -423,6 +424,7 @@ impl<R: RngCore + Send> Tunn<R> {
         }
         self.timer_tick(TimerName::TimeLastPacketSent);
         self.update_rekey_timeout();
+        self.arm_timers();
 
         self.tx_bytes += packet.as_bytes().len();
 
@@ -1145,6 +1147,94 @@ mod tests {
         );
         MockClock::advance(MS);
         update_timer_results_in_handshake(&mut my_tun);
+    }
+
+    /// Every deadline is met at its time and is not due again, so the timer task cannot spin.
+    // Concord: a test of `next_deadline`.
+    #[test]
+    #[cfg(feature = "mock_instant")]
+    fn a_deadline_is_not_due_again_once_it_was_met() {
+        const fn secs(secs: u64) -> Duration {
+            Duration::from_secs(secs)
+        }
+
+        /// Meet every deadline up to `end`, and return when each was.
+        fn meet_deadlines(tun: &mut Tunn, end: u64) -> Vec<u64> {
+            let mut met = vec![];
+            while let Some(at) = tun.next_deadline().filter(|at| *at <= secs(end)) {
+                MockClock::set_time(at.max(MockClock::time()));
+                let _ = tun.update_timers();
+                let next = tun.next_deadline();
+                assert!(next.is_none_or(|next| next > MockClock::time()), "{at:?}");
+                met.push(at.as_secs());
+            }
+            met
+        }
+
+        fn send(from: &mut Tunn, to: &mut Tunn) {
+            from.read_clock();
+            let packet = create_ipv4_udp_packet().into_bytes();
+            let data = from.handle_outgoing_packet(packet, None).unwrap();
+            let received = to.handle_incoming_packet(data);
+            assert!(matches!(received, TunnResult::WriteToTunnel(_)));
+        }
+
+        // A session made at 0 s, and the clock at 1 s.
+        let start = || {
+            MockClock::set_time(Duration::ZERO);
+            let (mut my_tun, mut their_tun) = create_two_tuns();
+            for tun in [&mut my_tun, &mut their_tun] {
+                tun.dangerously_set_timer_params(TimerParams {
+                    new_handshake_timeout: secs(15)..=secs(15),
+                    rekey_timeout: secs(5)..=secs(5),
+                    ..TimerParams::default()
+                });
+            }
+            complete_handshake(&mut my_tun, &mut their_tun);
+            MockClock::set_time(secs(1));
+            (my_tun, their_tun)
+        };
+
+        // The session and then the key material of a tunnel that carries nothing.
+        let (mut my_tun, _) = start();
+        assert_eq!(meet_deadlines(&mut my_tun, 1000), [180, 540]);
+
+        // No answer to data, then none to the handshake, which is given up after 90 s.
+        let (mut my_tun, mut their_tun) = start();
+        send(&mut my_tun, &mut their_tun);
+        let unanswered: Vec<u64> = (16..=106).step_by(5).collect();
+        assert_eq!(meet_deadlines(&mut my_tun, 1000), unanswered);
+
+        // The passive keepalive, and the rekey of an initiator that has received data.
+        let (mut my_tun, mut their_tun) = start();
+        send(&mut their_tun, &mut my_tun);
+        assert_eq!(meet_deadlines(&mut my_tun, 169), [11, 165]);
+
+        // The rekey of an initiator that has sent data.
+        let (mut my_tun, mut their_tun) = start();
+        send(&mut my_tun, &mut their_tun);
+        send(&mut their_tun, &mut my_tun);
+        assert_eq!(meet_deadlines(&mut my_tun, 124), [11, 120]);
+
+        let (_, mut their_tun) = start();
+        their_tun.set_persistent_keepalive(Some(25));
+        assert_eq!(meet_deadlines(&mut their_tun, 60), [0, 26, 51]);
+
+        let (mut my_tun, their_tun) = start();
+        let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 12345);
+        let cookie = loop {
+            let init = my_tun.format_handshake_initiation(true).unwrap();
+            if let Err(reply) = their_tun.rate_limiter.verify_handshake(addr, init) {
+                break reply;
+            }
+        };
+        let TunnResult::WriteToNetwork(WgKind::CookieReply(cookie)) = cookie else {
+            panic!("expected a cookie reply, got {cookie:?}");
+        };
+        my_tun.handle_cookie_reply(&cookie).unwrap();
+        my_tun.handshake.reset();
+        assert_eq!(meet_deadlines(&mut my_tun, 125), [121]);
+        assert!(!my_tun.handshake.has_cookie());
     }
 
     /// Verify that a received keepalive is not answered with a passive keepalive.

@@ -33,7 +33,6 @@ use std::io::{self};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::ops::BitOrAssign;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 use tokio::join;
 use tokio::sync::RwLock;
 use tokio::sync::{Mutex, watch};
@@ -42,6 +41,7 @@ use tracing::{Level, instrument};
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::parse_handshake_anon;
 use crate::noise::rate_limiter::RateLimiter;
+use crate::noise::timers::TimerWake;
 use crate::noise::{Tunn, TunnResult};
 use crate::packet::{PacketBufPool, WgKind};
 use crate::task::Task;
@@ -140,6 +140,9 @@ pub(crate) struct DeviceState<T: DeviceTransports> {
     index_table: IndexTable,
 
     rate_limiter: Option<Arc<RateLimiter>>,
+
+    // Concord: wakes `handle_timers`.
+    timer_wake: Arc<TimerWake>,
 
     port: u16,
     udp_factory: T::UdpTransportFactory,
@@ -248,7 +251,11 @@ impl<T: DeviceTransports> Connection<T> {
         );
         let timers = Task::spawn(
             "handle_timers",
-            DeviceState::handle_timers(Arc::downgrade(&device_arc), buffered_udp_tx.clone()),
+            DeviceState::handle_timers(
+                Arc::downgrade(&device_arc),
+                Arc::clone(&device.timer_wake),
+                buffered_udp_tx.clone(),
+            ),
         );
         let incoming = Task::spawn(
             "handle_incoming",
@@ -381,7 +388,7 @@ impl<T: DeviceTransports> Device<T> {
 
             if let Some((packet, endpoint_addr)) = initiation {
                 let packet = WgKind::from(packet);
-                DeviceState::<T>::register_handshake_idx(&device.peers_by_idx, &packet, peer_arc);
+                device.register_handshake_idx(&packet, peer_arc);
                 drop(peer);
 
                 // NOTE: Like `handle_timers`, this does not trigger DAITA events.
@@ -492,6 +499,8 @@ impl<T: DeviceTransports> DeviceState<T> {
         if let Some(timer_params) = peer_builder.danger_timer_params {
             tunn.dangerously_set_timer_params(timer_params);
         }
+        // Concord: this also wakes the timer task if the new peer is due before the others.
+        tunn.share_timer_wake(Arc::clone(&self.timer_wake));
 
         PeerState::new(
             tunn,
@@ -593,42 +602,33 @@ impl<T: DeviceTransports> DeviceState<T> {
     }
 
     /// If `packet` is a handshake init or response, register its `sender_idx` in `peers_by_idx`.
-    fn register_handshake_idx(
-        peers_by_idx: &parking_lot::Mutex<HashMap<u32, Arc<Mutex<PeerState>>>>,
-        packet: &WgKind,
-        peer: &Arc<Mutex<PeerState>>,
-    ) {
+    ///
+    /// Indices of sessions and handshakes that have been dropped are removed.
+    fn register_handshake_idx(&self, packet: &WgKind, peer: &Arc<Mutex<PeerState>>) {
         let sender_idx = match packet {
             WgKind::HandshakeInit(p) => p.sender_idx.get(),
             WgKind::HandshakeResp(p) => p.sender_idx.get(),
             _ => return,
         };
-        peers_by_idx.lock().insert(sender_idx, Arc::clone(peer));
+        // Concord: no timer polls for stale indices.
+        let mut peers_by_idx = self.peers_by_idx.lock();
+        peers_by_idx.retain(|idx, _| self.index_table.in_use(*idx));
+        peers_by_idx.insert(sender_idx, Arc::clone(peer));
     }
 
     #[instrument(level = Level::TRACE, skip_all)]
-    async fn handle_timers(device: Weak<RwLock<Self>>, udp: impl UdpSend) {
+    async fn handle_timers(device: Weak<RwLock<Self>>, wake: Arc<TimerWake>, udp: impl UdpSend) {
+        // Concord: sleep until a deadline instead of polling every 250 ms. The first visit is due
+        // now: the task before this one may have been stopped before it had visited every peer.
+        wake.arm(std::time::Duration::ZERO);
         loop {
+            // Nothing keeps the device alive during the wait, which may have no end.
+            wake.expired().await;
+
             let Some(device) = device.upgrade() else {
                 break;
             };
             let device = device.read().await;
-            // Remove stale session indices.
-            //
-            // `device.index_table` is a singleton which identifies ongoing handshakes and active sessions.
-            // Once a session is stale it is dropped (see `update_session_timers`), and its
-            // associated index is freed from the table.
-            device
-                .peers_by_idx
-                .lock()
-                .retain(|idx, _| device.index_table.in_use(*idx));
-
-            // NOTE: Try to reset the packet counts here in addition to inside of `PeerState::update_timers`.
-            // Otherwise if the device has no peers, try_reset_count will never trigger, and packet
-            // counts will accumulate indefinitely. Fixes GHSA-m2rr-7rr7-vmp7.
-            if let Some(rate_limiter) = device.rate_limiter.as_ref() {
-                rate_limiter.try_reset_count();
-            }
 
             // TODO: pass in peers instead?
             let peer_map = &device.peers;
@@ -641,10 +641,12 @@ impl<T: DeviceTransports> DeviceState<T> {
                     None => continue,
                 };
 
-                match p.update_timers() {
+                let result = p.update_timers();
+                p.tunnel.arm_timers();
+                match result {
                     Ok(Some(packet)) => {
                         // Register sender_idx from outgoing handshake packets
-                        Self::register_handshake_idx(&device.peers_by_idx, &packet, peer);
+                        device.register_handshake_idx(&packet, peer);
 
                         drop(p);
 
@@ -657,9 +659,6 @@ impl<T: DeviceTransports> DeviceState<T> {
                     Err(e) => tracing::error!("Timer error = {e:?}: {e:?}"),
                 }
             }
-
-            drop(device);
-            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -745,7 +744,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                 // Flush pending queue
                 TunnResult::WriteToNetwork(packet) => {
                     // Register sender_idx from outgoing handshake packets
-                    Self::register_handshake_idx(&device_guard.peers_by_idx, &packet, &peer_arc);
+                    device_guard.register_handshake_idx(&packet, &peer_arc);
 
                     // TODO: does this end up with the packets being out-of-order?
                     let packets =
@@ -822,12 +821,12 @@ impl<T: DeviceTransports> DeviceState<T> {
         udp: BufferedUdpSend,
         mut packet_pool: PacketBufPool,
     ) -> Result<(), Error> {
-        let mut tun_mtu = {
+        let (mut tun_mtu, timer_wake) = {
             let Some(device) = device.upgrade() else {
                 return Ok(());
             };
             let device = device.read().await;
-            device.tun_rx_mtu.clone()
+            (device.tun_rx_mtu.clone(), Arc::clone(&device.timer_wake))
         };
 
         // Concord: holds encrypted packets from one IP batch until published together.
@@ -843,6 +842,8 @@ impl<T: DeviceTransports> DeviceState<T> {
 
             // Concord: keep the IP batch already returned by the device. A singleton never waits for a neighbour.
             let single = udp.batch_limit <= 1 || packets.size_hint().1 == Some(1);
+            // Concord: one clock read dates the batch and tells an expired session.
+            let now = timer_wake.now();
             for packet in packets {
                 // Determine peer to use from the destination address
                 let Some(dst_addr) = packet.destination() else {
@@ -888,12 +889,13 @@ impl<T: DeviceTransports> DeviceState<T> {
                 #[cfg(not(feature = "daita"))]
                 let packet = packet.into();
 
+                tunnel.observe_clock(now);
                 let Some(packet) = tunnel.handle_outgoing_packet(packet, Some(&mut tun_mtu)) else {
                     continue;
                 };
 
                 // Register sender_idx from outgoing handshake packets
-                Self::register_handshake_idx(&device_guard.peers_by_idx, &packet, &peer_arc);
+                device_guard.register_handshake_idx(&packet, &peer_arc);
 
                 #[cfg(feature = "daita")]
                 let packet = match daita {

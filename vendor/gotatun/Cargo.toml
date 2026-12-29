@@ -238,6 +238,11 @@ version = "0.2.19"
 features = ["trace"]
 default-features = false
 
+# Concord: the timer tests pause the clock.
+[dev-dependencies.tokio]
+version = "1.43.0"
+features = ["test-util"]
+
 [dev-dependencies.tokio-stream]
 version = "0.1.18"
 features = ["sync"]

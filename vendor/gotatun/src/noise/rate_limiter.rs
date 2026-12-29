@@ -103,7 +103,7 @@ impl RateLimiter {
         key
     }
 
-    /// Reset packet counts (ideally should be called with a period of 1 second)
+    /// Reset packet counts if `RESET_PERIOD` has passed since they were last reset
     pub fn try_reset_count(&self) {
         let current_time = Instant::now();
         let mut ip_counts = self.ip_counts.lock();
@@ -143,6 +143,8 @@ impl RateLimiter {
     /// Counters are cleared every `RESET_PERIOD` by [`try_reset_count`](Self::try_reset_count),
     /// so each IP is independently allowed `limit` handshakes per period.
     fn is_under_load(&self, src_addr: IpAddr) -> bool {
+        // Concord: no timer polls this.
+        self.try_reset_count();
         let mut ip_counts = self.ip_counts.lock();
         let count = ip_counts.counts.entry(src_addr).or_insert(0);
         *count += 1;
@@ -173,7 +175,11 @@ impl RateLimiter {
             .encrypt_inout_detached(
                 &iv,
                 mac1,
-                wg_cookie_reply.encrypted_cookie.encrypted.as_mut_slice().into(),
+                wg_cookie_reply
+                    .encrypted_cookie
+                    .encrypted
+                    .as_mut_slice()
+                    .into(),
             )
             .expect("wg_cookie_reply is large enough");
 

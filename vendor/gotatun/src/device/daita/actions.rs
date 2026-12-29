@@ -234,6 +234,8 @@ where
     ) -> Result<Packet<WgData>> {
         self.tx_decoy_packet_bytes
             .fetch_add(mtu as usize, atomic::Ordering::SeqCst);
+        // Concord: no poll keeps the tunnel's clock.
+        peer.tunnel.read_clock();
         peer.tunnel
             .encapsulate_with_session(self.create_decoy_packet(mtu))
             // Encapsulation only fails when there is no usable session (none established, or the
