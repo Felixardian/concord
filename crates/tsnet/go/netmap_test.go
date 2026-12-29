@@ -268,17 +268,26 @@ func ask(t *testing.T, h int64, id uint64, request string) (string, string) {
 	return reply, why
 }
 
+// failingLogout fails a logout, at once or when its time runs out.
+type failingLogout struct {
+	localBackend
+	waits atomic.Bool
+}
+
+func (b *failingLogout) logout(ctx context.Context) error {
+	if b.waits.Load() {
+		<-ctx.Done()
+	}
+	return errors.New("backend failed")
+}
+
 func TestControlSaysARequestThatRanOutOfTimeTimedOut(t *testing.T) {
 	testReset()
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &node{cb: testCallbacks(), gate: newGate(), ctx: ctx, cancel: cancel, startDone: make(chan struct{}), started: true}
 	close(n.startDone)
-	n.backend = &fakeBackend{edit: func(rctx context.Context, exit string) error {
-		if exit == "slow" {
-			<-rctx.Done()
-		}
-		return errors.New("backend failed")
-	}}
+	backend := &failingLogout{localBackend: &fakeBackend{}}
+	n.backend = backend
 	h := nextID.Add(1)
 	nodesMu.Lock()
 	nodes[h] = n
@@ -291,11 +300,13 @@ func TestControlSaysARequestThatRanOutOfTimeTimedOut(t *testing.T) {
 		n.gate.close()
 	}()
 
-	ask(t, h, 1, `{"op":"set_exit_node","exit_node":"slow","timeout_ms":10}`)
+	backend.waits.Store(true)
+	ask(t, h, 1, `{"op":"logout","timeout_ms":10}`)
 	if !testLastReplyTimedOut() {
 		t.Fatal("an untyped error past the deadline was not marked as a timeout")
 	}
-	ask(t, h, 2, `{"op":"set_exit_node","exit_node":"fast","timeout_ms":60000}`)
+	backend.waits.Store(false)
+	ask(t, h, 2, `{"op":"logout","timeout_ms":60000}`)
 	if testLastReplyTimedOut() {
 		t.Fatal("an error within the deadline was marked as a timeout")
 	}
@@ -406,38 +417,11 @@ func TestControlAnswersThroughTheCallbackWithTheRequestsID(t *testing.T) {
 	testReset()
 	h := startNode(t, nodeJSON(t, "", true))
 	defer stopAndWatch(t, h)
-	autoExit := func() string {
-		lc, err := testNode(h).server.LocalClient()
-		if err != nil {
-			t.Fatal(err)
-		}
-		prefs, err := lc.GetPrefs(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(prefs.AutoExitNode)
-	}
-
-	if reply, why := ask(t, h, 41, `{"op":"set_exit_node","exit_node":"auto:any"}`); reply != "{}" || why != "" {
-		t.Fatalf("set_exit_node: %q %q", reply, why)
-	}
-	if got := autoExit(); got != "any" {
-		t.Fatalf("the node's exit node preference is %q", got)
-	}
 	if reply, why := ask(t, h, 42, `{"op":"traffic"}`); reply != "[]" || why != "" {
 		t.Fatalf("traffic with no peers: %q %q", reply, why)
 	}
-	if reply, why := ask(t, h, 45, `{"op":"set_exit_node","exit_node":"nonexistent"}`); reply != "" || why == "" {
-		t.Fatalf("selecting an unknown exit node: %q %q", reply, why)
-	}
-	if got := autoExit(); got != "any" {
-		t.Fatalf("failed selection changed the running exit node preference to %q", got)
-	}
-	if reply, why := ask(t, h, 43, `{"op":"set_exit_node","exit_node":""}`); reply != "{}" || why != "" {
-		t.Fatalf("clearing the exit node: %q %q", reply, why)
-	}
-	if got := autoExit(); got != "" {
-		t.Fatalf("the exit node preference was left at %q", got)
+	if reply, why := ask(t, h, 43, `{"op":"ping","addr":"router"}`); reply != "" || why == "" {
+		t.Fatalf("a ping to no address: %q %q", reply, why)
 	}
 	if reply, why := ask(t, h, 44, `{"op":"fly"}`); reply != "" || why == "" {
 		t.Fatalf("an unknown request: %q %q", reply, why)

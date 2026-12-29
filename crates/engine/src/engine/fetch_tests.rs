@@ -1138,7 +1138,7 @@ async fn exercise_oversized_rule_cache_warning() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn compile_rule_set_remote_oversized_mrs_returns_limit_error_and_preserves_existing_file() {
+async fn inspect_rule_set_remote_oversized_mrs_returns_limit_error_and_preserves_existing_file() {
     use concord_common::budget::{BudgetExceeded, DEFAULT_MRS_INFLATE_LIMIT};
     use concord_rules::CompileSetError;
 
@@ -1157,7 +1157,7 @@ async fn compile_rule_set_remote_oversized_mrs_returns_limit_error_and_preserves
 
     let url = format!("http://127.0.0.1:{port}/big.mrs");
     let err = engine
-        .compile_rule_set("bigset", &url, false)
+        .inspect_rule_set("bigset", &url, false)
         .await
         .unwrap_err();
     assert!(
@@ -1344,17 +1344,11 @@ async fn a_core_no_config_was_applied_to_reads_a_remote_rule_set() {
     let rules = b"payload:\n  - '+.example.com'\n";
     let (port, _) = server(BTreeMap::from([("/r", reply("200 OK", "", rules))])).await;
     let url = format!("http://127.0.0.1:{port}/r");
-    for compiles in [false, true] {
-        let (engine, home) = (bare_engine(), tempfile::tempdir().unwrap());
-        let path = home.path().to_str().unwrap();
-        engine.init_async(path, 0).await.unwrap();
-        let read = if compiles {
-            engine.compile_rule_set("r", &url, false).await
-        } else {
-            engine.inspect_rule_set("r", &url, false).await
-        };
-        assert_eq!(read.unwrap().behavior, "domain");
-        assert!(home.path().join("providers/rules/r").exists());
-        engine.shutdown().await;
-    }
+    let (engine, home) = (bare_engine(), tempfile::tempdir().unwrap());
+    let path = home.path().to_str().unwrap();
+    engine.init_async(path, 0).await.unwrap();
+    let read = engine.inspect_rule_set("r", &url, false).await;
+    assert_eq!(read.unwrap().behavior, "domain");
+    assert!(home.path().join("providers/rules/r").exists());
+    engine.shutdown().await;
 }

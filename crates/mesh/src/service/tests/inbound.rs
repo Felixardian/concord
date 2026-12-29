@@ -278,6 +278,31 @@ async fn a_logout_the_node_has_not_answered_holds_plans_past_the_callers_deadlin
 }
 
 #[tokio::test]
+async fn a_queued_logout_whose_caller_gave_up_never_reaches_the_next_node() {
+    let rig = Rig::new();
+    let node = rig.running(&[]).await;
+    let first = rig.start_logout();
+    let id = rig.logout_id().await;
+    {
+        let mut queued = std::pin::pin!(rig.mesh.logout());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(queued.as_mut(), &mut cx).is_pending());
+    }
+    rig.logout.store(0, Ordering::SeqCst);
+    node.control_reply(id, Ok("{}"));
+    first.await.unwrap().unwrap();
+
+    rig.apply(rig.spec("second").await, &[]).await;
+    let next = rig.node(1).await;
+    next.event(Event::Netmap(r#"{"state":"Running","self":{"id":"s"}}"#));
+    until(|| rig.mesh.inner.active.load().controllable().is_ok()).await;
+    // Taken only once whatever still waited for it has run.
+    drop(rig.mesh.inner.commit_right.lock().await);
+    assert_eq!(rig.logout.load(Ordering::SeqCst), 0);
+    rig.finish().await;
+}
+
+#[tokio::test]
 async fn a_logout_the_node_never_answers_ends_with_the_node() {
     let rig = Rig::new();
     let _node = rig.running(&[53]).await;

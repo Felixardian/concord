@@ -129,8 +129,11 @@ impl Rig {
     async fn listen(&self, port: u16) {
         self.control
             .config_patch(ConfigPatchParams {
-                external_controller: Some(format!("127.0.0.1:{port}")),
-                secret: Some(self.secret.to_string()),
+                host: HostSettings {
+                    external_controller: Some(format!("127.0.0.1:{port}")),
+                    secret: Some(self.secret.to_string()),
+                    ..HostSettings::default()
+                },
                 ..ConfigPatchParams::default()
             })
             .await
@@ -316,10 +319,13 @@ async fn a_host_that_lists_origins_lets_only_those_call_from_a_browser() {
     let mut held = TcpStream::connect(("127.0.0.1", rig.port)).await.unwrap();
     rig.control
         .config_patch(ConfigPatchParams {
-            external_controller_cors: Some(ControllerCorsPatch {
-                allow_origins: Some(vec!["http://board".into()]),
-                allow_private_network: None,
-            }),
+            host: HostSettings {
+                external_controller_cors: Some(ControllerCorsPatch {
+                    allow_origins: Some(vec!["http://board".into()]),
+                    allow_private_network: None,
+                }),
+                ..HostSettings::default()
+            },
             ..ConfigPatchParams::default()
         })
         .await
@@ -738,7 +744,10 @@ async fn a_new_address_moves_the_controller_and_an_empty_one_closes_it() {
     assert!(TcpStream::connect(("127.0.0.1", rig.port)).await.is_err());
     rig.control
         .config_patch(ConfigPatchParams {
-            external_controller: Some(String::new()),
+            host: HostSettings {
+                external_controller: Some(String::new()),
+                ..HostSettings::default()
+            },
             ..ConfigPatchParams::default()
         })
         .await

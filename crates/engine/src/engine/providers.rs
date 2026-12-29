@@ -8,7 +8,7 @@ use concord_rules::Format;
 
 use super::Engine;
 use crate::error::{BoxError, Failure, ResourceError};
-use crate::resources::{RuleProvider, RuleProviders, behavior_of};
+use crate::resources::{Loaded, RuleProvider, RuleProviders, behavior_of};
 use crate::views::{ProviderHolds, ProviderView};
 
 /// The proxy and rule providers of the config in force.
@@ -118,14 +118,6 @@ impl<'a> Providers<'a> {
         Ok(())
     }
 
-    /// Tests every node of a proxy provider at its own URL, as its timer would.
-    pub async fn health_check(&self, name: &str) -> Result<(), Failure> {
-        let provider = self.proxy_provider(name)?;
-        let outbounds = self.outbounds().ok_or_else(|| not_found(name))?;
-        provider.health_check(&outbounds).await;
-        Ok(())
-    }
-
     pub async fn side_load(&self, name: &str, data: String) -> Result<(), Failure> {
         if let Some(rules) = self.rule_providers()
             && let Some(provider) = rules.get(name)
@@ -227,13 +219,23 @@ fn rule_provider_view(provider: &RuleProvider) -> ProviderView {
     let loaded = set.format().map(|_| set.behavior());
     let behavior = provider.def.behavior.map(behavior_of).or(loaded);
     let format = provider.def.format.map(Format::from).or(set.format());
+    let (updated_at, load_error) = match provider.loaded() {
+        Loaded::NotYet => (None, None),
+        Loaded::Failed(err) => (None, Some(err)),
+        Loaded::At(at) => (Some(at), None),
+    };
     ProviderView {
         name: provider.def.name.clone(),
         vehicle: provider.vehicle(),
         count: set.count(),
         path: provider.path_text(),
-        updated_at: provider.updated_at(),
-        holds: ProviderHolds::Rules { behavior, format },
+        updated_at,
+        holds: ProviderHolds::Rules {
+            behavior,
+            format,
+            load_error,
+            from_module: provider.def.from_module,
+        },
     }
 }
 
@@ -365,6 +367,7 @@ mod tests {
             }),
             fallback: Vec::new(),
             path_in_bundle: String::new(),
+            from_module: false,
             raw: Default::default(),
         }];
         let store = Arc::new(RuleSetStore::new());

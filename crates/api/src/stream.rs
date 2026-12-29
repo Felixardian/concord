@@ -217,13 +217,7 @@ mod tests {
 
     #[test]
     fn every_queue_policy_name_is_a_stream_method() {
-        for method in [
-            "log.watch",
-            "dns.watch",
-            "route.watch",
-            "events.watch",
-            "delay.run",
-        ] {
+        for method in ["log.watch", "dns.watch", "route.watch", "events.watch"] {
             policy_of(method);
         }
     }

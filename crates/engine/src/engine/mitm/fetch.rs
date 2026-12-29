@@ -11,7 +11,7 @@ use concord_common::sync::lock;
 use concord_common::{ResourceKind, ResourcePhase, ResourceUpdate};
 use concord_config::mitm::modules::stored_name_of;
 use concord_config::mitm::text::shown_start;
-use concord_download::{Spilled, download_spilled};
+use concord_download::{Spilled, digest_open_stream, download_spilled};
 use concord_group::{Response, ask_unless, read_response};
 use concord_mitm::{Mitm, SectionError};
 use tokio_util::sync::CancellationToken;
@@ -20,7 +20,7 @@ use super::super::disk;
 use super::super::index::{FetchFailure, Index, managed_path, staging_dir};
 use super::{Applied, ModuleRefresh, Refetch, ResourceStore, StoreState};
 use crate::error::{Failure, ResourceError};
-use crate::resources::{digest_open_stream, rule_set_request};
+use crate::resources::rule_set_request;
 
 /// The file a URL has now.
 struct Answer {

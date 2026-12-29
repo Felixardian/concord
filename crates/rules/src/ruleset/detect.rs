@@ -233,14 +233,7 @@ pub fn inspect_rule_set(bytes: &[u8], allow_empty: bool) -> Result<SetInfo, Comp
     if format == Format::Mrs {
         return convert::inspect_mrs(bytes);
     }
-    match convert::compile_entries(format, &entries, allow_empty) {
-        Ok(compiled) => Ok(compiled.info),
-        Err(CompileSetError::Mixed) => Ok(SetInfo {
-            behavior: Behavior::Classical,
-            format,
-        }),
-        Err(err) => Err(err),
-    }
+    convert::inspect_entries(format, &entries, allow_empty)
 }
 
 #[cfg(test)]
@@ -279,28 +272,23 @@ mod tests {
     }
 
     fn mrs_of(source: &[u8]) -> Vec<u8> {
-        convert::compile_rule_set(source, false)
-            .unwrap()
-            .mrs
-            .unwrap()
+        super::super::tests::mrs_of(Behavior::Domain, source)
     }
 
     #[test]
-    fn compiling_preserves_yaml_entry_boundaries() {
+    fn a_yaml_entry_is_not_split_at_a_line_break() {
         let source = br#"payload:
   - kept.test
   - "bad/entry\nb.test"
 "#;
         let loaded = read(None, None, source).unwrap().set;
-        let compiled = read(None, None, &mrs_of(source)).unwrap().set;
         assert_eq!(loaded.count(), 1);
-        assert_eq!(compiled.count(), loaded.count());
-        assert!(matches(&compiled, "kept.test"));
-        assert!(!matches(&compiled, "b.test"));
+        assert!(matches(&loaded, "kept.test"));
+        assert!(!matches(&loaded, "b.test"));
     }
 
     #[test]
-    fn compilation_preserves_whitespace_in_quoted_yaml_items() {
+    fn whitespace_in_a_quoted_yaml_item_is_part_of_it() {
         for item in [
             r#""\nb.test""#,
             r#""b.test\n""#,
@@ -311,11 +299,9 @@ mod tests {
             let source = format!("payload:\n  - kept.test\n  - {item}\n");
             let source = source.as_bytes();
             let loaded = read(None, None, source).unwrap().set;
-            let compiled = read(None, None, &mrs_of(source)).unwrap().set;
             assert_eq!(loaded.count(), 1, "{item}");
-            assert_eq!(compiled.count(), loaded.count(), "{item}");
-            assert!(matches(&compiled, "kept.test"));
-            assert!(!matches(&compiled, "b.test"));
+            assert!(matches(&loaded, "kept.test"));
+            assert!(!matches(&loaded, "b.test"), "{item}");
         }
     }
 
@@ -324,7 +310,7 @@ mod tests {
         use Behavior::{Classical, Domain, IpCidr};
         use Format::{Mrs, Text, Yaml};
         let domain_mrs = mrs_of(b"a.test\n+.b.test\n");
-        let ip_mrs = mrs_of(b"10.0.0.0/8\n");
+        let ip_mrs = super::super::tests::mrs_of(IpCidr, b"10.0.0.0/8\n");
         type Case<'a> = (&'a [u8], Behavior, Format, &'a [&'a str], &'a [&'a str]);
         let cases: [Case<'_>; 18] = [
             (
@@ -483,10 +469,6 @@ mod tests {
   - "bad/entry\nb.test"
 "#,
         ] {
-            assert_eq!(
-                convert::compile_rule_set(source, false).err(),
-                Some(CompileSetError::Empty)
-            );
             assert_eq!(inspect_rule_set(source, true), Err(CompileSetError::Empty));
         }
     }
@@ -506,10 +488,6 @@ mod tests {
             ),
         ] {
             assert_eq!(read(None, None, source).err(), Some(error));
-            assert_eq!(
-                convert::compile_rule_set(source, false).err(),
-                Some(CompileSetError::Invalid)
-            );
             assert_eq!(
                 inspect_rule_set(source, false),
                 Err(CompileSetError::Invalid)

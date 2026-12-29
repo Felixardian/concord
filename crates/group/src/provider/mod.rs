@@ -11,10 +11,11 @@ use concord_common::budget::ByteBudget;
 use concord_common::sync::lock;
 use concord_common::{CoreEvent, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate};
 use concord_config::LoadReport;
-use concord_config::provider::{ProxyProviderDef, ProxySource, parse_provider_content_bounded};
+use concord_config::provider::{
+    HttpSource, ProxyProviderDef, ProxySource, parse_provider_content_bounded,
+};
 pub use concord_config::subscription::SubscriptionInfo;
 use concord_config::subscription::{INFO_LIMIT, info_file};
-use concord_download::{FetchRequest, download_spilled};
 use md5::{Digest, Md5};
 use serde_json::{Map, Value};
 
@@ -37,8 +38,6 @@ use concord_platform::HomeDir;
 
 use crate::state_dirs::StateDirs;
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-
 type Hash = [u8; 16];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,15 +58,8 @@ impl VehicleType {
 }
 
 enum Vehicle {
-    File {
-        path: PathBuf,
-    },
-    Http {
-        url: String,
-        path: PathBuf,
-        proxy: String,
-        headers: Vec<(String, String)>,
-    },
+    File { path: PathBuf },
+    Http { source: HttpSource, path: PathBuf },
     Inline,
 }
 
@@ -197,16 +189,8 @@ impl ProxyProvider {
                     confine(&http.path)?
                 };
                 Vehicle::Http {
-                    url: http.url.clone(),
+                    source: http.clone(),
                     path,
-                    proxy: http.proxy.clone(),
-                    headers: http
-                        .header
-                        .iter()
-                        .flat_map(|(key, values)| {
-                            values.iter().map(move |value| (key.clone(), value.clone()))
-                        })
-                        .collect(),
                 }
             }
             ProxySource::Inline { .. } => Vehicle::Inline,
@@ -444,63 +428,47 @@ impl ProxyProvider {
     }
 
     async fn revalidate(&self) -> Result<Refresh, ProviderError> {
-        let Vehicle::Http { url, path, .. } = &self.vehicle else {
+        let Vehicle::Http { source, path } = &self.vehicle else {
             return Err(ProviderError::Io(
                 "only a remote provider is fetched".into(),
             ));
         };
         let home = &self.shared.home;
-        Revalidation::read(home, path, url, self.def.limit(), self.shared.etag_support)
-            .await
-            .run(
-                &self.gate,
-                home,
-                |condition| async move { self.download(&condition).await },
-                |gate, payload| self.load_source_locked(gate, payload, None),
-                || self.state().updated_at = Some(SystemTime::now()),
-                ProviderError::from_io,
-            )
-            .await
-    }
-
-    async fn download(&self, condition: &Revalidation) -> Result<Response, ProviderError> {
-        let Vehicle::Http {
-            url,
-            proxy,
-            headers,
-            ..
-        } = &self.vehicle
-        else {
-            return Err(ProviderError::Io(
-                "an inline provider has no content to read".into(),
-            ));
-        };
-        let mut headers = headers.clone();
-        condition.condition(&mut headers);
-        let request = FetchRequest {
-            url: url.clone(),
-            headers,
-            via_proxy: Some(proxy.clone()).filter(|proxy| !proxy.is_empty()),
-            limit: self.def.limit(),
-            timeout: HTTP_TIMEOUT,
-        };
-        let (head, spilled) = download_spilled(
-            &*self.shared.fetcher,
-            request,
-            &self.shared.home,
-            self.shared.home.root(),
+        Revalidation::read(
+            home,
+            path,
+            &source.url,
+            self.def.limit(),
+            self.shared.etag_support,
         )
         .await
-        .map_err(ProviderError::Fetch)?;
+        .run(
+            &self.gate,
+            home,
+            |condition| async move { self.download(source, &condition).await },
+            |gate, payload| self.load_source_locked(gate, payload, None),
+            || self.state().updated_at = Some(SystemTime::now()),
+            ProviderError::from_io,
+        )
+        .await
+    }
+
+    async fn download(
+        &self,
+        source: &HttpSource,
+        condition: &Revalidation,
+    ) -> Result<Response, ProviderError> {
+        let (head, response) = condition
+            .download(&*self.shared.fetcher, source, &self.shared.home)
+            .await
+            .map_err(ProviderError::Fetch)?;
         if let Some(userinfo) = head
             .header("subscription-userinfo")
             .filter(|text| !text.is_empty())
         {
             self.save_info(userinfo);
         }
-        condition
-            .answer(&head, spilled)
-            .map_err(ProviderError::status)
+        response.map_err(ProviderError::status)
     }
 
     /// Reads and publishes the local cache under `gate`. True means it is due for an update.
@@ -538,11 +506,16 @@ impl ProxyProvider {
                 }
             }
         }
-        let Vehicle::Http { url, path, .. } = &self.vehicle else {
+        let Vehicle::Http { source, path } = &self.vehicle else {
             return Err(ProviderError::Io("no remote to load from".into()));
         };
-        let condition = Revalidation::new(path, url, self.def.limit(), self.shared.etag_support);
-        let Response::Body { body, etag } = self.download(&condition).await? else {
+        let condition = Revalidation::new(
+            path,
+            &source.url,
+            self.def.limit(),
+            self.shared.etag_support,
+        );
+        let Response::Body { body, etag } = self.download(source, &condition).await? else {
             return Err(ProviderError::status(304));
         };
         let digest = body.sha256();

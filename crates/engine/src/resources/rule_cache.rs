@@ -158,6 +158,7 @@ mod tests {
             },
             fallback: Vec::new(),
             path_in_bundle: String::new(),
+            from_module: false,
             raw: Default::default(),
         }
     }
@@ -308,10 +309,10 @@ mod tests {
         let file = home.join(DIR).join(&name);
 
         // Another set in its place shows only to a load that reads the compiled file.
-        let other = concord_rules::compile_rule_set(b"b.test\n", false)
-            .unwrap()
-            .mrs
-            .unwrap();
+        let mut names = concord_rules::domain_set::DomainSetBuilder::new();
+        names.insert("b.test").unwrap();
+        let names = concord_rules::mrs::MrsPayload::Domain(names.build().unwrap());
+        let other = concord_rules::mrs::encode(1, &names);
         std::fs::write(&file, other).unwrap();
         let (second, geo) = loaded(home).await;
         assert!(matches(&second, &geo, "b.test") && !matches(&second, &geo, "a.test"));

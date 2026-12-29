@@ -572,9 +572,8 @@ pub enum CoreEvent {
     },
 }
 
-/// One entry of `delay.run`: a result for each proxy, then `done`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "type", rename_all = "camelCase")]
+/// A result for each proxy tested, then `Done`.
+#[derive(Clone, Debug, PartialEq)]
 pub enum DelayRunEvent {
     Result {
         name: String,

@@ -52,7 +52,6 @@ pub struct Features {
     pub mitm: bool,
     pub ech: bool,
     pub system_stack: bool,
-    pub checks_profile_sha256: bool,
 }
 
 /// `seq` is the change this select made, or the last change when it made none.
@@ -109,6 +108,9 @@ pub enum ProviderHolds {
     Rules {
         behavior: Option<Behavior>,
         format: Option<Format>,
+        /// Why its last load failed, while none has succeeded.
+        load_error: Option<String>,
+        from_module: bool,
     },
 }
 

@@ -54,24 +54,6 @@ impl Control {
         Ok(streams::mesh(self.mesh(params.network)).await)
     }
 
-    pub(super) async fn mesh_set_exit_node(
-        &self,
-        params: MeshExitNodeParams,
-    ) -> Result<Empty, ApiError> {
-        if self.host_owned() {
-            return Err(ApiError::unsupported_capability(
-                "exit_node_live",
-                "the host sets the exit node with the config it applies",
-            ));
-        }
-        let mesh = self.mesh(params.network);
-        mesh.control
-            .set_exit_node(&params.exit_node)
-            .await
-            .map_err(|err| map_control_err(mesh.target, None, err))?;
-        Ok(Empty {})
-    }
-
     pub(super) async fn mesh_logout(&self, params: MeshParams) -> Result<Empty, ApiError> {
         let mesh = self.mesh(params.network);
         mesh.control
@@ -207,16 +189,11 @@ mod tests {
             self.changes.subscribe()
         }
 
-        async fn set_exit_node(&self, exit_node: &str) -> io::Result<()> {
-            if exit_node == "timeout" {
-                return Err(io::Error::from(io::ErrorKind::TimedOut));
-            }
-            lock(&self.asked).push(format!("exit {exit_node}"));
-            Ok(())
-        }
-
         async fn logout(&self) -> io::Result<()> {
-            Err(io::Error::other("the node is gone"))
+            Err(match lock(&self.status).state {
+                core::MeshState::Stopped => io::ErrorKind::TimedOut.into(),
+                _ => io::Error::other("the node is gone"),
+            })
         }
 
         async fn login(&self) -> io::Result<()> {
@@ -249,21 +226,13 @@ mod tests {
     }
 
     fn control_with(tailnet: Arc<dyn MeshControl>) -> Arc<Control> {
-        control_owning(tailnet, false)
-    }
-
-    fn control_owning(tailnet: Arc<dyn MeshControl>, profile_controller: bool) -> Arc<Control> {
         let bus = EventBus::new();
         let engine = Engine::new(EngineConfig {
             sink: bus.clone(),
             host: concord_engine::HostProfile::native(),
             platform: Arc::new(NativePlatform::new()),
         });
-        let options = ControlOptions {
-            profile_controller,
-            ..ControlOptions::default()
-        };
-        Control::with_mesh(engine, tailnet, bus, options)
+        Control::with_mesh(engine, tailnet, bus, ControlOptions::default())
     }
 
     #[tokio::test]
@@ -331,10 +300,6 @@ mod tests {
             watch::Sender::new(0).subscribe()
         }
 
-        async fn set_exit_node(&self, _: &str) -> io::Result<()> {
-            Err(io::ErrorKind::Unsupported.into())
-        }
-
         async fn logout(&self) -> io::Result<()> {
             Err(io::ErrorKind::Unsupported.into())
         }
@@ -356,37 +321,6 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(err.data, ErrorData::Unavailable { target } if target.as_deref() == Some("100.64.0.3"))
-        );
-    }
-
-    #[tokio::test]
-    async fn under_a_host_the_exit_node_changes_only_with_an_apply() {
-        let tailnet = Tailnet::waiting_for_login();
-        let err = control_with(tailnet.clone())
-            .mesh_set_exit_node(MeshExitNodeParams {
-                network: MeshNetwork::Tailscale,
-                exit_node: "b".into(),
-            })
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&err.data, ErrorData::Unsupported { capability: Some(capability), .. } if capability == "exit_node_live"),
-            "{err:?}"
-        );
-        assert!(lock(&tailnet.asked).is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_failed_exit_change_reports_the_network_unavailable() {
-        let err = control_owning(Arc::new(Keyed), true)
-            .mesh_set_exit_node(MeshExitNodeParams {
-                network: MeshNetwork::Tailscale,
-                exit_node: "auto:any".into(),
-            })
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err.data, ErrorData::Unavailable { target } if target.as_deref() == Some("mesh.tailscale"))
         );
     }
 
@@ -426,27 +360,7 @@ mod tests {
     #[tokio::test]
     async fn controls_validate_inputs_and_map_timeouts() {
         let tailnet = Tailnet::waiting_for_login();
-        let control = control_owning(tailnet.clone(), true);
-
-        control
-            .mesh_set_exit_node(MeshExitNodeParams {
-                network: MeshNetwork::Tailscale,
-                exit_node: "auto:any".into(),
-            })
-            .await
-            .unwrap();
-
-        let exit_timeout = control
-            .mesh_set_exit_node(MeshExitNodeParams {
-                network: MeshNetwork::Tailscale,
-                exit_node: "timeout".into(),
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            &exit_timeout.data,
-            ErrorData::Timeout { after: None }
-        ));
+        let control = control_with(tailnet.clone());
 
         let pong = control
             .mesh_ping(MeshPingParams {
@@ -516,9 +430,12 @@ mod tests {
         assert!(
             matches!(&logout_err.data, ErrorData::Unavailable { target } if target.as_deref() == Some("mesh.tailscale"))
         );
-        assert_eq!(
-            *lock(&tailnet.asked),
-            ["exit auto:any", "ping 100.64.0.3 truems"]
-        );
+        tailnet.stopped();
+        let logout_timeout = control.mesh_logout(TAILSCALE).await.unwrap_err();
+        assert!(matches!(
+            &logout_timeout.data,
+            ErrorData::Timeout { after: None }
+        ));
+        assert_eq!(*lock(&tailnet.asked), ["ping 100.64.0.3 truems"]);
     }
 }

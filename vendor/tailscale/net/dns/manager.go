@@ -497,7 +497,8 @@ func (m *Manager) compileConfig(cfg Config) (rcfg resolver.Config, ocfg OSConfig
 			}
 			return resolver.Config{}, OSConfig{}, err
 		}
-		canScopeWithoutBase := !isSandboxedApple && (isNoopManager(m.os) || supportsSplitDNS) ||
+		// Concord: the no-op manager installs nothing in the OS, so it needs no base config on Apple either.
+		canScopeWithoutBase := isNoopManager(m.os) || !isSandboxedApple && supportsSplitDNS ||
 			isIOS && supportsSplitDNS && scopeApple
 		if canScopeWithoutBase && err == ErrGetBaseConfigNotSupported {
 			// Some managers have no base config by construction. Apple Mode B

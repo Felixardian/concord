@@ -54,18 +54,6 @@ impl Control {
         Ok(Empty {})
     }
 
-    pub(super) async fn provider_health_check(
-        &self,
-        params: ProviderNameParams,
-    ) -> Result<Empty, ApiError> {
-        self.engine
-            .providers()
-            .health_check(&params.name)
-            .await
-            .map_err(core_error)?;
-        Ok(Empty {})
-    }
-
     /// The listed proxy provider of the name. Unlike `provider_update`, it never takes a name
     /// a rule provider shares as the rule provider's.
     pub fn listed_proxy_provider(&self, name: &str) -> Option<ListedProxyProvider<'_>> {
@@ -122,23 +110,6 @@ impl Control {
             .await
             .map_err(data_error)?;
         self.text_result(params.output, text)
-    }
-
-    pub(super) async fn rule_set_compile(
-        &self,
-        params: RuleSetCompileParams,
-    ) -> Result<RuleSetInfo, ApiError> {
-        self.require_initialized()?;
-        let url = params.url.unwrap_or_default();
-        let info = self
-            .engine
-            .compile_rule_set(&params.name, &url, params.refuse_empty)
-            .await
-            .map_err(core_error)?;
-        Ok(RuleSetInfo {
-            behavior: info.behavior.to_string(),
-            format: info.format.to_string(),
-        })
     }
 
     pub(super) async fn rule_set_inspect(

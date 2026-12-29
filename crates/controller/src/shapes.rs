@@ -1023,6 +1023,8 @@ pub(crate) mod tests {
             expected_status: None,
             behavior: Some("ipcidr".into()),
             format: Some("mrs".into()),
+            load_error: None,
+            from_module: false,
         };
         let value = rule_provider(&info);
         assert_eq!(value["behavior"], "IPCIDR");

@@ -1144,7 +1144,7 @@ mod tests {
         let grown = dir.path().join("grown.dat");
         std::fs::write(&grown, vec![b'g'; 4096]).unwrap();
         let fd_err =
-            crate::resources::fetch::digest_open_stream(std::fs::File::open(&grown).unwrap(), 1024)
+            concord_download::digest_open_stream(std::fs::File::open(&grown).unwrap(), 1024)
                 .unwrap_err();
         assert_eq!(BudgetExceeded::from_io(&fd_err).unwrap().limit, 1024);
 

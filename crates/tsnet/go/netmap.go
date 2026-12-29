@@ -261,7 +261,7 @@ func (n *node) emitDigestIfChanged(last []byte, status *ipnstate.Status, prefs *
 	if err != nil {
 		return last, err
 	}
-	read.ExitWanted = n.wantedExitNode() != "" || prefersExitNode(prefs)
+	read.ExitWanted = n.cfg.ExitNode != "" || prefersExitNode(prefs)
 	text, err := json.Marshal(read)
 	if err != nil {
 		return last, err
@@ -287,7 +287,7 @@ func checkedDigest(status *ipnstate.Status, effDNS *dns.Config, prefs *ipn.Prefs
 	return buildDigest(status, effDNS, prefs), nil
 }
 
-// startExit applies the wanted exit node IP on its first call and reports whether it did.
+// startExit applies the configured exit node IP on its first call and reports whether it did.
 func (n *node) startExit() func() bool {
 	pending := n.exitNodeByIP()
 	return func() bool {
@@ -297,7 +297,7 @@ func (n *node) startExit() func() bool {
 		pending = false
 		ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
 		defer cancel()
-		err := n.backend.setExitNodeIP(ctx, n.wantedExitNode())
+		err := n.backend.setExitNodeIP(ctx, n.cfg.ExitNode)
 		if err != nil {
 			n.emit(C.CTS_EVENT_ERROR, "exit node: "+err.Error())
 		}

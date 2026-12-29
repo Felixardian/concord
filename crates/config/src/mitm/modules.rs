@@ -190,6 +190,8 @@ impl AppliedModule {
 /// The modules of a profile being loaded, and the host's mapping of their policy names.
 pub(crate) struct Modules {
     pub list: Vec<AppliedModule>,
+    /// The rule sets they add to the profile's.
+    pub rule_sets: HashSet<String>,
     policy: BTreeMap<String, String>,
 }
 
@@ -241,11 +243,12 @@ pub(crate) fn read(raw: &mut RawConfig, texts: &ModuleTexts, limit: ModuleLimit)
             }
         })
         .collect();
-    let modules = Modules {
+    let mut modules = Modules {
         list,
+        rule_sets: HashSet::new(),
         policy: section.module_policy,
     };
-    modules.edit_raw(raw);
+    modules.rule_sets = modules.edit_raw(raw);
     modules
 }
 
@@ -254,7 +257,7 @@ impl Modules {
         self.list.iter().filter(|module| module.in_force())
     }
 
-    fn edit_raw(&self, raw: &mut RawConfig) {
+    fn edit_raw(&self, raw: &mut RawConfig) -> HashSet<String> {
         let network = merged_network(self.in_force());
         for (key, edit) in [
             ("nameserver", &network.nameserver),
@@ -283,12 +286,15 @@ impl Modules {
         for entry in &network.hosts {
             raw.hosts.insert(entry.domain.clone(), json!(entry.values));
         }
+        let mut added = HashSet::new();
         for (set, user_agent) in rule_sets(self.in_force()) {
             if !raw.rule_providers.contains_key(&set.name) {
                 let provider = provider_map(&set, user_agent);
+                added.insert(set.name.clone());
                 raw.rule_providers.insert(set.name, provider);
             }
         }
+        added
     }
 
     /// Every module's rules in module order ahead of `rules`, each with its policy mapped to an

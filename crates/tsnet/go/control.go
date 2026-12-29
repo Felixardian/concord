@@ -17,17 +17,14 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/sagernet/tailscale/ipn"
 	"github.com/sagernet/tailscale/tailcfg"
 )
 
-// controlRequest is one thing Concord asks of a running node. Op is "set_exit_node" (ExitNode:
-// an IP, a name, "auto:any", or empty for none), "logout", "login" (asks for a new login
-// link, which arrives as a CTS_EVENT_LOGIN), "ping" (Addr: a peer's Tailscale IP) or
+// controlRequest is one thing Concord asks of a running node. Op is "logout", "login" (asks for
+// a new login link, which arrives as a CTS_EVENT_LOGIN), "ping" (Addr: a peer's Tailscale IP) or
 // "traffic".
 type controlRequest struct {
 	Op        string `json:"op"`
-	ExitNode  string `json:"exit_node"`
 	Addr      string `json:"addr"`
 	TimeoutMS int64  `json:"timeout_ms"`
 }
@@ -110,13 +107,6 @@ func (n *node) request(raw []byte) (_ []byte, err error) {
 		}
 	}()
 	switch req.Op {
-	case "set_exit_node":
-		err := n.backend.setExitNode(ctx, req.ExitNode)
-		if err == nil {
-			n.exitSet.Store(&req.ExitNode)
-			n.digestChanged()
-		}
-		return []byte("{}"), err
 	case "logout":
 		return []byte("{}"), n.backend.logout(ctx)
 	case "login":
@@ -135,22 +125,6 @@ func (b serverBackend) logout(ctx context.Context) error {
 		return err
 	}
 	return b.n.server.Logout(ctx)
-}
-
-func (b serverBackend) setExitNode(ctx context.Context, exitNode string) error {
-	n := b.n
-	auto, isAuto := ipn.ParseAutoExitNodeString(exitNode)
-	if exitNode != "" && !isAuto {
-		return b.setExitNodeIP(ctx, exitNode)
-	}
-	lc, err := n.server.LocalClient()
-	if err != nil {
-		return err
-	}
-	mp := &ipn.MaskedPrefs{ExitNodeIDSet: true, ExitNodeIPSet: true, AutoExitNodeSet: true}
-	mp.AutoExitNode = auto
-	_, err = lc.EditPrefs(ctx, mp)
-	return err
 }
 
 func (n *node) ping(ctx context.Context, addr string) ([]byte, error) {

@@ -168,8 +168,7 @@ backed up, the refusal is dropped and the request times out on the host's side.
 Every `config.apply` names its `source`: `whole` (a file that is the whole config), `fallback` (the built-in empty config, with the `reason` the host had for it) or
 `replay`. A host that wrote the `whole` file itself gives its `sha256`, in lowercase hex: a core running elevated then
 takes only the bytes the host wrote, whatever another program of the same user puts in the file, and answers
-`conflict` with state `profile_changed`, the config in force staying. A core that does so says
-`features.checksProfileSha256` in its `core.hello` answer; an older one ignores the digest and applies the file.
+`conflict` with state `profile_changed`, the config in force staying.
 The first two carry, beside their own fields, the `selection`, `options`, `host` and `tailscaleInbound` of the
 apply; `replay` carries only `platform` and `legacy`, and any other field there, even an
 empty one, makes the request invalid. While a host drives the core, an apply that is accepted, or rejected and
@@ -203,12 +202,7 @@ given and `config.yaml` opens: then the working profile runs with the `selection
 saved apply that verifies runs whatever `legacy` holds. A host keeps the data it builds `legacy` from until it retires
 the old contract.
 
-The exit node is part of the config a host applies: under a host, `mesh.setExitNode` answers `unsupported` with
-capability `exit_node_live`.
-
-Under a host the result of an apply gives `digest`, the SHA-256 of the profile it saved, which is that of the file.
-It covers the profile's text only, not the apply's settings or the files the profile names, so a host that skips an
-apply on an equal digest also compares those.
+The exit node is part of the config a host applies: another one takes another apply.
 
 Concord makes no profile itself: a file with a top-level `compose` key, a recipe before, is rejected whoever names it.
 A host that makes one from a source, a script and a patch can use the `concord-compose` crate.

@@ -150,19 +150,7 @@ impl Control {
         DelayResult { name, url, value }
     }
 
-    pub(super) async fn delay_run(
-        &self,
-        params: DelayRunParams,
-    ) -> Result<Subscription<Empty, DelayRunEvent>, ApiError> {
-        let expected = expected_statuses(params.expected.as_deref())?;
-        let proxies = params.proxies.into_iter();
-        let targets = proxies.map(|name| (name, DelayTarget::Named)).collect();
-        let timeout = params.timeout.unwrap_or_default();
-        let events = self.delay_run_of(targets, params.url, expected, timeout, params.concurrency);
-        Ok(Subscription::new(None, events))
-    }
-
-    /// `delay.run` of `targets`.
+    /// Tests `targets`, `concurrency` at a time.
     pub fn delay_run_of(
         &self,
         targets: Vec<(String, DelayTarget)>,

@@ -1,4 +1,4 @@
-//! `rule_set.compile` and `rule_set.dump`: text or YAML to `.mrs`, and `.mrs` back to text.
+//! What a rule set holds, for `ruleSet.inspect`, and `ruleSet.dump`: `.mrs` back to text.
 
 use std::borrow::Cow;
 use std::net::IpAddr;
@@ -23,19 +23,10 @@ pub struct SetInfo {
     pub format: Format,
 }
 
-#[derive(Debug)]
-pub struct CompiledRuleSet {
-    pub info: SetInfo,
-    /// The `.mrs` bytes to write beside the source; `None` when the set stays as it is.
-    pub mrs: Option<Vec<u8>>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CompileSetError {
     #[error("rule set has no usable entries")]
     Empty,
-    #[error("rule set mixes domains and IP ranges")]
-    Mixed,
     #[error("rule set is not a readable mrs file")]
     Invalid,
     #[error("rule set exceeds size limit: {0}")]
@@ -50,7 +41,6 @@ impl CompileSetError {
     pub fn code(self) -> &'static str {
         match self {
             CompileSetError::Empty => "rule_set_empty",
-            CompileSetError::Mixed => "rule_set_mixed",
             CompileSetError::Invalid => "rule_set_invalid",
             CompileSetError::Budget(_) => "rule_set_too_large",
         }
@@ -223,50 +213,23 @@ pub(super) fn classify(entries: &[String]) -> Result<(Behavior, Vec<String>), Co
                 .map(|entry| as_prefix(entry).into_owned())
                 .collect(),
         )),
-        Some((true, true)) => Err(CompileSetError::Mixed),
+        Some((true, true)) => Ok((Behavior::Classical, Vec::new())),
     }
 }
 
-fn encode_keys(behavior: Behavior, keys: &[String]) -> Result<Vec<u8>, CompileSetError> {
+fn holds_an_entry(behavior: Behavior, keys: &[String]) -> bool {
     match behavior {
         Behavior::Domain => {
             let mut builder = DomainSetBuilder::new();
-            let mut count = 0u64;
-            for line in keys {
-                if insert_domain(&mut builder, line).is_none() {
-                    count += 1;
-                }
-            }
-            let set = builder.build().ok_or(CompileSetError::Empty)?;
-            Ok(mrs::encode(count, &MrsPayload::Domain(set)))
+            keys.iter()
+                .any(|key| insert_domain(&mut builder, key).is_none())
         }
         Behavior::IpCidr => {
             let mut set = IpCidrSet::new();
-            let mut count = 0u64;
-            for line in keys {
-                if set.add_str(line) {
-                    count += 1;
-                }
-            }
-            if count == 0 {
-                return Err(CompileSetError::Empty);
-            }
-            set.merge();
-            Ok(mrs::encode(count, &MrsPayload::IpCidr(set)))
+            keys.iter().any(|key| set.add_str(key))
         }
-        Behavior::Classical => Err(CompileSetError::Empty),
+        Behavior::Classical => true,
     }
-}
-
-pub fn compile_rule_set(buf: &[u8], allow_empty: bool) -> Result<CompiledRuleSet, CompileSetError> {
-    let (format, entries) = super::detect::rule_set_entries(buf)?;
-    if format == Format::Mrs {
-        return Ok(CompiledRuleSet {
-            info: inspect_mrs(buf)?,
-            mrs: None,
-        });
-    }
-    compile_entries(format, &entries, allow_empty)
 }
 
 pub(super) fn inspect_mrs(buf: &[u8]) -> Result<SetInfo, CompileSetError> {
@@ -285,29 +248,22 @@ pub(super) fn inspect_mrs(buf: &[u8]) -> Result<SetInfo, CompileSetError> {
     Err(CompileSetError::Invalid)
 }
 
-pub(super) fn compile_entries(
+pub(super) fn inspect_entries(
     format: Format,
     entries: &[String],
     allow_empty: bool,
-) -> Result<CompiledRuleSet, CompileSetError> {
+) -> Result<SetInfo, CompileSetError> {
     if entries.is_empty() && allow_empty {
-        return Ok(CompiledRuleSet {
-            info: SetInfo {
-                behavior: Behavior::Classical,
-                format,
-            },
-            mrs: None,
+        return Ok(SetInfo {
+            behavior: Behavior::Classical,
+            format,
         });
     }
     let (behavior, keys) = classify(entries)?;
-    let info = SetInfo { behavior, format };
-    if behavior == Behavior::Classical {
-        return Ok(CompiledRuleSet { info, mrs: None });
+    if !holds_an_entry(behavior, &keys) {
+        return Err(CompileSetError::Empty);
     }
-    Ok(CompiledRuleSet {
-        info,
-        mrs: Some(encode_keys(behavior, &keys)?),
-    })
+    Ok(SetInfo { behavior, format })
 }
 
 fn bare(key: &str) -> &str {

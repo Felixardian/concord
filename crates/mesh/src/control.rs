@@ -45,10 +45,6 @@ pub(crate) fn logout(timeout: Duration) -> String {
     json!({"op": "logout", "timeout_ms": timeout_ms(timeout)}).to_string()
 }
 
-pub(crate) fn set_exit_node(exit_node: &str) -> String {
-    json!({"op": "set_exit_node", "exit_node": exit_node}).to_string()
-}
-
 pub(crate) fn ping(peer: IpAddr, timeout: Duration) -> String {
     json!({"op": "ping", "addr": peer.to_string(), "timeout_ms": timeout_ms(timeout)}).to_string()
 }
@@ -297,10 +293,8 @@ mod tests {
         let traffic_req: serde_json::Value =
             serde_json::from_str(&traffic(Duration::from_secs(30))).unwrap();
         assert_eq!(traffic_req, json!({"op": "traffic", "timeout_ms": 30_000}));
-        let exit_req: serde_json::Value = serde_json::from_str(&set_exit_node("auto:any")).unwrap();
-        assert_eq!(
-            exit_req,
-            json!({"op": "set_exit_node", "exit_node": "auto:any"})
-        );
+        let logout_req: serde_json::Value =
+            serde_json::from_str(&logout(Duration::from_secs(30))).unwrap();
+        assert_eq!(logout_req, json!({"op": "logout", "timeout_ms": 30_000}));
     }
 }

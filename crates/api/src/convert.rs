@@ -49,7 +49,6 @@ mod capture;
 mod mesh;
 mod module;
 mod probe;
-mod profile;
 mod stats;
 
 pub use self::stats::core_stats;
@@ -62,7 +61,6 @@ pub use self::mesh::{mesh_ping, mesh_status};
 
 pub use self::module::{module_status, module_view};
 pub use self::probe::{outbound_ip, service_item};
-pub use self::profile::profile_inspect;
 
 pub fn unix_millis(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
@@ -387,7 +385,12 @@ pub fn provider_info(view: ProviderView) -> ProviderInfo {
     let vehicle_type = view.vehicle.as_str().to_string();
     let updated_at = view.updated_at.map(unix_millis).filter(|at| *at > 0);
     match view.holds {
-        ProviderHolds::Rules { behavior, format } => ProviderInfo {
+        ProviderHolds::Rules {
+            behavior,
+            format,
+            load_error,
+            from_module,
+        } => ProviderInfo {
             name: view.name,
             kind: ProviderKind::Rule,
             vehicle_type,
@@ -399,6 +402,8 @@ pub fn provider_info(view: ProviderView) -> ProviderInfo {
             expected_status: None,
             behavior: behavior.map(|behavior| behavior.name().to_string()),
             format: format.map(|format| format.name().to_string()),
+            load_error,
+            from_module,
         },
         ProviderHolds::Proxies {
             subscription,
@@ -416,6 +421,8 @@ pub fn provider_info(view: ProviderView) -> ProviderInfo {
             expected_status: Some(expected_status),
             behavior: None,
             format: None,
+            load_error: None,
+            from_module: false,
         },
     }
 }
@@ -603,7 +610,6 @@ pub fn features(source: concord_engine::Features) -> Features {
         mitm: source.mitm,
         ech: source.ech,
         system_stack: source.system_stack,
-        checks_profile_sha256: source.checks_profile_sha256,
     }
 }
 
@@ -887,6 +893,8 @@ mod tests {
             let holds = ProviderHolds::Rules {
                 behavior: None,
                 format: None,
+                load_error: None,
+                from_module: false,
             };
             provider_info(ProviderView {
                 name: "p".into(),

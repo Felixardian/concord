@@ -1,11 +1,12 @@
-use std::io::{self, Seek as _};
+use std::io::{self, Read, Seek as _};
 use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use concord_common::budget::{BudgetExceeded, ByteBudget};
+use concord_common::budget::{BudgetExceeded, ByteBudget, read_chunks_bounded};
+use concord_common::stream_buffer::COPY_BUFFER_SIZE;
 use concord_platform::mmap::MappedFile;
 use concord_platform::{HomeDir, ReplaceError};
 use sha2::{Digest as _, Sha256};
@@ -149,6 +150,14 @@ impl AsyncWrite for SpillSink {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().file).poll_shutdown(cx)
     }
+}
+
+pub fn digest_open_stream(reader: impl Read, limit: u64) -> io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    read_chunks_bounded(reader, limit, COPY_BUFFER_SIZE, |chunk| {
+        hasher.update(chunk)
+    })?;
+    Ok(hasher.finalize().into())
 }
 
 /// Streams a resource through `fetcher` into an unnamed temporary file under `dir`, enforcing

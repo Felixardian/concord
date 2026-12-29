@@ -573,7 +573,10 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
         proxy_providers.push(provider);
     }
     parse_provider_proxies(&proxy_providers, options, &mut quarantined, &mut report)?;
-    let rule_providers = take_rule_providers(&mut raw.rule_providers, &mut report)?;
+    let mut rule_providers = take_rule_providers(&mut raw.rule_providers, &mut report)?;
+    for provider in &mut rule_providers {
+        provider.from_module = modules.rule_sets.contains(&provider.name);
+    }
 
     let proxy_names: Vec<String> = proxies.iter().map(|p| p.name.clone()).collect();
     let mut referenced_quarantined = HashSet::new();

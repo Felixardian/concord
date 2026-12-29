@@ -863,15 +863,15 @@ async fn exit_node_filtered_split_route_hands_back_to_concord_dns() {
     let control_url = format!(
         "https://ctstest.invalid/exit-filter?dropped=127.0.0.1:{dropped_port}&kept=127.0.0.1:{kept_port}&exit=127.0.0.1:{exit_port}"
     );
-    std::fs::write(
-        dir.path().join("config.yaml"),
-        format!(
+    let write_config = |exit_node: &str| {
+        let text = format!(
             "dns:\n  enable: true\n  nameserver:\n    - 127.0.0.1:{concord_port}\n\
-             mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-ffi\n    ephemeral: true\n    control-url: \"{control_url}\"\n\
+             mesh:\n  tailscale:\n    enable: true\n    state-dir: ts-ffi\n    ephemeral: true\n    control-url: \"{control_url}\"\n    exit-node: \"{exit_node}\"\n\
              rules:\n  - MATCH,DIRECT\n"
-        ),
-    )
-    .unwrap();
+        );
+        std::fs::write(dir.path().join("config.yaml"), text).unwrap();
+    };
+    write_config("");
 
     let engine = engine_with_mesh_starter(quiet_config(), starter);
     engine
@@ -920,12 +920,12 @@ async fn exit_node_filtered_split_route_hands_back_to_concord_dns() {
     assert_eq!(concord_asked.load(Ordering::SeqCst), 0);
     assert_eq!(exit_asked.load(Ordering::SeqCst), 0);
 
-    // Trigger real ipnlocal EditPrefs(ExitNodeID) over production MeshControl::set_exit_node -> FFI cts_control.
-    // This runs dnsConfigForNetmap + useWithExitNodeRoutes -> manager.Set -> attachDNSConfigHook
+    // The new node sets the applied exit node with a real ipnlocal EditPrefs(ExitNodeID), which runs
+    // dnsConfigForNetmap + useWithExitNodeRoutes -> manager.Set -> attachDNSConfigHook
     // -> digestLoop -> CTS_EVENT_NETMAP -> Rust on_event -> Bridge -> Tailnet.
-    concord_common::mesh::MeshControl::set_exit_node(&*engine.env.mesh, "exit-node-1")
-        .await
-        .unwrap();
+    write_config("exit-node-1");
+    engine.host_setup(setup_request()).await.unwrap();
+    let rt = engine.runtime().unwrap();
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

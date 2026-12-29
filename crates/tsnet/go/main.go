@@ -82,7 +82,6 @@ type node struct {
 	effectiveDNS atomic.Pointer[dns.Config]
 	backend      localBackend
 	logins       *loginTracker
-	exitSet      atomic.Pointer[string]
 	// authKey is the key the server was started with, retired or not; see authkey.go.
 	authKey string
 	// signingIn is set while the backend asks to log in without that key.
@@ -203,7 +202,7 @@ func (hostDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, er
 func (n *node) prefs() *ipn.MaskedPrefs {
 	mp := &ipn.MaskedPrefs{RouteAllSet: true}
 	mp.RouteAll = n.cfg.AcceptRoutes
-	if exit := n.wantedExitNode(); exit != "" {
+	if exit := n.cfg.ExitNode; exit != "" {
 		if auto, ok := ipn.ParseAutoExitNodeString(exit); ok {
 			mp.AutoExitNode = auto
 			mp.AutoExitNodeSet = true
@@ -216,16 +215,8 @@ func (n *node) prefs() *ipn.MaskedPrefs {
 	return mp
 }
 
-// wantedExitNode is the last exit node set on the running node, else the configured one.
-func (n *node) wantedExitNode() string {
-	if set := n.exitSet.Load(); set != nil {
-		return *set
-	}
-	return n.cfg.ExitNode
-}
-
 func (n *node) exitNodeByIP() bool {
-	exit := n.wantedExitNode()
+	exit := n.cfg.ExitNode
 	if exit == "" {
 		return false
 	}
@@ -237,7 +228,6 @@ func (n *node) exitNodeByIP() bool {
 type localBackend interface {
 	status(context.Context) (*ipnstate.Status, error)
 	prefs(context.Context) (*ipn.Prefs, error)
-	setExitNode(context.Context, string) error
 	setExitNodeIP(context.Context, string) error
 	logout(context.Context) error
 	login(ctx context.Context, asked bool) error

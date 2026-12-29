@@ -165,6 +165,8 @@ pub struct RuleProviderDef {
     pub fallback: Vec<String>,
     /// Where mihomo finds the provider in `BundleMRS.7z` when its local file is missing; never read.
     pub path_in_bundle: String,
+    /// A MITM module brought it, under a name made up for it.
+    pub from_module: bool,
     pub raw: Map,
 }
 
@@ -536,6 +538,7 @@ fn read_rule_provider(name: &str, map: Map, report: &mut LoadReport) -> Result<R
         interval,
         fallback,
         path_in_bundle,
+        from_module: false,
         raw: map,
     })
 }

@@ -15,7 +15,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use concord_api::{
     Control, ControlOptions, ControlService, Delivery, EventBus, EventStream, LogBridge,
 };
-use concord_engine::{Engine, EngineConfig};
+use concord_engine::{DelayTarget, Engine, EngineConfig, StatusRanges};
 use concord_platform::NativePlatform;
 use concord_proto::types::*;
 use concord_proto::{ApiError, ErrorData};
@@ -554,14 +554,14 @@ async fn a_large_result_goes_to_the_file_the_caller_names_and_only_inside_the_ho
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rule_set_that_does_not_compile_names_its_reason() {
+async fn a_rule_set_that_cannot_be_read_names_its_reason() {
     let rig = Rig::new().await;
     let rules = rig.home.join("providers").join("rules");
     std::fs::create_dir_all(&rules).unwrap();
     std::fs::write(rules.join("broken.mrs"), [0x28, 0xb5, 0x2f, 0xfd, 0, 0]).unwrap();
     let error = rig
         .control
-        .rule_set_compile(RuleSetCompileParams {
+        .rule_set_inspect(RuleSetCompileParams {
             name: "broken.mrs".to_string(),
             url: None,
             refuse_empty: false,
@@ -580,8 +580,10 @@ async fn a_missing_file_is_not_found_and_not_a_bare_message() {
     let rig = Rig::new().await;
     let error = rig
         .control
-        .profile_inspect(ProfileParams {
+        .config_decrypt(ConfigDecryptParams {
             profile: rig.profile("absent.yaml"),
+            key: String::new(),
+            output: Output::Inline { inline: true },
         })
         .await
         .unwrap_err();
@@ -1379,12 +1381,15 @@ async fn a_patch_whose_request_goes_away_still_takes_its_controller_settings() {
     let address = format!("127.0.0.1:{}", port_to_bind_later());
     let mut request = Box::pin(rig.control.config_patch(ConfigPatchParams {
         mode: Some(TunnelMode::Global),
-        external_controller: Some(address.clone()),
-        secret: Some("s3cret".into()),
-        external_controller_cors: Some(ControllerCorsPatch {
-            allow_origins: Some(vec!["https://a.test".into()]),
-            allow_private_network: Some(false),
-        }),
+        host: HostSettings {
+            external_controller: Some(address.clone()),
+            secret: Some("s3cret".into()),
+            external_controller_cors: Some(ControllerCorsPatch {
+                allow_origins: Some(vec!["https://a.test".into()]),
+                allow_private_network: Some(false),
+            }),
+            ..HostSettings::default()
+        },
         ..ConfigPatchParams::default()
     }));
     // On one thread the commit this poll hands over has not run when the request goes away.
@@ -2729,32 +2734,28 @@ async fn a_smart_redial_that_fails_through_every_member_is_watched_as_one_failur
     rig.finish().await;
 }
 
+fn run_delays(rig: &Rig, names: &[&str], url: &str, timeout: u64) -> EventStream<DelayRunEvent> {
+    let named = |name: &&str| (name.to_string(), DelayTarget::Named);
+    let targets = names.iter().map(named).collect();
+    let url = Some(url.to_owned());
+    rig.control
+        .delay_run_of(targets, url, StatusRanges::default(), timeout, None)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delay_run_reports_each_proxy_then_done_and_stops_when_dropped() {
     let rig = Rig::new().await;
     rig.write_config("rules:\n  - MATCH,DIRECT\n");
     rig.apply().await.unwrap();
 
-    let mut run = rig
-        .control
-        .delay_run(DelayRunParams {
-            proxies: vec!["DIRECT".into(), "REJECT".into()],
-            url: Some("http://127.0.0.1:1/x".into()),
-            timeout: Some(1000),
-            concurrency: Some(2),
-            expected: None,
-            watch: WatchOptions::default(),
-        })
-        .await
-        .unwrap();
-    assert!(run.snapshot.is_none());
+    let mut events = run_delays(&rig, &["DIRECT", "REJECT"], "http://127.0.0.1:1/x", 1000);
     let mut seen = Vec::new();
-    while let DelayRunEvent::Result { name, .. } = next(&mut run.events).await {
+    while let DelayRunEvent::Result { name, .. } = next(&mut events).await {
         seen.push(name);
     }
     seen.sort();
     assert_eq!(seen, ["DIRECT", "REJECT"]);
-    assert!(run.events.next().await.is_none());
+    assert!(events.next().await.is_none());
 
     let stuck = hanging_server().await;
     let closed = Arc::new(AtomicBool::new(false));
@@ -2780,22 +2781,12 @@ async fn a_delay_run_reports_each_proxy_then_done_and_stops_when_dropped() {
         port
     };
     let _ = stuck;
-    let run = rig
-        .control
-        .delay_run(DelayRunParams {
-            proxies: vec!["DIRECT".into()],
-            url: Some(format!("http://127.0.0.1:{watcher}/slow")),
-            timeout: Some(30_000),
-            concurrency: None,
-            expected: None,
-            watch: WatchOptions::default(),
-        })
-        .await
-        .unwrap();
+    let slow = format!("http://127.0.0.1:{watcher}/slow");
+    let events = run_delays(&rig, &["DIRECT"], &slow, 30_000);
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!closed.load(Ordering::SeqCst));
 
-    drop(run);
+    drop(events);
 
     for _ in 0..100 {
         if closed.load(Ordering::SeqCst) {
@@ -2819,23 +2810,12 @@ async fn a_delay_run_still_dialing_ends_its_stream_when_the_core_shuts_down() {
          rules:\n  - MATCH,DIRECT\n"
     ));
     rig.apply().await.unwrap();
-    let mut run = rig
-        .control
-        .delay_run(DelayRunParams {
-            proxies: vec!["silent".into()],
-            url: Some("http://127.0.0.1:1/x".into()),
-            timeout: Some(30_000),
-            concurrency: None,
-            expected: None,
-            watch: WatchOptions::default(),
-        })
-        .await
-        .unwrap();
+    let mut events = run_delays(&rig, &["silent"], "http://127.0.0.1:1/x", 30_000);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     rig.engine.shutdown().await;
     let drained = timeout(Duration::from_secs(2), async {
-        while run.events.next().await.is_some() {}
+        while events.next().await.is_some() {}
     })
     .await;
     assert!(
@@ -2873,23 +2853,12 @@ async fn after_a_shutdown_a_started_core_serves_its_port_and_finishes_a_delay_ru
         .unwrap();
     assert_eq!(&echoed, b"again");
 
-    let mut run = rig
-        .control
-        .delay_run(DelayRunParams {
-            proxies: vec!["DIRECT".into()],
-            url: Some("http://127.0.0.1:1/x".into()),
-            timeout: Some(1000),
-            concurrency: None,
-            expected: None,
-            watch: WatchOptions::default(),
-        })
-        .await
-        .unwrap();
+    let mut events = run_delays(&rig, &["DIRECT"], "http://127.0.0.1:1/x", 1000);
     assert!(matches!(
-        next(&mut run.events).await,
+        next(&mut events).await,
         DelayRunEvent::Result { .. }
     ));
-    assert!(matches!(next(&mut run.events).await, DelayRunEvent::Done));
+    assert!(matches!(next(&mut events).await, DelayRunEvent::Done));
     rig.finish().await;
 }
 
@@ -2941,7 +2910,7 @@ async fn the_stateless_helpers_answer_with_indexed_issues_and_empty_results() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_profile_helpers_read_without_applying() {
+async fn a_profile_is_validated_without_applying() {
     let rig = Rig::new().await;
     std::fs::write(
         rig.home.join("p.yaml"),
@@ -2950,19 +2919,6 @@ async fn the_profile_helpers_read_without_applying() {
     )
     .unwrap();
 
-    let inspected = rig
-        .control
-        .profile_inspect(ProfileParams {
-            profile: rig.profile("p.yaml"),
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        (inspected.proxies, inspected.proxy_groups, inspected.rules),
-        (1, 1, 1)
-    );
-    assert_eq!(inspected.match_rules, ["MATCH,G"]);
-    assert_eq!(inspected.digest.len(), 64);
     let invalid = rig
         .control
         .config_validate(ConfigValidateParams {

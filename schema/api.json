@@ -153,17 +153,6 @@
       }
     },
     {
-      "name": "profile.inspect",
-      "kind": "unary",
-      "exec": "concurrent",
-      "params": {
-        "$ref": "#/$defs/ProfileParams"
-      },
-      "result": {
-        "$ref": "#/$defs/ProfileInspect"
-      }
-    },
-    {
       "name": "proxy.groups",
       "kind": "unary",
       "exec": "concurrent",
@@ -236,23 +225,6 @@
       }
     },
     {
-      "name": "delay.run",
-      "kind": "stream",
-      "exec": "inline",
-      "params": {
-        "$ref": "#/$defs/DelayRunParams"
-      },
-      "snapshot": {
-        "$ref": "#/$defs/Empty"
-      },
-      "stream": {
-        "policy": "resync",
-        "event": {
-          "$ref": "#/$defs/DelayRunEvent"
-        }
-      }
-    },
-    {
       "name": "validate.proxies",
       "kind": "unary",
       "exec": "concurrent",
@@ -272,17 +244,6 @@
       },
       "result": {
         "$ref": "#/$defs/IssueList"
-      }
-    },
-    {
-      "name": "convert.subscription",
-      "kind": "unary",
-      "exec": "concurrent",
-      "params": {
-        "$ref": "#/$defs/ConvertSubscriptionParams"
-      },
-      "result": {
-        "$ref": "#/$defs/ProxyList"
       }
     },
     {
@@ -352,17 +313,6 @@
       }
     },
     {
-      "name": "provider.healthCheck",
-      "kind": "unary",
-      "exec": "concurrent",
-      "params": {
-        "$ref": "#/$defs/ProviderNameParams"
-      },
-      "result": {
-        "$ref": "#/$defs/Empty"
-      }
-    },
-    {
       "name": "rule.list",
       "kind": "unary",
       "exec": "concurrent",
@@ -393,17 +343,6 @@
       },
       "result": {
         "$ref": "#/$defs/TextResult"
-      }
-    },
-    {
-      "name": "ruleSet.compile",
-      "kind": "unary",
-      "exec": "concurrent",
-      "params": {
-        "$ref": "#/$defs/RuleSetCompileParams"
-      },
-      "result": {
-        "$ref": "#/$defs/RuleSetInfo"
       }
     },
     {
@@ -727,17 +666,6 @@
         "event": {
           "$ref": "#/$defs/MeshStatus"
         }
-      }
-    },
-    {
-      "name": "mesh.setExitNode",
-      "kind": "unary",
-      "exec": "serial",
-      "params": {
-        "$ref": "#/$defs/MeshExitNodeParams"
-      },
-      "result": {
-        "$ref": "#/$defs/Empty"
       }
     },
     {
@@ -1165,11 +1093,6 @@
         },
         "systemStack": {
           "type": "boolean"
-        },
-        "checksProfileSha256": {
-          "type": "boolean",
-          "description": "A `whole` apply holds the file to the `sha256` it gives. A core without this\nfield ignores the digest.",
-          "default": false
         }
       },
       "required": [
@@ -2256,10 +2179,11 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "description": "The `user:password` the host's own requests carry to the mixed, HTTP and SOCKS\nlisteners over loopback. It passes `authentication`, names no `in-user`, and MITM\nnever takes those connections. Empty, or without a user or a password, clears it; a\nconfig apply keeps it."
         }
       },
-      "description": "The settings only a host gives a core it drives; each means what the field of the\nsame name in `ConfigPatchParams` means, and an absent one keeps the value in force."
+      "description": "The settings only a host gives a core it drives. In an apply or a patch, an absent one\nkeeps the value in force."
     },
     "ControllerCorsPatch": {
       "type": "object",
@@ -2328,31 +2252,17 @@
     "PlatformInput": {
       "type": "object",
       "properties": {
+        "externalController": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "secret": {
           "type": [
             "string",
             "null"
           ]
-        },
-        "hostCredential": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "mitmTrustedCa": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "As `Options.mitmTrustedCa`."
-        },
-        "externalController": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "Where the controller listens and which origins may call it, for a host that has\nsaved nothing yet and starts from its legacy setup; a saved apply keeps its own."
         },
         "externalControllerCors": {
           "anyOf": [
@@ -2363,9 +2273,23 @@
               "type": "null"
             }
           ]
+        },
+        "hostCredential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The `user:password` the host's own requests carry to the mixed, HTTP and SOCKS\nlisteners over loopback. It passes `authentication`, names no `in-user`, and MITM\nnever takes those connections. Empty, or without a user or a password, clears it; a\nconfig apply keeps it."
+        },
+        "mitmTrustedCa": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "As `Options.mitmTrustedCa`."
         }
       },
-      "description": "What a replay takes from the platform at this start. Nothing here is saved: an absent or\nempty value leaves the controller closed, the loopback credential cleared and no CA\ntrusted, whatever an earlier apply or replay gave."
+      "description": "What a replay takes from the platform at this start. Nothing here is saved: an absent or\nempty value leaves the controller closed, the loopback credential cleared and no CA\ntrusted, whatever an earlier apply or replay gave. The controller's address and origins are\nfor a host that has saved nothing yet and starts from its legacy setup; a saved apply\nkeeps its own."
     },
     "LegacySetup": {
       "type": "object",
@@ -2408,13 +2332,6 @@
           "items": {
             "$ref": "#/$defs/Warning"
           }
-        },
-        "digest": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "The SHA-256 of the profile a host's apply saved."
         }
       },
       "required": [
@@ -2540,6 +2457,13 @@
             }
           ]
         },
+        "hostCredential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The `user:password` the host's own requests carry to the mixed, HTTP and SOCKS\nlisteners over loopback. It passes `authentication`, names no `in-user`, and MITM\nnever takes those connections. Empty, or without a user or a password, clears it; a\nconfig apply keeps it."
+        },
         "unifiedDelay": {
           "type": [
             "boolean",
@@ -2555,13 +2479,6 @@
             "type": "string"
           },
           "description": "`user:password` lines."
-        },
-        "hostCredential": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "The `user:password` the host's own requests carry to the mixed, HTTP and SOCKS\nlisteners over loopback. It passes `authentication`, names no `in-user`, and MITM\nnever takes those connections. Empty, or without a user or a password, clears it; a\nconfig apply keeps it."
         },
         "geoAutoUpdate": {
           "type": [
@@ -3017,55 +2934,6 @@
         }
       }
     },
-    "ProfileParams": {
-      "type": "object",
-      "properties": {
-        "profile": {
-          "$ref": "#/$defs/ProfileRef"
-        }
-      },
-      "required": [
-        "profile"
-      ]
-    },
-    "ProfileInspect": {
-      "type": "object",
-      "properties": {
-        "config": true,
-        "digest": {
-          "type": "string"
-        },
-        "matchRules": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "proxies": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "proxyGroups": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "rules": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "config",
-        "digest",
-        "matchRules",
-        "proxies",
-        "proxyGroups",
-        "rules"
-      ]
-    },
     "ProxyGroups": {
       "type": "object",
       "properties": {
@@ -3454,120 +3322,6 @@
       ],
       "description": "`value` is milliseconds when positive, -1 for a timeout and -2 for a failure."
     },
-    "DelayRunParams": {
-      "type": "object",
-      "properties": {
-        "proxies": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "url": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "timeout": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "concurrency": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 0,
-          "description": "Tests running at once. Default: every proxy at once, as the Clash API tests a group."
-        },
-        "expected": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "description": "As in `delay.test`."
-        },
-        "credit": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 0,
-          "description": "Batches the server may send before the next `$/credit`. Default 4. One with `n` 0 adds\nnone: it ends the `maxBatchMs` of the batch at hand, or of the next one."
-        },
-        "maxBatchMs": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 0,
-          "description": "How long a batch collects events after its first one. Default 16. A `connection.watch`\nsends sooner once its queue is half full."
-        },
-        "maxBatchBytes": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 0,
-          "description": "Size at which a batch is full, checked when `maxBatchMs` is over. Events already\nwaiting behind a full batch follow in the next one without that wait. Default 51200."
-        }
-      },
-      "required": [
-        "proxies"
-      ],
-      "description": "Options every stream method accepts beside its own parameters."
-    },
-    "DelayRunEvent": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "result"
-            },
-            "name": {
-              "type": "string"
-            },
-            "url": {
-              "type": "string"
-            },
-            "value": {
-              "type": "integer",
-              "format": "int32"
-            }
-          },
-          "required": [
-            "type",
-            "name",
-            "url",
-            "value"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "done"
-            }
-          },
-          "required": [
-            "type"
-          ]
-        }
-      ],
-      "description": "One entry of `delay.run`: a result for each proxy, then `done`."
-    },
     "ValidateProxiesParams": {
       "type": "object",
       "properties": {
@@ -3623,29 +3377,6 @@
       },
       "required": [
         "filters"
-      ]
-    },
-    "ConvertSubscriptionParams": {
-      "type": "object",
-      "properties": {
-        "profile": {
-          "$ref": "#/$defs/ProfileRef"
-        }
-      },
-      "required": [
-        "profile"
-      ]
-    },
-    "ProxyList": {
-      "type": "object",
-      "properties": {
-        "proxies": {
-          "type": "array",
-          "items": true
-        }
-      },
-      "required": [
-        "proxies"
       ]
     },
     "EncodeLinksParams": {
@@ -3782,6 +3513,17 @@
             "null"
           ],
           "description": "Rule providers: `yaml`, `text` or `mrs`."
+        },
+        "loadError": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Rule providers: why the last load failed, as its `resourceUpdate` said, while none\nhas succeeded."
+        },
+        "fromModule": {
+          "type": "boolean",
+          "description": "Rule providers: a MITM module brought it, under a name the core made up."
         }
       },
       "required": [
@@ -4037,7 +3779,7 @@
             "string",
             "null"
           ],
-          "description": "Empty compiles the file already stored under that name."
+          "description": "Empty reads the file already stored under that name."
         },
         "refuseEmpty": {
           "type": "boolean",
@@ -5854,23 +5596,6 @@
         "network"
       ],
       "description": "Options every stream method accepts beside its own parameters."
-    },
-    "MeshExitNodeParams": {
-      "type": "object",
-      "properties": {
-        "network": {
-          "$ref": "#/$defs/MeshNetwork"
-        },
-        "exitNode": {
-          "type": "string",
-          "description": "A peer's address or name, `auto:any`, or empty for none."
-        }
-      },
-      "required": [
-        "network",
-        "exitNode"
-      ],
-      "description": "Acts on the node running when the call is served. Success means that node took the\nchoice, even if another replaced it before the reply; the replacement is not changed."
     },
     "MeshPingParams": {
       "type": "object",

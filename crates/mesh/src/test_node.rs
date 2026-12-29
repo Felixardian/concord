@@ -30,6 +30,7 @@ impl HandoverLog {
         self.pause_once.store(true, Ordering::SeqCst);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn arm_inline_pause(&self) {
         *lock(&self.release_visit.0) = false;
         self.pause_inline_once.store(true, Ordering::SeqCst);

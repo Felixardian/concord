@@ -5,4 +5,6 @@ mod fetch;
 pub mod http;
 
 pub use error::{FetchError, FetchErrorKind};
-pub use fetch::{FetchHead, FetchRequest, Fetcher, Spilled, SpilledReader, download_spilled};
+pub use fetch::{
+    FetchHead, FetchRequest, Fetcher, Spilled, SpilledReader, digest_open_stream, download_spilled,
+};

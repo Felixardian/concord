@@ -8,7 +8,6 @@ use concord_config::proxy::ProxyParse;
 use concord_config::{
     Capabilities, Map, Platform, crypt, filter, parse_proxy, parse_raw, share_link,
 };
-pub use concord_config::{ProfileBase, ProfileOutbound};
 use concord_platform::{CallerScope, HomeDir};
 use serde_json::Value;
 
@@ -61,20 +60,18 @@ pub(crate) enum RuleSetSource {
     },
 }
 
-/// Runs `read` over the source, telling it whether an empty set is acceptable: a download
-/// must hold something, a file the user keeps need not.
-pub(crate) async fn read_rule_set<T: Send + 'static>(
+/// Reads what the source holds. A download must hold something, a file the user keeps need not.
+pub(crate) async fn read_rule_set(
     source: RuleSetSource,
-    read: fn(&[u8], bool) -> Result<T, concord_rules::CompileSetError>,
-) -> Result<(Option<concord_download::Spilled>, T), Failure> {
+) -> Result<(Option<concord_download::Spilled>, concord_rules::SetInfo), Failure> {
     on_parse_stack(move || match source {
         RuleSetSource::Downloaded(spilled) => {
             let mapped = spilled
                 .bytes_bounded(concord_common::budget::DEFAULT_RESOURCE_LIMIT)
                 .map_err(Failure::from)?;
-            let value = read(&mapped, false).map_err(Failure::RuleSet)?;
+            let info = concord_rules::inspect_rule_set(&mapped, false).map_err(Failure::RuleSet)?;
             drop(mapped);
-            Ok((Some(spilled), value))
+            Ok((Some(spilled), info))
         }
         RuleSetSource::Local {
             home,
@@ -84,8 +81,9 @@ pub(crate) async fn read_rule_set<T: Send + 'static>(
             let bytes = home
                 .read_bounded(path, concord_common::budget::DEFAULT_RESOURCE_LIMIT)
                 .map_err(Failure::from)?;
-            let value = read(&bytes, allow_empty).map_err(Failure::RuleSet)?;
-            Ok((None, value))
+            let info =
+                concord_rules::inspect_rule_set(&bytes, allow_empty).map_err(Failure::RuleSet)?;
+            Ok((None, info))
         }
     })
     .await?
@@ -217,14 +215,6 @@ pub async fn decrypt_config(
     .await?
 }
 
-pub async fn profile_base(scope: CallerScope, path: String) -> Result<ProfileBase, Failure> {
-    on_parse_stack(move || {
-        let bytes = read_yaml(&scope, &path)?;
-        concord_config::profile_base(&bytes, None).map_err(Failure::Config)
-    })
-    .await?
-}
-
 pub async fn dump_rule_set(scope: CallerScope, path: String) -> Result<String, Failure> {
     let bytes = read_within(
         &scope,
@@ -248,14 +238,6 @@ pub fn validate_proxies(proxies: &[Map]) -> Vec<ValidationIssue> {
         issues.push(ValidationIssue { index, message });
     }
     issues
-}
-
-pub async fn convert_proxies(scope: CallerScope, path: String) -> Result<Vec<Map>, Failure> {
-    on_parse_stack(move || {
-        let bytes = read_within(&scope, &path, u64::MAX)?;
-        share_link::decode_subscription_bytes(&bytes).map_err(Failure::Config)
-    })
-    .await?
 }
 
 pub fn encode_share_links(proxies: &[Map]) -> Vec<String> {
@@ -483,11 +465,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let yaml = "mixed-port: 7890\nproxies:\n  - name: p1\n    type: socks5\n    server: 1.2.3.4\n    port: 1080\nrules:\n  - MATCH,DIRECT\n";
-        let sub_text = "socks5://1.2.3.4:1080#s1\n";
-        let mrs = concord_rules::compile_rule_set(b"payload:\n  - example.com\n", false)
-            .unwrap()
-            .mrs
-            .unwrap();
+        let mut names = concord_rules::domain_set::DomainSetBuilder::new();
+        names.insert("example.com").unwrap();
+        let names = concord_rules::mrs::MrsPayload::Domain(names.build().unwrap());
+        let mrs = concord_rules::mrs::encode(1, &names);
 
         let ok_yaml = dir.path().join("ok.yaml");
         let origin_yaml = dir.path().join("origin.yaml");
@@ -499,12 +480,6 @@ mod tests {
         std::fs::write(&ext_yaml, yaml).unwrap();
         symlink(outside.path(), dir.path().join("linkdir")).unwrap();
         let via_link = dir.path().join("linkdir/ext.yaml");
-
-        let ok_sub = dir.path().join("ok.sub");
-        let hard_sub = dir.path().join("hard.sub");
-        std::fs::write(&ok_sub, sub_text).unwrap();
-        std::fs::write(dir.path().join("origin.sub"), sub_text).unwrap();
-        std::fs::hard_link(dir.path().join("origin.sub"), &hard_sub).unwrap();
 
         let ok_mrs = dir.path().join("ok.mrs");
         let hard_mrs = dir.path().join("hard.mrs");
@@ -521,11 +496,6 @@ mod tests {
         let s = |p: &Path| p.to_string_lossy().into_owned();
 
         // Embedded elevated core fails closed before core.init (home == None).
-        assert!(
-            profile_base(uninit_elevated.clone(), s(&ok_yaml))
-                .await
-                .is_err()
-        );
         assert!(
             decrypt_config(uninit_elevated, s(&ok_yaml), String::new())
                 .await
@@ -549,8 +519,6 @@ mod tests {
                 .await
                 .is_ok()
         );
-        assert!(profile_base(elevated.clone(), s(&ok_yaml)).await.is_ok());
-        assert!(convert_proxies(elevated.clone(), s(&ok_sub)).await.is_ok());
         assert!(dump_rule_set(elevated.clone(), s(&ok_mrs)).await.is_ok());
         assert!(
             configured_proxy(&elevated_home, &ok_yaml, "p1")
@@ -558,25 +526,23 @@ mod tests {
                 .is_some()
         );
         assert!(
-            read_rule_set(
-                RuleSetSource::Local {
-                    home: elevated_home.clone(),
-                    path: ok_yaml.clone(),
-                    allow_empty: true,
-                },
-                concord_rules::compile_rule_set,
-            )
+            read_rule_set(RuleSetSource::Local {
+                home: elevated_home.clone(),
+                path: ok_yaml.clone(),
+                allow_empty: true,
+            })
             .await
             .is_ok()
         );
 
         // Unprivileged embedded mode and Standalone mode keep external-path support.
-        assert!(profile_base(unpriv, s(&ext_yaml)).await.is_ok());
-        assert!(
-            profile_base(CallerScope::Standalone, s(&ext_yaml))
-                .await
-                .is_ok()
-        );
+        for scope in [unpriv, CallerScope::Standalone] {
+            assert!(
+                check_config(scope, s(&ext_yaml), LoadContext::default())
+                    .await
+                    .is_ok()
+            );
+        }
 
         // Elevated mode rejects outside-home, hard-link, and symlink-parent paths across every op.
         for bad in [&ext_yaml, &hard_yaml, &via_link] {
@@ -598,26 +564,17 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert!(profile_base(elevated.clone(), p.clone()).await.is_err());
             assert!(configured_proxy(&elevated_home, bad, "p1").is_err());
             assert!(
-                read_rule_set(
-                    RuleSetSource::Local {
-                        home: elevated_home.clone(),
-                        path: bad.clone(),
-                        allow_empty: true,
-                    },
-                    concord_rules::compile_rule_set,
-                )
+                read_rule_set(RuleSetSource::Local {
+                    home: elevated_home.clone(),
+                    path: bad.clone(),
+                    allow_empty: true,
+                })
                 .await
                 .is_err()
             );
         }
-        assert!(
-            convert_proxies(elevated.clone(), s(&hard_sub))
-                .await
-                .is_err()
-        );
         assert!(dump_rule_set(elevated.clone(), s(&hard_mrs)).await.is_err());
     }
 }

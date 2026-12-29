@@ -210,16 +210,12 @@ func (b harnessBackend) prefs(context.Context) (*ipn.Prefs, error) {
 	return b.h.lb.Prefs().AsStruct(), nil
 }
 
-func (b harnessBackend) setExitNode(_ context.Context, exitNode string) error {
+func (b harnessBackend) setExitNodeIP(_ context.Context, exitNode string) error {
 	_, err := b.h.lb.EditPrefs(&ipn.MaskedPrefs{
 		Prefs:         ipn.Prefs{ExitNodeID: tailcfg.StableNodeID(exitNode)},
 		ExitNodeIDSet: true,
 	})
 	return err
-}
-
-func (b harnessBackend) setExitNodeIP(ctx context.Context, exitNode string) error {
-	return b.setExitNode(ctx, exitNode)
 }
 
 func (b harnessBackend) logout(ctx context.Context) error {
@@ -251,10 +247,6 @@ func (b *fakeBackend) status(ctx context.Context) (*ipnstate.Status, error) {
 
 func (b *fakeBackend) prefs(ctx context.Context) (*ipn.Prefs, error) {
 	return b.readPrefs(ctx)
-}
-
-func (b *fakeBackend) setExitNode(ctx context.Context, exitNode string) error {
-	return b.edit(ctx, exitNode)
 }
 
 func (b *fakeBackend) setExitNodeIP(ctx context.Context, exitNode string) error {

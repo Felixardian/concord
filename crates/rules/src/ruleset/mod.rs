@@ -15,7 +15,7 @@ use concord_common::sync::lock;
 use concord_common::{Address, FlowMeta, InboundInfo, InboundKind, Network, RouteState};
 use concord_config::provider::{RuleBehavior, RuleFormat};
 
-pub use convert::{CompileSetError, CompiledRuleSet, SetInfo, compile_rule_set, dump_mrs};
+pub use convert::{CompileSetError, SetInfo, dump_mrs};
 pub use detect::inspect_rule_set;
 
 use crate::domain_set::{DomainSet, DomainSetBuilder};

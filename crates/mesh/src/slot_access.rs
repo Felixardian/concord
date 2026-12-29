@@ -240,14 +240,13 @@ impl TailnetSlot {
     pub(crate) fn prepare_same_slot_commit(
         &self,
         target: CommitTarget,
-        identities: [&NodeIdentity; 2],
         lease: &AtomicBool,
         env: &DialEnv,
         opts: &SockOpts,
     ) -> SameSlotDecision {
         let (decision, transitioned, revoked) = self
             .lock_state()
-            .prepare_same_slot_commit(target, identities, lease, env, opts);
+            .prepare_same_slot_commit(target, lease, env, opts);
         drop(revoked);
         if transitioned {
             self.0.notify.notify_waiters();

@@ -110,7 +110,6 @@ impl ControlService for Mock {
                 mitm: self.mitm,
                 ech: false,
                 system_stack: false,
-                checks_profile_sha256: false,
             },
             engine: EngineStatus {
                 state: EngineState::Created,
@@ -156,10 +155,7 @@ impl ControlService for Mock {
         self.release.notified().await;
         self.running.fetch_sub(1, Ordering::SeqCst);
         self.note(format!("end {name}"));
-        Ok(ConfigApplyResult {
-            warnings: vec![],
-            digest: None,
-        })
+        Ok(ConfigApplyResult { warnings: vec![] })
     }
 
     async fn delay_test(&self, params: DelayTestParams) -> Result<DelayResult, ApiError> {

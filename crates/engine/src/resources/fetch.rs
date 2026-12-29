@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write as _};
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -6,20 +6,19 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bytes::{Buf as _, Bytes};
-use concord_common::budget::{BudgetExceeded, read_chunks_bounded};
+use concord_common::budget::BudgetExceeded;
 use concord_common::redirect::{MAX_REDIRECTS, is_redirect_status, strip_cross_origin};
-use concord_common::stream_buffer::COPY_BUFFER_SIZE;
 use concord_common::{CoreError, CoreOptions};
 use concord_download::http::{HttpError, Streaming, Target, TlsSettings, connect};
 use concord_download::{
-    FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher, Spilled, download_spilled,
+    FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher, Spilled, digest_open_stream,
+    download_spilled,
 };
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 use concord_tunnel::Tunnel;
 use flate2::write::MultiGzDecoder;
 use percent_encoding::percent_decode_str;
-use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 
@@ -308,14 +307,6 @@ pub(crate) fn file_digest(home: &HomeDir, path: &Path, limit: u64) -> io::Result
         .into_io());
     }
     digest_open_stream(file, limit).map(Some)
-}
-
-pub(crate) fn digest_open_stream(reader: impl Read, limit: u64) -> io::Result<[u8; 32]> {
-    let mut hasher = Sha256::new();
-    read_chunks_bounded(reader, limit, COPY_BUFFER_SIZE, |chunk| {
-        hasher.update(chunk);
-    })?;
-    Ok(hasher.finalize().into())
 }
 
 /// Streams a remote resource into an unnamed temporary file under `dir` and treats any status

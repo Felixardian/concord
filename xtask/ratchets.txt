@@ -4,7 +4,7 @@
 # Darwin's `ENOBUFS`. Back down when the UDP workloads leave load.rs.
 file-lines tools/bench/src/load.rs 819 raised from 808: the `tcp-duplex` workload is listed, named and dispatched here, with its own module for the rest; back down when the UDP workloads leave load.rs
 file-lines tools/bench/src/runner.rs 855 raised from 852: the TUN device check takes macOS `utun*` too, as `is_tun` with its test, and a launch carries the `mesh` section of the case it profiles; back down when the `--attach` checks leave runner.rs
-fn-lines crates/config/src/profile.rs::load_raw 152
+fn-lines crates/config/src/profile.rs::load_raw 155 raised from 152: each rule set is marked as a module's or the profile's where both are first together, so a host need not tell them apart by name; back down when the providers are read in a function of their own
 fn-lines crates/config/src/profile.rs::resolve_groups 129
 fn-lines crates/dns/src/build.rs::Resolver::assemble 128
 fn-lines crates/rules/src/compile.rs::node_for_cond 148

@@ -13,7 +13,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio_util::task::TaskTracker;
 
 use super::geo::GeoUpdater;
-use super::rule_providers::RuleProviders;
+use super::rule_providers::{Loaded, RuleProviders};
 use crate::route::RouteCounters;
 
 const BODY: &str = "DOMAIN,a.example\n";
@@ -82,6 +82,7 @@ fn providers(
         }),
         fallback: Vec::new(),
         path_in_bundle: String::new(),
+        from_module: false,
         raw: Default::default(),
     }];
     let store = Arc::new(RuleSetStore::default());
@@ -158,4 +159,18 @@ fn a_rule_provider_path_among_the_kept_etags_is_refused() {
         message,
         "rule provider rp: the path is where the core keeps ETags: ETAG-CACHE/rp.txt"
     );
+}
+
+#[tokio::test]
+async fn a_download_cut_short_is_no_failure_to_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let providers = providers(dir.path(), "rules/rp.txt", Arc::default()).unwrap();
+    let provider = providers.get("rp").unwrap();
+    let never = std::future::pending::<Result<Refresh, crate::error::ResourceError>>();
+    let cut = tokio::time::timeout(
+        std::time::Duration::ZERO,
+        providers.reported(provider, never),
+    );
+    cut.await.unwrap_err();
+    assert_eq!(provider.loaded(), Loaded::NotYet);
 }

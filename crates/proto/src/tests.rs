@@ -196,7 +196,10 @@ fn payloads_follow_the_conventions() {
         replay.source,
         ApplySource::Replay(ReplaySource {
             platform: PlatformInput {
-                secret: Some(_),
+                host: HostSettings {
+                    secret: Some(_),
+                    ..
+                },
                 ..
             },
             legacy: None

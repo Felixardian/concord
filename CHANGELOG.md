@@ -12,7 +12,12 @@
   saved from a recipe.
 - `profile.clearEffect` is gone. Hosts that keep files in `profiles/providers/<id>` under Concord's home delete them
   themselves.
-- A host's apply is now saved in `accepted/` as the file the host gave, not rewritten, and `digest` is that of the file.
+- `profile.inspect`, `convert.subscription`, `ruleSet.compile`, `delay.run` and `provider.healthCheck` are gone. Use
+  `ruleSet.inspect` to learn what a rule set holds and `delay.test` to test a proxy. The Clash API still tests groups and
+  proxy providers.
+- `mesh.setExitNode` is gone. Set `exit-node` under `mesh.tailscale` and apply the config again.
+- `config.apply` no longer returns `digest`.
+- A host's apply is now saved in `accepted/` as the file the host gave, not rewritten.
   `external-controller`, `secret`, `external-controller-cors`, `external-ui` and `external-ui-name` were taken out of
   the saved copy before. They still have no effect in a host's profile, but a file that has them is saved with them, so
   take them out before the apply.
@@ -67,9 +72,11 @@
 - DNS supports `fake-ip-disable-mapping`.
 - Tailscale Services are reachable without `accept-routes`.
 - Hosts can give `source.whole` a `sha256` in `config.apply`. A file without that digest is refused, and the config in
-  force stays. A core that checks it answers `features.checksProfileSha256` in `core.hello`.
-- Hosts can set `refuseEmpty` in `ruleSet.inspect` and `ruleSet.compile`. A stored file without rules is then refused
-  with `rule_set_empty`, as a download is.
+  force stays.
+- `provider.list` and `provider.get` say in `loadError` why a rule set has never loaded, and in `fromModule` that a MITM
+  module brought it.
+- Hosts can set `refuseEmpty` in `ruleSet.inspect`. A stored file without rules is then refused with `rule_set_empty`,
+  as a download is.
 - Hosts can give a `*.watch` a long `maxBatchMs` and still get what the core holds at once with a `$/credit` whose `n`
   is 0. A `connection.watch` also sends once its queue is half full, before it would have to start over.
 - Android hosts can pass `systemProxy` to `engine.start`, the loopback address they gave the system as the VPN's HTTP
@@ -83,7 +90,7 @@
 
 - Provider downloads send the user name and password of a URL as basic authorization, as mihomo does. They replace
   an `Authorization` set in `header`, and a redirect to another origin drops them.
-- `ruleSet.inspect` and `ruleSet.compile` can download a rule set before the first `config.apply`.
+- `ruleSet.inspect` can download a rule set before the first `config.apply`.
 - Domain rules and rule sets match names without regard to case.
 - Rules after `MATCH` that UDP can still reach are no longer reported as unreachable.
 - Whole numbers written as `30.0` or `1e3` are read as integers. `hysteria2` links keep escaped passwords and the port

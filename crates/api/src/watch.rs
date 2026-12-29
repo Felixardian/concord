@@ -6,6 +6,7 @@ use concord_common::ConnRecord;
 use concord_engine::{
     DelayTarget, Engine, GroupView, NodeStateView, NodeView, ProxyView, ProxyViews, StatusRanges,
 };
+use concord_proto::StreamPolicy;
 use concord_proto::types::{
     ConnectionSnapshot, DelayRunEvent, GroupInfo, MeshStatus, NodeInfo, ProxyDelta, ProxyGroups,
     Traffic,
@@ -18,7 +19,7 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::bus::{ConnStream, EventBus};
 use crate::control::mesh::MeshBinding;
 use crate::convert;
-use crate::stream::{Delivery, EventStream, PolicyQueue, QueueStream, Subscription, policy_of};
+use crate::stream::{Delivery, EventStream, PolicyQueue, QueueStream, Subscription};
 
 const DEFAULT_INTERVAL_MS: u32 = 1000;
 const PROXY_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -254,7 +255,7 @@ pub fn delay_run(
     timeout: u64,
     concurrency: Option<u32>,
 ) -> EventStream<DelayRunEvent> {
-    let queue = PolicyQueue::new(policy_of("delay.run"), proxies.len() + 8);
+    let queue = PolicyQueue::new(StreamPolicy::Resync, proxies.len() + 8);
     let sink = CloseOnDrop(queue.clone());
     let width = concurrency.map_or(usize::MAX, |width| width.max(1) as usize);
     let driver = engine.tasks().spawn(async move {

@@ -1174,7 +1174,6 @@ async fn slot_phase_by_event_transition_matrix() {
             let res_kind = if event == EventKind::PrepareKeep {
                 ResKind::of_decision(&slot.prepare_same_slot_commit(
                     CommitTarget::Running,
-                    [&NodeIdentity::new(&Default::default(), std::path::Path::new(""), &[]); 2],
                     &lease_flag,
                     &env,
                     &opts,
@@ -1707,13 +1706,7 @@ async fn closing_phase_rejects_mutations_and_preserves_first_declarer_reason() {
         ResKind::Rejected
     );
     assert!(matches!(
-        slot.prepare_same_slot_commit(
-            CommitTarget::Running,
-            [&NodeIdentity::new(&Default::default(), std::path::Path::new(""), &[]); 2],
-            &lease_flag,
-            &env,
-            &opts,
-        ),
+        slot.prepare_same_slot_commit(CommitTarget::Running, &lease_flag, &env, &opts,),
         SameSlotDecision::AssistTeardown(_)
     ));
     let SameSlotDecision::AssistTeardown(closing) = slot.prepare_start_current(&env, &opts) else {

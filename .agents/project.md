@@ -42,8 +42,8 @@ current when scope changes.
 
 ## Boundary With The Host
 
-The API is Concord's own. It is designed so that any client could use it, not shaped after how Dart called the Go
-core; FlClash, the main host, adapts to it.
+The API is Concord's own, not shaped after how Dart called the Go core, and holds what a host uses: FlClash, the main
+host, or another. A method goes in with its first caller and out with its last.
 
 | Owner | Owns |
 |---|---|

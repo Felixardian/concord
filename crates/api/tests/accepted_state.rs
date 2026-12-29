@@ -854,8 +854,7 @@ async fn a_profile_is_saved_as_it_was_given_and_never_opens_a_controller() {
     let first = core(dir.path()).await;
     let path = host_file(dir.path(), &profile);
     let whole = params(json!({"source": {"whole": {"path": path}}}));
-    let applied = first.config_apply(whole).await.unwrap();
-    assert_eq!(applied.digest, Some(digest_of(&profile)));
+    first.config_apply(whole).await.unwrap();
     let none = first.external_controller().borrow().clone();
     assert_eq!((none.address.as_str(), none.secret.as_str()), ("", ""));
     first.shutdown().await;

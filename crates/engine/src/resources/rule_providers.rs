@@ -12,10 +12,10 @@ use concord_common::{
     CoreEvent, EventSink, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate, first_load,
 };
 use concord_config::provider::{HttpSource, RuleBehavior, RuleFormat, RuleProviderDef, RuleSource};
-use concord_download::{FetchRequest, Fetcher, download_spilled};
+use concord_download::{FetchRequest, Fetcher};
 use concord_group::{
-    CacheGate, CacheGuard, Claim, Payload, Response, Revalidation, VehicleType, commit_cache,
-    confine_source, is_stale, warn_unusable_cache,
+    CacheGate, CacheGuard, Claim, PROVIDER_TIMEOUT, Payload, Response, Revalidation, VehicleType,
+    commit_cache, confine_source, is_stale, warn_unusable_cache,
 };
 use concord_platform::HomeDir;
 use concord_rules::{
@@ -29,8 +29,6 @@ use super::geo::{GEO_REPARSES, GeoUpdater};
 use super::rule_cache;
 use crate::error::{ResourceError, RuleLoadError};
 use crate::route::RouteCounters;
-
-const PROVIDER_TIMEOUT: Duration = Duration::from_secs(20);
 
 type Hash = [u8; 16];
 
@@ -52,11 +50,19 @@ fn default_cache_path(url: &str) -> String {
     format!("rules/{}", hex::encode(md5_of(url.as_bytes())))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Loaded {
+    NotYet,
+    Failed(String),
+    /// A later update that fails leaves it.
+    At(SystemTime),
+}
+
 pub(crate) struct RuleProvider {
     pub def: RuleProviderDef,
     pub handle: Arc<RuleSetHandle>,
     path: Option<PathBuf>,
-    updated_at: Mutex<Option<SystemTime>>,
+    loaded: Mutex<Loaded>,
     updating: Arc<AtomicBool>,
     /// How many updates in a row have failed.
     failures: AtomicU32,
@@ -89,8 +95,22 @@ impl RuleProvider {
             .unwrap_or_default()
     }
 
+    pub fn loaded(&self) -> Loaded {
+        lock(&self.loaded).clone()
+    }
+
     pub fn updated_at(&self) -> Option<SystemTime> {
-        *lock(&self.updated_at)
+        match *lock(&self.loaded) {
+            Loaded::At(at) => Some(at),
+            Loaded::NotYet | Loaded::Failed(_) => None,
+        }
+    }
+
+    fn set_failed(&self, err: &impl std::fmt::Display) {
+        let mut loaded = lock(&self.loaded);
+        if !matches!(*loaded, Loaded::At(_)) {
+            *loaded = Loaded::Failed(err.to_string());
+        }
     }
 
     /// An inline provider is reachable by name but not listed, as in `toExternalProvider`.
@@ -99,7 +119,7 @@ impl RuleProvider {
     }
 
     fn set_updated_at(&self, at: SystemTime) {
-        *lock(&self.updated_at) = Some(at);
+        *lock(&self.loaded) = Loaded::At(at);
     }
 
     fn publish(&self, parsed: ParsedRuleSet) {
@@ -185,7 +205,7 @@ impl RuleProviders {
                 def,
                 handle,
                 path,
-                updated_at: Mutex::new(None),
+                loaded: Mutex::new(Loaded::NotYet),
                 updating: Arc::default(),
                 failures: AtomicU32::new(0),
                 gate: Arc::default(),
@@ -453,7 +473,7 @@ impl RuleProviders {
             return Err(ResourceError::Other("no path".to_string()).into());
         };
         let condition = Revalidation::new(path, &http.url, provider.limit(), self.etag_support);
-        let Response::Body { body, etag } = self.download(http, &condition, provider).await? else {
+        let Response::Body { body, etag } = self.download(http, &condition).await? else {
             return Err(ResourceError::Status(304).into());
         };
         let digest = body.sha256();
@@ -507,7 +527,7 @@ impl RuleProviders {
         .run(
             &provider.gate,
             &self.home,
-            |condition| async move { self.download(http, &condition, provider).await },
+            |condition| async move { self.download(http, &condition).await },
             |gate, payload| async move {
                 self.load(provider, gate, payload, None)
                     .await
@@ -523,32 +543,12 @@ impl RuleProviders {
         &self,
         http: &HttpSource,
         condition: &Revalidation,
-        provider: &RuleProvider,
     ) -> Result<Response, ResourceError> {
-        let mut headers = http
-            .header
-            .iter()
-            .flat_map(|(name, values)| {
-                values
-                    .iter()
-                    .map(move |value| (name.clone(), value.clone()))
-            })
-            .collect();
-        condition.condition(&mut headers);
-        let request = FetchRequest {
-            url: http.url.clone(),
-            headers,
-            via_proxy: Some(http.proxy.clone()).filter(|proxy| !proxy.is_empty()),
-            limit: provider.limit(),
-            timeout: PROVIDER_TIMEOUT,
-        };
-        let (head, spilled) =
-            download_spilled(&*self.fetcher, request, &self.home, self.home.root())
-                .await
-                .map_err(ResourceError::Fetch)?;
-        condition
-            .answer(&head, spilled)
-            .map_err(ResourceError::Status)
+        let (_, response) = condition
+            .download(&*self.fetcher, http, &self.home)
+            .await
+            .map_err(ResourceError::Fetch)?;
+        response.map_err(ResourceError::Status)
     }
 
     pub async fn side_load(
@@ -592,7 +592,10 @@ impl RuleProviders {
         let outcome = work.await;
         match &outcome {
             Ok(_) => provider.failures.store(0, Ordering::Relaxed),
-            Err(_) => _ = provider.failures.fetch_add(1, Ordering::Relaxed),
+            Err(err) => {
+                provider.failures.fetch_add(1, Ordering::Relaxed);
+                provider.set_failed(err);
+            }
         }
         fetch.finish(ResourcePhase::of(&outcome));
         outcome
@@ -642,7 +645,14 @@ impl RuleProviders {
             _ => None,
         };
         let report = |phase| self.report(provider, phase);
-        let (stale, retry) = match first_load(self.initial(provider), answered, report).await {
+        let initial = async {
+            let loaded = self.initial(provider).await;
+            if let Err(err) = &loaded {
+                provider.set_failed(err);
+            }
+            loaded
+        };
+        let (stale, retry) = match first_load(initial, answered, report).await {
             Ok(stale) => (stale, false),
             Err(err) => {
                 tracing::error!("initial rule provider {} error: {err}", provider.def.name);
@@ -813,6 +823,7 @@ mod tests {
             },
             fallback: vec!["127.0.0.1/32".to_string()],
             path_in_bundle: String::new(),
+            from_module: false,
             raw: Default::default(),
         }];
         let providers = Arc::new(
@@ -872,6 +883,7 @@ mod tests {
             },
             fallback: Vec::new(),
             path_in_bundle: String::new(),
+            from_module: false,
             raw: Default::default(),
         }];
         let providers = RuleProviders::new(
@@ -943,6 +955,7 @@ mod tests {
             }),
             fallback: Vec::new(),
             path_in_bundle: String::new(),
+            from_module: false,
             raw: Default::default(),
         }];
         let providers =
@@ -1159,6 +1172,7 @@ mod tests {
                 },
                 fallback: Vec::new(),
                 path_in_bundle: String::new(),
+                from_module: false,
                 raw: Default::default(),
             }];
             let providers = Arc::new(
@@ -1388,6 +1402,7 @@ mod tests {
             }),
             fallback: Vec::new(),
             path_in_bundle: String::new(),
+            from_module: false,
             raw: Default::default(),
         }];
         let store = Arc::new(RuleSetStore::default());
@@ -1506,6 +1521,7 @@ mod tests {
                     source: RuleSource::File { path: rel.into() },
                     fallback: Vec::new(),
                     path_in_bundle: String::new(),
+                    from_module: false,
                     raw: Default::default(),
                 }];
                 let make = || {
@@ -1586,6 +1602,7 @@ mod tests {
             }),
             fallback: vec!["GEOIP,CN".into(), "DOMAIN,fallback.example".into()],
             path_in_bundle: String::new(),
+            from_module: false,
             raw: Default::default(),
         }];
         let providers =
@@ -1683,6 +1700,7 @@ mod tests {
                     },
                     fallback: Vec::new(),
                     path_in_bundle: String::new(),
+                    from_module: false,
                     raw: Default::default(),
                 }];
                 let providers = Arc::new(
@@ -1824,6 +1842,7 @@ mod tests {
                 source,
                 fallback: vec!["DOMAIN,fallback.example".to_string()],
                 path_in_bundle: String::new(),
+                from_module: false,
                 raw: Default::default(),
             }];
             let providers =
@@ -1886,6 +1905,7 @@ mod tests {
             },
             fallback: Vec::new(),
             path_in_bundle: String::new(),
+            from_module: false,
             raw: Default::default(),
         }];
         let providers =

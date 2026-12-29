@@ -4,14 +4,18 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use concord_common::Refresh;
-use concord_common::budget::{DEFAULT_RESOURCE_LIMIT, read_chunks_bounded};
-use concord_common::stream_buffer::COPY_BUFFER_SIZE;
-use concord_download::{FetchHead, Spilled};
+use concord_common::budget::DEFAULT_RESOURCE_LIMIT;
+use concord_config::provider::HttpSource;
+use concord_download::{
+    FetchError, FetchHead, FetchRequest, Fetcher, Spilled, digest_open_stream, download_spilled,
+};
 use concord_platform::{HomeDir, ReplaceError};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 const ETAG_DIR: &str = "etag-cache";
+
+pub const PROVIDER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Held while one source's body is read, written or published. It holds the digest of the body
 /// last published, which only the holder changes.
@@ -82,7 +86,7 @@ pub async fn commit_cache(
 }
 
 /// Keeps the gate in the blocking task until its I/O completes, including on cancellation.
-pub async fn with_cache_gate<T: Send + 'static>(
+pub(crate) async fn with_cache_gate<T: Send + 'static>(
     gate: CacheGuard,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<(CacheGuard, T), tokio::task::JoinError> {
@@ -111,12 +115,8 @@ pub fn warn_unusable_cache(provider: &str, path: &Path, err: &dyn std::error::Er
 }
 
 fn file_digest(home: &HomeDir, path: &Path, limit: u64) -> Option<[u8; 32]> {
-    let digest = home.open_read(path).and_then(|file| {
-        let mut sha256 = Sha256::new();
-        read_chunks_bounded(file, limit, COPY_BUFFER_SIZE, |chunk| sha256.update(chunk))?;
-        Ok(sha256.finalize().into())
-    });
-    digest
+    home.open_read(path)
+        .and_then(|file| digest_open_stream(file, limit))
         .inspect_err(|err| {
             if err.kind() != io::ErrorKind::NotFound {
                 tracing::debug!("[Provider] {} not compared: {err}", path.display());
@@ -200,14 +200,30 @@ impl Revalidation {
         }
     }
 
-    pub fn condition(&self, headers: &mut Vec<(String, String)>) {
+    pub async fn download(
+        &self,
+        fetcher: &dyn Fetcher,
+        source: &HttpSource,
+        home: &HomeDir,
+    ) -> Result<(FetchHead, Result<Response, u16>), FetchError> {
+        let mut headers = source
+            .header
+            .iter()
+            .flat_map(|(name, values)| values.iter().map(|value| (name.clone(), value.clone())))
+            .collect();
         if let Some((etag, _)) = &self.sent {
-            ask_unless(etag, headers);
+            ask_unless(etag, &mut headers);
         }
-    }
-
-    pub fn answer(&self, head: &FetchHead, body: Spilled) -> Result<Response, u16> {
-        read_response(self.sent.is_some(), head, body)
+        let request = FetchRequest {
+            url: source.url.clone(),
+            headers,
+            via_proxy: Some(source.proxy.clone()).filter(|proxy| !proxy.is_empty()),
+            limit: self.limit,
+            timeout: PROVIDER_TIMEOUT,
+        };
+        let (head, body) = download_spilled(fetcher, request, home, home.root()).await?;
+        let response = read_response(self.sent.is_some(), &head, body);
+        Ok((head, response))
     }
 
     async fn held(&self, home: &Arc<HomeDir>) -> Option<[u8; 32]> {

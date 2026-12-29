@@ -130,22 +130,6 @@ dto! {
         pub value: i32,
     }
 
-    pub struct DelayRunParams {
-        pub proxies: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub url: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub timeout: Option<u64>,
-        /// Tests running at once. Default: every proxy at once, as the Clash API tests a group.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub concurrency: Option<u32>,
-        /// As in `delay.test`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub expected: Option<String>,
-        #[serde(flatten)]
-        pub watch: WatchOptions,
-    }
-
     pub struct ValidateProxiesParams {
         pub proxies: Vec<Json>,
     }
@@ -156,14 +140,6 @@ dto! {
 
     pub struct IssueList {
         pub issues: Vec<IndexedIssue>,
-    }
-
-    pub struct ConvertSubscriptionParams {
-        pub profile: ProfileRef,
-    }
-
-    pub struct ProxyList {
-        pub proxies: Vec<Json>,
     }
 
     pub struct EncodeLinksParams {
@@ -213,6 +189,13 @@ dto! {
         /// Rule providers: `yaml`, `text` or `mrs`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub format: Option<String>,
+        /// Rule providers: why the last load failed, as its `resourceUpdate` said, while none
+        /// has succeeded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub load_error: Option<String>,
+        /// Rule providers: a MITM module brought it, under a name the core made up.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub from_module: bool,
     }
 
     pub struct ProviderList {
@@ -236,7 +219,7 @@ dto! {
 
     pub struct RuleSetCompileParams {
         pub name: String,
-        /// Empty compiles the file already stored under that name.
+        /// Empty reads the file already stored under that name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub url: Option<String>,
         /// Refuses a stored file without rules, as a download always is: the host downloaded it.

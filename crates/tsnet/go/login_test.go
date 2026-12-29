@@ -305,7 +305,7 @@ func TestTheBackendIsRestartedOnlyWhenAskedForAFreshLinkOrAfterALogout(t *testin
 	}
 }
 
-func TestTheExitNodeLastChosenComesBackAfterALogout(t *testing.T) {
+func TestTheConfiguredExitNodeComesBackAfterALogout(t *testing.T) {
 	testReset()
 	ctx, cancel := context.WithCancel(context.Background())
 	var mu sync.Mutex
@@ -371,13 +371,10 @@ func TestTheExitNodeLastChosenComesBackAfterALogout(t *testing.T) {
 
 	becomes(ipn.Running, false)
 	expect("100.64.0.10")
-	if _, err := n.request([]byte(`{"op":"set_exit_node","exit_node":"100.64.0.11"}`)); err != nil {
-		t.Fatal(err)
-	}
 	becomes(ipn.NeedsLogin, true)
-	expect("100.64.0.10", "100.64.0.11")
+	expect("100.64.0.10")
 	becomes(ipn.Running, false)
-	expect("100.64.0.10", "100.64.0.11", "100.64.0.11")
+	expect("100.64.0.10", "100.64.0.10")
 }
 
 // The forms concord_mesh's `login_report` reads.

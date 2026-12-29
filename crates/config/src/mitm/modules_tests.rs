@@ -574,3 +574,16 @@ fn a_modules_rule_sets_are_fetched_as_the_user_agent_it_names() {
         json!({"User-Agent": ["Mine/1"]})
     );
 }
+
+#[test]
+fn only_the_rule_sets_a_module_brought_are_marked_as_its_own() {
+    let module = inline("a", "[Rule]\nRULE-SET,https://rules.test/ads.list,REJECT\n");
+    let brought = profile(&module, BTreeMap::new()).rule_providers.remove(0);
+    assert!(brought.from_module);
+    let own = format!(
+        "{module}rule-providers:\n  {}: {{type: file, behavior: domain, path: own.txt}}\n",
+        brought.name
+    );
+    let kept = profile(&own, BTreeMap::new()).rule_providers.remove(0);
+    assert!(!kept.from_module, "{kept:?}");
+}

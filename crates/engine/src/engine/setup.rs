@@ -154,7 +154,6 @@ impl Engine {
             limits: mitm_limits,
             save,
             fallback,
-            digest,
         } = self.candidate(&home, plan.input, &ports, base).await?;
         let accepted = fallback.is_none();
         // A replay replaces the loopback credential whatever it installs; a request's own
@@ -198,7 +197,6 @@ impl Engine {
         let engine = Arc::clone(self);
         let returned = Installed {
             warnings: built.warnings.read(),
-            digest,
         };
         let prepared = install::Prepared {
             state,

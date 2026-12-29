@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::selection::SelectionStore;
 
-pub const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub trait RouteMoved: Send + Sync {
     fn moved(&self);

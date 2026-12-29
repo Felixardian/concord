@@ -435,7 +435,7 @@ impl RawConfig {
         })
     }
 
-    fn json_with(&self, heavy: bool) -> Value {
+    pub fn to_json(&self) -> Value {
         let mut out = self.general.clone();
         out.insert("proxy-providers".into(), named_json(&self.proxy_providers));
         out.insert("rule-providers".into(), named_json(&self.rule_providers));
@@ -443,35 +443,29 @@ impl RawConfig {
             "sub-rules".into(),
             self.sub_rules_json().unwrap_or(Value::Null),
         );
-        if heavy {
-            out.insert(
-                "proxies".into(),
-                Value::Array(self.proxies.iter().cloned().map(Value::Object).collect()),
-            );
-            out.insert(
-                "proxy-groups".into(),
-                Value::Array(
-                    self.proxy_groups
-                        .iter()
-                        .cloned()
-                        .map(Value::Object)
-                        .collect(),
-                ),
-            );
-            out.insert(
-                "rule".into(),
-                Value::Array(
-                    self.rules
-                        .iter()
-                        .map(|rule| Value::String(rule.to_string()))
-                        .collect(),
-                ),
-            );
-        } else {
-            for key in ["proxies", "proxy-groups", "rule", "sub-rules"] {
-                out.insert(key.into(), Value::Null);
-            }
-        }
+        out.insert(
+            "proxies".into(),
+            Value::Array(self.proxies.iter().cloned().map(Value::Object).collect()),
+        );
+        out.insert(
+            "proxy-groups".into(),
+            Value::Array(
+                self.proxy_groups
+                    .iter()
+                    .cloned()
+                    .map(Value::Object)
+                    .collect(),
+            ),
+        );
+        out.insert(
+            "rule".into(),
+            Value::Array(
+                self.rules
+                    .iter()
+                    .map(|rule| Value::String(rule.to_string()))
+                    .collect(),
+            ),
+        );
         out.insert("hosts".into(), Value::Object(self.hosts.clone()));
         for (name, section) in self.sections() {
             out.insert(name.into(), Value::Object(section.clone()));
@@ -483,14 +477,6 @@ impl RawConfig {
             out.insert(key.clone(), value.clone());
         }
         Value::Object(out)
-    }
-
-    pub fn to_json(&self) -> Value {
-        self.json_with(true)
-    }
-
-    pub fn to_json_light(&self) -> Value {
-        self.json_with(false)
     }
 }
 

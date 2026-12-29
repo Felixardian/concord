@@ -1471,19 +1471,19 @@ func TestStartupExitNodeAppliesBeforeFirstRunningDigest(t *testing.T) {
 		t.Fatalf("first Running digest exit_node = %q, want %q", firstRunning.ExitNode, "p1")
 	}
 
-	// A succeeding runtime clear followed by another digest must not re-apply startup exit node.
-	if err := n.backend.setExitNode(context.Background(), ""); err != nil {
-		t.Fatalf("runtime clear failed: %v", err)
-	}
+	// Another digest of the same login must not apply it again.
+	mu.Lock()
+	activeExit = ""
+	mu.Unlock()
 	n.digestChanged()
-	waitNetmap(t, "the runtime clear", func() bool {
+	waitNetmap(t, "the cleared exit node", func() bool {
 		var d digest
 		return json.Unmarshal([]byte(testLastNetmap()), &d) == nil && d.State == ipn.Running.String() && d.ExitNode == ""
 	})
 	mu.Lock()
 	defer mu.Unlock()
-	if len(applied) != 2 || applied[0] != "100.64.0.10" || applied[1] != "" {
-		t.Fatalf("applied exit nodes = %v, want [100.64.0.10 \"\"]", applied)
+	if len(applied) != 1 || applied[0] != "100.64.0.10" {
+		t.Fatalf("applied exit nodes = %v, want [100.64.0.10]", applied)
 	}
 }
 

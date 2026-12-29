@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    EngineStatus, FindProcessMode, Issue, Json, LogLevel, Network, Output, ProfileRef, TunnelMode,
+    EngineStatus, FindProcessMode, Issue, LogLevel, Network, Output, ProfileRef, TunnelMode,
     Warning,
 };
 
@@ -60,10 +60,6 @@ dto! {
         pub mitm: bool,
         pub ech: bool,
         pub system_stack: bool,
-        /// A `whole` apply holds the file to the `sha256` it gives. A core without this
-        /// field ignores the digest.
-        #[serde(default)]
-        pub checks_profile_sha256: bool,
     }
 
     pub struct HelloResult {
@@ -166,22 +162,16 @@ dto! {
 
     /// What a replay takes from the platform at this start. Nothing here is saved: an absent or
     /// empty value leaves the controller closed, the loopback credential cleared and no CA
-    /// trusted, whatever an earlier apply or replay gave.
+    /// trusted, whatever an earlier apply or replay gave. The controller's address and origins are
+    /// for a host that has saved nothing yet and starts from its legacy setup; a saved apply
+    /// keeps its own.
     #[derive(Default)]
     pub struct PlatformInput {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub secret: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub host_credential: Option<String>,
+        #[serde(flatten)]
+        pub host: HostSettings,
         /// As `Options.mitmTrustedCa`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub mitm_trusted_ca: Option<String>,
-        /// Where the controller listens and which origins may call it, for a host that has
-        /// saved nothing yet and starts from its legacy setup; a saved apply keeps its own.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub external_controller: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub external_controller_cors: Option<ControllerCorsPatch>,
     }
 
     /// Ports of the node's own tailnet addresses, each leading to the same port of loopback.
@@ -193,8 +183,8 @@ dto! {
         pub udp: Vec<i64>,
     }
 
-    /// The settings only a host gives a core it drives; each means what the field of the
-    /// same name in `ConfigPatchParams` means, and an absent one keeps the value in force.
+    /// The settings only a host gives a core it drives. In an apply or a patch, an absent one
+    /// keeps the value in force.
     #[derive(Default)]
     pub struct HostSettings {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +193,10 @@ dto! {
         pub secret: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub external_controller_cors: Option<ControllerCorsPatch>,
+        /// The `user:password` the host's own requests carry to the mixed, HTTP and SOCKS
+        /// listeners over loopback. It passes `authentication`, names no `in-user`, and MITM
+        /// never takes those connections. Empty, or without a user or a password, clears it; a
+        /// config apply keeps it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub host_credential: Option<String>,
     }
@@ -254,9 +248,6 @@ dto! {
 
     pub struct ConfigApplyResult {
         pub warnings: Vec<Warning>,
-        /// The SHA-256 of the profile a host's apply saved.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub digest: Option<String>,
     }
 
     pub struct TunPatch {
@@ -305,23 +296,13 @@ dto! {
         pub ipv6: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tcp_concurrent: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub external_controller: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub secret: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub external_controller_cors: Option<ControllerCorsPatch>,
+        #[serde(flatten)]
+        pub host: HostSettings,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub unified_delay: Option<bool>,
         /// `user:password` lines.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub authentication: Option<Vec<String>>,
-        /// The `user:password` the host's own requests carry to the mixed, HTTP and SOCKS
-        /// listeners over loopback. It passes `authentication`, names no `in-user`, and MITM
-        /// never takes those connections. Empty, or without a user or a password, clears it; a
-        /// config apply keeps it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub host_credential: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub geo_auto_update: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -345,19 +326,6 @@ dto! {
         pub key: String,
         #[serde(default)]
         pub output: Output,
-    }
-
-    pub struct ProfileParams {
-        pub profile: ProfileRef,
-    }
-
-    pub struct ProfileInspect {
-        pub config: Json,
-        pub digest: String,
-        pub match_rules: Vec<String>,
-        pub proxies: u64,
-        pub proxy_groups: u64,
-        pub rules: u64,
     }
 }
 

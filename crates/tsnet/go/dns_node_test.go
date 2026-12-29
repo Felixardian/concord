@@ -803,6 +803,50 @@ func TestSetConfigHookPublishesOnlyInstalledConfigs(t *testing.T) {
 	}
 }
 
+func TestANodeWithoutTheSystemsDNSStillReportsItsTailnetOnEveryPlatform(t *testing.T) {
+	for _, goos := range []string{"ios", "android", "darwin", "linux", "windows"} {
+		t.Run(goos, func(t *testing.T) {
+			testReset()
+			osConfig, err := dns.NewNoopManager()
+			if err != nil {
+				t.Fatal(err)
+			}
+			bus := eventbus.New()
+			t.Cleanup(bus.Close)
+			manager := dns.NewManager(func(string, ...any) {}, osConfig, health.NewTracker(bus),
+				tsdial.NewDialer(netmon.NewStatic()), nil, nil, goos, bus)
+			t.Cleanup(func() { manager.Down() })
+			n := &node{cb: testCallbacks(), gate: newGate(), digestDue: make(chan struct{}, 1)}
+			t.Cleanup(n.gate.close)
+			n.attachDNSConfigHook(manager)
+
+			setErr := manager.Set(dns.Config{
+				AcceptDNS:     true,
+				SearchDomains: []dnsname.FQDN{"tail.example."},
+				Routes: map[dnsname.FQDN][]*dnstype.Resolver{
+					"tail.example.": nil,
+					"corp.example.": {{Addr: "10.1.0.53"}},
+				},
+				Hosts: map[dnsname.FQDN][]netip.Addr{
+					"phone.tail.example.": {netip.MustParseAddr("100.64.0.2")},
+				},
+			})
+			sent, err := n.emitDigestIfChanged(nil, tailnet(), &ipn.Prefs{CorpDNS: true, RouteAll: true})
+			if setErr != nil || err != nil {
+				t.Fatalf("set: %v, digest: %v", setErr, err)
+			}
+			var got digest
+			if err := json.Unmarshal(sent, &got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Peers) != 2 || got.MagicDNSSuffix != "tail.example" ||
+				!slices.Equal(got.DNS.Local, []string{"tail.example"}) || !slices.Equal(got.DNS.Forward, []string{"corp.example"}) {
+				t.Fatalf("digest: %s", sent)
+			}
+		})
+	}
+}
+
 func TestAPeerGetsAtMost256QueriesInFlightAndTheRestAreRefusedAtOnce(t *testing.T) {
 	const inFlight = 256
 	_, _, manager := startDNSNode(t)

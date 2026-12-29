@@ -42,7 +42,7 @@ pub mod yaml;
 
 pub type Map = serde_json::Map<String, serde_json::Value>;
 
-pub use base::{ProfileBase, ProfileOutbound, is_match_rule, profile_base};
+pub use base::{ProfileOutbound, is_match_rule};
 pub use error::{ConfigError, Result};
 pub use mitm::MitmDef;
 pub use profile::{LoadOptions, Profile, load, load_raw, load_str};

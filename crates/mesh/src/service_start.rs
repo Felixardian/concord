@@ -105,11 +105,6 @@ impl TailscaleSpec {
     pub(crate) fn disarm_stage(&self) {
         self.token.guard.disarm();
     }
-
-    /// A later `config.apply` carrying the persisted exit-node change then reuses the running node.
-    pub(crate) fn update_exit_node(&mut self, exit_node: &str) {
-        self.token.identity.config.exit_node = exit_node.to_string();
-    }
 }
 
 /// What an admitted plan did. The plan holds the commit right, so its goal is never stale.

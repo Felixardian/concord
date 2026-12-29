@@ -151,7 +151,6 @@ pub struct ProfileFile {
 #[derive(Debug)]
 pub struct Installed {
     pub warnings: Vec<crate::views::WarningView>,
-    pub digest: Option<String>,
 }
 
 pub struct SetupRequest {

@@ -137,16 +137,13 @@ impl Control {
             ApplySource::Fallback { reason, setup } => (ProfileSource::Fallback { reason }, setup),
             ApplySource::Replay(ReplaySource { platform, legacy }) => {
                 let PlatformInput {
-                    secret,
-                    host_credential,
+                    host,
                     mitm_trusted_ca,
-                    external_controller,
-                    external_controller_cors,
                 } = platform;
                 let setup = ApplySetup {
                     host: Some(HostSettings {
-                        host_credential: Some(host_credential.unwrap_or_default()),
-                        secret: secret.filter(|secret| !secret.is_empty()),
+                        host_credential: Some(host.host_credential.unwrap_or_default()),
+                        secret: host.secret.filter(|secret| !secret.is_empty()),
                         ..HostSettings::default()
                     }),
                     options: Options {
@@ -165,8 +162,8 @@ impl Control {
                         }),
                         tailscale_inbound: (inbound.tcp, inbound.udp),
                         controller: ControllerPatch {
-                            address: external_controller,
-                            cors: external_controller_cors.map(controller_cors),
+                            address: host.external_controller,
+                            cors: host.external_controller_cors.map(controller_cors),
                             secret: None,
                         },
                     }
@@ -194,11 +191,7 @@ impl Control {
         let admission = PeerAdmission {
             host_ports: self.host_peer_ports(params.tailscale_inbound)?,
             keep_listener_settings,
-            host_controller: ControllerPatch {
-                address: host.external_controller,
-                cors: host.external_controller_cors.map(controller_cors),
-                secret: host.secret,
-            },
+            host_controller: controller_patch(host),
         };
         let installed = self
             .engine
@@ -222,7 +215,6 @@ impl Control {
                 .into_iter()
                 .map(convert::warning)
                 .collect(),
-            digest: installed.digest,
         })
     }
 
@@ -284,7 +276,10 @@ impl Control {
         params: ConfigPatchParams,
     ) -> Result<ChangeSeq, ApiError> {
         let ticket = self.life_ticket()?;
+        let mut host = params.host;
         let request = UpdateRequest {
+            host_credential: host.host_credential.take(),
+            controller: controller_patch(host),
             general: GeneralPatch {
                 tun: params.tun.map(|tun| EngineTunPatch {
                     enable: tun.enable,
@@ -307,13 +302,7 @@ impl Control {
                 geo_update_interval: params.geo_update_interval.map(hours).transpose()?,
                 geox_url: geo_links(params.geox_url)?,
             },
-            host_credential: params.host_credential,
             options: params.options.map(core_options),
-            controller: ControllerPatch {
-                address: params.external_controller,
-                cors: params.external_controller_cors.map(controller_cors),
-                secret: params.secret,
-            },
         };
         self.require_configured()?;
         self.commit_config_update(ticket, Origin::Host, request)
@@ -372,6 +361,14 @@ impl Control {
             .await
             .map_err(data_error)?;
         self.text_result(params.output, text)
+    }
+}
+
+fn controller_patch(host: HostSettings) -> ControllerPatch {
+    ControllerPatch {
+        address: host.external_controller,
+        cors: host.external_controller_cors.map(controller_cors),
+        secret: host.secret,
     }
 }
 

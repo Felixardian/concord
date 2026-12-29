@@ -120,7 +120,7 @@ fn route_chains(leaf: &Leaf, groups: Hops) -> (Chain, Chain) {
     (chain.into(), provider_chain.into())
 }
 
-pub fn load_balancer_exit(group: &str) -> String {
+fn load_balancer_exit(group: &str) -> String {
     format!("{group:?} LoadBalance ")
 }
 

@@ -1435,7 +1435,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         drop(ok_store);
     }
 
-    // 5. ruleSet.compile rejects hard-linked local file and reads single-link file.
+    // 5. ruleSet.inspect rejects hard-linked local file and reads single-link file.
     let rules_dir = dir.path().join("providers/rules");
     std::fs::create_dir_all(&rules_dir).unwrap();
     let rule_body = "payload:\n  - example.com\n";
@@ -1448,12 +1448,12 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
     std::fs::write(rules_dir.join("ok.yaml"), rule_body).unwrap();
     assert!(
         engine
-            .compile_rule_set("hard.yaml", "", false)
+            .inspect_rule_set("hard.yaml", "", false)
             .await
             .is_err(),
-        "compile_rule_set must reject hard link when elevated"
+        "inspect_rule_set must reject hard link when elevated"
     );
-    assert!(engine.compile_rule_set("ok.yaml", "", false).await.is_ok());
+    assert!(engine.inspect_rule_set("ok.yaml", "", false).await.is_ok());
 
     // 6. RuleProviders initial/pull reject hard-linked file and post-init symlink-parent swap.
     let rp_sub = dir.path().join("rp/sub");
@@ -1469,6 +1469,7 @@ async fn elevated_engine_callers_reject_hard_links_and_symlink_parents() {
         interval: 0,
         fallback: Vec::new(),
         path_in_bundle: String::new(),
+        from_module: false,
         raw: Default::default(),
     };
     let rp_store = Arc::new(RuleSetStore::new());
@@ -2674,7 +2675,10 @@ async fn a_rule_set_of_undeclared_behavior_serves_as_an_ip_list() {
     .await;
     let read = || {
         let view = engine.providers().get("any").unwrap();
-        let ProviderHolds::Rules { behavior, format } = view.holds else {
+        let ProviderHolds::Rules {
+            behavior, format, ..
+        } = view.holds
+        else {
             panic!("{view:?}");
         };
         (behavior, format, view.count)
@@ -2840,4 +2844,53 @@ async fn memory_stats_follow_the_live_tun_generation() {
     state.tun.close().await;
     drop(state);
     engine.shutdown().await;
+}
+
+fn load_error(engine: &Engine, name: &str) -> Option<String> {
+    match engine.providers().get(name).unwrap().holds {
+        ProviderHolds::Rules { load_error, .. } => load_error,
+        holds => panic!("{holds:?}"),
+    }
+}
+
+async fn eventually(met: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !met() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_rule_set_that_never_loaded_tells_why_until_it_loads() {
+    let refusing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = refusing.local_addr().unwrap().port();
+    drop(refusing);
+    let (engine, _, home) = running(&format!(
+        "rule-providers:\n  gone: {{type: file, behavior: ipcidr, format: text, path: gone.txt}}\n  \
+         broken: {{type: file, behavior: ipcidr, format: mrs, path: broken.mrs}}\n  \
+         down: {{type: http, behavior: ipcidr, format: text, path: down.txt, \
+         url: 'http://127.0.0.1:{port}/down.txt'}}\nrules:\n  - MATCH,DIRECT\n"
+    ))
+    .await;
+    eventually(|| {
+        ["gone", "broken", "down"]
+            .iter()
+            .all(|name| load_error(&engine, name).is_some_and(|reason| !reason.is_empty()))
+    })
+    .await;
+    let missing = load_error(&engine, "broken");
+    std::fs::write(home.path().join("broken.mrs"), "not one").unwrap();
+    engine.providers().update("broken").await.unwrap_err();
+    assert_ne!(load_error(&engine, "broken"), missing);
+
+    let path = home.path().join("gone.txt");
+    std::fs::write(&path, "10.0.0.0/8\n").unwrap();
+    eventually(|| engine.providers().get("gone").unwrap().count == 1).await;
+    assert_eq!(load_error(&engine, "gone"), None);
+    std::fs::remove_file(&path).unwrap();
+    engine.providers().update("gone").await.unwrap_err();
+    assert_eq!(load_error(&engine, "gone"), None, "it has rules to match");
 }

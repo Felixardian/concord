@@ -218,7 +218,7 @@ mod control {
     use async_trait::async_trait;
     use tokio::sync::watch;
 
-    /// Upper bound on a single runtime control call (`setExitNode`, `logout`, `ping`, `traffic`).
+    /// Upper bound on a single runtime control call (`logout`, `ping`, `traffic`).
     pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// Converts a duration to non-zero milliseconds for wire `timeout_ms` fields.
@@ -304,8 +304,6 @@ mod control {
 
         /// Bumps whenever `status` may have changed (excluding live traffic counters).
         fn changes(&self) -> watch::Receiver<u64>;
-
-        async fn set_exit_node(&self, exit_node: &str) -> io::Result<()>;
 
         async fn logout(&self) -> io::Result<()>;
 

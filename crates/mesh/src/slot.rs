@@ -24,8 +24,7 @@ pub(crate) use crate::slot_view::{
     TunnelUpdate, ViewPermit, ViewStatus,
 };
 use crate::slot_view::{
-    ClosePlan, NodeIdentity, SlotEffect, SlotPhase, StepOutcome, TunnelState, advance_target_ver,
-    bump_watch,
+    ClosePlan, SlotEffect, SlotPhase, StepOutcome, TunnelState, advance_target_ver, bump_watch,
 };
 use crate::tailnet::Tailnet;
 use crate::tunnel::Tunnel;
@@ -355,12 +354,10 @@ impl SlotState {
     fn prepare_same_slot_commit(
         &mut self,
         target: CommitTarget,
-        [current, candidate]: [&NodeIdentity; 2],
         lease: &AtomicBool,
         env: &DialEnv,
         opts: &SockOpts,
     ) -> (SameSlotDecision, bool, Retired) {
-        let can_keep = current == candidate;
         match &self.phase {
             SlotPhase::Retired { .. } => (SameSlotDecision::Terminal, false, Retired::default()),
             SlotPhase::Closing { attempt, .. } => (
@@ -369,7 +366,7 @@ impl SlotState {
                 Retired::default(),
             ),
             SlotPhase::Sealed { .. } => (SameSlotDecision::Ready, false, Retired::default()),
-            SlotPhase::Active { gen_env, .. } if can_keep && target == CommitTarget::Running => {
+            SlotPhase::Active { gen_env, .. } if target == CommitTarget::Running => {
                 gen_env.swap(env, opts);
                 self.consume_lease(lease);
                 (SameSlotDecision::Kept, false, Retired::default())
@@ -386,7 +383,7 @@ impl SlotState {
                     revoked,
                 )
             }
-            SlotPhase::Stopped { .. } if can_keep && target == CommitTarget::Stopped => {
+            SlotPhase::Stopped { .. } if target == CommitTarget::Stopped => {
                 self.consume_lease(lease);
                 (SameSlotDecision::Kept, false, Retired::default())
             }
