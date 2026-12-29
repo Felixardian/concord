@@ -1249,10 +1249,7 @@ mod tests {
                     max_connections: 1,
                     ..SingMuxOptions::default()
                 };
-                opts.brutal = Some(concord_transport::Brutal {
-                    send_bps: 1000,
-                    receive_bps: 1000,
-                });
+                opts.brutal = Some(1000);
                 let brutal_client = SingMuxClient::with_windows(
                     opts,
                     make_dial(

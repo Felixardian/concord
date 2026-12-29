@@ -385,6 +385,5 @@ fn config_errors_do_not_need_a_network() {
     ));
     opts.certificate = None;
     opts.private_key = None;
-    let connector = TlsConnector::new(opts, trust).unwrap();
-    assert_eq!(connector.backend(), crate::Backend::Reality);
+    assert!(TlsConnector::new(opts, trust).is_ok());
 }

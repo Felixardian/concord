@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio_util::task::AbortOnDropHandle;
 
 use config::{Draw, Mode, SessionIds, Settings, effective_mode, session_id_generator};
-pub use config::{XhttpOptions, XhttpReuse, XhttpSide};
+pub use config::{XhttpClientOptions, XhttpOptions, XhttpReuse, XhttpSide};
 use h1::Chunked;
 use packet_up::{Launcher, PacketUp};
 use request::RequestFactory;
@@ -38,12 +38,6 @@ pub use h3::QuicDialFn;
 pub enum XhttpDial {
     Tcp(DialFn),
     Quic(QuicDialFn),
-}
-
-impl From<DialFn> for XhttpDial {
-    fn from(dial: DialFn) -> Self {
-        Self::Tcp(dial)
-    }
 }
 
 pub(crate) type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
@@ -113,10 +107,14 @@ fn side(
 ) -> io::Result<Side> {
     let XhttpSide {
         http1,
-        keep_alive_period: period,
         stream_window,
         ..
     } = opts.side;
+    let period = opts
+        .side
+        .reuse
+        .as_ref()
+        .map_or(0, |reuse| reuse.h_keep_alive_period);
     let (tasks, resets) = (tasks.clone(), resets.clone());
     let make: Maker = match dial {
         XhttpDial::Tcp(dial) => Arc::new(move || {
@@ -141,7 +139,7 @@ fn side(
 impl XhttpClient {
     pub fn with_windows(
         opts: XhttpOptions,
-        dial: impl Into<XhttpDial>,
+        dial: XhttpDial,
         download: Option<XhttpDownload>,
         tasks: Tasks,
         windows: Option<concord_common::H2WindowLimit>,
@@ -176,7 +174,7 @@ impl XhttpClient {
                 build(opts, download.dial)
             })
             .transpose()?;
-        let up = build(opts, dial.into())?;
+        let up = build(opts, dial)?;
         Ok(Arc::new(XhttpClient {
             mode,
             settings,
@@ -635,12 +633,15 @@ mod tests {
                 reuse: Some(XhttpReuse::default()),
                 ..XhttpSide::default()
             },
-            mode: "packet-up".into(),
+            request: XhttpClientOptions {
+                mode: "packet-up".into(),
+                ..XhttpClientOptions::default()
+            },
             ..XhttpOptions::default()
         };
         let client = XhttpClient::with_windows(
             opts,
-            dial,
+            XhttpDial::Tcp(dial),
             None,
             Tasks::current(Default::default(), Default::default()),
             None,
@@ -716,11 +717,15 @@ mod tests {
                 path: "/xh".into(),
                 ..XhttpSide::default()
             },
-            mode: mode.into(),
+            request: XhttpClientOptions {
+                mode: mode.into(),
+                ..XhttpClientOptions::default()
+            },
             ..XhttpOptions::default()
         };
         let tasks = Tasks::current(Default::default(), Default::default());
-        let client = XhttpClient::with_windows(opts, dial, None, tasks, None).unwrap();
+        let client =
+            XhttpClient::with_windows(opts, XhttpDial::Tcp(dial), None, tasks, None).unwrap();
         (client, tracked, posted_rx)
     }
 

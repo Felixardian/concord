@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::wire::{Defrag, UdpHeader, parse_udp, put_udp_header, udp_header_len};
-use crate::quic::InboxSlot;
+use crate::quic::{InboxSlot, datagram_error};
 use crate::util::lock;
 
 const QUEUE: usize = 64;
@@ -108,12 +108,7 @@ impl Hy1Packets {
     fn send_datagram(&self, datagram: Vec<u8>) -> io::Result<()> {
         self.conn
             .send_datagram(Bytes::from(datagram))
-            .map_err(|err| match err {
-                quinn::SendDatagramError::TooLarge => {
-                    io::Error::new(io::ErrorKind::InvalidInput, "datagram too large")
-                }
-                other => io::Error::other(other),
-            })
+            .map_err(datagram_error)
     }
 
     fn send(&self, payload: &[u8], dst: &Address) -> io::Result<()> {

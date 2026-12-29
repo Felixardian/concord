@@ -23,9 +23,8 @@ proto::DEFAULT_BATCH_MS 16  # sing-box's daemon sends each batch as soon as one 
 proto::DEFAULT_CREDIT 4  # equals the FlClash host's `_initialCredit` and Kotlin `INITIAL_CREDIT` (FlClash `lib/core/api/core_client.dart`); equality is a coupling, not a basis, and neither side derives 4 (no reference has batch credit).
 proto::MAX_MESSAGE 67108864  # equals the frame limit of the FlClash host's codec; equality is a coupling, and neither side derives 64 MiB from the largest message it must carry.
 proxy::hysteria::DATAGRAM_FRAME 1200  # Advertised max_datagram_frame_size 1200, chosen for Hysteria 1 server interop; mihomo's quic-go advertises 16383 (`internal/wire/datagram_frame.go:14`, `connection.go:351`)
-proxy::mieru::packet::OUT_QUEUE 32  # Per-session outgoing queue 32 on the packet underlay; Concord's own, no reference found
 proxy::mieru::underlay::BATCH 16  # Frames coalesced per stream-underlay write 16; Concord's own, no reference found
-proxy::mieru::underlay::OUT_QUEUE 32  # Stream underlay outgoing frame queue 32; Concord's own, no reference found
+proxy::mieru::underlay::OUT_QUEUE 32  # Outgoing frame queue 32, per stream underlay and per packet session; Concord's own, no reference found
 proxy::server::hysteria2::realm::MAX_PUNCH_ATTEMPTS 64  # Retracted unsupported C: concurrent punch responders per listener (`crates/proxy/src/server/hysteria2/realm/punch_socket.rs:80`); no upstream reference fixes 64.
 proxy::server::inner::PIPE 65536  # Retracted unsupported B: mihomo uses unbuffered N.Pipe (`listener/inner/tcp.go:26`) and `proxy::server::mux` only uses 64 KiB duplex in tests; needs an inner-pipe buffering basis.
 proxy::server::inner::UDP_INBOX 128  # Retracted unsupported C: per-flow drop-on-full UDP reply queue (`crates/proxy/src/server/inner.rs`); self-analogy to `proxy::shadowquic::udp::INBOX` does not fix 128.

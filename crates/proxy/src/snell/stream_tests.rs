@@ -80,9 +80,9 @@ async fn reads_with_any_buffer<E: Encode, D: Decode>(codecs: impl Fn() -> (E, D)
         let (sealer, opener) = codecs();
         let mut stream = SnellStream::with_codecs(near, sealer, opener);
         assert!(read_with(&mut stream, sizes).await.unwrap() == expected);
-        assert_eq!(stream.incoming.input.capacity(), 0);
+        assert_eq!(stream.incoming.frames.input.capacity(), 0);
         if sizes.len() == 1 && sizes[0] > MAX_CHUNK {
-            assert!(stream.incoming.plain.capacity() < 700);
+            assert!(stream.incoming.frames.plain.capacity() < 700);
         }
     }
 }
@@ -145,15 +145,15 @@ async fn an_idle_stream_holds_no_read_buffer_and_half_a_frame_keeps_it() {
     stream.read_exact(&mut got).await.unwrap();
     assert_eq!(&got, b"hello");
     waits(&mut stream).await;
-    assert_eq!(stream.incoming.input.capacity(), 0);
-    assert_eq!(stream.incoming.plain.capacity(), 0);
+    assert_eq!(stream.incoming.frames.input.capacity(), 0);
+    assert_eq!(stream.incoming.frames.plain.capacity(), 0);
 
     wire.clear();
     sealer.seal_chunk(&mut wire, b"again").unwrap();
     let (half, rest) = wire.split_at(25);
     far.write_all(half).await.unwrap();
     waits(&mut stream).await;
-    assert!(!stream.incoming.input.is_empty());
+    assert!(!stream.incoming.frames.input.is_empty());
     far.write_all(rest).await.unwrap();
     stream.read_exact(&mut got).await.unwrap();
     assert_eq!(&got, b"again");

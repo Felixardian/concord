@@ -12,13 +12,10 @@ use rustls::{
 };
 
 use crate::ciphers::{RecordOpener, Scheme, Tls12GcmSeal};
+use crate::error::invalid_data;
 
 pub(super) fn tls_error(err: rustls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, err)
-}
-
-pub(super) fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 fn key_iv(secrets: ConnectionTrafficSecrets) -> io::Result<(AeadKey, Iv)> {
@@ -26,7 +23,7 @@ fn key_iv(secrets: ConnectionTrafficSecrets) -> io::Result<(AeadKey, Iv)> {
         ConnectionTrafficSecrets::Aes128Gcm { key, iv }
         | ConnectionTrafficSecrets::Aes256Gcm { key, iv }
         | ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => Ok((key, iv)),
-        _ => Err(invalid("tls: cipher suite has no record layer")),
+        _ => Err(invalid_data("tls: cipher suite has no record layer")),
     }
 }
 
@@ -39,7 +36,7 @@ fn tls12_iv(suite: &Tls12CipherSuite, iv: &Iv) -> io::Result<(Vec<u8>, Vec<u8>)>
     let explicit = iv.get(shape.fixed_iv_len..shape.fixed_iv_len + shape.explicit_nonce_len);
     match (fixed, explicit) {
         (Some(fixed), Some(explicit)) => Ok((fixed.to_vec(), explicit.to_vec())),
-        _ => Err(invalid("tls: short iv")),
+        _ => Err(invalid_data("tls: short iv")),
     }
 }
 

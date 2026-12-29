@@ -63,14 +63,7 @@ pub(crate) fn generate(method: &str, length: usize) -> String {
         return String::new();
     }
     match method {
-        "tokenish" => {
-            let text = tokenish(i64::try_from(length).unwrap_or(i64::MAX));
-            if text.is_empty() {
-                "X".repeat(length)
-            } else {
-                text
-            }
-        }
+        "tokenish" => tokenish(i64::try_from(length).unwrap_or(i64::MAX)),
         _ => "X".repeat(length),
     }
 }

@@ -34,19 +34,10 @@ fn warn_once(requested: ClientFingerprint, warning: &str) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Backend {
-    Rustls,
-    Boring,
-    Reality,
-    Jls,
-}
-
 enum Engine {
     Rustls(Arc<ClientConfig>),
     Boring(BoringConnector),
-    Reality(RealityClient),
-    Jls(RealityClient),
+    Tls13(RealityClient),
 }
 
 /// Built once per node; `connect` is the only per-connection work.
@@ -116,7 +107,7 @@ impl TlsConnector {
             }
             return Ok(Self {
                 server_name,
-                engine: Engine::Jls(RealityClient::jls(&options, trust)?),
+                engine: Engine::Tls13(RealityClient::jls(&options, trust)?),
                 fingerprint: options.client_fingerprint,
                 ech: None,
                 retry: EchRetry::default(),
@@ -143,7 +134,7 @@ impl TlsConnector {
             )?;
             return Ok(Self {
                 server_name,
-                engine: Engine::Reality(client),
+                engine: Engine::Tls13(client),
                 fingerprint: options.client_fingerprint,
                 ech: None,
                 retry: EchRetry::default(),
@@ -152,8 +143,7 @@ impl TlsConnector {
 
         let requested = options
             .client_fingerprint
-            .map(ClientFingerprint::resolve_random)
-            .filter(|fp| *fp != ClientFingerprint::None);
+            .map(ClientFingerprint::resolve_random);
         if let Some(requested) = requested {
             let (used, warning) = requested.effective();
             if let Some(warning) = warning {
@@ -221,15 +211,6 @@ impl TlsConnector {
             ech: None,
             retry: EchRetry::default(),
         })
-    }
-
-    pub fn backend(&self) -> Backend {
-        match self.engine {
-            Engine::Rustls(_) => Backend::Rustls,
-            Engine::Boring(_) => Backend::Boring,
-            Engine::Reality(_) => Backend::Reality,
-            Engine::Jls(_) => Backend::Jls,
-        }
     }
 
     /// The fingerprint the hello follows, `None` for the plain rustls hello.
@@ -391,9 +372,7 @@ impl TlsConnector {
             )),
             Engine::Boring(connector) if aligned => connector.connect(name, io).await?,
             Engine::Boring(connector) => connector.connect_buffered(name, io).await?,
-            Engine::Reality(client) | Engine::Jls(client) => {
-                TlsConn::Tls13(Box::new(client.connect(io, &name).await?))
-            }
+            Engine::Tls13(client) => TlsConn::Tls13(Box::new(client.connect(io, &name).await?)),
         };
         if !aligned {
             conn.set_unaligned();

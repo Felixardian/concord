@@ -640,7 +640,7 @@ async fn stream_error(wire: Vec<u8>) -> io::Error {
 async fn the_brutal_exchange_asks_sing_mux_by_its_reserved_name() {
     let (near, mut far) = peer_sends([&[0, 1][..], &7u64.to_be_bytes()].concat()).await;
     let session = OneStream(std::sync::Mutex::new(Some(near)));
-    assert_eq!(super::brutal_exchange(&session, 5).await.unwrap(), 7);
+    super::brutal_exchange(&session, 5).await.unwrap();
     let mut sent = Vec::new();
     far.read_to_end(&mut sent).await.unwrap();
     let wire = [

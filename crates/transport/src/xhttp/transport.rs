@@ -34,7 +34,7 @@ pub(crate) type Pending = BoxFuture<'static, io::Result<(u16, BoxRead)>>;
 pub(crate) struct H2Transport {
     dial: DialFn,
     tasks: Tasks,
-    keep_alive: Option<Duration>,
+    keep_alive: Duration,
     windows: Option<concord_common::H2WindowLimit>,
     stream_window: u32,
     slot: ClientSlot,
@@ -49,7 +49,7 @@ impl H2Transport {
             &self.dial,
             &builder,
             &self.tasks,
-            self.keep_alive,
+            Some(self.keep_alive),
             Some(&self.resets),
             scope,
         );
@@ -131,11 +131,11 @@ impl Transport {
         Arc::new(Self::H3(H3Transport::new(dial, tasks)))
     }
 
-    /// `period` is `h-keep-alive-period`: 0 keeps Chrome's 45 s, negative turns pings off.
+    /// `period` is `h-keep-alive-period`: 0 keeps Chrome's 45 s.
     pub fn within(
         http1: bool,
         dial: DialFn,
-        period: i64,
+        period: u32,
         tasks: Tasks,
         windows: Option<concord_common::H2WindowLimit>,
         stream_window: u32,
@@ -145,9 +145,8 @@ impl Transport {
             return Arc::new(Transport::H1(H1Transport::new(dial)));
         }
         let keep_alive = match period {
-            0 => Some(CHROME_H2_KEEP_ALIVE),
-            p if p < 0 => None,
-            p => Some(Duration::from_secs(p.unsigned_abs())),
+            0 => CHROME_H2_KEEP_ALIVE,
+            period => Duration::from_secs(period.into()),
         };
         Arc::new(Transport::H2(H2Transport {
             dial,

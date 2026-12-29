@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
 use rustls::ClientConnection;
@@ -11,7 +11,7 @@ use tokio::time::{Instant, sleep_until};
 
 use super::config::Config;
 use super::data::{DataKey, Keys};
-use super::keys::{ClientRecord, Credentials, parse_server};
+use super::keys::{ClientRecord, Credentials, KeyMaterial, parse_server};
 use super::link::{LENGTH_PREFIX, Link, Reader};
 use super::push::{AUTH_PENDING_MAX, Inbox, Message, PUSH_REQUEST, PushReply};
 use super::reliable::Reliable;
@@ -20,18 +20,20 @@ use super::wire::{
     HARD_RESET_SERVER_V2, HEADER_LEN, SOFT_RESET, SessionId, is_control, next_key_id, opcode,
 };
 use super::wrap::Replay;
+use crate::util::unix_secs;
 
 const RETRANSMIT: Duration = Duration::from_secs(1);
 const TLS_CHUNK: usize = 1100;
 const REKEY_TIMEOUT: Duration = Duration::from_secs(30);
 const PROMOTE_AFTER: Duration = Duration::from_secs(60);
 
-pub(super) enum Input {
-    Reader(Reader),
-    Queue(mpsc::Receiver<Vec<u8>>),
+/// Where control packets come from: the server reader, or the data path once it owns that reader.
+enum Input<'a> {
+    Reader(&'a mut Reader),
+    Queue(&'a mut mpsc::Receiver<Vec<u8>>),
 }
 
-impl Input {
+impl Input<'_> {
     async fn next(&mut self, out: &mut Vec<Vec<u8>>) -> io::Result<()> {
         match self {
             Input::Reader(reader) => {
@@ -60,12 +62,6 @@ impl Input {
     }
 }
 
-fn unix_time() -> u32 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
-}
-
 fn timed_out(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, format!("OpenVPN {what} timed out"))
 }
@@ -85,11 +81,10 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 }
 
 /// The control channel of one tunnel, owned by a single task: the reliable layer, the
-/// wrapper, the TLS session of the current key epoch and the pushed options.
+/// wrapper and the TLS session of the current key epoch.
 pub(super) struct Control {
     config: Arc<Config>,
     link: Arc<Link>,
-    input: Input,
     reliable: Reliable,
     replay: Replay,
     send_pid: u32,
@@ -99,9 +94,7 @@ pub(super) struct Control {
     inbox: Inbox,
     username: String,
     password: String,
-    push: Option<PushReply>,
     reset: Option<(ControlPacket, Instant)>,
-    keys: Option<Arc<ArcSwap<Keys>>>,
     raw: Vec<Vec<u8>>,
 }
 
@@ -111,7 +104,7 @@ pub(super) struct Established {
 }
 
 impl Control {
-    pub(super) fn new(config: Arc<Config>, link: Arc<Link>, reader: Reader) -> Control {
+    pub(super) fn new(config: Arc<Config>, link: Arc<Link>) -> Control {
         let mut local = SessionId::default();
         rand::fill(&mut local);
         Control {
@@ -120,30 +113,14 @@ impl Control {
             password: config.password.clone(),
             config,
             link,
-            input: Input::Reader(reader),
             replay: Replay::default(),
             send_pid: 0,
             send_time: 0,
             retransmit_at: None,
             tls: None,
             inbox: Inbox::default(),
-            push: None,
             reset: None,
-            keys: None,
             raw: Vec::new(),
-        }
-    }
-
-    /// Hands the server reader to the data path; control packets then come through `queue`.
-    pub(super) fn attach(
-        &mut self,
-        keys: Arc<ArcSwap<Keys>>,
-        queue: mpsc::Receiver<Vec<u8>>,
-    ) -> Option<Reader> {
-        self.keys = Some(keys);
-        match std::mem::replace(&mut self.input, Input::Queue(queue)) {
-            Input::Reader(reader) => Some(reader),
-            Input::Queue(_) => None,
         }
     }
 
@@ -158,7 +135,8 @@ impl Control {
                     ));
                 }
                 if self.send_time == 0 {
-                    self.send_time = unix_time();
+                    let now = unix_secs(SystemTime::now());
+                    self.send_time = u32::try_from(now).unwrap_or(u32::MAX);
                 }
                 self.send_pid += 1;
                 wrap.seal(&header, self.send_pid, self.send_time, &plain)?
@@ -299,12 +277,12 @@ impl Control {
 
     /// Waits for packets from the server, the retransmit timer or `deadline`, takes in what
     /// arrived and answers it.
-    async fn pump(&mut self, deadline: Option<Instant>) -> io::Result<()> {
+    async fn pump(&mut self, input: &mut Input<'_>, deadline: Option<Instant>) -> io::Result<()> {
         let mut raw = std::mem::take(&mut self.raw);
         raw.clear();
         let retransmit_at = self.retransmit_at;
         tokio::select! {
-            got = self.input.next(&mut raw) => got?,
+            got = input.next(&mut raw) => got?,
             () = sleep_until(retransmit_at.unwrap_or_else(Instant::now)), if retransmit_at.is_some() => {
                 self.raw = raw;
                 return self.retransmit().await;
@@ -344,12 +322,13 @@ impl Control {
     /// exchange completed, which anchors AUTH_PENDING.
     async fn key_exchange(
         &mut self,
+        input: &mut Input<'_>,
         deadline: Option<Instant>,
-    ) -> io::Result<(super::keys::KeyMaterial, Instant)> {
+    ) -> io::Result<(KeyMaterial, Instant)> {
         self.start_tls()?;
         self.flush().await?;
         while self.tls.as_ref().is_some_and(|tls| tls.is_handshaking()) {
-            self.pump(deadline).await?;
+            self.pump(input, deadline).await?;
         }
         let record = ClientRecord::random();
         let encoded = record.encode(&Credentials {
@@ -365,7 +344,7 @@ impl Control {
                 self.inbox.consume(used);
                 break server;
             }
-            self.pump(deadline).await?;
+            self.pump(input, deadline).await?;
         };
         let remote = self.reliable.remote.unwrap_or_default();
         Ok((
@@ -377,7 +356,11 @@ impl Control {
     /// Reads messages until the final PUSH_REPLY segment. AUTH_PENDING replaces the wait with
     /// its own timeout from `established`; an unfinished continuation waits at most
     /// [`REKEY_TIMEOUT`] past the segment that announced it.
-    async fn read_push(&mut self, established: Instant) -> io::Result<PushReply> {
+    async fn read_push(
+        &mut self,
+        input: &mut Input<'_>,
+        established: Instant,
+    ) -> io::Result<PushReply> {
         let mut reply: Option<PushReply> = None;
         let mut pending: Option<Instant> = None;
         let mut continued: Option<Instant> = None;
@@ -403,7 +386,7 @@ impl Control {
                     }
                 }
             }
-            self.pump(earliest(pending, continued)).await?;
+            self.pump(input, earliest(pending, continued)).await?;
         }
     }
 
@@ -417,8 +400,15 @@ impl Control {
         self.password.clone_from(&push.auth_token);
     }
 
+    fn data_key(&self, material: &KeyMaterial, push: &PushReply) -> io::Result<DataKey> {
+        let cipher = self.config.negotiate(&push.data_ciphers, &push.cipher)?;
+        let (digest, key_id) = (self.config.digest, self.reliable.key_id);
+        DataKey::new(material, cipher, digest, push.peer_id, key_id)
+    }
+
     /// The first handshake: hard reset, TLS, key method 2 and the pushed options.
-    pub(super) async fn handshake(&mut self) -> io::Result<Established> {
+    pub(super) async fn handshake(&mut self, reader: &mut Reader) -> io::Result<Established> {
+        let input = &mut Input::Reader(reader);
         let op = if self
             .config
             .wrap
@@ -432,44 +422,42 @@ impl Control {
         };
         self.send_message(op, Vec::new()).await?;
         while self.reliable.remote.is_none() {
-            self.pump(None).await?;
+            self.pump(input, None).await?;
         }
-        let (material, established) = self.key_exchange(None).await?;
+        let (material, established) = self.key_exchange(input, None).await?;
         self.write_tls(PUSH_REQUEST)?;
         self.flush().await?;
-        let push = self.read_push(established).await?;
+        let push = self.read_push(input, established).await?;
         if push.prefixes.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "openvpn push reply missing ifconfig address",
             ));
         }
-        let cipher = self.config.negotiate(&push.data_ciphers, &push.cipher)?;
-        let key = DataKey::new(
-            &material,
-            cipher,
-            self.config.digest,
-            push.peer_id,
-            self.reliable.key_id,
-        )?;
+        let key = self.data_key(&material, &push)?;
         self.take_token(&push);
-        self.push = Some(push.clone());
         Ok(Established { push, key })
     }
 
     /// The established channel: answers the server, takes in auth-token updates and runs
     /// each rekey the server starts. Returns only on failure.
-    pub(super) async fn run(mut self) -> io::Result<()> {
+    pub(super) async fn run(
+        mut self,
+        mut queue: mpsc::Receiver<Vec<u8>>,
+        keys: Arc<ArcSwap<Keys>>,
+        mut push: PushReply,
+    ) -> io::Result<()> {
+        let input = &mut Input::Queue(&mut queue);
         loop {
-            self.on_messages()?;
+            self.on_messages(&mut push)?;
             if let Some((reset, accepted)) = self.reset.take() {
-                self.rekey(reset, accepted).await?;
+                self.rekey(input, &keys, &push, reset, accepted).await?;
             }
-            self.pump(None).await?;
+            self.pump(input, None).await?;
         }
     }
 
-    fn on_messages(&mut self) -> io::Result<()> {
+    fn on_messages(&mut self, push: &mut PushReply) -> io::Result<()> {
         while let Some(message) = self.inbox.next()? {
             match message {
                 Message::Failed(reason) => {
@@ -478,9 +466,7 @@ impl Control {
                 Message::AuthPending(_) => {}
                 Message::Push(update) => {
                     self.take_token(&update);
-                    if let Some(push) = &mut self.push {
-                        push.merge(update);
-                    }
+                    push.merge(update);
                 }
             }
         }
@@ -489,11 +475,14 @@ impl Control {
 
     /// mihomo's `renegotiate`: adopt the server's new key epoch, answer with a soft reset,
     /// and run TLS and key method 2 on it while the old keys keep carrying data.
-    async fn rekey(&mut self, reset: ControlPacket, accepted: Instant) -> io::Result<()> {
-        let keys = self
-            .keys
-            .clone()
-            .ok_or_else(|| io::Error::other("OpenVPN data keys are not installed"))?;
+    async fn rekey(
+        &mut self,
+        input: &mut Input<'_>,
+        keys: &ArcSwap<Keys>,
+        push: &PushReply,
+        reset: ControlPacket,
+        accepted: Instant,
+    ) -> io::Result<()> {
         let lame_until = accepted + self.config.transition;
         keys.store(Arc::new(keys.load().rekeying(lame_until.into_std())));
         self.reliable.begin_epoch(reset.key_id);
@@ -501,19 +490,8 @@ impl Control {
         self.retransmit_at = None;
         self.send_message(SOFT_RESET, Vec::new()).await?;
         let deadline = Instant::now() + REKEY_TIMEOUT;
-        let (material, established) = self.key_exchange(Some(deadline)).await?;
-        let push = self
-            .push
-            .clone()
-            .ok_or_else(|| io::Error::other("OpenVPN rekey before the first push"))?;
-        let cipher = self.config.negotiate(&push.data_ciphers, &push.cipher)?;
-        let key = DataKey::new(
-            &material,
-            cipher,
-            self.config.digest,
-            push.peer_id,
-            self.reliable.key_id,
-        )?;
+        let (material, established) = self.key_exchange(input, Some(deadline)).await?;
+        let key = self.data_key(&material, push)?;
         let promote_at = accepted + PROMOTE_AFTER;
         keys.store(Arc::new(keys.load().rekeyed(
             Arc::new(key),

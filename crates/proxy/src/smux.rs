@@ -1,7 +1,6 @@
 use std::any::Any;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::dial::{MUX_DIALS, enter_dial};
@@ -12,7 +11,7 @@ use concord_common::{
 };
 use concord_config::proxy::SmuxOpts;
 use concord_transport::{
-    Brutal, DialScope, MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions, current_dial_scope,
+    DialScope, MuxDialFn, MuxProtocol, SingMuxClient, SingMuxOptions, current_dial_scope,
 };
 
 use crate::addr_codec::SOCKS;
@@ -21,8 +20,6 @@ use crate::dgram::StreamSession;
 use crate::lazy::Kick;
 use crate::uot::AddrFrames;
 use crate::util::parse_bps;
-
-const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Muxed {
     info: OutboundInfo,
@@ -135,10 +132,7 @@ pub(crate) fn wrap(
         .brutal
         .as_ref()
         .filter(|brutal| brutal.enabled)
-        .map(|brutal| Brutal {
-            send_bps: parse_bps(&brutal.up),
-            receive_bps: parse_bps(&brutal.down),
-        });
+        .map(|brutal| parse_bps(&brutal.down));
     let protocol =
         MuxProtocol::parse(&opts.protocol).map_err(|err| BuildError::invalid(err.to_string()))?;
     let client = SingMuxClient::with_windows(
@@ -148,7 +142,6 @@ pub(crate) fn wrap(
             min_streams: opts.min_streams as usize,
             max_streams: opts.max_streams as usize,
             padding: opts.padding,
-            tcp_timeout: TCP_TIMEOUT,
             brutal,
         },
         dial_through(inner.clone()),

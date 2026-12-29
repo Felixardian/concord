@@ -11,6 +11,7 @@ use rustls::crypto::cipher::{
 };
 use rustls::{ContentType, ProtocolVersion};
 
+use crate::error::invalid_data;
 use crate::record::{KeySchedule, Keys};
 use crate::tls13::schedule::{Suite, expand_label, prk_from_secret};
 
@@ -43,16 +44,15 @@ pub fn aes_gcm_hardware() -> bool {
     }
 }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-fn key(algorithm: &'static aead::Algorithm, bytes: &[u8]) -> io::Result<aead::LessSafeKey> {
-    let key = aead::UnboundKey::new(algorithm, bytes).map_err(|_| invalid("tls: bad key"))?;
+pub(crate) fn key(
+    algorithm: &'static aead::Algorithm,
+    bytes: &[u8],
+) -> io::Result<aead::LessSafeKey> {
+    let key = aead::UnboundKey::new(algorithm, bytes).map_err(|_| invalid_data("tls: bad key"))?;
     Ok(aead::LessSafeKey::new(key))
 }
 
-fn nonce(iv: &Iv, seq: u64) -> aead::Nonce {
+pub(crate) fn nonce(iv: &Iv, seq: u64) -> aead::Nonce {
     aead::Nonce::assume_unique_for_key(Nonce::new(iv, seq).0)
 }
 
@@ -107,7 +107,7 @@ pub(crate) fn tls13_sealer(
     }))
 }
 
-fn tls13_key_iv(suite: Suite, secret: &[u8]) -> (Vec<u8>, Iv) {
+pub(crate) fn tls13_key_iv(suite: Suite, secret: &[u8]) -> (Vec<u8>, Iv) {
     let prk = prk_from_secret(suite.hash(), secret);
     let key_bytes = expand_label(&prk, "key", &[], suite.key_len());
     let iv = expand_label(&prk, "iv", &[], NONCE_LEN);
@@ -220,7 +220,7 @@ impl Tls12GcmSeal {
         iv: &[u8],
     ) -> io::Result<Self> {
         if iv.len() != NONCE_LEN {
-            return Err(invalid("tls: bad AES-GCM iv"));
+            return Err(invalid_data("tls: bad AES-GCM iv"));
         }
         Ok(Tls12GcmSeal {
             key: key(algorithm, key_bytes)?,
@@ -390,11 +390,11 @@ struct NoKeyUpdate;
 
 impl KeySchedule for NoKeyUpdate {
     fn next_tx(&mut self) -> io::Result<Box<dyn MessageEncrypter>> {
-        Err(invalid("tls: TLS 1.2 has no KeyUpdate"))
+        Err(invalid_data("tls: TLS 1.2 has no KeyUpdate"))
     }
 
     fn next_rx(&mut self) -> io::Result<RecordOpener> {
-        Err(invalid("tls: TLS 1.2 has no KeyUpdate"))
+        Err(invalid_data("tls: TLS 1.2 has no KeyUpdate"))
     }
 }
 
@@ -428,13 +428,13 @@ pub(crate) fn tls12_keys(
     read_seq: u64,
     is_server: bool,
 ) -> io::Result<Keys> {
-    let aead = tls12_aead(suite).ok_or_else(|| invalid("tls: not an AEAD suite"))?;
+    let aead = tls12_aead(suite).ok_or_else(|| invalid_data("tls: not an AEAD suite"))?;
     let (key_len, iv_len) = match aead {
         Tls12Aead::Gcm(algorithm) => (algorithm.key_len(), 4),
         Tls12Aead::ChaCha => (32, NONCE_LEN),
     };
     if key_block.len() != 2 * (key_len + iv_len) {
-        return Err(invalid("tls: key block does not match the suite"));
+        return Err(invalid_data("tls: key block does not match the suite"));
     }
     let (client_key, rest) = key_block.split_at(key_len);
     let (server_key, rest) = rest.split_at(key_len);

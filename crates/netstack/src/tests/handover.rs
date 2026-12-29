@@ -55,7 +55,7 @@ impl Conn {
             generation: 0,
         };
         let pool = Arc::new(ChunkPool::default());
-        let shared = Arc::new(Shared::new(id, Arc::new(Notifier::default()), pool, 0));
+        let shared = Arc::new(Shared::new(id, Arc::new(Notifier::default()), pool));
         let (local, remote) = addrs();
         Conn {
             stream: NetStream::new(shared.clone(), local, remote),

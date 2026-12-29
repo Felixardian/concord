@@ -4,6 +4,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use concord_common::tls_wire::RECORD_TYPE_HANDSHAKE as TLS_RECORD;
 use concord_common::{Address, BoxStream, Network, OutboundKind};
 use concord_group::{
     Cut, DialFailure, FlowEnd, Outbounds, Redial, Slow, SmartFlow, Traffic, Verdict,
@@ -21,7 +22,6 @@ use crate::tcp::{DIAL_TIMEOUT, Dialed, FailedDial, dial_once};
 
 /// Of different members. Those left early are dialed once more after them.
 const MAX_ATTEMPTS: usize = 5;
-const TLS_RECORD: u8 = 0x16;
 
 pub(crate) struct SmartMeter<'a> {
     pub tracked: &'a Arc<Tracked>,

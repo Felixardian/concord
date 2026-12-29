@@ -1,5 +1,5 @@
 use concord_common::IpVersion;
-use concord_common::xhttp::{DataPlacement, IdPlacement, PaddingPlacement};
+use concord_common::xhttp::{XhttpClientOptions, XhttpReuse};
 use indexmap::IndexMap;
 
 use crate::congestion::{BbrProfile, Congestion};
@@ -138,16 +138,6 @@ pub struct HttpOpts {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct XhttpReuse {
-    pub max_concurrency: String,
-    pub max_connections: String,
-    pub c_max_reuse_times: String,
-    pub h_max_request_times: String,
-    pub h_max_reusable_secs: String,
-    pub h_keep_alive_period: u32,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct XhttpDownload {
     pub path: Option<String>,
     pub host: Option<String>,
@@ -176,27 +166,8 @@ pub struct XhttpDownload {
 pub struct XhttpOpts {
     pub path: String,
     pub host: String,
-    pub mode: String,
     pub headers: IndexMap<String, String>,
-    pub no_grpc_header: bool,
-    pub x_padding_bytes: String,
-    pub x_padding_obfs_mode: bool,
-    pub x_padding_key: String,
-    pub x_padding_header: String,
-    pub x_padding_placement: PaddingPlacement,
-    pub x_padding_method: String,
-    pub uplink_http_method: String,
-    pub session_placement: IdPlacement,
-    pub session_key: String,
-    pub session_table: String,
-    pub session_length: String,
-    pub seq_placement: IdPlacement,
-    pub seq_key: String,
-    pub uplink_data_placement: DataPlacement,
-    pub uplink_data_key: String,
-    pub uplink_chunk_size: String,
-    pub sc_max_each_post_bytes: String,
-    pub sc_min_posts_interval_ms: String,
+    pub request: XhttpClientOptions,
     /// 0 for the default.
     pub max_receive_buffer_per_stream: u32,
     pub reuse: Option<XhttpReuse>,
@@ -545,6 +516,15 @@ pub struct AmneziaWgOpts {
     pub disable_cookies: bool,
 }
 
+/// `network`; any other name is HTTP/3.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MasqueNetwork {
+    #[default]
+    H3,
+    H2,
+    H3L4Proxy,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MasqueOpts {
     pub server: String,
@@ -558,7 +538,7 @@ pub struct MasqueOpts {
     pub mtu: u32,
     pub handshake_timeout: u64,
     pub skip_cert_verify: bool,
-    pub network: String,
+    pub network: MasqueNetwork,
     pub congestion_controller: Congestion,
     pub cwnd: u32,
     pub bbr_profile: BbrProfile,

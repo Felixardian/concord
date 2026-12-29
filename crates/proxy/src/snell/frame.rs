@@ -8,6 +8,7 @@ use aws_lc_rs::aead::{
 use bytes::BytesMut;
 use concord_common::stream_buffer::BufferRequirements;
 
+use super::codec::{Decode, Encode};
 use crate::util::{invalid_data, open_into, seal_append};
 
 pub(crate) const MAX_CHUNK: usize = 0x3FFF;
@@ -101,11 +102,6 @@ impl Aead {
     }
 }
 
-pub(crate) enum Chunk {
-    Data,
-    Zero,
-}
-
 pub(crate) struct Sealer {
     scheme: Scheme,
     psk: Vec<u8>,
@@ -120,29 +116,6 @@ pub(crate) struct Sealer {
 const PADDING_RESET_IDLE: Duration = Duration::from_secs(30);
 
 impl Sealer {
-    pub(super) fn write_requirements(&self) -> BufferRequirements {
-        let header = if self.scheme == Scheme::V4 {
-            V4_HEADER
-        } else {
-            2
-        };
-        let initial = if self.salt_sent {
-            0
-        } else {
-            SALT + if self.scheme == Scheme::V4 {
-                self.initial_padding
-            } else {
-                0
-            }
-        };
-        BufferRequirements {
-            mtu: MAX_CHUNK,
-            front: header + TAG + initial,
-            rear: TAG,
-            ..BufferRequirements::default()
-        }
-    }
-
     pub(crate) fn new(scheme: Scheme, psk: &[u8]) -> Self {
         let mut salt = [0u8; SALT];
         rand::fill(&mut salt[..]);
@@ -190,50 +163,6 @@ impl Sealer {
         limit
     }
 
-    pub(super) fn seal_stream(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
-        if self.scheme != Scheme::V4 {
-            for chunk in data.chunks(MAX_CHUNK) {
-                self.seal_chunk(out, chunk)?;
-            }
-            return Ok(());
-        }
-        let mut rest = data;
-        while !rest.is_empty() {
-            let limit = self.next_payload_limit().clamp(1, MAX_CHUNK);
-            let (now, later) = rest.split_at(limit.min(rest.len()));
-            self.seal_chunk(out, now)?;
-            rest = later;
-        }
-        Ok(())
-    }
-
-    pub(super) fn seal_chunk(&mut self, out: &mut Vec<u8>, payload: &[u8]) -> io::Result<()> {
-        if payload.len() > MAX_CHUNK {
-            return Err(invalid_data("snell chunk too large"));
-        }
-        if self.scheme == Scheme::V4 {
-            let padding = if self.salt_sent {
-                0
-            } else {
-                self.initial_padding
-            };
-            return self.v4_frame(out, payload, padding);
-        }
-        self.put_salt(out);
-        let len = u16::try_from(payload.len()).unwrap_or(0).to_be_bytes();
-        let aead = self.aead()?;
-        aead.append(out, &len, &[])?;
-        aead.append(out, payload, &[])
-    }
-
-    pub(super) fn seal_zero(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
-        if self.scheme == Scheme::V4 {
-            return self.v4_frame(out, &[], 0);
-        }
-        self.put_salt(out);
-        self.aead()?.append(out, &[0, 0], &[])
-    }
-
     fn v4_frame(&mut self, out: &mut Vec<u8>, payload: &[u8], padding: usize) -> io::Result<()> {
         if payload.is_empty() && padding != 0 {
             return Err(invalid_data("snell v4 zero chunk with padding"));
@@ -257,6 +186,75 @@ impl Sealer {
             swap_padding(pad, sealed);
         }
         Ok(())
+    }
+}
+
+impl Encode for Sealer {
+    fn seal_stream(&mut self, out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
+        if self.scheme != Scheme::V4 {
+            for chunk in data.chunks(MAX_CHUNK) {
+                self.seal_chunk(out, chunk)?;
+            }
+            return Ok(());
+        }
+        let mut rest = data;
+        while !rest.is_empty() {
+            let limit = self.next_payload_limit().clamp(1, MAX_CHUNK);
+            let (now, later) = rest.split_at(limit.min(rest.len()));
+            self.seal_chunk(out, now)?;
+            rest = later;
+        }
+        Ok(())
+    }
+
+    fn seal_chunk(&mut self, out: &mut Vec<u8>, payload: &[u8]) -> io::Result<()> {
+        if payload.len() > MAX_CHUNK {
+            return Err(invalid_data("snell chunk too large"));
+        }
+        if self.scheme == Scheme::V4 {
+            let padding = if self.salt_sent {
+                0
+            } else {
+                self.initial_padding
+            };
+            return self.v4_frame(out, payload, padding);
+        }
+        self.put_salt(out);
+        let len = u16::try_from(payload.len()).unwrap_or(0).to_be_bytes();
+        let aead = self.aead()?;
+        aead.append(out, &len, &[])?;
+        aead.append(out, payload, &[])
+    }
+
+    fn seal_zero(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        if self.scheme == Scheme::V4 {
+            return self.v4_frame(out, &[], 0);
+        }
+        self.put_salt(out);
+        self.aead()?.append(out, &[0, 0], &[])
+    }
+
+    fn write_requirements(&self) -> BufferRequirements {
+        let header = if self.scheme == Scheme::V4 {
+            V4_HEADER
+        } else {
+            2
+        };
+        let initial = if self.salt_sent {
+            0
+        } else {
+            SALT + if self.scheme == Scheme::V4 {
+                self.initial_padding
+            } else {
+                0
+            }
+        };
+        BufferRequirements {
+            mtu: MAX_CHUNK,
+            front: header + TAG + initial,
+            rear: TAG,
+            ..BufferRequirements::default()
+        }
     }
 }
 
@@ -354,28 +352,52 @@ impl Opener {
         }
     }
 
-    #[cfg(feature = "server")]
-    pub(crate) fn salt(&self) -> Option<[u8; SALT]> {
-        self.salt
+    fn buffered(&self, input: &BytesMut) -> Option<usize> {
+        self.pending
+            .as_ref()
+            .filter(|head| input.len() >= head.body_len())
+            .map(|head| head.payload)
     }
 
-    #[cfg(feature = "server")]
-    pub(crate) fn wanted(&self, buffered: usize) -> usize {
-        let need = if self.state.is_none() {
-            SALT
-        } else if let Some(head) = &self.pending {
-            head.body_len()
-        } else {
-            self.header_len()
-        };
-        need.saturating_sub(buffered).max(1)
+    fn v4_header(
+        aead: &mut Aead,
+        header_len: usize,
+        pending: &mut Option<V4Header>,
+        input: &mut BytesMut,
+    ) -> io::Result<Option<usize>> {
+        if pending.is_none() {
+            if input.len() < header_len {
+                return Ok(None);
+            }
+            let mut head = input.split_to(header_len);
+            let opened = aead.open(&mut head, &[])?;
+            if opened.len() != V4_HEADER || opened.first() != Some(&4) {
+                return Err(invalid_data("snell v4 invalid frame header"));
+            }
+            let be = |at: usize| {
+                usize::from(u16::from_be_bytes([
+                    opened.get(at).copied().unwrap_or(0),
+                    opened.get(at + 1).copied().unwrap_or(0),
+                ]))
+            };
+            let (padding, payload) = (be(3), be(5));
+            if payload == 0 {
+                if padding != 0 {
+                    return Err(invalid_data("snell v4 zero chunk with padding"));
+                }
+                return Ok(Some(0));
+            }
+            if payload > MAX_CHUNK || padding > MAX_CHUNK {
+                return Err(invalid_data("snell v4 frame too large"));
+            }
+            *pending = Some(V4Header { padding, payload });
+        }
+        Ok(pending.as_ref().map(|head| head.payload))
     }
+}
 
-    pub(crate) fn at_chunk_boundary(&self) -> bool {
-        self.pending.is_none()
-    }
-
-    pub(super) fn frame(&mut self, input: &mut BytesMut) -> io::Result<Option<usize>> {
+impl Decode for Opener {
+    fn frame(&mut self, input: &mut BytesMut) -> io::Result<Option<usize>> {
         if self.state.is_none() {
             if input.len() < SALT {
                 return Ok(None);
@@ -417,14 +439,7 @@ impl Opener {
         Ok(self.buffered(input))
     }
 
-    fn buffered(&self, input: &BytesMut) -> Option<usize> {
-        self.pending
-            .as_ref()
-            .filter(|head| input.len() >= head.body_len())
-            .map(|head| head.payload)
-    }
-
-    pub(super) fn open_body(&mut self, input: &mut BytesMut, plain: &mut [u8]) -> io::Result<()> {
+    fn open_body(&mut self, input: &mut BytesMut, plain: &mut [u8]) -> io::Result<()> {
         let (Some(aead), Some(head)) = (self.state.as_mut(), self.pending.take()) else {
             return Err(invalid_data("snell frame body before its header"));
         };
@@ -434,39 +449,24 @@ impl Opener {
         aead.open_to(sealed, plain, &[])
     }
 
-    fn v4_header(
-        aead: &mut Aead,
-        header_len: usize,
-        pending: &mut Option<V4Header>,
-        input: &mut BytesMut,
-    ) -> io::Result<Option<usize>> {
-        if pending.is_none() {
-            if input.len() < header_len {
-                return Ok(None);
-            }
-            let mut head = input.split_to(header_len);
-            let opened = aead.open(&mut head, &[])?;
-            if opened.len() != V4_HEADER || opened.first() != Some(&4) {
-                return Err(invalid_data("snell v4 invalid frame header"));
-            }
-            let be = |at: usize| {
-                usize::from(u16::from_be_bytes([
-                    opened.get(at).copied().unwrap_or(0),
-                    opened.get(at + 1).copied().unwrap_or(0),
-                ]))
-            };
-            let (padding, payload) = (be(3), be(5));
-            if payload == 0 {
-                if padding != 0 {
-                    return Err(invalid_data("snell v4 zero chunk with padding"));
-                }
-                return Ok(Some(0));
-            }
-            if payload > MAX_CHUNK || padding > MAX_CHUNK {
-                return Err(invalid_data("snell v4 frame too large"));
-            }
-            *pending = Some(V4Header { padding, payload });
-        }
-        Ok(pending.as_ref().map(|head| head.payload))
+    fn at_chunk_boundary(&self) -> bool {
+        self.pending.is_none()
+    }
+
+    #[cfg(feature = "server")]
+    fn salt(&self) -> Option<[u8; SALT]> {
+        self.salt
+    }
+
+    #[cfg(feature = "server")]
+    fn wanted(&self, buffered: usize) -> usize {
+        let need = if self.state.is_none() {
+            SALT
+        } else if let Some(head) = &self.pending {
+            head.body_len()
+        } else {
+            self.header_len()
+        };
+        need.saturating_sub(buffered).max(1)
     }
 }

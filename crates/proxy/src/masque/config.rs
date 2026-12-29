@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use concord_config::congestion;
-use concord_config::proxy::{DnsTransport, MasqueOpts};
+use concord_config::proxy::{DnsTransport, MasqueNetwork, MasqueOpts};
 use concord_netstack::Congestion;
 use concord_quic::ObfsSpec;
 use ipnetwork::IpNetwork;
@@ -23,7 +23,7 @@ pub(super) struct Config {
     pub(super) tls: Arc<rustls::ClientConfig>,
     pub(super) sni: String,
     pub(super) uri: http::Uri,
-    pub(super) network: String,
+    pub(super) network: MasqueNetwork,
     pub(super) addrs: Vec<IpAddr>,
     pub(super) mtu: usize,
     pub(super) congestion: Congestion,
@@ -40,7 +40,7 @@ impl Config {
         ctx: &BuildCtx,
     ) -> Result<Self, BuildError> {
         let tls = super::tls::config(opts, ctx)?;
-        let l4 = opts.network == "h3-l4proxy";
+        let l4 = opts.network == MasqueNetwork::H3L4Proxy;
         let sni = if opts.sni.is_empty() {
             if l4 {
                 "consumer-masque-proxy.cloudflareclient.com"
@@ -96,7 +96,7 @@ impl Config {
             tls,
             sni,
             uri,
-            network: opts.network.clone(),
+            network: opts.network,
             addrs,
             mtu,
             congestion,

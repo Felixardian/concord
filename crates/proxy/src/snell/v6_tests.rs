@@ -3,8 +3,8 @@
     clippy::indexing_slicing,
     reason = "tests assert fixed wire shapes"
 )]
-use super::codec::{Decode, Encode};
-use super::frame::Chunk;
+use super::codec::Encode;
+use super::testing::open_frame;
 use super::v6_frame::{Mode, Opener, Sealer};
 use super::v6_profile::Profile;
 use bytes::BytesMut;
@@ -34,13 +34,12 @@ fn v6_stream_and_packet_boundaries_survive_fragmentation() {
         let mut zero = false;
         for piece in wire.chunks(131) {
             input.extend_from_slice(piece);
-            while let Some(chunk) = opener.open(&mut input, &mut plain).unwrap() {
-                match chunk {
-                    Chunk::Data => {
-                        got.extend_from_slice(&plain);
-                        last = plain.split().to_vec();
-                    }
-                    Chunk::Zero => zero = true,
+            while let Some(len) = open_frame(&mut opener, &mut input, &mut plain).unwrap() {
+                if len == 0 {
+                    zero = true;
+                } else {
+                    got.extend_from_slice(&plain);
+                    last = plain.split().to_vec();
                 }
             }
         }
@@ -83,9 +82,12 @@ fn v6_raw_header_bytes_and_validation() {
         vec![4, 0, 0, 0, 1, 0, 1, 42],
     ] {
         assert!(
-            opener
-                .open(&mut BytesMut::from(&bad[..]), &mut BytesMut::new())
-                .is_err()
+            open_frame(
+                &mut opener,
+                &mut BytesMut::from(&bad[..]),
+                &mut BytesMut::new()
+            )
+            .is_err()
         );
     }
     assert!(sealer.seal_chunk(&mut Vec::new(), &vec![0; 65536]).is_err());
@@ -109,9 +111,12 @@ fn v6_authentication_rejects_modified_records() {
             let mut changed = wire.clone();
             changed[at] ^= 1;
             assert!(
-                opener
-                    .open(&mut BytesMut::from(&changed[..]), &mut BytesMut::new())
-                    .is_err(),
+                open_frame(
+                    &mut opener,
+                    &mut BytesMut::from(&changed[..]),
+                    &mut BytesMut::new()
+                )
+                .is_err(),
                 "{mode:?}"
             );
         }
@@ -182,15 +187,16 @@ async fn v6_partial_records_fail_at_eof_and_split_halves_keep_reading() {
         let (_, mut opener) = codecs(mode);
         let mut plain = BytesMut::new();
         let mut input = BytesMut::from(&incoming[..]);
-        assert!(matches!(
-            opener.open(&mut input, &mut plain).unwrap(),
-            Some(Chunk::Data)
-        ));
+        assert!(
+            open_frame(&mut opener, &mut input, &mut plain)
+                .unwrap()
+                .is_some_and(|len| len > 0)
+        );
         assert_eq!(&plain[..], b"up");
-        assert!(matches!(
-            opener.open(&mut input, &mut plain).unwrap(),
-            Some(Chunk::Zero)
-        ));
+        assert_eq!(
+            open_frame(&mut opener, &mut input, &mut plain).unwrap(),
+            Some(0)
+        );
         peer.write_all(&wire).await.unwrap();
         drop(peer);
         let mut got = Vec::new();
@@ -236,8 +242,8 @@ fn v6_fixed_salt_wire_matches_upstream_alpha() {
             let mut input = BytesMut::from(&upstream[..]);
             let mut plain = BytesMut::new();
             let mut zero = false;
-            while let Some(chunk) = opener.open(&mut input, &mut plain).unwrap() {
-                zero |= matches!(chunk, Chunk::Zero);
+            while let Some(len) = open_frame(&mut opener, &mut input, &mut plain).unwrap() {
+                zero |= len == 0;
             }
             assert!(zero);
             assert!(input.is_empty());

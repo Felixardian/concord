@@ -10,7 +10,7 @@ use concord_common::{Address, PacketBuf, PacketSession};
 use concord_quic::{DatagramHub, Inbox, Sessions};
 
 use super::wire::{MAX_UDP, UdpHeader, parse_udp, put_udp_header, udp_header_len};
-use crate::quic::InboxSlot;
+use crate::quic::{InboxSlot, datagram_error};
 
 /// Hands the datagrams of one connection to the session they belong to.
 #[derive(Default)]
@@ -73,7 +73,7 @@ impl Sender {
             match self.send_piece(payload, &addr, packet, (0, 1)) {
                 Ok(()) => return Ok(()),
                 Err(quinn::SendDatagramError::TooLarge) => {}
-                Err(err) => return Err(send_error(err)),
+                Err(err) => return Err(datagram_error(err)),
             }
         }
         let limit = self
@@ -117,7 +117,7 @@ impl Sender {
         let packet = self.packet_id.fetch_add(1, Ordering::Relaxed);
         for (index, piece) in pieces.into_iter().enumerate() {
             self.send_piece(piece, addr, packet, (index as u8, total))
-                .map_err(send_error)?;
+                .map_err(datagram_error)?;
         }
         Ok(())
     }
@@ -145,15 +145,6 @@ impl Hy2Packets {
             incoming: InboxSlot::new(incoming),
             _hold: hold,
         })
-    }
-}
-
-fn send_error(err: quinn::SendDatagramError) -> io::Error {
-    match err {
-        quinn::SendDatagramError::TooLarge => {
-            io::Error::new(io::ErrorKind::InvalidInput, "datagram too large")
-        }
-        other => io::Error::other(other),
     }
 }
 

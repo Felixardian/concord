@@ -147,12 +147,9 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub fn new(id: ConnId, notifier: Arc<Notifier>, pool: Arc<ChunkPool>, send_cap: usize) -> Self {
+    pub fn new(id: ConnId, notifier: Arc<Notifier>, pool: Arc<ChunkPool>) -> Self {
         Shared {
-            state: Mutex::new(SharedState {
-                send_cap,
-                ..SharedState::default()
-            }),
+            state: Mutex::default(),
             queued: AtomicBool::new(false),
             id,
             notifier,

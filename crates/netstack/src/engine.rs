@@ -236,7 +236,6 @@ impl TcpStack {
             id,
             Arc::clone(&self.notifier),
             Arc::clone(&self.pool),
-            0,
         ));
         self.by_addr.insert((tcb.local, tcb.remote), index);
         self.live += 1;

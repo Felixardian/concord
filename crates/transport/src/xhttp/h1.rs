@@ -12,53 +12,23 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use super::request::Built;
 use super::{BoxRead, Upload};
 use crate::DialFn;
-use crate::http1::{HeadReader, ResponseHead, invalid};
+use crate::http1::{Framing, HeadReader, ResponseHead, invalid, write_request_head};
 use crate::outgoing::Outgoing;
 
 const MAX_LINE: usize = 4096;
 pub(crate) const MAX_TRAILER_BYTES: usize = 4096;
 
-#[derive(Clone, Copy)]
-enum Framing {
-    None,
-    Length(usize),
-    Chunked,
-}
-
 fn write_head(req: &Built, framing: Framing) -> Vec<u8> {
     let mut out = Vec::with_capacity(512);
-    out.extend_from_slice(
-        format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\n",
-            req.method,
-            req.path_and_query(),
-            req.host
-        )
-        .as_bytes(),
-    );
-    let user_agent = req
-        .headers
-        .get("User-Agent")
-        .unwrap_or("Go-http-client/1.1");
-    if !user_agent.is_empty() {
-        out.extend_from_slice(format!("User-Agent: {}\r\n", user_agent.trim()).as_bytes());
-    }
-    match framing {
-        Framing::None => {}
-        Framing::Length(n) => out.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes()),
-        Framing::Chunked => out.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
-    }
-    req.headers.write_sorted(
+    let target = req.path_and_query();
+    write_request_head(
         &mut out,
-        &[
-            "Host",
-            "User-Agent",
-            "Content-Length",
-            "Transfer-Encoding",
-            "Trailer",
-        ],
+        &req.method,
+        &target,
+        &req.host,
+        &req.headers,
+        framing,
     );
-    out.extend_from_slice(b"\r\n");
     out
 }
 

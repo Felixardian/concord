@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 
 use super::Shared;
 use super::udp::UdpMode;
-use super::wire::{self, CMD_PACKET, Command, Incoming, Version};
+use super::wire::{self, CMD_PACKET, Incoming, Version};
 use crate::util::lock;
 
 const IDLE_CLOSE: Duration = Duration::from_secs(30 * 60);
@@ -97,9 +97,9 @@ async fn authenticate(shared: &Shared, conn: &quinn::Connection) -> io::Result<(
 
 async fn read_datagrams(version: Version, conn: quinn::Connection, hub: Arc<Hub>) {
     while let Ok(datagram) = conn.read_datagram().await {
-        match wire::parse_command(version, &datagram) {
-            Ok(Command::Packet(part)) => hub.deliver(part),
-            Ok(_) => {}
+        match wire::parse_datagram(version, &datagram) {
+            Ok(Some(part)) => hub.deliver(part),
+            Ok(None) => {}
             Err(_) => break,
         }
     }

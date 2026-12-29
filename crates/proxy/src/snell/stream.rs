@@ -4,7 +4,7 @@ use std::task::{Context, Poll, ready};
 
 use bytes::{Buf, BufMut, BytesMut};
 use concord_common::stream_buffer::BufferRequirements;
-use concord_common::{BoxRead, BoxWrite, CoreError, Stream};
+use concord_common::{BoxRead, BoxWrite, CoreError, Stream, layered};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::io::poll_read_buf;
 
@@ -54,37 +54,110 @@ impl Reply {
     }
 }
 
-/// The payload length of the next frame, now whole in `input`; 0 at the end of the stream.
-pub(super) fn poll_frame<D: Decode, R: AsyncRead + Unpin + ?Sized>(
-    opener: &mut D,
+/// Reads up to `cap` more bytes into `input`, whose storage goes back while nothing is held.
+pub(crate) fn poll_wire<R: AsyncRead + Unpin + ?Sized>(
     input: &mut BytesMut,
     cx: &mut Context<'_>,
     io: &mut R,
+    cap: usize,
 ) -> Poll<io::Result<usize>> {
-    loop {
-        if let Some(len) = opener.frame(input)? {
-            return Poll::Ready(Ok(len));
+    input.reserve(cap);
+    let mut space = (&mut *input).limit(cap);
+    let read = poll_read_buf(Pin::new(io), cx, &mut space);
+    if read.is_pending() && input.is_empty() {
+        *input = BytesMut::new();
+    }
+    read
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Filled {
+    Data,
+    Zero,
+    Eof,
+}
+
+pub(crate) struct Frames<D> {
+    pub(crate) opener: D,
+    pub(crate) input: BytesMut,
+    pub(crate) plain: BytesMut,
+}
+
+impl<D: Decode> Frames<D> {
+    pub(crate) fn new(opener: D) -> Self {
+        Frames {
+            opener,
+            input: BytesMut::new(),
+            plain: BytesMut::new(),
         }
-        input.reserve(READ_CHUNK);
-        let mut space = (&mut *input).limit(READ_CHUNK);
-        let read = poll_read_buf(Pin::new(&mut *io), cx, &mut space);
-        if read.is_pending() && input.is_empty() {
-            *input = BytesMut::new();
-        }
-        if ready!(read)? == 0 {
-            // mihomo's server closes without a zero chunk when the target does.
-            if input.is_empty() && opener.at_chunk_boundary() {
-                return Poll::Ready(Ok(0));
+    }
+
+    /// The payload length of the next frame, now whole in `input`; 0 at a zero chunk, `None` when
+    /// the stream ended between frames. `cap` bounds each read by what is held already.
+    pub(crate) fn poll_frame<R: AsyncRead + Unpin + ?Sized>(
+        &mut self,
+        cx: &mut Context<'_>,
+        io: &mut R,
+        cap: impl Fn(&D, usize) -> usize,
+    ) -> Poll<io::Result<Option<usize>>> {
+        loop {
+            if let Some(len) = self.opener.frame(&mut self.input)? {
+                return Poll::Ready(Ok(Some(len)));
             }
-            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            let cap = cap(&self.opener, self.input.len());
+            if ready!(poll_wire(&mut self.input, cx, io, cap))? == 0 {
+                // mihomo's server closes without a zero chunk when the target does.
+                if self.input.is_empty() && self.opener.at_chunk_boundary() {
+                    return Poll::Ready(Ok(None));
+                }
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
         }
+    }
+
+    /// Adds the payload of the frame `poll_frame` measured to `plain`.
+    pub(crate) fn open(&mut self, len: usize) -> io::Result<()> {
+        let start = self.plain.len();
+        self.plain.resize(start + len, 0);
+        let body = self.plain.get_mut(start..).unwrap_or_default();
+        let opened = self.opener.open_body(&mut self.input, body);
+        if opened.is_err() {
+            self.plain.truncate(start);
+        }
+        opened
+    }
+
+    pub(crate) fn poll_read<R: AsyncRead + Unpin + ?Sized>(
+        &mut self,
+        cx: &mut Context<'_>,
+        io: &mut R,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<Filled>> {
+        if self.plain.is_empty() {
+            match ready!(self.poll_frame(cx, io, |_, _| READ_CHUNK))? {
+                None => return Poll::Ready(Ok(Filled::Eof)),
+                Some(0) => return Poll::Ready(Ok(Filled::Zero)),
+                Some(len) if len <= buf.remaining() => {
+                    self.opener
+                        .open_body(&mut self.input, buf.initialize_unfilled_to(len))?;
+                    buf.advance(len);
+                    return Poll::Ready(Ok(Filled::Data));
+                }
+                Some(len) => self.open(len)?,
+            }
+        }
+        let take = self.plain.len().min(buf.remaining());
+        buf.put_slice(self.plain.get(..take).unwrap_or_default());
+        self.plain.advance(take);
+        if self.plain.is_empty() {
+            self.plain = BytesMut::new();
+        }
+        Poll::Ready(Ok(Filled::Data))
     }
 }
 
 struct Incoming<D> {
-    opener: D,
-    input: BytesMut,
-    plain: BytesMut,
+    frames: Frames<D>,
     reply: Reply,
     awaiting_reply: bool,
     peer_zero: bool,
@@ -114,9 +187,7 @@ impl<S, E: Encode, D: Decode> SnellStream<S, E, D> {
         SnellStream {
             inner,
             incoming: Incoming {
-                opener,
-                input: BytesMut::new(),
-                plain: BytesMut::new(),
+                frames: Frames::new(opener),
                 reply: Reply::Start,
                 awaiting_reply: true,
                 peer_zero: false,
@@ -151,16 +222,7 @@ impl<E: Encode> Outgoing<E> {
         cx: &mut Context<'_>,
         io: &mut W,
     ) -> Poll<io::Result<()>> {
-        while let Some(rest) = self.out.get(self.sent..).filter(|rest| !rest.is_empty()) {
-            let n = ready!(Pin::new(&mut *io).poll_write(cx, rest))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.sent += n;
-        }
-        self.out.clear();
-        self.sent = 0;
-        Poll::Ready(Ok(()))
+        layered::poll_drain(io, cx, &mut self.out, &mut self.sent)
     }
 
     fn poll_write<W: AsyncWrite + Unpin>(
@@ -204,33 +266,25 @@ impl<E: Encode> Outgoing<E> {
 }
 
 impl<D: Decode> Incoming<D> {
-    fn poll_frame<R: AsyncRead + Unpin>(
-        &mut self,
-        cx: &mut Context<'_>,
-        io: &mut R,
-    ) -> Poll<io::Result<usize>> {
-        let len = ready!(poll_frame(&mut self.opener, &mut self.input, cx, io))?;
-        if len == 0 {
-            self.peer_zero = true;
-            self.input = BytesMut::new();
-        }
-        Poll::Ready(Ok(len))
-    }
-
     fn poll_reply<R: AsyncRead + Unpin>(
         &mut self,
         cx: &mut Context<'_>,
         io: &mut R,
     ) -> Poll<io::Result<()>> {
-        loop {
-            if self.reply.feed(&mut self.plain)? {
-                return Poll::Ready(Ok(()));
-            }
-            if ready!(self.poll_frame(cx, io))? == 0 {
+        while !self.reply.feed(&mut self.frames.plain)? {
+            let len = ready!(self.frames.poll_frame(cx, io, |_, _| READ_CHUNK))?.unwrap_or(0);
+            if len == 0 {
+                self.end();
                 return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
             }
-            self.opener.open(&mut self.input, &mut self.plain)?;
+            self.frames.open(len)?;
         }
+        Poll::Ready(Ok(()))
+    }
+
+    fn end(&mut self) {
+        self.peer_zero = true;
+        self.frames.input = BytesMut::new();
     }
 
     fn poll_read<R: AsyncRead + Unpin>(
@@ -243,27 +297,8 @@ impl<D: Decode> Incoming<D> {
             ready!(self.poll_reply(cx, io))?;
             self.awaiting_reply = false;
         }
-        if self.peer_zero {
-            return Poll::Ready(Ok(()));
-        }
-        if self.plain.is_empty() {
-            let len = ready!(self.poll_frame(cx, io))?;
-            if len == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            if len <= buf.remaining() {
-                self.opener
-                    .open_body(&mut self.input, buf.initialize_unfilled_to(len))?;
-                buf.advance(len);
-                return Poll::Ready(Ok(()));
-            }
-            self.opener.open(&mut self.input, &mut self.plain)?;
-        }
-        let take = self.plain.len().min(buf.remaining());
-        buf.put_slice(self.plain.get(..take).unwrap_or_default());
-        self.plain.advance(take);
-        if self.plain.is_empty() {
-            self.plain = BytesMut::new();
+        if !self.peer_zero && ready!(self.frames.poll_read(cx, io, buf))? != Filled::Data {
+            self.end();
         }
         Poll::Ready(Ok(()))
     }

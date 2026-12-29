@@ -35,6 +35,15 @@ use concord_net::dial_each;
 use crate::node::{Egress, resolve_server};
 use crate::util::lock;
 
+pub(crate) fn datagram_error(err: quinn::SendDatagramError) -> io::Error {
+    match err {
+        quinn::SendDatagramError::TooLarge => {
+            io::Error::new(io::ErrorKind::InvalidInput, "datagram too large")
+        }
+        other => io::Error::other(other),
+    }
+}
+
 pub(crate) fn poll_enqueue<T: Send + 'static>(
     queue: &mpsc::Sender<T>,
     cx: &mut Context<'_>,

@@ -14,32 +14,6 @@ const SHUFFLE3: [[usize; 3]; 6] = [
     [2, 0, 1],
     [2, 1, 0],
 ];
-const SHUFFLE4: [[usize; 4]; 24] = [
-    [0, 1, 2, 3],
-    [0, 1, 3, 2],
-    [0, 2, 1, 3],
-    [0, 2, 3, 1],
-    [0, 3, 1, 2],
-    [0, 3, 2, 1],
-    [1, 0, 2, 3],
-    [1, 0, 3, 2],
-    [1, 2, 0, 3],
-    [1, 2, 3, 0],
-    [1, 3, 0, 2],
-    [1, 3, 2, 0],
-    [2, 0, 1, 3],
-    [2, 0, 3, 1],
-    [2, 1, 0, 3],
-    [2, 1, 3, 0],
-    [2, 3, 0, 1],
-    [2, 3, 1, 0],
-    [3, 0, 1, 2],
-    [3, 0, 2, 1],
-    [3, 1, 0, 2],
-    [3, 1, 2, 0],
-    [3, 2, 0, 1],
-    [3, 2, 1, 0],
-];
 const SAFARI_MINOR: [usize; 25] = [
     0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 5, 5, 6, 6, 6, 6,
 ];
@@ -150,28 +124,13 @@ impl Browser {
             .get(seed % GREASE_VERSION.len())
             .copied()
             .unwrap_or("8");
-        let mut brands = vec![
+        let brands = [
             format!("\"Not{}A{}Brand\";v=\"{version}\"", na(0), na(1)),
             format!("\"Chromium\";v=\"{}\"", self.chrome_major),
+            format!("\"{fork}\";v=\"{}\"", self.chrome_major),
         ];
-        match fork {
-            "chrome" => brands.push(format!("\"Google Chrome\";v=\"{}\"", self.chrome_major)),
-            "edge" => brands.push(format!("\"Microsoft Edge\";v=\"{}\"", self.chrome_major)),
-            _ => {}
-        }
-        let order: Vec<usize> = match brands.len() {
-            1 => vec![0],
-            2 => vec![seed % 2, (seed + 1) % 2],
-            3 => SHUFFLE3
-                .get(seed % 6)
-                .map(|o| o.to_vec())
-                .unwrap_or_default(),
-            _ => SHUFFLE4
-                .get(seed % 24)
-                .map(|o| o.to_vec())
-                .unwrap_or_default(),
-        };
-        let mut shuffled = vec![String::new(); brands.len()];
+        let order = SHUFFLE3.get(seed % 6).copied().unwrap_or_default();
+        let mut shuffled = [const { String::new() }; 3];
         for (brand, target) in brands.into_iter().zip(order) {
             if let Some(slot) = shuffled.get_mut(target) {
                 *slot = brand;
@@ -190,8 +149,8 @@ impl Browser {
             headers.set("Accept-Language", "en-US,en;q=0.9");
         };
         match browser {
-            "chrome" => hints(headers, "chrome", &self.chrome_ua),
-            "edge" => hints(headers, "edge", &self.edge_ua),
+            "chrome" => hints(headers, "Google Chrome", &self.chrome_ua),
+            "edge" => hints(headers, "Microsoft Edge", &self.edge_ua),
             "firefox" => {
                 headers.set("User-Agent", &self.firefox_ua);
                 headers.set_exact("DNT", "1");

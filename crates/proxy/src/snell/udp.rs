@@ -4,13 +4,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
-use bytes::BytesMut;
 use concord_common::waiters::Ticket;
 use concord_common::{Address, BoxRead, BoxStream, PacketBuf, PacketSession, Tasks};
 
 use super::codec::{Decode, Encode};
 use super::frame::{MAX_CHUNK, Opener, Scheme, Sealer};
-use super::stream::{Reply, poll_frame};
+use super::stream::{Frames, READ_CHUNK, Reply};
 use crate::addr_codec::MAX_ADDR_LEN;
 use crate::dgram::StreamOutbox;
 use crate::util::{invalid_data, lock};
@@ -31,9 +30,7 @@ struct SnellWriter<E> {
 
 struct Reader<D> {
     io: BoxRead,
-    opener: D,
-    input: BytesMut,
-    plain: BytesMut,
+    frames: Frames<D>,
     reply: Reply,
 }
 
@@ -62,38 +59,15 @@ impl SnellPackets {
 
 impl<E: Encode, D: Decode> SnellPackets<E, D> {
     pub(super) fn with_codecs(io: BoxStream, sealer: E, opener: D, tasks: &Tasks) -> Self {
-        Self::build(
-            io,
-            sealer,
-            opener,
-            BytesMut::new(),
-            BytesMut::new(),
-            Role::Client,
-            tasks,
-        )
+        Self::build(io, sealer, Frames::new(opener), Role::Client, tasks)
     }
 
     #[cfg(feature = "server")]
-    pub(crate) fn server(
-        io: BoxStream,
-        sealer: E,
-        opener: D,
-        input: BytesMut,
-        plain: BytesMut,
-        tasks: &Tasks,
-    ) -> Self {
-        Self::build(io, sealer, opener, input, plain, Role::Server, tasks)
+    pub(crate) fn server(io: BoxStream, sealer: E, frames: Frames<D>, tasks: &Tasks) -> Self {
+        Self::build(io, sealer, frames, Role::Server, tasks)
     }
 
-    fn build(
-        io: BoxStream,
-        sealer: E,
-        opener: D,
-        input: BytesMut,
-        plain: BytesMut,
-        role: Role,
-        tasks: &Tasks,
-    ) -> Self {
+    fn build(io: BoxStream, sealer: E, frames: Frames<D>, role: Role, tasks: &Tasks) -> Self {
         let (read, write) = io.into_split();
         SnellPackets {
             outbox: StreamOutbox::new(
@@ -106,9 +80,7 @@ impl<E: Encode, D: Decode> SnellPackets<E, D> {
             ),
             reader: Mutex::new(Reader {
                 io: read,
-                opener,
-                input,
-                plain,
+                frames,
                 reply: match role {
                     #[cfg(feature = "server")]
                     Role::Server => Reply::Done,
@@ -148,13 +120,11 @@ impl<E: Encode, D: Decode> SnellPackets<E, D> {
         std::future::poll_fn(|cx| {
             let mut guard = lock(&self.reader);
             let reader = &mut *guard;
-            loop {
-                if reader.reply.feed(&mut reader.plain)? {
-                    return Poll::Ready(Ok(()));
-                }
-                ready!(poll_packet(reader, cx))?;
-                reader.opener.open(&mut reader.input, &mut reader.plain)?;
+            while !reader.reply.feed(&mut reader.frames.plain)? {
+                let len = ready!(poll_packet(reader, cx))?;
+                reader.frames.open(len)?;
             }
+            Poll::Ready(Ok(()))
         })
         .await
     }
@@ -162,16 +132,13 @@ impl<E: Encode, D: Decode> SnellPackets<E, D> {
 
 /// The payload length of the next packet's frame; the end of the stream is an error.
 fn poll_packet<D: Decode>(reader: &mut Reader<D>, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-    let len = ready!(poll_frame(
-        &mut reader.opener,
-        &mut reader.input,
-        cx,
-        &mut reader.io
-    ))?;
-    if len == 0 {
-        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
-    }
-    Poll::Ready(Ok(len))
+    let len = ready!(
+        reader
+            .frames
+            .poll_frame(cx, &mut reader.io, |_, _| READ_CHUNK)
+    )?;
+    let len = len.filter(|len| *len > 0);
+    Poll::Ready(len.ok_or_else(|| io::ErrorKind::UnexpectedEof.into()))
 }
 
 fn put_destination(out: &mut Vec<u8>, dst: &Address) -> io::Result<()> {
@@ -267,11 +234,10 @@ fn parse_udp_request(packet: &[u8]) -> io::Result<(Address, &[u8])> {
                 .and_then(|b| b.try_into().ok())
                 .unwrap_or_default(),
         );
-        let dst = match host.parse::<IpAddr>() {
-            Ok(ip) => Address::Socket(SocketAddr::new(ip.to_canonical(), port)),
-            Err(_) => Address::new(host, port),
-        };
-        return Ok((dst, packet.get(offset + 2..).unwrap_or_default()));
+        return Ok((
+            Address::new(host, port),
+            packet.get(offset + 2..).unwrap_or_default(),
+        ));
     }
     let (addr, payload) = parse_source(packet.get(2..).unwrap_or_default())?;
     let dst = SocketAddr::new(addr.ip().to_canonical(), addr.port());
@@ -311,22 +277,23 @@ impl<E: Encode, D: Decode> PacketSession for SnellPackets<E, D> {
         let mut guard = lock(&self.reader);
         let reader = &mut *guard;
         loop {
-            if !reader.reply.feed(&mut reader.plain)? {
-                ready!(poll_packet(reader, cx))?;
-                reader.opener.open(&mut reader.input, &mut reader.plain)?;
+            if !reader.reply.feed(&mut reader.frames.plain)? {
+                let len = ready!(poll_packet(reader, cx))?;
+                reader.frames.open(len)?;
                 continue;
             }
-            if reader.plain.is_empty() {
+            if reader.frames.plain.is_empty() {
                 let len = ready!(poll_packet(reader, cx))?;
                 let space = out
                     .spare_mut()
                     .get_mut(..len)
                     .ok_or_else(|| invalid_data("snell UDP packet too large"))?;
-                reader.opener.open_body(&mut reader.input, space)?;
+                let frames = &mut reader.frames;
+                frames.opener.open_body(&mut frames.input, space)?;
                 out.advance(len);
             } else {
-                out.extend_from_slice(&reader.plain);
-                reader.plain.clear();
+                out.extend_from_slice(&reader.frames.plain);
+                reader.frames.plain.clear();
             }
             let packet = out.as_slice();
             let (addr, payload) = match self.role {
@@ -361,10 +328,11 @@ mod tests {
     use std::task::Waker;
     use std::time::Duration;
 
+    use bytes::BytesMut;
     use concord_common::Stream;
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-    use super::super::frame::Chunk;
+    use super::super::testing::open_frame;
     use super::*;
     use crate::testing::{gun_window4_client, read_gun_message, send_gun_message};
 
@@ -463,10 +431,10 @@ mod tests {
         let mut input = BytesMut::from(wire);
         let mut plain = BytesMut::new();
         let mut out = Vec::new();
-        while matches!(
-            opener.open(&mut input, &mut plain).unwrap(),
-            Some(Chunk::Data)
-        ) {
+        while open_frame(&mut opener, &mut input, &mut plain)
+            .unwrap()
+            .is_some_and(|len| len > 0)
+        {
             let (_dst, payload) = parse_udp_request(&plain).unwrap();
             out.push(payload.to_vec());
             plain.clear();
@@ -658,10 +626,10 @@ mod tests {
                             return;
                         };
                         input.extend_from_slice(&chunk);
-                        if matches!(
-                            opener.open(&mut input, &mut plain).unwrap(),
-                            Some(Chunk::Data)
-                        ) {
+                        if open_frame(&mut opener, &mut input, &mut plain)
+                            .unwrap()
+                            .is_some_and(|len| len > 0)
+                        {
                             break;
                         }
                     }

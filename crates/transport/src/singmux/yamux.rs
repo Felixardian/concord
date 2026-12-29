@@ -53,7 +53,7 @@ const WRITER_SLOTS: (usize, usize) = (QUEUE, MAX_INCOMING_STREAMS);
 const GO_AWAY_NORMAL: u32 = 0;
 const GO_AWAY_PROTOCOL_ERROR: u32 = 1;
 /// sing-mux's `StreamOpenTimeout`, its `TCPTimeout` (`session.go:148`, `protocol.go:30`).
-const STREAM_TIMEOUT: Duration = super::DEFAULT_TCP_TIMEOUT;
+const STREAM_TIMEOUT: Duration = super::TCP_TIMEOUT;
 
 const HEADER: usize = 12;
 

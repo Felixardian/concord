@@ -7,6 +7,8 @@ mod v6_frame;
 mod v6_profile;
 
 #[cfg(test)]
+pub(crate) mod testing;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod v6_tests;
@@ -21,13 +23,14 @@ use concord_transport::{Layer, ObfsMode, ObfsOptions, TransportStack};
 use tokio::io::AsyncWriteExt;
 
 #[cfg(feature = "server")]
-pub(crate) use self::codec::{Decode, Encode};
+pub(crate) use self::codec::Decode;
+pub(crate) use self::codec::Encode;
 #[cfg(feature = "server")]
-pub(crate) use self::frame::{Chunk, MAX_CHUNK, Opener};
+pub(crate) use self::frame::{MAX_CHUNK, Opener};
 pub(crate) use self::frame::{Scheme, Sealer};
 use self::stream::SnellStream;
 #[cfg(feature = "server")]
-pub(crate) use self::stream::{READ_CHUNK, REPLY_ERROR, REPLY_TUNNEL};
+pub(crate) use self::stream::{Filled, Frames, READ_CHUNK, REPLY_ERROR, REPLY_TUNNEL, poll_wire};
 pub(crate) use self::udp::SnellPackets;
 #[cfg(feature = "server")]
 pub(crate) use self::v6_frame::{Mode as V6Mode, Opener as V6Opener, Sealer as V6Sealer};

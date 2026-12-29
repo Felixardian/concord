@@ -9,7 +9,6 @@ use concord_common::addr::unmap;
 use concord_common::packet::{PacketSession, recv_packet, send_packet};
 use concord_common::{Address, PacketBuf, Tasks};
 use concord_platform::is_unconnected_icmp_report;
-use rand::RngExt;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -21,17 +20,13 @@ use super::meta::{self, META_LEN, Meta, NONCE_LEN, TAG_LEN, invalid};
 use super::padding;
 use super::pattern::Pattern;
 use super::session::Session;
-use super::underlay::{Link, Queues, Wire};
+use super::underlay::{EVENT_QUEUE, Link, OUT_QUEUE, Queues, TICK, Wire, limits};
 use crate::util::lock;
 
 pub(crate) const PACKET_OVERHEAD: usize = NONCE_LEN + META_LEN + TAG_LEN * 2;
 pub(crate) const NON_HEADER: usize = NONCE_LEN + META_LEN + TAG_LEN;
 const KEY_LIFE: Duration = Duration::from_secs(60);
-const IDLE_BASE: Duration = Duration::from_secs(120);
-pub(crate) const TICK: Duration = Duration::from_secs(5);
-pub(crate) const OUT_QUEUE: usize = 32;
 pub(crate) const INBOUND_QUEUE: usize = 256;
-pub(crate) const EVENT_QUEUE: usize = 256;
 pub(crate) const MAX_PADDING: usize = 255;
 
 pub(crate) struct Inbound {
@@ -225,6 +220,7 @@ impl PacketUnderlay {
         factor: usize,
         tasks: &Tasks,
     ) -> Arc<PacketUnderlay> {
+        let (idle_limit, volume_limit) = limits(factor);
         let underlay = Arc::new_cyclic(|me| PacketUnderlay {
             me: me.clone(),
             socket: socket.into(),
@@ -235,8 +231,8 @@ impl PacketUnderlay {
             die: tasks.child_token(),
             born: Instant::now(),
             last_used: Mutex::new(Instant::now()),
-            idle_limit: IDLE_BASE + Duration::from_secs(rand::rng().random_range(0..61)),
-            volume_limit: (512u64 << 20) << factor.min(8),
+            idle_limit,
+            volume_limit,
             bytes: AtomicU64::new(0),
             tasks: tasks.clone(),
         });

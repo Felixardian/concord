@@ -201,6 +201,41 @@ impl PaddingPlacement {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XhttpClientOptions {
+    pub mode: String,
+    pub no_grpc_header: bool,
+    pub x_padding_bytes: String,
+    pub x_padding_obfs_mode: bool,
+    pub x_padding_key: String,
+    pub x_padding_header: String,
+    pub x_padding_placement: PaddingPlacement,
+    pub x_padding_method: String,
+    pub uplink_http_method: String,
+    pub session_placement: IdPlacement,
+    pub session_key: String,
+    pub session_table: String,
+    pub session_length: String,
+    pub seq_placement: IdPlacement,
+    pub seq_key: String,
+    pub uplink_data_placement: DataPlacement,
+    pub uplink_data_key: String,
+    pub uplink_chunk_size: String,
+    pub sc_max_each_post_bytes: String,
+    pub sc_min_posts_interval_ms: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XhttpReuse {
+    pub max_concurrency: String,
+    pub max_connections: String,
+    pub c_max_reuse_times: String,
+    pub h_max_request_times: String,
+    pub h_max_reusable_secs: String,
+    /// In seconds, 0 for the default.
+    pub h_keep_alive_period: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XhttpServerOptions {
     pub path: String,

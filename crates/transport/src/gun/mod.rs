@@ -13,7 +13,7 @@ use http::{Method, Request, Uri};
 
 use crate::DialFn;
 use crate::h2io::{ClientSlot, H2Body, H2Conn, Incoming, SilenceWatch, StreamGuard, h2_io_error};
-pub(crate) use frame::gun_framed;
+pub(crate) use frame::{gun_framed, put_uvarint};
 
 const DEFAULT_SERVICE: &str = "GunService";
 const DEFAULT_USER_AGENT: &str = "grpc-go/1.36.0";

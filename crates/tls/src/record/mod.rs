@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use concord_common::tls_wire::{MAX_HANDSHAKE_MESSAGE, MAX_TLS_PLAINTEXT as MAX_PLAINTEXT};
 use concord_common::{BoxRead, BoxStream, BoxWrite};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -22,13 +23,11 @@ use keys::Shared;
 use recv::{RecordBuffer, Recv};
 use send::Send;
 
-const MAX_PLAINTEXT: usize = 16 * 1024;
 const MAX_WIRE_RECORD: usize = RECORD_HEADER_LEN + MAX_CIPHERTEXT;
 /// Linux `UIO_FASTIOV`: a `writev` of up to this many slices imports them on the stack.
 const MAX_WRITE_SLICES: usize = 8;
 /// Records one write seals, so they and a KeyUpdate answer leave in one `writev`.
 const MAX_WRITE: usize = (MAX_WRITE_SLICES - 1) * MAX_PLAINTEXT;
-const MAX_HANDSHAKE_MESSAGE: usize = 65_536;
 const ALERT_CLOSE_NOTIFY: u8 = 0;
 const ALERT_USER_CANCELED: u8 = 90;
 const ALERT_LEVEL_WARNING: u8 = 1;

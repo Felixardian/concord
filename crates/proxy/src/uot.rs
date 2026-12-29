@@ -4,12 +4,24 @@ use std::sync::Arc;
 use concord_common::{Address, BoxStream, PacketBuf, PacketSession, Tasks};
 
 use crate::addr_codec::{AddrFormat, MAX_ADDR_LEN, SOCKS, UOT};
+use crate::ctx::BuildError;
 use crate::dgram::{Decoded, Decoder, Encoder, StreamSession};
 use crate::lazy::HeadFirst;
 
 const MAGIC: &str = "sp.v2.udp-over-tcp.arpa";
 const LEGACY_MAGIC: &str = "sp.udp-over-tcp.arpa";
 pub(crate) const LEGACY_VERSION: u8 = 1;
+
+/// The version `node` asks for, `default` when it names none; `over` is what carries the packets.
+pub(crate) fn version(asked: u8, default: u8, node: &str, over: &str) -> Result<u8, BuildError> {
+    match asked {
+        0 => Ok(default),
+        LEGACY_VERSION | 2 => Ok(asked),
+        other => Err(BuildError::invalid(format!(
+            "{node} unknown udp over {over} protocol version: {other}"
+        ))),
+    }
+}
 
 /// The destination a UoT stream is opened to. Version 0 means 2, as in sing.
 pub(crate) fn destination(version: u8) -> Address {

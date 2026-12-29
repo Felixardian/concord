@@ -15,7 +15,7 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use rand::RngExt;
 use tokio::task::JoinHandle;
 
-use crate::obfs::{Gecko, Opened, Seal};
+use crate::obfs::{Gecko, Opened, SALT_LEN, Seal};
 
 pub(crate) enum Obfs {
     None,
@@ -459,7 +459,11 @@ impl WrappedSocket {
                     return false;
                 }
                 meta.len = write;
-                meta.stride = if len > stride { stride - 8 } else { write };
+                meta.stride = if len > stride {
+                    stride - SALT_LEN
+                } else {
+                    write
+                };
                 true
             }
         }

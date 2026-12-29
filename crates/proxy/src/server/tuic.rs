@@ -24,7 +24,7 @@ use crate::quic::controller;
 use crate::tuic::MAX_FRAG_V5;
 use crate::tuic::udp::{Relay, Sender, UdpMode};
 use crate::tuic::wire::{
-    self, CMD_AUTH, CMD_CONNECT, CMD_DISSOCIATE, CMD_PACKET, CMD_RESPONSE, Command, Credential,
+    self, CMD_AUTH, CMD_CONNECT, CMD_DISSOCIATE, CMD_PACKET, CMD_RESPONSE, Credential,
     Incoming as Relayed, V4_OVERHEAD, V5_OVERHEAD, Version,
 };
 
@@ -420,7 +420,7 @@ impl Conn {
             return;
         };
         while let Ok(datagram) = self.conn.read_datagram().await {
-            if let Ok(Command::Packet(packet)) = wire::parse_command(version, &datagram) {
+            if let Ok(Some(packet)) = wire::parse_datagram(version, &datagram) {
                 self.relay(version, packet, UdpMode::Datagram, user.clone());
             }
         }

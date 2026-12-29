@@ -233,16 +233,12 @@ pub(crate) fn build(
         max_packet = max_packet.min(MAX_FRAG_V5);
     }
 
-    let stream_version = match opts.udp_over_stream_version {
-        0 | uot::LEGACY_VERSION => uot::LEGACY_VERSION,
-        2 => 2,
-        other => {
-            return Err(BuildError::invalid(format!(
-                "tuic {} unknown udp over stream protocol version: {other}",
-                opts.server
-            )));
-        }
-    };
+    let stream_version = uot::version(
+        opts.udp_over_stream_version,
+        uot::LEGACY_VERSION,
+        &format!("tuic {}", opts.server),
+        "stream",
+    )?;
     let uot = opts.udp_over_stream.then_some(stream_version);
 
     let host = if opts.ip.is_empty() {

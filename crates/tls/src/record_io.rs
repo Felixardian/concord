@@ -3,12 +3,12 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+pub(crate) use concord_common::tls_wire::RECORD_HEADER_LEN;
 use concord_common::{BoxRead, BoxStream, BoxWrite, IoSide, Stream, TcpRead};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::error::invalid_data;
 
-pub const RECORD_HEADER_LEN: usize = 5;
 /// RFC 5246 6.2.3 lets a TLS 1.2 record grow by 2048 bytes; TLS 1.3 by 256.
 pub(crate) const MAX_CIPHERTEXT: usize = 16 * 1024 + 2048;
 

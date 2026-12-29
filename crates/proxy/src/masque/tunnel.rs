@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use bytes::{Buf, Bytes, BytesMut};
 use concord_common::{BoxRead, BoxStream, BoxWrite, DialCx, Tasks};
+use concord_config::proxy::MasqueNetwork;
 use concord_netstack::icmp;
 use gotatun::packet::{Packet, PacketBufPool};
 use gotatun::tun::IpSend;
@@ -44,7 +45,7 @@ impl Tunnel {
     }
 
     pub(super) async fn connect(config: &Config, cx: &DialCx<'_>) -> io::Result<Arc<Self>> {
-        let (body, h3): (BoxStream, _) = if config.network == "h2" {
+        let (body, h3): (BoxStream, _) = if config.network == MasqueNetwork::H2 {
             (super::h2::connect(config, cx).await?, None)
         } else {
             let client = Client::connect(config, cx).await?;

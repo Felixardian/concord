@@ -9,7 +9,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::time::Instant;
 
 use super::*;
-use crate::RESET_DRAIN;
 
 fn parts(conn: H2Conn) -> (h2::client::SendRequest<Bytes>, Arc<Activity>) {
     (conn.requests().unwrap(), conn.activity().clone())
@@ -962,32 +961,14 @@ async fn holding_server(far: DuplexStream) -> (Vec<u8>, bool, Option<h2::Reason>
 }
 
 #[tokio::test]
-async fn a_tunnel_without_half_close_sends_its_writes_then_resets_the_stream() {
-    let (near, far) = duplex(1 << 16);
-    let server = tokio::spawn(holding_server(far));
-    let (sender, connection) = h2::client::handshake(near).await.unwrap();
-    tokio::spawn(connection);
-    writes_then_reset(sender, server, false).await;
-}
-
-#[tokio::test]
 async fn a_split_tunnel_without_half_close_sends_its_writes_then_resets_the_stream() {
     let (near, far) = duplex(1 << 16);
     let server = tokio::spawn(holding_server(far));
-    let (sender, conn) = handshake_split(&client_builder_within(None), Box::new(near))
+    let (mut sender, conn) = handshake_split(&client_builder_within(None), Box::new(near))
         .await
         .unwrap();
     tokio::spawn(conn);
-    writes_then_reset(sender, server, true).await;
-}
-
-async fn writes_then_reset(
-    mut sender: h2::client::SendRequest<Bytes>,
-    server: tokio::task::JoinHandle<(Vec<u8>, bool, Option<h2::Reason>)>,
-    direct: bool,
-) {
     let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
-    assert_eq!(send.has_direct_writer(), direct);
     let body = H2Body::new(send, Incoming::Response(response)).without_half_close();
     let (mut read, mut write) = Box::new(body).into_split();
     let payload: Vec<u8> = (0..300_000).map(|n| (n % 251) as u8).collect();
@@ -1013,55 +994,6 @@ async fn writes_then_reset(
     assert!(got == payload);
     assert!(ended);
     assert_eq!(reason, Some(h2::Reason::CANCEL));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_tunnel_whose_peer_grants_no_window_is_reset_after_the_drain_limit() {
-    let (near, mut far) = duplex(1 << 16);
-    let frames = tokio::spawn(async move {
-        far.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0])
-            .await
-            .unwrap();
-        let mut preface = [0; 24];
-        far.read_exact(&mut preface).await.unwrap();
-        let mut kinds = Vec::new();
-        loop {
-            let mut header = [0; 9];
-            far.read_exact(&mut header).await.unwrap();
-            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
-            let mut payload = vec![0; length];
-            far.read_exact(&mut payload).await.unwrap();
-            kinds.push((header[3], length));
-            if header[3] == 3 {
-                return (kinds, u32::from_be_bytes(payload.try_into().unwrap()));
-            }
-        }
-    });
-    let (mut sender, connection) = h2::client::handshake(near).await.unwrap();
-    tokio::spawn(connection);
-    let (response, mut send) = sender.send_request(http::Request::new(()), false).unwrap();
-    send.send_data(Bytes::from_static(&[7; 1024]), false)
-        .unwrap();
-    let mut body = H2Body::new(send, Incoming::Response(response)).without_half_close();
-    let started = Instant::now();
-    tokio::time::timeout(RESET_DRAIN + Duration::from_secs(1), body.shutdown())
-        .await
-        .expect("shutdown outlived the drain limit")
-        .unwrap();
-    let waited = started.elapsed();
-    assert!(waited >= RESET_DRAIN, "{waited:?}");
-    assert!(waited < RESET_DRAIN + Duration::from_secs(1), "{waited:?}");
-    let (kinds, code) = tokio::time::timeout(Duration::from_secs(5), frames)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        !kinds.iter().any(|&(kind, length)| kind == 0 && length > 0),
-        "{kinds:?}"
-    );
-    assert_eq!(code, u32::from(h2::Reason::CANCEL));
-    let mut one = [0; 1];
-    assert_eq!(body.read(&mut one).await.unwrap(), 0);
 }
 
 struct WriteLog(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
@@ -1241,8 +1173,10 @@ async fn pseudo_headers_other_than_authority_can_stay_out_of_the_dynamic_table()
 async fn a_split_tunnel_whose_write_half_is_dropped_ends_its_read_half_without_an_error() {
     let (near, far) = duplex(1 << 16);
     let server = tokio::spawn(holding_server(far));
-    let (mut sender, connection) = h2::client::handshake(near).await.unwrap();
-    tokio::spawn(connection);
+    let (mut sender, conn) = handshake_split(&client_builder_within(None), Box::new(near))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
     let (response, send) = sender.send_request(http::Request::new(()), false).unwrap();
     let body = H2Body::new(send, Incoming::Response(response)).without_half_close();
     let (mut read, mut write) = Box::new(body).into_split();

@@ -1,4 +1,6 @@
-use concord_common::xhttp::{DataPlacement, IdPlacement, PaddingPlacement};
+use concord_common::xhttp::{
+    DataPlacement, IdPlacement, PaddingPlacement, XhttpClientOptions, XhttpReuse,
+};
 
 use super::*;
 
@@ -144,27 +146,33 @@ fn xhttp_opts(f: &mut Fields<'_>) -> R<XhttpOpts> {
     let out = XhttpOpts {
         path: o.string("path")?,
         host: o.string("host")?,
-        mode: o.string("mode")?,
         headers: headers(&mut o, "headers")?,
-        no_grpc_header: o.boolean("no-grpc-header")?,
-        x_padding_bytes: o.string("x-padding-bytes")?,
-        x_padding_obfs_mode: o.boolean("x-padding-obfs-mode")?,
-        x_padding_key: o.string("x-padding-key")?,
-        x_padding_header: o.string("x-padding-header")?,
-        x_padding_placement: placement(&mut o, "x-padding-placement", PaddingPlacement::parse)?,
-        x_padding_method: o.string("x-padding-method")?,
-        uplink_http_method: o.string("uplink-http-method")?,
-        session_placement: placement(&mut o, "session-placement", IdPlacement::parse)?,
-        session_key: o.string("session-key")?,
-        session_table: o.string("session-table")?,
-        session_length: o.string("session-length")?,
-        seq_placement: placement(&mut o, "seq-placement", IdPlacement::parse)?,
-        seq_key: o.string("seq-key")?,
-        uplink_data_placement: placement(&mut o, "uplink-data-placement", DataPlacement::parse)?,
-        uplink_data_key: o.string("uplink-data-key")?,
-        uplink_chunk_size: o.string("uplink-chunk-size")?,
-        sc_max_each_post_bytes: o.string("sc-max-each-post-bytes")?,
-        sc_min_posts_interval_ms: o.string("sc-min-posts-interval-ms")?,
+        request: XhttpClientOptions {
+            mode: o.string("mode")?,
+            no_grpc_header: o.boolean("no-grpc-header")?,
+            x_padding_bytes: o.string("x-padding-bytes")?,
+            x_padding_obfs_mode: o.boolean("x-padding-obfs-mode")?,
+            x_padding_key: o.string("x-padding-key")?,
+            x_padding_header: o.string("x-padding-header")?,
+            x_padding_placement: placement(&mut o, "x-padding-placement", PaddingPlacement::parse)?,
+            x_padding_method: o.string("x-padding-method")?,
+            uplink_http_method: o.string("uplink-http-method")?,
+            session_placement: placement(&mut o, "session-placement", IdPlacement::parse)?,
+            session_key: o.string("session-key")?,
+            session_table: o.string("session-table")?,
+            session_length: o.string("session-length")?,
+            seq_placement: placement(&mut o, "seq-placement", IdPlacement::parse)?,
+            seq_key: o.string("seq-key")?,
+            uplink_data_placement: placement(
+                &mut o,
+                "uplink-data-placement",
+                DataPlacement::parse,
+            )?,
+            uplink_data_key: o.string("uplink-data-key")?,
+            uplink_chunk_size: o.string("uplink-chunk-size")?,
+            sc_max_each_post_bytes: o.string("sc-max-each-post-bytes")?,
+            sc_min_posts_interval_ms: o.string("sc-min-posts-interval-ms")?,
+        },
         max_receive_buffer_per_stream: receive_buffer(&mut o, "")?.unwrap_or(0),
         reuse: reuse_settings(&mut o, "reuse-settings")?,
         download: match o.sub("download-settings")? {
@@ -237,18 +245,13 @@ pub(super) fn shadow_tls_opts(mut o: Fields<'_>, node: &str) -> R<ShadowTlsOpts>
     let Some(version) = u8::try_from(version).ok().filter(|v| (1..=3).contains(v)) else {
         return quarantine(format!("{node} shadow-tls version error: {version}"));
     };
-    let alpn = if o.has("alpn") {
-        o.strings("alpn")?
-    } else {
-        vec!["h2".into(), "http/1.1".into()]
-    };
     let opts = ShadowTlsOpts {
         host,
         password: o.string("password")?,
         version,
         fingerprint: o.string("fingerprint")?,
         skip_cert_verify: o.boolean("skip-cert-verify")?,
-        alpn,
+        alpn: o.strings("alpn")?,
         certificate: o.string("certificate")?,
         private_key: o.string("private-key")?,
         name_cert_verify: o.string("name-cert-verify")?,

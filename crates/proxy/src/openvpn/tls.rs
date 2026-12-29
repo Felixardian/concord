@@ -150,7 +150,7 @@ pub(super) fn config(
     if added == 0 {
         return Err(BuildError::invalid("parse openvpn ca certificate"));
     }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = concord_tls::provider();
     let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
         .map_err(|e| invalid("ca", e))?;

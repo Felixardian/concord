@@ -20,6 +20,20 @@ pub fn mieru_credentials(username: &str, password: &str) -> Result<(), &'static 
     Ok(())
 }
 
+/// Whether `quic-versions` admits version 1, the only one served; an empty list does. A name that
+/// is no QUIC version comes back as the error.
+pub fn admits_quic_v1(versions: &[String]) -> Result<bool, &str> {
+    let mut v1 = versions.is_empty();
+    for name in versions {
+        match name.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "v1" | "1" | "rfc9000" | "rfc-9000" => v1 = true,
+            "v2" | "2" | "rfc9369" | "rfc-9369" => {}
+            _ => return Err(name),
+        }
+    }
+    Ok(v1)
+}
+
 const SNELL_V6_PSK: std::ops::RangeInclusive<usize> = 12..=255;
 
 /// What a Snell v6 listener or outbound must be given, however it was made.

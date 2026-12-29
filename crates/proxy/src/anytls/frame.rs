@@ -32,15 +32,6 @@ pub(super) fn frame(cmd: u8, sid: u32, data: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(super) fn data_frames(sid: u32, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + HEADER * data.len().div_ceil(MAX_FRAME));
-    for chunk in data.chunks(MAX_FRAME) {
-        out.extend_from_slice(&header(CMD_PSH, sid, chunk.len()));
-        out.extend_from_slice(chunk);
-    }
-    out
-}
-
 #[derive(Clone)]
 pub(super) struct Framer {
     pub(super) buffering: bool,

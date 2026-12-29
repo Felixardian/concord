@@ -14,7 +14,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc};
 
 use super::wire::{control_entry, datagram, read_control_entry, split_datagram, stream_packet};
-use crate::quic::{InboxSlot, poll_enqueue};
+use crate::quic::{InboxSlot, datagram_error, poll_enqueue};
 use crate::util::lock;
 
 const MAX_PENDING_PER_ID: usize = 32;
@@ -363,12 +363,7 @@ impl PacketSession for ShadowPackets {
             return Poll::Ready(Ok(()));
         }
         let sent = self.conn.send_datagram(Bytes::from(datagram(id, payload)));
-        Poll::Ready(sent.map_err(|err| match err {
-            quinn::SendDatagramError::TooLarge => {
-                io::Error::new(io::ErrorKind::InvalidInput, "datagram too large")
-            }
-            other => io::Error::other(other),
-        }))
+        Poll::Ready(sent.map_err(datagram_error))
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {

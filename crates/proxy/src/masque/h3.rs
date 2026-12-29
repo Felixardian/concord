@@ -2,6 +2,7 @@ use std::io;
 use std::sync::Arc;
 
 use concord_common::{CoreError, DialCx, Tasks};
+use concord_config::proxy::MasqueNetwork;
 use concord_quic::{QuicConn, io_error};
 use concord_transport::h3io::H3Conn;
 use h3::error::StreamError;
@@ -22,7 +23,7 @@ impl Client {
         let mut endpoint = quinn::EndpointConfig::default();
         endpoint.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(20)));
         let quic = config.link.connect_endpoint(cx, endpoint).await?;
-        let ip = config.network != "h3-l4proxy";
+        let ip = config.network != MasqueNetwork::H3L4Proxy;
         let (mut driver, requests) = builder(ip)
             .build(h3_quinn::Connection::new(quic.conn.clone()))
             .await

@@ -14,8 +14,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::super::{
-    Brutal, MuxDialFn, MuxProtocol, MuxSession, Pooled, SingMuxClient, SingMuxOptions,
-    serve_session,
+    MuxDialFn, MuxProtocol, MuxSession, Pooled, SingMuxClient, SingMuxOptions, serve_session,
 };
 
 const DIAL: Duration = Duration::from_millis(300);
@@ -506,10 +505,7 @@ impl MuxSession for Admitting {
 async fn brutal_passes_over_a_session_that_takes_no_more_streams() {
     let dial: MuxDialFn = Arc::new(|_| Box::pin(async { Err(io::Error::other("unused")) }));
     let options = SingMuxOptions {
-        brutal: Some(Brutal {
-            send_bps: 1,
-            receive_bps: 1,
-        }),
+        brutal: Some(1),
         ..SingMuxOptions::default()
     };
     let client = SingMuxClient::with_windows(
@@ -595,10 +591,7 @@ async fn only_brutal_picks_a_session_whose_reset_is_unanswered() {
     for brutal in [true, false] {
         let dial: MuxDialFn = Arc::new(|_| Box::pin(async { Err(io::Error::other("unused")) }));
         let options = SingMuxOptions {
-            brutal: brutal.then_some(Brutal {
-                send_bps: 1,
-                receive_bps: 1,
-            }),
+            brutal: brutal.then_some(1),
             ..SingMuxOptions::default()
         };
         let client = SingMuxClient::with_windows(
@@ -618,10 +611,7 @@ async fn only_brutal_picks_a_session_whose_reset_is_unanswered() {
 async fn brutal_asks_each_session_once_per_pick() {
     let dial: MuxDialFn = Arc::new(|_| Box::pin(async { Err(io::Error::other("unused")) }));
     let options = SingMuxOptions {
-        brutal: Some(Brutal {
-            send_bps: 1,
-            receive_bps: 1,
-        }),
+        brutal: Some(1),
         ..SingMuxOptions::default()
     };
     let client = SingMuxClient::with_windows(

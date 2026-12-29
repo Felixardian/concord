@@ -460,7 +460,6 @@ mod tests {
     use tokio_util::task::TaskTracker;
 
     use super::*;
-    use crate::tuic::wire::Command;
 
     impl Sender {
         fn send_boxed<'a>(
@@ -778,7 +777,7 @@ mod tests {
                 .await
                 .expect("a piece of the packet was not sent")
                 .unwrap();
-            let Command::Packet(relayed) = wire::parse_command(Version::V5, &dgram).unwrap() else {
+            let Some(relayed) = wire::parse_datagram(Version::V5, &dgram).unwrap() else {
                 panic!("unexpected command");
             };
             first = relayed.part.packet;
@@ -798,7 +797,7 @@ mod tests {
             .await
             .expect("the packet after a refused one was not sent")
             .unwrap();
-        let Command::Packet(relayed) = wire::parse_command(Version::V5, &dgram).unwrap() else {
+        let Some(relayed) = wire::parse_datagram(Version::V5, &dgram).unwrap() else {
             panic!("unexpected command");
         };
         assert_eq!(&relayed.part.data[..], b"next");
@@ -859,9 +858,9 @@ mod tests {
             loop {
                 let mut stream = conn.accept_uni().await.unwrap();
                 let frame = Bytes::from(stream.read_to_end(4096).await.unwrap());
-                match wire::parse_command(Version::V5, &frame).unwrap() {
-                    Command::Packet(relayed) => got.push(relayed.part.data.to_vec()),
-                    _ => break,
+                match wire::parse_datagram(Version::V5, &frame).unwrap() {
+                    Some(relayed) => got.push(relayed.part.data.to_vec()),
+                    None => break,
                 }
             }
         };
@@ -872,7 +871,7 @@ mod tests {
             && let Ok(Ok(frame)) =
                 tokio::time::timeout(Duration::from_millis(200), conn.read_datagram()).await
         {
-            let Command::Packet(relayed) = wire::parse_command(Version::V5, &frame).unwrap() else {
+            let Some(relayed) = wire::parse_datagram(Version::V5, &frame).unwrap() else {
                 panic!("unexpected command");
             };
             got.push(relayed.part.data.to_vec());
@@ -986,7 +985,7 @@ mod tests {
                 .await
                 .expect("timed out waiting for TUIC native datagrams")
                 .unwrap();
-            let Command::Packet(relayed) = wire::parse_command(Version::V5, &dgram).unwrap() else {
+            let Some(relayed) = wire::parse_datagram(Version::V5, &dgram).unwrap() else {
                 panic!("unexpected command");
             };
             if relayed.part.total == 1 {

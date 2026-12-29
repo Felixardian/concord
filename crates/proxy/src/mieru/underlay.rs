@@ -23,13 +23,19 @@ use super::reader::{ReadError, Reader, Segment};
 use super::sessions::{CloseFrame, Sessions};
 use crate::util::lock;
 
-const OUT_QUEUE: usize = 32;
-const EVENT_QUEUE: usize = 256;
+pub(crate) const OUT_QUEUE: usize = 32;
+pub(crate) const EVENT_QUEUE: usize = 256;
 const BATCH: usize = 16;
 const STREAM_OVERHEAD: usize = META_LEN + TAG_LEN * 2;
 const WINDOW: u16 = 4096;
-const TICK: Duration = Duration::from_secs(5);
+pub(crate) const TICK: Duration = Duration::from_secs(5);
 const IDLE_BASE: Duration = Duration::from_secs(120);
+
+/// How long a dialed underlay may sit idle and how many bytes it may carry before it retires.
+pub(super) fn limits(factor: usize) -> (Duration, u64) {
+    let jitter = Duration::from_secs(rand::rng().random_range(0..61));
+    (IDLE_BASE + jitter, (512u64 << 20) << factor.min(8))
+}
 
 /// What a session's stream asks of whatever carries it, at either end.
 pub(crate) trait Link: Send + Sync {
@@ -408,10 +414,11 @@ impl Underlay<Dialed> {
         factor: usize,
         tasks: &Tasks,
     ) -> Arc<Self> {
+        let (idle_limit, volume_limit) = limits(factor);
         let end = Dialed {
             last_used: Mutex::new(Instant::now()),
-            idle_limit: IDLE_BASE + Duration::from_secs(rand::rng().random_range(0..61)),
-            volume_limit: (512u64 << 20) << factor.min(8),
+            idle_limit,
+            volume_limit,
             bytes: AtomicU64::new(0),
         };
         let (underlay, queue) = Underlay::new(end, tasks);

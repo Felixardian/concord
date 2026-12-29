@@ -22,12 +22,10 @@ use super::udp_session::ServerUdpRole;
 use super::{Shared, serve_over_udp};
 use crate::mieru::MTU;
 use crate::mieru::meta::{self, Meta, NONCE_LEN};
-use crate::mieru::packet::{
-    Datagrams, EVENT_QUEUE, INBOUND_QUEUE, Inbound, NON_HEADER, OUT_QUEUE, TICK, parse_payload,
-};
+use crate::mieru::packet::{Datagrams, INBOUND_QUEUE, Inbound, NON_HEADER, parse_payload};
 use crate::mieru::session::Session;
 use crate::mieru::stream::MieruStream;
-use crate::mieru::underlay::{Link, Out};
+use crate::mieru::underlay::{EVENT_QUEUE, Link, OUT_QUEUE, Out, TICK};
 use crate::util::lock;
 
 pub(super) struct MieruUdp {
@@ -562,7 +560,6 @@ mod tests {
 
     impl SessionRole for Vanished {
         const KINDS: &'static meta::Kinds = &meta::SERVER;
-        const DEFER_DATA: bool = false;
         const REPLY_OPEN_ON_IN: bool = true;
 
         fn die(&self) -> &CancellationToken {

@@ -46,7 +46,6 @@ pub(crate) enum OutAction {
 /// Role-specific framing and transport hooks for the shared mieru UDP ARQ session.
 pub(crate) trait SessionRole: Send {
     const KINDS: &'static Kinds;
-    const DEFER_DATA: bool;
     const REPLY_OPEN_ON_IN: bool;
 
     fn die(&self) -> &CancellationToken;
@@ -63,7 +62,6 @@ pub(crate) trait SessionRole: Send {
 
 impl SessionRole for Arc<PacketUnderlay> {
     const KINDS: &'static Kinds = &meta::CLIENT;
-    const DEFER_DATA: bool = true;
     const REPLY_OPEN_ON_IN: bool = false;
 
     fn die(&self) -> &CancellationToken {
@@ -509,7 +507,7 @@ impl<R: SessionRole> Session<R> {
     }
 
     fn defer_data(&self) -> bool {
-        R::DEFER_DATA
+        !R::REPLY_OPEN_ON_IN
             && !self.established
             && self
                 .send_queue

@@ -11,9 +11,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::frame::{
-    CMD_FIN, CMD_PSH, CMD_SYN, Framer, HEADER, MAX_FRAME, data_frames, frame, header,
-};
+use super::frame::{CMD_FIN, CMD_PSH, CMD_SYN, Framer, HEADER, frame, header};
 use super::owner::{FinRequest, SessionCloseGuard};
 use super::session::{CONTROL_WRITE_TIMEOUT, ClientSession, Session};
 use crate::util::lock;
@@ -104,17 +102,12 @@ impl FrameWriter {
             if head.is_empty() {
                 return Ok(());
             }
-            let body = if head.len() <= MAX_FRAME {
-                frame(CMD_PSH, sid, &head)
-            } else {
-                data_frames(sid, &head)
-            };
-            for write in self.framer.push(body) {
+            for write in self.framer.push(frame(CMD_PSH, sid, &head)) {
                 self.sink.write_all(&write).await?;
             }
             return self.sink.flush().await;
         }
-        if self.framer.passes_through() && head.len() <= MAX_FRAME {
+        if self.framer.passes_through() {
             if head.is_empty() {
                 self.sink.write_all(&syn).await?;
                 return self.sink.flush().await;
@@ -135,12 +128,7 @@ impl FrameWriter {
             self.sink.write_all(&write).await?;
         }
         if !head.is_empty() {
-            let body = if head.len() <= MAX_FRAME {
-                frame(CMD_PSH, sid, &head)
-            } else {
-                data_frames(sid, &head)
-            };
-            for write in self.framer.push(body) {
+            for write in self.framer.push(frame(CMD_PSH, sid, &head)) {
                 self.sink.write_all(&write).await?;
             }
         }

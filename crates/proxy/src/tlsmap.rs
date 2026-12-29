@@ -51,7 +51,7 @@ pub(crate) struct TlsSpec {
 /// an unknown name is ignored, as `GetFingerprint` does. The deprecated uTLS names are read as
 /// the modern fingerprint the config warning names.
 fn parse_fingerprint(node: &str) -> Result<Option<ClientFingerprint>, &str> {
-    if node.is_empty() {
+    if matches!(node, "" | "none") {
         return Ok(None);
     }
     let node = deprecated_fingerprint(node).unwrap_or(node);
@@ -71,7 +71,7 @@ pub(crate) fn client_fingerprint(node: &str) -> Option<ClientFingerprint> {
 }
 
 pub(crate) fn has_client_fingerprint(node: &str) -> bool {
-    matches!(parse_fingerprint(node), Ok(Some(fp)) if fp != ClientFingerprint::None)
+    matches!(parse_fingerprint(node), Ok(Some(_)))
 }
 
 fn non_empty(text: &str) -> Option<String> {
@@ -124,7 +124,7 @@ pub(crate) fn tls_options(
             if !tls.enabled {
                 return Err(BuildError::invalid("REALITY requires TLS"));
             }
-            if fingerprint.is_none_or(|fp| fp == ClientFingerprint::None) {
+            if fingerprint.is_none() {
                 return Err(BuildError::invalid(
                     "REALITY is based on uTLS, please set a client-fingerprint",
                 ));
@@ -308,6 +308,7 @@ mod tests {
     #[test]
     fn only_a_known_node_fingerprint_counts() {
         assert_eq!(client_fingerprint(""), None);
+        assert_eq!(client_fingerprint("none"), None);
         assert_eq!(client_fingerprint("nonsense"), None);
         assert_eq!(
             client_fingerprint("chrome"),

@@ -250,7 +250,12 @@ pub(crate) fn build(
         opts.port,
         def.common.udp,
     );
-    let version = uot_version(opts)?;
+    let version = uot::version(
+        opts.udp_over_tcp_version,
+        uot::LEGACY_VERSION,
+        &format!("ss {}", opts.server),
+        "tcp",
+    )?;
     let uot = opts.udp_over_tcp.then_some(version);
     Ok(Arc::new(Shadowsocks {
         info,
@@ -259,17 +264,6 @@ pub(crate) fn build(
         uot,
         clock: ctx.clock.clone(),
     }))
-}
-
-fn uot_version(opts: &SsOpts) -> Result<u8, BuildError> {
-    match opts.udp_over_tcp_version {
-        0 | uot::LEGACY_VERSION => Ok(uot::LEGACY_VERSION),
-        2 => Ok(2),
-        other => Err(BuildError::invalid(format!(
-            "ss {} unknown udp over tcp protocol version: {other}",
-            opts.server
-        ))),
-    }
 }
 
 #[cfg(test)]

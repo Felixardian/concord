@@ -149,6 +149,46 @@ impl HeaderMap {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Framing {
+    None,
+    Length(usize),
+    Chunked,
+}
+
+/// A request head as `net/http` writes it. `headers` may name the user agent; its `Host` and
+/// framing keys are left out.
+pub(crate) fn write_request_head(
+    out: &mut Vec<u8>,
+    method: &str,
+    target: &str,
+    host: &str,
+    headers: &HeaderMap,
+    framing: Framing,
+) {
+    out.extend_from_slice(format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\n").as_bytes());
+    let user_agent = headers.get("User-Agent").unwrap_or("Go-http-client/1.1");
+    if !user_agent.is_empty() {
+        out.extend_from_slice(format!("User-Agent: {}\r\n", user_agent.trim()).as_bytes());
+    }
+    match framing {
+        Framing::None => {}
+        Framing::Length(n) => out.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes()),
+        Framing::Chunked => out.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
+    }
+    headers.write_sorted(
+        out,
+        &[
+            "Host",
+            "User-Agent",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Trailer",
+        ],
+    );
+    out.extend_from_slice(b"\r\n");
+}
+
 fn clean_value(value: &str) -> String {
     value
         .chars()
@@ -210,7 +250,7 @@ pub(crate) type LineCheck = fn(index: usize, line: &[u8], next: Option<u8>) -> i
 
 /// Reads up to the blank line that ends an HTTP head and keeps whatever was read
 /// past it, so a stream can carry on from there.
-pub(crate) struct HeadReader {
+pub struct HeadReader {
     buf: Vec<u8>,
     scan: HeadScan,
     limit: usize,
@@ -224,7 +264,7 @@ impl Default for HeadReader {
 }
 
 impl HeadReader {
-    pub fn with_limit(limit: usize) -> Self {
+    pub(crate) fn with_limit(limit: usize) -> Self {
         HeadReader {
             buf: Vec::new(),
             scan: HeadScan::default(),
@@ -233,17 +273,17 @@ impl HeadReader {
         }
     }
 
-    pub fn with_initial(mut self, rest: Vec<u8>) -> Self {
+    pub(crate) fn with_initial(mut self, rest: Vec<u8>) -> Self {
         self.buf = rest;
         self
     }
 
-    pub fn with_line_check(mut self, check: LineCheck) -> Self {
+    pub(crate) fn with_line_check(mut self, check: LineCheck) -> Self {
         self.line_check = Some(check);
         self
     }
 
-    pub fn poll_head<S: AsyncRead + Unpin + ?Sized>(
+    pub(crate) fn poll_head<S: AsyncRead + Unpin + ?Sized>(
         &mut self,
         cx: &mut Context<'_>,
         io: &mut S,

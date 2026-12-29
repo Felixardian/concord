@@ -1,4 +1,4 @@
-use super::super::types::MasqueOpts;
+use super::super::types::{MasqueNetwork, MasqueOpts};
 use super::{Fail, R};
 use crate::congestion::{bbr_profile, congestion_controller};
 use crate::error::ConfigError;
@@ -23,7 +23,11 @@ pub(super) fn parse(f: &mut Fields<'_>) -> R<MasqueOpts> {
         mtu: f.u32("mtu")?,
         handshake_timeout: handshake_timeout as u64,
         skip_cert_verify: f.boolean("skip-cert-verify")?,
-        network: f.string("network")?,
+        network: match f.string("network")?.as_str() {
+            "h2" => MasqueNetwork::H2,
+            "h3-l4proxy" => MasqueNetwork::H3L4Proxy,
+            _ => MasqueNetwork::H3,
+        },
         congestion_controller: congestion_controller(f)?,
         cwnd: f.u32("cwnd")?,
         bbr_profile: bbr_profile(f)?,

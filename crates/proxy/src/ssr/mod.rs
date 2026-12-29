@@ -91,11 +91,11 @@ pub(crate) fn stream_udp(cipher: SsrCipher) -> SsrUdp {
 
 impl Encoder for SsrUdp {
     fn headroom(&self) -> usize {
-        MAX_ADDR_LEN + self.cipher.headroom()
+        MAX_ADDR_LEN + self.cipher.iv_len()
     }
 
     fn headroom_to(&self, dst: &Address) -> usize {
-        SOCKS.len(dst) + self.cipher.headroom()
+        SOCKS.len(dst) + self.cipher.iv_len()
     }
 
     fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {

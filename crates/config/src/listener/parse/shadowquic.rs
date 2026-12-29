@@ -6,6 +6,7 @@ use crate::congestion::{bbr_profile, congestion_controller};
 use crate::error::ConfigError;
 use crate::lenient::Fields;
 use crate::listener::{ShadowQuicJlsUpstream, ShadowQuicServer};
+use crate::protocol::admits_quic_v1;
 use concord_common::addr::split_host_port;
 
 /// `listener/inbound/shadowquic.go`, `listener/shadowquic/server.go:35-130`.
@@ -106,28 +107,15 @@ fn default_jls_server_name(host: &str) -> String {
 
 /// Accepts empty, `v1`, or `[v1, v2]` (serving QUIC v1 only); rejects `v2`-only or unknown names.
 fn check_quic_versions(versions: &[String]) -> R<()> {
-    if versions.is_empty() {
-        return Ok(());
-    }
-    let mut has_v1 = false;
-    for raw in versions {
-        let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
-        match norm.as_str() {
-            "v1" | "1" | "rfc9000" | "rfc-9000" => has_v1 = true,
-            "v2" | "2" | "rfc9369" | "rfc-9369" => {}
-            _ => {
-                return Err(ConfigError::new(format!(
-                    "shadowquic: unsupported quic-versions entry {raw:?} (only QUIC v1 is supported)"
-                ))
-                .into());
-            }
-        }
-    }
-    if !has_v1 {
-        return Err(ConfigError::new(
+    match admits_quic_v1(versions) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ConfigError::new(
             "shadowquic: quic-versions only supports QUIC v1 (v2-only is not supported)",
         )
-        .into());
+        .into()),
+        Err(raw) => Err(ConfigError::new(format!(
+            "shadowquic: unsupported quic-versions entry {raw:?} (only QUIC v1 is supported)"
+        ))
+        .into()),
     }
-    Ok(())
 }

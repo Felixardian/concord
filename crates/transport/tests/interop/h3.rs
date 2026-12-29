@@ -150,7 +150,6 @@ async fn xhttp_h3_preserves_headers_padding_modes_and_independent_halves() {
                 side: XhttpSide {
                     host: "cdn.example.com".into(),
                     path: "/xh".into(),
-                    keep_alive_period: -1,
                     ..XhttpSide::default()
                 },
                 dial: XhttpDial::Tcp(xhttp_dial(server)),

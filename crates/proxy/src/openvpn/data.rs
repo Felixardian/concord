@@ -403,9 +403,8 @@ fn aad(authenticated: &[u8], header_len: usize) -> &[u8] {
 /// The data keys in use: the newest epoch and, after a rekey, the one it replaced.
 pub(super) struct Keys {
     pub(super) primary: std::sync::Arc<DataKey>,
-    lame: Option<std::sync::Arc<DataKey>>,
-    /// The end of the transition window, when the replaced epoch stops being accepted.
-    lame_until: Instant,
+    /// With the end of the transition window, when it stops being accepted.
+    lame: Option<(std::sync::Arc<DataKey>, Instant)>,
     /// mihomo's auth_deferred_expire: when sending moves to the new epoch without waiting to
     /// see the peer use it.
     promote_at: Instant,
@@ -415,12 +414,10 @@ pub(super) struct Keys {
 
 impl Keys {
     pub(super) fn first(primary: std::sync::Arc<DataKey>) -> Keys {
-        let now = Instant::now();
         Keys {
             primary,
             lame: None,
-            lame_until: now,
-            promote_at: now,
+            promote_at: Instant::now(),
             primary_until: None,
         }
     }
@@ -430,7 +427,6 @@ impl Keys {
         Keys {
             primary: self.primary.clone(),
             lame: self.lame.clone(),
-            lame_until: self.lame_until,
             promote_at: self.promote_at,
             primary_until: Some(until),
         }
@@ -445,9 +441,8 @@ impl Keys {
         promote_at: Instant,
     ) -> Keys {
         Keys {
-            lame: Some(self.primary.clone()),
+            lame: Some((self.primary.clone(), lame_until)),
             primary,
-            lame_until,
             promote_at,
             primary_until: None,
         }
@@ -458,10 +453,8 @@ impl Keys {
             return None;
         }
         match &self.lame {
-            Some(lame)
-                if !self.primary.peer_active()
-                    && now <= self.promote_at
-                    && now <= self.lame_until =>
+            Some((lame, until))
+                if !self.primary.peer_active() && now <= self.promote_at && now <= *until =>
             {
                 Some(lame)
             }
@@ -477,8 +470,8 @@ impl Keys {
             return Some((&self.primary, true));
         }
         self.lame
-            .as_deref()
-            .filter(|lame| lame.key_id == key_id && now <= self.lame_until)
-            .map(|lame| (lame, false))
+            .as_ref()
+            .filter(|(lame, until)| lame.key_id == key_id && now <= *until)
+            .map(|(lame, _)| (&**lame, false))
     }
 }

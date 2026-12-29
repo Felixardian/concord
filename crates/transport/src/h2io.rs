@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
-use tokio::time::{Instant, Sleep, sleep, sleep_until};
+use tokio::time::{Instant, sleep_until};
 
 use crate::ended::Ended;
 
@@ -368,11 +368,8 @@ enum WriteHalf {
 enum Shutdown {
     /// Ends this side with END_STREAM.
     HalfClose,
-    /// Resets the whole stream once its DATA has drained or `drain` fires, ending `reader` too.
-    Tunnel {
-        reader: Arc<Ended>,
-        drain: Option<Pin<Box<Sleep>>>,
-    },
+    /// Resets the whole stream, ending the reader too.
+    Tunnel(Arc<Ended>),
 }
 
 impl H2Writer {
@@ -471,7 +468,7 @@ fn end_tunnel(send: &mut SendStream<Bytes>, reader: &Ended) {
 /// in `sink` before sending the queued padded reset.
 impl Drop for H2Writer {
     fn drop(&mut self) {
-        if let WriteHalf::Open(Shutdown::Tunnel { reader, .. }) = &self.half {
+        if let WriteHalf::Open(Shutdown::Tunnel(reader)) = &self.half {
             end_tunnel(&mut self.send, reader);
         }
     }
@@ -503,16 +500,8 @@ impl AsyncWrite for H2Writer {
         let direct = this.send.has_direct_writer();
         match &mut this.half {
             WriteHalf::Ended => return Poll::Ready(Ok(())),
-            WriteHalf::Open(Shutdown::Tunnel { reader, drain }) => {
-                if direct {
-                    ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
-                }
-                if this.send.poll_drained(cx).is_pending() {
-                    let deadline = drain.get_or_insert_with(|| Box::pin(sleep(crate::RESET_DRAIN)));
-                    if deadline.as_mut().poll(cx).is_pending() {
-                        return Poll::Pending;
-                    }
-                }
+            WriteHalf::Open(Shutdown::Tunnel(reader)) => {
+                ready!(this.send.poll_flush_direct(cx)).map_err(h2_io_error)?;
                 end_tunnel(&mut this.send, reader);
             }
             WriteHalf::Open(Shutdown::HalfClose) if direct => {
@@ -556,16 +545,14 @@ impl H2Body {
         self
     }
 
-    /// Shutdown ends the whole stream rather than half of it, as a Chromium tunnel does: it waits
-    /// up to `RESET_DRAIN` for the queued DATA, sends an empty padded END_STREAM DATA frame when
-    /// the windows allow, resets the stream, and reads end.
+    /// Shutdown ends the whole stream rather than half of it, as a Chromium tunnel does: it sends
+    /// an empty padded END_STREAM DATA frame when the windows allow, resets the stream, and reads
+    /// end. Only for a split-I/O connection, whose writes queue no DATA the reset would drop.
     pub fn without_half_close(mut self) -> Self {
+        debug_assert!(self.writer.send.has_direct_writer());
         let ended = Arc::new(Ended::default());
         self.reader.ended = Some(ended.clone());
-        self.writer.half = WriteHalf::Open(Shutdown::Tunnel {
-            reader: ended,
-            drain: None,
-        });
+        self.writer.half = WriteHalf::Open(Shutdown::Tunnel(ended));
         self
     }
 

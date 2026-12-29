@@ -21,11 +21,11 @@ use super::cipher::{PacketCipher, Seal, derive_key, hash_password};
 use super::congestion::{Cubic, Rtt};
 use super::frame::{self, DataFrame};
 use super::meta::{self, Meta};
-use super::packet::{Carrier, EVENT_QUEUE, Inbound, PacketUnderlay, parse};
+use super::packet::{Carrier, Inbound, PacketUnderlay, parse};
 use super::pattern::{Fragment, LowEntropy, NonceKind, NoncePattern, Pattern};
 use super::session::MAX_BACK_OFF;
 use super::stream::MieruStream;
-use super::underlay::{Handle, Link, Out, Queues, Wire};
+use super::underlay::{EVENT_QUEUE, Handle, Link, Out, Queues, Wire};
 use crate::testing::{LoopbackHop, test_env};
 
 const USER: &str = "mieru-user";

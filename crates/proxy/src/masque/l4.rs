@@ -4,11 +4,11 @@ use std::net::SocketAddr;
 use concord_common::{Address, BoxStream, DialCx};
 use concord_net::dial_found;
 
-use super::Shared;
+use super::Masque;
 use super::body::Body;
 use crate::util::bounded;
 
-impl Shared {
+impl Masque {
     /// Opens `dst` as a CONNECT stream of its own, with no IP stack in between.
     pub(super) async fn l4_connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
         let client = self.l4(cx).await?;

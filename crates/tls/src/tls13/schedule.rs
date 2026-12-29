@@ -1,8 +1,10 @@
-use aws_lc_rs::aead::{
-    AES_128_GCM, AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey,
-};
+use aws_lc_rs::aead::{AES_128_GCM, AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce};
 use aws_lc_rs::{digest, hkdf, hmac};
+use rustls::crypto::cipher::Iv;
 
+pub(crate) use concord_common::tls_wire::MAX_TLS_PLAINTEXT as MAX_PLAINTEXT;
+
+use crate::ciphers::{key, nonce, tls13_key_iv};
 use crate::error::invalid_data;
 
 pub(crate) const TLS_AES_128_GCM_SHA256: u16 = 0x1301;
@@ -12,12 +14,11 @@ pub(crate) const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 pub(crate) const TAG_LEN: usize = 16;
 pub(crate) const RECORD_OVERHEAD: usize = 5 + 1 + TAG_LEN;
 
-/// RFC 8446 §5.1; Go's `maxPlaintext` (`common.go:65`).
-pub(crate) const MAX_PLAINTEXT: usize = 16384;
 pub(crate) const CT_CHANGE_CIPHER_SPEC: u8 = 20;
 pub(crate) const CT_ALERT: u8 = 21;
 pub(crate) const CT_HANDSHAKE: u8 = 22;
 pub(crate) const CT_APPLICATION_DATA: u8 = 23;
+pub(crate) const CHANGE_CIPHER_SPEC: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hash {
@@ -196,22 +197,15 @@ pub(crate) fn application_secrets(
 
 pub(crate) struct RecordKey {
     key: LessSafeKey,
-    iv: [u8; 12],
+    iv: Iv,
     seq: u64,
 }
 
 impl RecordKey {
     pub(crate) fn new(suite: Suite, secret: &[u8]) -> Result<Self, std::io::Error> {
-        let prk = prk_from_secret(suite.hash(), secret);
-        let key = expand_label(&prk, "key", &[], suite.key_len());
-        let iv = expand_label(&prk, "iv", &[], 12);
-        let unbound = UnboundKey::new(suite.algorithm(), &key)
-            .map_err(|_| invalid_data("record key rejected"))?;
-        let iv: [u8; 12] = iv
-            .try_into()
-            .map_err(|_| invalid_data("record iv length"))?;
+        let (key_bytes, iv) = tls13_key_iv(suite, secret);
         Ok(Self {
-            key: LessSafeKey::new(unbound),
+            key: key(suite.algorithm(), &key_bytes)?,
             iv,
             seq: 0,
         })
@@ -222,12 +216,9 @@ impl RecordKey {
     }
 
     fn next_nonce(&mut self) -> Nonce {
-        let mut nonce = self.iv;
-        for (dst, src) in nonce.iter_mut().skip(4).zip(self.seq.to_be_bytes()) {
-            *dst ^= src;
-        }
+        let nonce = nonce(&self.iv, self.seq);
         self.seq = self.seq.wrapping_add(1);
-        Nonce::assume_unique_for_key(nonce)
+        nonce
     }
 
     pub(crate) fn seal_into(

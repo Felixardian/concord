@@ -102,7 +102,7 @@ fn udp_unavailable(def: &ProxyDef) -> Option<&'static str> {
         return None;
     }
     match &def.kind {
-        ProxyKind::Masque(o) if o.network == "h3-l4proxy" => {
+        ProxyKind::Masque(o) if o.network == MasqueNetwork::H3L4Proxy => {
             Some("udp is not available with network h3-l4proxy, so the node carries TCP only")
         }
         ProxyKind::Naive(o) if !o.udp_over_tcp => {

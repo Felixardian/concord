@@ -5,7 +5,10 @@ use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use concord_netstack::wire::{finish, fold, pseudo_header, sum_bytes};
+use concord_netstack::wire::{
+    IPV4_HEADER, IPV6_HEADER, PROTO_TCP, PROTO_UDP, UDP_HEADER, finish, fold, pseudo_header,
+    sum_bytes,
+};
 
 pub const HEADER_LEN: usize = 10;
 
@@ -17,8 +20,6 @@ const GSO_TCPV4: u8 = 1;
 const GSO_TCPV6: u8 = 4;
 const GSO_UDP_L4: u8 = 5;
 const GSO_ECN: u8 = 0x80;
-const PROTO_TCP: u8 = 6;
-const PROTO_UDP: u8 = 17;
 
 /// Turns off the UDP segmentation tun-rs enables where it can: the stack takes a TCP
 /// aggregate as one segment, but a UDP one would have to be split into datagrams first.
@@ -82,9 +83,6 @@ pub fn header_for(packet: &[u8], segment: u16) -> [u8; HEADER_LEN] {
 pub const UDP_RUN_LIMIT: usize = 32;
 
 const MERGED_LIMIT: usize = 65_535;
-const UDP_HEADER: usize = 8;
-const IPV4_HEADER: usize = 20;
-const IPV6_HEADER: usize = 40;
 
 /// The IP and UDP header length of a datagram the kernel can segment, or `None`.
 fn udp_header_len(packet: &[u8]) -> Option<usize> {

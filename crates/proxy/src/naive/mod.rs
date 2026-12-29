@@ -183,20 +183,6 @@ impl Outbound for Naive {
     }
 }
 
-fn uot_version(opts: &NaiveOpts) -> Result<Option<u8>, BuildError> {
-    if !opts.udp_over_tcp {
-        return Ok(None);
-    }
-    match opts.udp_over_tcp_version {
-        0 | 2 => Ok(Some(2)),
-        uot::LEGACY_VERSION => Ok(Some(uot::LEGACY_VERSION)),
-        other => Err(BuildError::invalid(format!(
-            "naive {} unknown udp over tcp protocol version: {other}",
-            opts.server
-        ))),
-    }
-}
-
 pub(crate) fn build(
     def: &ProxyDef,
     opts: &NaiveOpts,
@@ -206,7 +192,13 @@ pub(crate) fn build(
 }
 
 fn naive(def: &ProxyDef, opts: &NaiveOpts, ctx: &BuildCtx) -> Result<Naive, BuildError> {
-    let uot = uot_version(opts)?;
+    let uot = opts
+        .udp_over_tcp
+        .then(|| {
+            let node = format!("naive {}", opts.server);
+            uot::version(opts.udp_over_tcp_version, 2, &node, "tcp")
+        })
+        .transpose()?;
     let udp = def.common.udp && uot.is_some();
     let dialer = if opts.quic {
         Dialer::H3(Box::new(h3::link(

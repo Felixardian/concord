@@ -7,7 +7,7 @@ use concord_common::layered::{Layered, ReadLayer, WriteLayer};
 use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::http1::{HeadReader, HeaderMap, escape_path};
+use crate::http1::{Framing, HeadReader, HeaderMap, escape_path, write_request_head};
 use crate::outgoing::Outgoing;
 
 #[derive(Clone, Debug, Default)]
@@ -61,24 +61,15 @@ fn request_for(opts: &HttpOptions, host_default: &str, body: &[u8]) -> Vec<u8> {
             headers.set(key, value);
         }
     }
-    let user_agent = headers.get("User-Agent").unwrap_or("Go-http-client/1.1");
     let mut out = Vec::with_capacity(body.len() + 256);
-    out.extend_from_slice(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n").as_bytes());
-    if !user_agent.is_empty() {
-        out.extend_from_slice(format!("User-Agent: {}\r\n", user_agent.trim()).as_bytes());
-    }
-    out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
-    headers.write_sorted(
+    write_request_head(
         &mut out,
-        &[
-            "Host",
-            "User-Agent",
-            "Content-Length",
-            "Transfer-Encoding",
-            "Trailer",
-        ],
+        method,
+        &path,
+        host,
+        &headers,
+        Framing::Length(body.len()),
     );
-    out.extend_from_slice(b"\r\n");
     out.extend_from_slice(body);
     out
 }

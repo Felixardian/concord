@@ -45,10 +45,9 @@ use crate::shadowquic::wire::{
 };
 use crate::util::parse_bps;
 
-/// `listener/shadowquic/server.go:88-95`: default 30 s idle timeout, 1400 B datagram frame, 32 cwnd.
+/// `listener/shadowquic/server.go:88-95`: default 30 s idle timeout, 1400 B datagram frame.
 const DEFAULT_MAX_IDLE: Duration = Duration::from_millis(30_000);
 const DEFAULT_MAX_DATAGRAM_FRAME: u64 = 1400;
-const DEFAULT_CWND: u32 = 32;
 /// `transport/shadowquic/extension_brutal.go:20`.
 const BRUTAL_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -118,11 +117,7 @@ impl ShadowQuic {
             stream_window: or_default(server.recv_window_conn, STREAM_WINDOW),
             conn_window: or_default(server.recv_window, CONN_WINDOW),
             mtu_discovery: !server.disable_mtu_discovery,
-            cwnd: if server.cwnd == 0 {
-                DEFAULT_CWND
-            } else {
-                server.cwnd
-            },
+            cwnd: server.cwnd,
             bbr_profile: server.bbr_profile,
         })
     }

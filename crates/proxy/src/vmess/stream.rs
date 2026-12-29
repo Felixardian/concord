@@ -576,9 +576,7 @@ impl<S> VmessStream<S> {
         let cfb = (request.security == Security::Legacy)
             .then(|| legacy_response_decryptor(&request.key, &request.nonce))
             .transpose()?;
-        let handshake = (!response_head.is_empty())
-            .then_some(response_head)
-            .map_or(OutboundHandshake::Staged, OutboundHandshake::Response);
+        let handshake = OutboundHandshake::Response(response_head);
         Ok(VmessStream {
             io,
             writer: Writer::new(handshake, BodyEncoder::new(&request, key, iv)?),

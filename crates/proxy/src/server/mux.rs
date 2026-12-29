@@ -7,7 +7,9 @@ use std::sync::{Arc, Weak};
 use concord_common::serve::{InboundCx, Peer};
 use concord_common::{Address, BoxStream, InboundInfo};
 use concord_config::listener::MuxServer;
-use concord_transport::{BRUTAL_EXCHANGE_DOMAIN, MuxStreamKind, MuxStreamRequest, OnMuxStream};
+use concord_transport::{
+    BRUTAL_EXCHANGE_DOMAIN, MuxStreamKind, MuxStreamRequest, OnMuxStream, brutal_response,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::flows;
@@ -164,13 +166,13 @@ impl Served {
         }
     }
 
-    /// The client's receive rate in, `WriteBrutalResponse` out (`server.go:100-134`,
+    /// The client's receive rate in, [`brutal_response`] out (`server.go:100-134`,
     /// `brutal.go:22-41`): the server sends at the lower of its `up` and that rate.
     async fn brutal_exchange(self, mut stream: BoxStream) {
         let _ = super::bounded(async {
             let client_receive = stream.read_u64().await.ok()?;
             let response = match &self.serve.brutal {
-                None => refused("brutal is not enabled by the server"),
+                None => brutal_response(Err("brutal is not enabled by the server")),
                 Some(brutal) => {
                     let socket = self.socket.as_ref().and_then(Weak::upgrade);
                     let set = match socket {
@@ -182,8 +184,8 @@ impl Served {
                         }
                     };
                     match set {
-                        Ok(()) => [&[1][..], &brutal.receive_bps.to_be_bytes()].concat(),
-                        Err(err) => refused(&format!("enable TCP Brutal: {err}")),
+                        Ok(()) => brutal_response(Ok(brutal.receive_bps)),
+                        Err(err) => brutal_response(Err(&format!("enable TCP Brutal: {err}"))),
                     }
                 }
             };
@@ -193,22 +195,6 @@ impl Served {
         })
         .await;
     }
-}
-
-fn refused(message: &str) -> Vec<u8> {
-    let mut out = vec![0];
-    let mut len = message.len();
-    loop {
-        let [low, ..] = len.to_le_bytes();
-        len >>= 7;
-        if len == 0 {
-            out.push(low & 0x7f);
-            break;
-        }
-        out.push(low | 0x80);
-    }
-    out.extend_from_slice(message.as_bytes());
-    out
 }
 
 #[cfg(test)]
@@ -358,10 +344,7 @@ mod tests {
     async fn exchange_refusal(mux: MuxServer) -> String {
         let flows = Arc::new(Flows::default());
         let mut options = options(MuxProtocol::Smux, false);
-        options.brutal = Some(concord_transport::Brutal {
-            send_bps: 1,
-            receive_bps: 1,
-        });
+        options.brutal = Some(1);
         let client = client(&flows, mux, options);
         match client
             .connect_tcp(&Address::new("example.com", 80), &Default::default())

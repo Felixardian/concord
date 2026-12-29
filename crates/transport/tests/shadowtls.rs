@@ -180,6 +180,10 @@ struct WriteSums {
 async fn serve_v2(client: DuplexStream, decoy: &Decoy, password: &str) {
     let (mut cr, cw) = split(client);
     let hello = read_frame(&mut cr).await.unwrap();
+    assert!(
+        hello.windows(12).any(|w| w == b"\x02h2\x08http/1.1"),
+        "a client without an ALPN of its own offers the default one"
+    );
     let upstream = decoy.connect();
     let (mut ur, mut uw) = split(upstream);
     uw.write_all(&hello).await.unwrap();

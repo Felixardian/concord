@@ -15,7 +15,7 @@ use super::{ORPHAN_TIMEOUT, PRE_AUTH_SESSION_OVERHEAD, XhttpServer};
 use crate::server::{
     AuthHandle, GOAWAY_GRACE, HttpCarriers, IDLE, MAX_REQUEST_HEAD, OnStream, accept,
 };
-use crate::{DialFn, XhttpClient, XhttpOptions, XhttpSide};
+use crate::{DialFn, XhttpClient, XhttpClientOptions, XhttpDial, XhttpOptions, XhttpSide};
 use concord_common::xhttp::{
     DataPlacement, IdPlacement, PaddingPlacement, Range, XhttpMode, XhttpServerOptions,
 };
@@ -382,25 +382,28 @@ async fn client_and_server_round_trip_all_modes_over_h2_and_h1() {
                 http1,
                 ..XhttpSide::default()
             },
-            mode: mode.into(),
-            x_padding_bytes: "20-40".into(),
-            uplink_data_placement: data_place,
-            uplink_data_key: "X-D".into(),
+            request: XhttpClientOptions {
+                mode: mode.into(),
+                x_padding_bytes: "20-40".into(),
+                uplink_data_placement: data_place,
+                uplink_data_key: "X-D".into(),
+                ..XhttpClientOptions::default()
+            },
             ..XhttpOptions::default()
         };
         s_opts.x_padding_obfs_mode = obfs != Obfs::Off;
-        c_opts.x_padding_obfs_mode = obfs != Obfs::Off;
+        c_opts.request.x_padding_obfs_mode = obfs != Obfs::Off;
         if obfs == Obfs::Header {
             s_opts.x_padding_placement = PaddingPlacement::Header;
             s_opts.x_padding_header = "X-Pad".into();
             s_opts.x_padding_method = "tokenish".into();
             s_opts.session_placement = IdPlacement::Header;
             s_opts.seq_placement = IdPlacement::Query;
-            c_opts.x_padding_placement = PaddingPlacement::Header;
-            c_opts.x_padding_header = "X-Pad".into();
-            c_opts.x_padding_method = "tokenish".into();
-            c_opts.session_placement = IdPlacement::Header;
-            c_opts.seq_placement = IdPlacement::Query;
+            c_opts.request.x_padding_placement = PaddingPlacement::Header;
+            c_opts.request.x_padding_header = "X-Pad".into();
+            c_opts.request.x_padding_method = "tokenish".into();
+            c_opts.request.session_placement = IdPlacement::Header;
+            c_opts.request.seq_placement = IdPlacement::Query;
         }
         let server = XhttpServer::new(s_opts);
         let c = carriers(server);
@@ -427,7 +430,9 @@ async fn client_and_server_round_trip_all_modes_over_h2_and_h1() {
             })
         };
 
-        let client = XhttpClient::with_windows(c_opts, dial, None, tasks.clone(), None).unwrap();
+        let client =
+            XhttpClient::with_windows(c_opts, XhttpDial::Tcp(dial), None, tasks.clone(), None)
+                .unwrap();
         let mut client_stream = client.dial(&Default::default()).await.unwrap();
         let payload = vec![0x5a; 32 * 1024];
         let payload_copy = payload.clone();

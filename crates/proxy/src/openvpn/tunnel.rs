@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use super::config::Config;
-use super::control::Control;
+use super::control::{Control, Established};
 use super::data::{HEADROOM, Keys};
 use super::link::{self, Link, Reader};
 use super::push::PushReply;
@@ -95,17 +95,16 @@ impl Tunnel {
         egress: &Egress,
         tasks: &Tasks,
     ) -> io::Result<Arc<Tunnel>> {
-        let (link, reader) = link::open(cx, egress, &config.server, config.tcp).await?;
+        let (link, mut reader) = link::open(cx, egress, &config.server, config.tcp).await?;
         let link = Arc::new(link);
-        let mut control = Control::new(config.clone(), link.clone(), reader);
-        let established = control.handshake().await?;
-        let push = &established.push;
+        let mut control = Control::new(config.clone(), link.clone());
+        let Established { push, key } = control.handshake(&mut reader).await?;
         tracing::debug!(
             "openvpn handshake complete: prefixes={:?} peer-id={}",
             push.prefixes,
             push.peer_id
         );
-        let (ping, ping_restart) = keepalive_timers(config, push);
+        let (ping, ping_restart) = keepalive_timers(config, &push);
         let wired = Stack::start_framed(
             &StackConfig {
                 addrs: push.prefixes.iter().map(|prefix| prefix.ip()).collect(),
@@ -115,16 +114,11 @@ impl Tunnel {
             config.tcp_buffers,
             tasks,
         );
-        let keys = Arc::new(ArcSwap::from_pointee(Keys::first(Arc::new(
-            established.key,
-        ))));
+        let keys = Arc::new(ArcSwap::from_pointee(Keys::first(Arc::new(key))));
         let (queue, queued) = mpsc::channel(CONTROL_QUEUE);
-        let reader = control
-            .attach(keys.clone(), queued)
-            .ok_or_else(|| io::Error::other("OpenVPN server reader already taken"))?;
         let wiring = Arc::new(Wiring {
             link,
-            keys,
+            keys: keys.clone(),
             activity: Arc::new(Activity::new()),
             lzo: config.comp_lzo,
         });
@@ -144,7 +138,7 @@ impl Tunnel {
             "receive",
             receive(reader, wired.send, queue, wiring.clone()),
         );
-        tunnel.spawn(tasks, "control", control.run());
+        tunnel.spawn(tasks, "control", control.run(queued, keys, push));
         if ping.is_some() || ping_restart.is_some() {
             tunnel.spawn(tasks, "keepalive", keepalive(wiring, ping, ping_restart));
         }

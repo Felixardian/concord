@@ -12,12 +12,13 @@ use tokio::io::{AsyncRead, ReadBuf};
 use crate::ciphers::RecordOpener;
 use crate::record_io::{RECORD_HEADER_LEN, RecordIo, Socket, record_body_len};
 
-use super::keys::{Shared, invalid, tls_error};
+use super::keys::{Shared, tls_error};
 use super::{
     ALERT_CLOSE_NOTIFY, ALERT_LEVEL_WARNING, ALERT_USER_CANCELED, KEY_UPDATE_NOT_REQUESTED,
     KEY_UPDATE_REQUESTED, MAX_HANDSHAKE_MESSAGE, MAX_KEY_UPDATES, MAX_PLAINTEXT,
     MAX_USELESS_RECORDS, MAX_WIRE_RECORD,
 };
+use crate::error::invalid_data;
 
 pub(super) enum RecordBuffer {
     Empty,
@@ -194,7 +195,7 @@ impl Recv {
         self.start += len;
         let base = self.buf.as_ptr() as usize;
         let Some(record) = self.buf.get_mut(header..header + len) else {
-            return Err(invalid("tls record overrun"));
+            return Err(invalid_data("tls record overrun"));
         };
         let (head, body) = record.split_at_mut(RECORD_HEADER_LEN);
         let typ = ContentType::from(head.first().copied().unwrap_or_default());
@@ -203,7 +204,7 @@ impl Recv {
             head.get(2).copied().unwrap_or_default(),
         ]));
         if typ != ContentType::ApplicationData && self.tls13 {
-            return Err(invalid("tls: unencrypted record after the handshake"));
+            return Err(invalid_data("tls: unencrypted record after the handshake"));
         }
         let opened = self.opener.opened_len(body.len()).map_err(tls_error)?;
         let direct = opened <= out.remaining();
@@ -214,11 +215,11 @@ impl Recv {
             .map_err(tls_error)?;
         self.seq += 1;
         if plain.payload.len() > MAX_PLAINTEXT {
-            return Err(invalid("tls: record overflow"));
+            return Err(invalid_data("tls: record overflow"));
         }
         let len = plain.payload.len();
         if !self.handshake.is_empty() && plain.typ != ContentType::Handshake {
-            return Err(invalid(
+            return Err(invalid_data(
                 "tls: record interleaved with incomplete handshake message",
             ));
         }
@@ -247,7 +248,7 @@ impl Recv {
                         format!("tls: peer sent alert {description}"),
                     ));
                 }
-                _ => return Err(invalid("tls: bad alert")),
+                _ => return Err(invalid_data("tls: bad alert")),
             },
             ContentType::Handshake => {
                 if plain.payload.is_empty() {
@@ -258,7 +259,7 @@ impl Recv {
                     self.handle_handshake()?;
                 }
             }
-            _ => return Err(invalid("tls: unexpected record type")),
+            _ => return Err(invalid_data("tls: unexpected record type")),
         }
         Ok(true)
     }
@@ -266,7 +267,7 @@ impl Recv {
     fn ignore(&mut self) -> io::Result<()> {
         self.useless += 1;
         if self.useless > MAX_USELESS_RECORDS {
-            return Err(invalid("tls: too many ignored records"));
+            return Err(invalid_data("tls: too many ignored records"));
         }
         Ok(())
     }
@@ -275,7 +276,7 @@ impl Recv {
         while let Some(&[typ, a, b, c]) = self.handshake.get(..4) {
             let len = usize::try_from(u32::from_be_bytes([0, a, b, c])).unwrap_or(usize::MAX);
             if len > MAX_HANDSHAKE_MESSAGE {
-                return Err(invalid("tls: handshake message too long"));
+                return Err(invalid_data("tls: handshake message too long"));
             }
             let Some(body) = self.handshake.get(4..4 + len) else {
                 return Ok(());
@@ -285,21 +286,21 @@ impl Recv {
                 (HandshakeType::NewSessionTicket, _) if self.tls13 && self.peer_is_server => {}
                 (HandshakeType::KeyUpdate, &[request]) if self.tls13 => {
                     if self.handshake.len() != 4 + len {
-                        return Err(invalid("tls: KeyUpdate not at a record boundary"));
+                        return Err(invalid_data("tls: KeyUpdate not at a record boundary"));
                     }
                     self.key_updates = self.key_updates.saturating_add(1);
                     if self.key_updates > MAX_KEY_UPDATES {
-                        return Err(invalid("tls: too many consecutive KeyUpdates"));
+                        return Err(invalid_data("tls: too many consecutive KeyUpdates"));
                     }
                     if request == KEY_UPDATE_REQUESTED {
                         self.shared.answer_key_update.store(true, Ordering::Release);
                     } else if request != KEY_UPDATE_NOT_REQUESTED {
-                        return Err(invalid("tls: bad KeyUpdate"));
+                        return Err(invalid_data("tls: bad KeyUpdate"));
                     }
                     self.opener = self.shared.schedule().next_rx()?;
                     self.seq = 0;
                 }
-                _ => return Err(invalid("tls: unexpected handshake message")),
+                _ => return Err(invalid_data("tls: unexpected handshake message")),
             }
             self.handshake.drain(..4 + len);
         }
@@ -329,7 +330,7 @@ impl Recv {
         };
         self.buf.grow(limit);
         if limit > self.buf.len() || limit <= self.end {
-            return Poll::Ready(Err(invalid("tls: receive buffer full")));
+            return Poll::Ready(Err(invalid_data("tls: receive buffer full")));
         }
         let needs_next = record_end.is_some_and(|end| !pooled_unaligned || end > COPY_BUFFER_SIZE);
         if needs_next && let (Some(record_end), Some(tcp)) = (record_end, io.tcp()) {
@@ -339,7 +340,7 @@ impl Recv {
             let missing = first.len();
             let following = next
                 .get_mut(..COPY_BUFFER_SIZE)
-                .ok_or_else(|| invalid("tls: short pooled receive block"))?;
+                .ok_or_else(|| invalid_data("tls: short pooled receive block"))?;
             let mut slices = [IoSliceMut::new(first), IoSliceMut::new(following)];
             let n = loop {
                 match tcp.try_read_vectored(&mut slices) {

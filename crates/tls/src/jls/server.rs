@@ -18,7 +18,7 @@ use crate::fingerprints::{GROUP_P256, GROUP_X25519, GROUP_X25519_MLKEM768};
 use crate::server::ServeOutcome;
 use crate::tls13::finish::{FinishedDue, client_finished_direct};
 use crate::tls13::flight::{AwaitingFinished, ServerFlight, TrafficSecrets};
-use crate::tls13::schedule::{CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, RecordKey, Suite};
+use crate::tls13::schedule::{CHANGE_CIPHER_SPEC, CT_HANDSHAKE, RecordKey, Suite};
 use crate::tls13::share::server_share;
 use crate::tls13::stream::Tls13Stream;
 use crate::tls13::wire::{
@@ -26,7 +26,6 @@ use crate::tls13::wire::{
 };
 
 pub(super) const SIG_ECDSA_P256_SHA256: u16 = 0x0403;
-const CHANGE_CIPHER_SPEC: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
 /// TLS alert descriptions of RFC 8446 §6.2, which QUIC carries as `0x100 + alert` (RFC 9001 §4.8).
 const ALERT_HANDSHAKE_FAILURE: u8 = 40;
 const ALERT_ILLEGAL_PARAMETER: u8 = 47;
@@ -498,6 +497,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
+    use crate::tls13::schedule::CT_CHANGE_CIPHER_SPEC;
     use crate::{ClientFingerprint, TlsConnector, TlsOptions, TrustStore};
 
     fn p256_cert() -> (Vec<u8>, Vec<u8>) {

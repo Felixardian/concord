@@ -15,7 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use concord_common::session_slot::SessionSlot;
 use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession, UdpIp};
-use concord_config::proxy::{MasqueOpts, ProxyDef};
+use concord_config::proxy::{MasqueNetwork, MasqueOpts, ProxyDef};
 
 use self::config::Config;
 use self::tunnel::Tunnel;
@@ -25,7 +25,7 @@ use crate::stack::net::{self, StackTunnel as _};
 use crate::stack::remote_dns::RemoteDns;
 use crate::util::bounded;
 
-struct Shared {
+struct Masque {
     info: OutboundInfo,
     egress: Egress,
     config: Config,
@@ -34,11 +34,7 @@ struct Shared {
     l4_dns: RemoteDns,
 }
 
-struct Masque {
-    shared: Arc<Shared>,
-}
-
-impl Shared {
+impl Masque {
     fn timeout(&self, cx: &DialCx<'_>) -> Option<Duration> {
         match (cx.remaining(), self.config.timeout) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -78,19 +74,18 @@ fn udp_disabled() -> io::Error {
 #[async_trait]
 impl Outbound for Masque {
     fn info(&self) -> &OutboundInfo {
-        &self.shared.info
+        &self.info
     }
 
     fn underlay(&self) -> concord_common::Underlay<'_> {
-        self.shared.egress.underlay()
+        self.egress.underlay()
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-        let shared = &self.shared;
-        if shared.config.network == "h3-l4proxy" {
-            shared.l4_connect(cx, dst).await
+        if self.config.network == MasqueNetwork::H3L4Proxy {
+            self.l4_connect(cx, dst).await
         } else {
-            net::connect(shared.tunnel(cx).await?, cx, dst).await
+            net::connect(self.tunnel(cx).await?, cx, dst).await
         }
     }
 
@@ -99,26 +94,25 @@ impl Outbound for Masque {
         cx: &DialCx<'_>,
         hint: &Address,
     ) -> io::Result<Arc<dyn PacketSession>> {
-        if !self.shared.info.udp {
+        if !self.info.udp {
             return Err(udp_disabled());
         }
-        net::associate(self.shared.tunnel(cx).await?, cx, hint).await
+        net::associate(self.tunnel(cx).await?, cx, hint).await
     }
 
     async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<UdpIp>> {
-        let shared = &self.shared;
-        let servers = &shared.config.dns;
-        if !shared.info.udp && !servers.is_empty() {
+        let servers = &self.config.dns;
+        if !self.info.udp && !servers.is_empty() {
             return Some(Err(udp_disabled()));
         }
-        net::resolve_udp(servers, shared.tunnel(cx), cx, host).await
+        net::resolve_udp(servers, self.tunnel(cx), cx, host).await
     }
 
     fn reset_sessions(&self) {
-        if let Some(tunnel) = self.shared.ip.reset() {
+        if let Some(tunnel) = self.ip.reset() {
             tunnel.close();
         }
-        if let Some(client) = self.shared.l4.reset() {
+        if let Some(client) = self.l4.reset() {
             client
                 .quic
                 .conn
@@ -134,22 +128,20 @@ pub(crate) fn build(
 ) -> Result<Arc<dyn Outbound>, BuildError> {
     let egress = Egress::new(&def.name, &def.common);
     let config = Config::new(opts, egress.clone(), ctx)?;
-    let udp = def.common.udp && opts.network != "h3-l4proxy";
+    let udp = def.common.udp && opts.network != MasqueNetwork::H3L4Proxy;
     Ok(Arc::new(Masque {
-        shared: Arc::new(Shared {
-            info: info(
-                egress.name().clone(),
-                def.kind.outbound_kind(),
-                &opts.server,
-                opts.port,
-                udp,
-            ),
-            l4_dns: RemoteDns::new(config.dns.clone(), true),
-            egress,
-            config,
-            ip: SessionSlot::default(),
-            l4: SessionSlot::default(),
-        }),
+        info: info(
+            egress.name().clone(),
+            def.kind.outbound_kind(),
+            &opts.server,
+            opts.port,
+            udp,
+        ),
+        l4_dns: RemoteDns::new(config.dns.clone(), true),
+        egress,
+        config,
+        ip: SessionSlot::default(),
+        l4: SessionSlot::default(),
     }))
 }
 

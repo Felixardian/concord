@@ -36,6 +36,7 @@ use futures_util::future::BoxFuture;
 pub use gun::{GrpcOptions, GunClient};
 pub use h2_transport::H2Options;
 pub use http_obfs::HttpOptions;
+pub use http1::HeadReader;
 pub use outgoing::Outgoing;
 pub use shadowtls::{
     Accepted as ShadowTlsAccepted, DEFAULT_ALPN, Dial as ShadowTlsDial, HandshakeTarget,
@@ -45,15 +46,15 @@ pub use shadowtls::{
 pub use simple_obfs::{ObfsMode, ObfsOptions};
 pub use simple_obfs_server::wrap_simple_obfs_server;
 pub use singmux::{
-    BRUTAL_EXCHANGE_DOMAIN, Brutal, MAX_INCOMING_STREAMS, MuxDialFn, MuxProtocol, MuxStreamKind,
+    BRUTAL_EXCHANGE_DOMAIN, MAX_INCOMING_STREAMS, MuxDialFn, MuxProtocol, MuxStreamKind,
     MuxStreamRequest, OnMuxStream, SING_MUX_HOST, SING_MUX_PORT, SingMuxClient, SingMuxOptions,
-    serve_session as serve_mux_session,
+    brutal_response, serve_session as serve_mux_session,
 };
 pub use v2ray_plugin::V2rayPluginOptions;
 pub use ws::WsOptions;
 pub use xhttp::{
-    QuicDialFn, XhttpClient, XhttpDial, XhttpDownload, XhttpOptions, XhttpReuse, XhttpServer,
-    XhttpSide,
+    QuicDialFn, XhttpClient, XhttpClientOptions, XhttpDial, XhttpDownload, XhttpOptions,
+    XhttpReuse, XhttpServer, XhttpSide,
 };
 
 #[cfg(feature = "fuzzing")]

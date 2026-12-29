@@ -12,7 +12,7 @@ use sha2::Sha256;
 
 type Blake2b256 = Blake2b<U32>;
 
-const SALT_LEN: usize = 8;
+pub(crate) const SALT_LEN: usize = 8;
 const MASK_LEN: usize = 32;
 
 const FRAGMENT_FLAG: u8 = 0x80;

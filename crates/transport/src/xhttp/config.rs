@@ -2,9 +2,9 @@ use std::io;
 
 pub(crate) use concord_common::xhttp::Range;
 use concord_common::xhttp::{
-    DataPlacement, IdPlacement, NonZeroRange, PaddingPlacement, SC_MAX_EACH_POST_BYTES,
-    X_PADDING_BYTES, XhttpMode,
+    DataPlacement, IdPlacement, NonZeroRange, SC_MAX_EACH_POST_BYTES, X_PADDING_BYTES, XhttpMode,
 };
+pub use concord_common::xhttp::{XhttpClientOptions, XhttpReuse};
 use rand::RngExt;
 
 use crate::http1::invalid;
@@ -17,8 +17,6 @@ pub struct XhttpSide {
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub reuse: Option<XhttpReuse>,
-    /// `reuse-settings.h-keep-alive-period` in seconds: 0 for the default, negative to disable.
-    pub keep_alive_period: i64,
     pub stream_window: u32,
     /// `alpn` is exactly `[http/1.1]`.
     pub http1: bool,
@@ -27,38 +25,9 @@ pub struct XhttpSide {
 #[derive(Clone, Debug, Default)]
 pub struct XhttpOptions {
     pub side: XhttpSide,
-    pub mode: String,
-    pub no_grpc_header: bool,
-    pub x_padding_bytes: String,
-    pub x_padding_obfs_mode: bool,
-    pub x_padding_key: String,
-    pub x_padding_header: String,
-    pub x_padding_placement: PaddingPlacement,
-    pub x_padding_method: String,
-    pub uplink_http_method: String,
-    pub session_placement: IdPlacement,
-    pub session_key: String,
-    pub session_table: String,
-    pub session_length: String,
-    pub seq_placement: IdPlacement,
-    pub seq_key: String,
-    pub uplink_data_placement: DataPlacement,
-    pub uplink_data_key: String,
-    pub uplink_chunk_size: String,
-    pub sc_max_each_post_bytes: String,
-    pub sc_min_posts_interval_ms: String,
+    pub request: XhttpClientOptions,
     /// The TLS layer is REALITY, which makes `auto` pick a streaming mode.
     pub has_reality: bool,
-}
-
-/// XMUX: how connections are shared between dials.
-#[derive(Clone, Debug, Default)]
-pub struct XhttpReuse {
-    pub max_concurrency: String,
-    pub max_connections: String,
-    pub c_max_reuse_times: String,
-    pub h_max_request_times: String,
-    pub h_max_reusable_secs: String,
 }
 
 /// A value drawn from a [`Range`].
@@ -117,7 +86,7 @@ pub(crate) struct Settings {
 
 impl Settings {
     pub fn resolve(opts: &XhttpOptions) -> io::Result<Settings> {
-        let x_padding_bytes = Range::parse(&opts.x_padding_bytes, X_PADDING_BYTES)
+        let x_padding_bytes = Range::parse(&opts.request.x_padding_bytes, X_PADDING_BYTES)
             .map_err(|e| invalid(format!("invalid x-padding-bytes: {e}")))?;
         let limit = |text: &str, fallback, name: &str| {
             NonZeroRange::parse(text, fallback)
@@ -125,24 +94,28 @@ impl Settings {
                 .map_err(|e| invalid(format!("invalid {name}: {e}")))
         };
         let sc_max_each_post_bytes = limit(
-            &opts.sc_max_each_post_bytes,
+            &opts.request.sc_max_each_post_bytes,
             SC_MAX_EACH_POST_BYTES,
             "sc-max-each-post-bytes",
         )?;
         let sc_min_posts_interval_ms = limit(
-            &opts.sc_min_posts_interval_ms,
+            &opts.request.sc_min_posts_interval_ms,
             Range::fixed(30),
             "sc-min-posts-interval-ms",
         )?;
         let (x_padding_key, x_padding_header) =
-            padding_names(&opts.x_padding_key, &opts.x_padding_header);
-        let session_key = id_key(&opts.session_key, opts.session_placement, "Session");
-        let seq_key = id_key(&opts.seq_key, opts.seq_placement, "Seq");
+            padding_names(&opts.request.x_padding_key, &opts.request.x_padding_header);
+        let session_key = id_key(
+            &opts.request.session_key,
+            opts.request.session_placement,
+            "Session",
+        );
+        let seq_key = id_key(&opts.request.seq_key, opts.request.seq_placement, "Seq");
         let uplink_chunk_size = {
-            let range = Range::parse(&opts.uplink_chunk_size, Range::fixed(0))
+            let range = Range::parse(&opts.request.uplink_chunk_size, Range::fixed(0))
                 .map_err(|e| invalid(format!("invalid uplink-chunk-size: {e}")))?;
             if range.max() == 0 {
-                match opts.uplink_data_placement {
+                match opts.request.uplink_data_placement {
                     DataPlacement::Cookie => Range::new(2 * 1024, 3 * 1024),
                     DataPlacement::Header => Range::new(3 * 1024, 4 * 1024),
                     DataPlacement::Body | DataPlacement::Auto => sc_max_each_post_bytes,
@@ -153,7 +126,7 @@ impl Settings {
                 range
             }
         };
-        let method = match opts.uplink_http_method.as_str() {
+        let method = match opts.request.uplink_http_method.as_str() {
             "" => "POST",
             method => method,
         }
@@ -182,8 +155,12 @@ pub(crate) enum Mode {
 
 /// `auto` picks a streaming mode under REALITY.
 pub(crate) fn effective_mode(opts: &XhttpOptions, has_download: bool) -> io::Result<Mode> {
-    let mode = XhttpMode::parse(&opts.mode)
-        .ok_or_else(|| invalid(format!("xhttp mode {} is not implemented yet", opts.mode)))?;
+    let mode = XhttpMode::parse(&opts.request.mode).ok_or_else(|| {
+        invalid(format!(
+            "xhttp mode {} is not implemented yet",
+            opts.request.mode
+        ))
+    })?;
     Ok(match mode {
         XhttpMode::Auto if !opts.has_reality => Mode::PacketUp,
         XhttpMode::Auto if has_download => Mode::StreamUp,
@@ -194,7 +171,11 @@ pub(crate) fn effective_mode(opts: &XhttpOptions, has_download: bool) -> io::Res
 }
 
 pub(crate) fn normalized_path(opts: &XhttpOptions) -> String {
-    normalize_path(&opts.side.path, opts.session_placement, opts.seq_placement)
+    normalize_path(
+        &opts.side.path,
+        opts.request.session_placement,
+        opts.request.seq_placement,
+    )
 }
 
 const PREDEFINED_TABLES: [(&str, &str); 9] = [
@@ -221,7 +202,7 @@ const MAX_SESSION_LENGTH: usize = 65534;
 /// Builds `GetGenerateSessionID`: 32 hex characters, a UUID, or characters drawn
 /// from a table.
 pub(crate) fn session_id_generator(opts: &XhttpOptions) -> io::Result<SessionIds> {
-    match opts.session_table.as_str() {
+    match opts.request.session_table.as_str() {
         "" => Ok(SessionIds::Hex),
         "uuid" => Ok(SessionIds::Uuid),
         table => {
@@ -229,7 +210,7 @@ pub(crate) fn session_id_generator(opts: &XhttpOptions) -> io::Result<SessionIds
                 .iter()
                 .find(|(name, _)| *name == table)
                 .map_or(table, |(_, chars)| chars);
-            let length = Range::parse(&opts.session_length, Range::new(16, 32))
+            let length = Range::parse(&opts.request.session_length, Range::new(16, 32))
                 .map_err(|e| invalid(format!("invalid session-length: {e}")))?;
             if length.max() > MAX_SESSION_LENGTH {
                 return Err(invalid(format!(
@@ -315,9 +296,12 @@ mod tests {
         assert_eq!(settings.method, "POST");
 
         let opts = XhttpOptions {
-            session_placement: IdPlacement::Header,
-            seq_placement: IdPlacement::Cookie,
-            uplink_data_placement: DataPlacement::Header,
+            request: XhttpClientOptions {
+                session_placement: IdPlacement::Header,
+                seq_placement: IdPlacement::Cookie,
+                uplink_data_placement: DataPlacement::Header,
+                ..XhttpClientOptions::default()
+            },
             ..XhttpOptions::default()
         };
         let settings = Settings::resolve(&opts).unwrap();
@@ -341,8 +325,11 @@ mod tests {
                 path: "/xh".into(),
                 ..XhttpSide::default()
             },
-            session_placement: IdPlacement::Query,
-            seq_placement: IdPlacement::Header,
+            request: XhttpClientOptions {
+                session_placement: IdPlacement::Query,
+                seq_placement: IdPlacement::Header,
+                ..XhttpClientOptions::default()
+            },
             ..XhttpOptions::default()
         };
         assert_eq!(normalized_path(&opts), "/xh");
@@ -355,7 +342,7 @@ mod tests {
         opts.has_reality = true;
         assert_eq!(effective_mode(&opts, false).unwrap(), Mode::StreamOne);
         assert_eq!(effective_mode(&opts, true).unwrap(), Mode::StreamUp);
-        opts.mode = "packet-up".into();
+        opts.request.mode = "packet-up".into();
         assert_eq!(effective_mode(&opts, true).unwrap(), Mode::PacketUp);
     }
 
@@ -367,16 +354,22 @@ mod tests {
         assert_eq!(uuid.len(), 36);
         assert_eq!(uuid.as_bytes().get(14), Some(&b'4'));
         let opts = XhttpOptions {
-            session_table: "number".into(),
-            session_length: "12".into(),
+            request: XhttpClientOptions {
+                session_table: "number".into(),
+                session_length: "12".into(),
+                ..XhttpClientOptions::default()
+            },
             ..XhttpOptions::default()
         };
         let id = session_id_generator(&opts).unwrap().generate();
         assert_eq!(id.len(), 12);
         assert!(id.bytes().all(|b| b.is_ascii_digit()));
         let small = XhttpOptions {
-            session_table: "number".into(),
-            session_length: "2".into(),
+            request: XhttpClientOptions {
+                session_table: "number".into(),
+                session_length: "2".into(),
+                ..XhttpClientOptions::default()
+            },
             ..XhttpOptions::default()
         };
         assert!(session_id_generator(&small).is_err());
@@ -386,8 +379,11 @@ mod tests {
     fn a_session_length_past_the_longest_url_is_refused() {
         let ids = |length: &str| {
             session_id_generator(&XhttpOptions {
-                session_table: "number".into(),
-                session_length: length.into(),
+                request: XhttpClientOptions {
+                    session_table: "number".into(),
+                    session_length: length.into(),
+                    ..XhttpClientOptions::default()
+                },
                 ..XhttpOptions::default()
             })
         };
