@@ -25,7 +25,7 @@ impl Control {
     ) -> Result<ProviderInfo, ApiError> {
         self.engine
             .providers()
-            .get(&params.name)
+            .get(&params.name, params.kind.map(convert::engine_provider_kind))
             .map(convert::provider_info)
             .ok_or_else(|| ApiError::not_found("provider", params.name))
     }
@@ -36,7 +36,7 @@ impl Control {
     ) -> Result<Empty, ApiError> {
         self.engine
             .providers()
-            .update(&params.name)
+            .update(&params.name, params.kind.map(convert::engine_provider_kind))
             .await
             .map_err(core_error)?;
         Ok(Empty {})
@@ -48,21 +48,24 @@ impl Control {
     ) -> Result<Empty, ApiError> {
         self.engine
             .providers()
-            .side_load(&params.name, params.data)
+            .side_load(
+                &params.name,
+                params.kind.map(convert::engine_provider_kind),
+                params.data,
+            )
             .await
             .map_err(core_error)?;
         Ok(Empty {})
     }
 
-    /// The listed proxy provider of the name. Unlike `provider_update`, it never takes a name
-    /// a rule provider shares as the rule provider's.
     pub fn listed_proxy_provider(&self, name: &str) -> Option<ListedProxyProvider<'_>> {
         let listed = self.engine.providers().listed_proxy(name)?;
         Some(ListedProxyProvider { listed })
     }
 
     pub async fn rule_provider_update(&self, name: &str) -> Result<(), ApiError> {
-        let updated = self.engine.providers().update_listed_rule(name).await;
+        let kind = Some(concord_engine::ProviderKind::Rule);
+        let updated = self.engine.providers().update(name, kind).await;
         updated.map_err(core_error)
     }
 

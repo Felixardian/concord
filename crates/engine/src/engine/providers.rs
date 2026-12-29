@@ -8,11 +8,16 @@ use concord_group::{
 use super::Engine;
 use crate::error::{BoxError, Failure, ResourceError};
 use crate::resources::{Loaded, RuleProvider, RuleProviders};
-use crate::views::{ProviderHolds, ProviderView};
+use crate::views::{ProviderHolds, ProviderKind, ProviderView};
 
 /// The proxy and rule providers of the config in force.
 pub struct Providers<'a> {
     pub(super) engine: &'a Engine,
+}
+
+enum Found {
+    Proxy(Arc<ProxyProvider>),
+    Rule(Arc<RuleProviders>, Arc<RuleProvider>),
 }
 
 impl<'a> Providers<'a> {
@@ -44,14 +49,13 @@ impl<'a> Providers<'a> {
         views
     }
 
-    pub fn get(&self, name: &str) -> Option<ProviderView> {
-        if let Some((_, provider)) = self.rule_first(name) {
-            return provider.is_listed().then(|| rule_provider_view(&provider));
+    pub fn get(&self, name: &str, kind: Option<ProviderKind>) -> Option<ProviderView> {
+        match self.find(name, kind)? {
+            Found::Proxy(provider) => provider
+                .is_external()
+                .then(|| proxy_provider_view(&provider)),
+            Found::Rule(_, provider) => provider.is_listed().then(|| rule_provider_view(&provider)),
         }
-        let provider = self.outbounds()?.provider(name)?;
-        provider
-            .is_external()
-            .then(|| proxy_provider_view(&provider))
     }
 
     pub fn listed_proxy(&self, name: &str) -> Option<ListedProxyProvider<'a>> {
@@ -66,33 +70,38 @@ impl<'a> Providers<'a> {
         })
     }
 
-    /// The rule provider of the name, else the proxy provider; an inline rule provider comes
-    /// after a proxy provider that is not inline.
-    pub async fn update(&self, name: &str) -> Result<(), Failure> {
-        match self.rule_first(name) {
-            Some((rules, provider)) => self.pull_rule(&rules, &provider).await,
-            None => self.update_proxy(name).await,
+    pub async fn update(&self, name: &str, kind: Option<ProviderKind>) -> Result<(), Failure> {
+        match self.find(name, kind).ok_or_else(|| not_found(name))? {
+            Found::Proxy(provider) => self.pull_proxy(&provider).await,
+            Found::Rule(rules, provider) => self.pull_rule(&rules, &provider).await,
         }
     }
 
-    /// Only a listed rule provider, never a proxy provider of the name.
-    pub async fn update_listed_rule(&self, name: &str) -> Result<(), Failure> {
-        let (rules, provider) = self
-            .rule(name)
-            .filter(|(_, provider)| provider.is_listed())
-            .ok_or_else(|| not_found(name))?;
-        self.pull_rule(&rules, &provider).await
+    /// Of a kind, only what `list` has. Without one, the rule provider of the name, else the
+    /// proxy provider; an inline rule provider comes after a proxy provider that is not inline.
+    fn find(&self, name: &str, kind: Option<ProviderKind>) -> Option<Found> {
+        let as_rule = |(rules, provider)| Found::Rule(rules, provider);
+        match kind {
+            Some(ProviderKind::Proxy) => {
+                let listed = self.listed_proxy(name);
+                listed.map(|listed| Found::Proxy(listed.provider))
+            }
+            Some(ProviderKind::Rule) => {
+                let listed = self.rule(name).filter(|(_, rule)| rule.is_listed());
+                listed.map(as_rule)
+            }
+            None => self
+                .rule(name)
+                .filter(|(_, rule)| rule.is_listed() || self.listed_proxy(name).is_none())
+                .map(as_rule)
+                .or_else(|| self.outbounds()?.provider(name).map(Found::Proxy)),
+        }
     }
 
     fn rule(&self, name: &str) -> Option<(Arc<RuleProviders>, Arc<RuleProvider>)> {
         let rules = self.rule_providers()?;
         let provider = rules.get(name)?.clone();
         Some((rules, provider))
-    }
-
-    fn rule_first(&self, name: &str) -> Option<(Arc<RuleProviders>, Arc<RuleProvider>)> {
-        self.rule(name)
-            .filter(|(_, rule)| rule.is_listed() || self.listed_proxy(name).is_none())
     }
 
     async fn pull_rule(
@@ -111,45 +120,41 @@ impl<'a> Providers<'a> {
         Ok(())
     }
 
-    /// `update` for a name a rule provider shares.
-    async fn update_proxy(&self, name: &str) -> Result<(), Failure> {
-        self.proxy_provider(name)?
-            .update()
-            .await
-            .map_err(|err| proxy_update_failure(name, err))?;
+    async fn pull_proxy(&self, provider: &ProxyProvider) -> Result<(), Failure> {
+        let updated = provider.update().await;
+        updated.map_err(|err| proxy_update_failure(provider.name(), err))?;
         self.refresh_route();
         Ok(())
     }
 
-    pub async fn side_load(&self, name: &str, data: String) -> Result<(), Failure> {
-        if let Some((rules, provider)) = self.rule_first(name) {
-            if !provider.is_listed() {
+    pub async fn side_load(
+        &self,
+        name: &str,
+        kind: Option<ProviderKind>,
+        data: String,
+    ) -> Result<(), Failure> {
+        match self.find(name, kind).ok_or_else(|| not_found(name))? {
+            Found::Proxy(provider) => {
+                let loaded = provider.side_load(data.into_bytes()).await;
+                loaded.map_err(|err| match err {
+                    ProviderError::Updating => updating_failure(name),
+                    other => update_failure(name, other),
+                })?;
+            }
+            Found::Rule(_, provider) if !provider.is_listed() => {
                 return Err(update_failure(name, "not external provider"));
             }
-            let _claim = rules
-                .claim(&provider)
-                .ok_or_else(|| updating_failure(name))?;
-            let outcome = rules.side_load(&provider, data.into_bytes()).await;
-            drop(_claim);
-            outcome.map_err(|err| update_failure(name, err))?;
-            self.refresh_route();
-            return Ok(());
+            Found::Rule(rules, provider) => {
+                let _claim = rules
+                    .claim(&provider)
+                    .ok_or_else(|| updating_failure(name))?;
+                let outcome = rules.side_load(&provider, data.into_bytes()).await;
+                drop(_claim);
+                outcome.map_err(|err| update_failure(name, err))?;
+            }
         }
-        self.proxy_provider(name)?
-            .side_load(data.into_bytes())
-            .await
-            .map_err(|err| match err {
-                ProviderError::Updating => updating_failure(name),
-                other => update_failure(name, other),
-            })?;
         self.refresh_route();
         Ok(())
-    }
-
-    fn proxy_provider(&self, name: &str) -> Result<Arc<ProxyProvider>, Failure> {
-        self.outbounds()
-            .and_then(|outbounds| outbounds.provider(name))
-            .ok_or_else(|| not_found(name))
     }
 
     fn refresh_route(&self) {
@@ -185,10 +190,7 @@ impl ListedProxyProvider<'_> {
     }
 
     pub async fn update(&self) -> Result<(), Failure> {
-        let updated = self.provider.update().await;
-        updated.map_err(|err| proxy_update_failure(self.provider.name(), err))?;
-        self.providers.refresh_route();
-        Ok(())
+        self.providers.pull_proxy(&self.provider).await
     }
 
     pub async fn health_check(&self) {
@@ -387,7 +389,7 @@ mod tests {
         // 1. Cancel `Providers::update` while awaiting fetch inside claim.
         {
             let prov = engine.providers();
-            let pending = prov.update("rp");
+            let pending = prov.update("rp", None);
             tokio::pin!(pending);
             tokio::select! {
                 res = &mut pending => panic!("update finished before barrier: {res:?}"),
@@ -396,7 +398,7 @@ mod tests {
             for attempt in ["B", "C"] {
                 assert!(
                     matches!(
-                        engine.providers().update("rp").await,
+                        engine.providers().update("rp", None).await,
                         Err(Failure::ProviderUpdating { .. })
                     ),
                     "concurrent update {attempt} must see live claim while A is paused"
@@ -406,7 +408,7 @@ mod tests {
         }
         engine
             .providers()
-            .update("rp")
+            .update("rp", None)
             .await
             .expect("update after cancelled update must not stay stuck in ProviderUpdating");
 
@@ -414,7 +416,7 @@ mod tests {
         fetcher.pause.store(true, Ordering::Release);
         {
             let prov = engine.providers();
-            let pending = prov.side_load("rp", "GEOIP,CN\nDOMAIN,side.example\n".to_string());
+            let pending = prov.side_load("rp", None, "GEOIP,CN\nDOMAIN,side.example\n".to_string());
             tokio::pin!(pending);
             tokio::select! {
                 res = &mut pending => panic!("side_load finished before barrier: {res:?}"),
@@ -425,7 +427,7 @@ mod tests {
                     matches!(
                         engine
                             .providers()
-                            .side_load("rp", "DOMAIN,other.example\n".to_string())
+                            .side_load("rp", None, "DOMAIN,other.example\n".to_string())
                             .await,
                         Err(Failure::ProviderUpdating { .. })
                     ),
@@ -436,7 +438,7 @@ mod tests {
         }
         engine
             .providers()
-            .side_load("rp", "DOMAIN,after.example\n".to_string())
+            .side_load("rp", None, "DOMAIN,after.example\n".to_string())
             .await
             .expect("side_load after cancelled side_load must not stay stuck in ProviderUpdating");
 

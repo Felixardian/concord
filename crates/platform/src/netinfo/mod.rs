@@ -85,8 +85,8 @@ pub(super) fn without_tun(mut servers: Vec<SocketAddr>, tun: &[IpAddr]) -> Optio
 pub use resolved::system_upstreams;
 
 #[cfg(windows)]
-pub fn system_dns() -> Vec<SocketAddr> {
-    win::system_dns()
+pub fn system_dns(excluded: &[String]) -> Option<Vec<SocketAddr>> {
+    win::system_dns(excluded)
 }
 
 #[cfg(any(linux_host, target_os = "android"))]

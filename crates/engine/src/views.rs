@@ -93,6 +93,13 @@ pub struct RuleSetInfo {
     pub format: &'static str,
 }
 
+/// A config may give one name to a provider of each kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderKind {
+    Proxy,
+    Rule,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProviderView {
     pub name: String,

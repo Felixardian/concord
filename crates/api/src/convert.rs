@@ -9,7 +9,8 @@ use concord_common::{
 };
 use concord_engine::{
     DelayRecord as EngineDelay, Failure, GeneralView, MatchedRule, Need, NodeStateView,
-    ProviderHolds, ProviderView, QueryError, QueryView, RecordView, RouteMatch, Service,
+    ProviderHolds, ProviderKind as EngineProviderKind, ProviderView, QueryError, QueryView,
+    RecordView, RouteMatch, Service,
 };
 use concord_proto::ApiError;
 use concord_proto::types::{
@@ -198,6 +199,13 @@ pub fn engine_network(network: Network) -> EngineNetwork {
     match network {
         Network::Tcp => EngineNetwork::Tcp,
         Network::Udp => EngineNetwork::Udp,
+    }
+}
+
+pub fn engine_provider_kind(kind: ProviderKind) -> EngineProviderKind {
+    match kind {
+        ProviderKind::Proxy => EngineProviderKind::Proxy,
+        ProviderKind::Rule => EngineProviderKind::Rule,
     }
 }
 

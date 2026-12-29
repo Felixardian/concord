@@ -111,11 +111,11 @@ async fn a_downloaded_providers_warnings_are_those_of_the_content_it_holds() {
     assert_eq!(rig.engine.warnings(), expected);
 
     sub.answer(CURRENT_KEYS);
-    rig.engine.providers().update("sub").await.unwrap();
+    rig.engine.providers().update("sub", None).await.unwrap();
     assert_eq!(rig.engine.warnings(), []);
 
     sub.answer(REMOVED_KEYS);
-    rig.engine.providers().update("sub").await.unwrap();
+    rig.engine.providers().update("sub", None).await.unwrap();
     assert_eq!(rig.engine.warnings(), expected);
 
     rig.apply("rules:\n  - MATCH,DIRECT\n").await.unwrap();
@@ -140,7 +140,7 @@ async fn a_file_providers_warnings_are_those_of_the_file_it_read() {
     assert_eq!(rig.engine.warnings(), expected);
 
     std::fs::write(&file, CURRENT_KEYS).unwrap();
-    rig.engine.providers().update("sub").await.unwrap();
+    rig.engine.providers().update("sub", None).await.unwrap();
     assert_eq!(rig.engine.warnings(), []);
     rig.engine.shutdown().await;
 }
@@ -205,7 +205,7 @@ async fn a_refreshed_provider_is_read_by_what_its_host_can_carry_out() {
         assert_eq!(rig.engine.warnings(), [], "{platform:?}");
 
         std::fs::write(&file, BOUND).unwrap();
-        rig.engine.providers().update("sub").await.unwrap();
+        rig.engine.providers().update("sub", None).await.unwrap();
         let warnings = rig.engine.warnings();
         let found: Vec<_> = warnings.iter().filter_map(|w| w.key()).collect();
         assert_eq!(found, keys, "{platform:?}");

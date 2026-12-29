@@ -1,4 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr};
+#[cfg(any(windows, test))]
+use std::{net::SocketAddr, sync::Arc};
 
 #[cfg(any(
     target_os = "macos",
@@ -73,6 +75,29 @@ pub fn pick_v4_first<'a>(
     excluded: &[String],
 ) -> Option<&'a Candidate> {
     pick(v4, excluded).or_else(|| pick(v6, excluded))
+}
+
+/// The DNS servers of the adapters that are not `excluded`, each once. `None` when only the
+/// excluded ones name any.
+#[cfg(any(windows, test))]
+pub fn dns_of_others(
+    adapters: impl IntoIterator<Item = (Arc<str>, Vec<SocketAddr>)>,
+    excluded: &[String],
+) -> Option<Vec<SocketAddr>> {
+    let mut servers: Vec<SocketAddr> = Vec::new();
+    let mut left_out = false;
+    for (name, dns) in adapters {
+        if excluded.iter().any(|own| **own == *name) {
+            left_out |= !dns.is_empty();
+            continue;
+        }
+        for server in dns {
+            if !servers.iter().any(|known| known.ip() == server.ip()) {
+                servers.push(server);
+            }
+        }
+    }
+    (!left_out || !servers.is_empty()).then_some(servers)
 }
 
 pub struct Subnet {
@@ -161,6 +186,43 @@ mod tests {
         let excluded = vec!["utun4".to_string()];
         assert_eq!(pick(&all, &excluded).map(|c| c.name.as_str()), Some("en0"));
         assert!(pick(&all[..2], &excluded).is_none());
+    }
+
+    fn named(adapters: &[(&str, &[&str])], excluded: &[&str]) -> Option<Vec<String>> {
+        let adapters = adapters.iter().map(|(name, dns)| {
+            let dns = dns
+                .iter()
+                .map(|ip| SocketAddr::new(ip.parse().unwrap(), 53));
+            (Arc::from(*name), dns.collect())
+        });
+        let excluded: Vec<String> = excluded.iter().map(ToString::to_string).collect();
+        let servers = dns_of_others(adapters, &excluded)?;
+        Some(
+            servers
+                .iter()
+                .map(|server| server.ip().to_string())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn only_the_dns_of_the_cores_own_tun_is_left_out() {
+        let adapters: [(&str, &[&str]); 3] = [
+            ("Concord", &["fdfe:dcba:9876::2", "198.18.0.2"]),
+            ("Other VPN", &["198.18.0.2", "10.8.0.1"]),
+            ("Ethernet", &["192.168.1.1", "10.8.0.1"]),
+        ];
+        let others = ["198.18.0.2", "10.8.0.1", "192.168.1.1"].map(String::from);
+        assert_eq!(named(&adapters, &["Concord"]), Some(others.to_vec()));
+        assert_eq!(named(&adapters, &[]).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_system_that_names_only_the_cores_own_tun_is_told_from_one_that_names_none() {
+        let tun: (&str, &[&str]) = ("Concord", &["198.18.0.2"]);
+        assert_eq!(named(&[tun, ("Ethernet", &[])], &["Concord"]), None);
+        assert_eq!(named(&[("Ethernet", &[])], &["Concord"]), Some(Vec::new()));
+        assert_eq!(named(&[("Concord", &[])], &["Concord"]), Some(Vec::new()));
     }
 
     #[test]

@@ -742,7 +742,7 @@ async fn providers_load_over_the_tunnel_and_update_on_request() {
         .map(|view| view.name)
         .collect();
     assert_eq!(names, ["local", "sub"]);
-    let rule = rig.engine.providers().get("local").unwrap();
+    let rule = rig.engine.providers().get("local", None).unwrap();
     assert!(matches!(rule.holds, ProviderHolds::Rules { .. }));
     assert_eq!(rule.vehicle, VehicleType::Http);
     assert_eq!(rule.count, 1);
@@ -754,11 +754,16 @@ async fn providers_load_over_the_tunnel_and_update_on_request() {
     assert_eq!(lock(&seen).len(), 1);
 
     let before = hits.load(Ordering::SeqCst);
-    rig.engine.providers().update("local").await.unwrap();
-    rig.engine.providers().update("sub").await.unwrap();
+    rig.engine.providers().update("local", None).await.unwrap();
+    rig.engine.providers().update("sub", None).await.unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), before + 2);
 
-    let missing = rig.engine.providers().update("nope").await.unwrap_err();
+    let missing = rig
+        .engine
+        .providers()
+        .update("nope", None)
+        .await
+        .unwrap_err();
     assert!(
         matches!(missing, Failure::ProviderNotFound { .. }),
         "{missing:?}"
@@ -785,32 +790,32 @@ async fn a_proxy_provider_is_found_past_an_inline_rule_set_of_its_name() {
                   rules:\n  - RULE-SET,same,REJECT\n  - MATCH,DIRECT\n";
     rig.apply(&format!("{proxies}{inline}")).await.unwrap();
     let fetched = || {
-        let found = rig.engine.providers().get("same");
+        let found = rig.engine.providers().get("same", None);
         found.is_some_and(|view| {
             view.count == 1 && matches!(view.holds, ProviderHolds::Proxies { .. })
         })
     };
     assert!(eventually(fetched).await);
     let before = hits.load(Ordering::SeqCst);
-    rig.engine.providers().update("same").await.unwrap();
+    rig.engine.providers().update("same", None).await.unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), before + 1);
     let loaded = node("loaded");
     rig.engine
         .providers()
-        .side_load("same", loaded)
+        .side_load("same", None, loaded)
         .await
         .unwrap();
     assert!(eventually(|| rig.selected("G").as_deref() == Some("loaded")).await);
 
     rig.apply(inline).await.unwrap();
-    assert!(rig.engine.providers().get("same").is_none());
+    assert!(rig.engine.providers().get("same", None).is_none());
 
     let listed = format!(
         "rule-providers:\n  same:\n    type: http\n    behavior: ipcidr\n    format: text\n    url: http://{server}/r.txt\n    path: rules/r.txt\n\
          rules:\n  - RULE-SET,same,REJECT\n  - MATCH,DIRECT\n"
     );
     rig.apply(&format!("{proxies}{listed}")).await.unwrap();
-    let found = rig.engine.providers().get("same").unwrap();
+    let found = rig.engine.providers().get("same", None).unwrap();
     assert!(matches!(found.holds, ProviderHolds::Rules { .. }));
     rig.engine.shutdown().await;
 }
@@ -868,7 +873,7 @@ async fn a_rule_provider_that_failed_its_first_fetch_is_retried_before_the_inter
         "the provider was not retried"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 2);
-    assert_eq!(rig.engine.providers().get("local").unwrap().count, 1);
+    assert_eq!(rig.engine.providers().get("local", None).unwrap().count, 1);
     rig.engine.shutdown().await;
 }
 
@@ -913,7 +918,7 @@ async fn a_side_load_replaces_a_rule_set_without_a_reapply() {
 
     rig.engine
         .providers()
-        .side_load("local", format!("{}/32\n", echo.ip()))
+        .side_load("local", None, format!("{}/32\n", echo.ip()))
         .await
         .unwrap();
     assert!(refused(rig.mixed, echo).await);
@@ -939,7 +944,7 @@ async fn an_empty_mrs_cache_is_not_taken_as_loaded() {
     rig.engine.start_listeners().await;
     assert!(wait_loaded(&rig, "local").await);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
-    assert_eq!(rig.engine.providers().get("local").unwrap().count, 1);
+    assert_eq!(rig.engine.providers().get("local", None).unwrap().count, 1);
     assert_eq!(std::fs::read(&cache).unwrap(), mrs);
     rig.engine.shutdown().await;
 }
@@ -2378,10 +2383,10 @@ async fn a_rule_provider_update_and_side_load_from_a_caller_are_reported() {
     .unwrap();
     assert!(eventually(|| rig.events.phases("local").len() == 2).await);
 
-    rig.engine.providers().update("local").await.unwrap();
+    rig.engine.providers().update("local", None).await.unwrap();
     rig.engine
         .providers()
-        .side_load("local", "192.168.0.0/16\n".to_string())
+        .side_load("local", None, "192.168.0.0/16\n".to_string())
         .await
         .unwrap();
     assert_eq!(

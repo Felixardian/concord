@@ -77,7 +77,9 @@ impl Platform for NativePlatform {
         return netinfo::system_upstreams(&sync::read(&self.tun_dns).clone());
         #[cfg(target_os = "macos")]
         return self.system_upstreams(netinfo::system_dns());
-        #[cfg(not(any(linux_host, target_os = "macos")))]
+        #[cfg(windows)]
+        return netinfo::system_dns(&sync::read(&self.excluded).clone());
+        #[cfg(not(any(linux_host, target_os = "macos", windows)))]
         Some(netinfo::system_dns())
     }
 

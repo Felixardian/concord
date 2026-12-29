@@ -81,6 +81,8 @@
   force stays.
 - `provider.list` and `provider.get` say in `loadError` why a rule set has never loaded, and in `fromModule` that a MITM
   module brought it.
+- `provider.get`, `provider.update` and `provider.sideLoad` take a `type` of `proxy` or `rule`. With it, only a provider
+  of that kind is found, so hosts can reach either of two that share a name.
 - Hosts can set `refuseEmpty` in `ruleSet.inspect`. A stored file without rules is then refused with `rule_set_empty`,
   as a download is.
 - Hosts can give a `*.watch` a long `maxBatchMs` and still get what the core holds at once with a `$/credit` whose `n`

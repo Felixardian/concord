@@ -1295,7 +1295,10 @@ async fn a_provider_has_the_subscription_numbers_and_an_update_time_in_milliseco
     assert!((now - updated).abs() < 60_000, "{updated} vs {now}");
     let one = rig
         .control
-        .provider_get(ProviderNameParams { name: "sub".into() })
+        .provider_get(ProviderNameParams {
+            name: "sub".into(),
+            kind: None,
+        })
         .await
         .unwrap();
     assert_eq!(one.count, 1);
@@ -1303,10 +1306,97 @@ async fn a_provider_has_the_subscription_numbers_and_an_update_time_in_milliseco
         .control
         .provider_get(ProviderNameParams {
             name: "nope".into(),
+            kind: None,
         })
         .await
         .unwrap_err();
     assert!(matches!(missing.data, ErrorData::NotFound { .. }));
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kind_reaches_the_one_of_two_providers_with_one_name_and_never_the_other() {
+    const PROXY: Option<ProviderKind> = Some(ProviderKind::Proxy);
+    const RULE: Option<ProviderKind> = Some(ProviderKind::Rule);
+    let node =
+        |name: &str| format!("  - {{name: {name}, type: socks5, server: 192.0.2.1, port: 1}}\n");
+    let nodes = subscription_server(
+        "proxies:\n  - {name: one, type: socks5, server: 192.0.2.1, port: 1}\n",
+    )
+    .await;
+    let rules = subscription_server("payload:\n  - DOMAIN,a.test\n").await;
+    let rig = Rig::new().await;
+    let rule_set = |name: &str| {
+        format!(
+            "  {name}: {{type: http, behavior: classical, url: 'http://127.0.0.1:{rules}/{name}', path: rules/{name}.yaml}}\n"
+        )
+    };
+    rig.write_config(&format!(
+        "proxy-providers:\n  both: {{type: http, url: 'http://127.0.0.1:{nodes}/', path: providers/both.yaml}}\n\
+         rule-providers:\n{}{}\
+         proxy-groups:\n  - {{name: G, type: select, use: [both]}}\n\
+         rules:\n  - RULE-SET,both,REJECT\n  - RULE-SET,alone,REJECT\n  - MATCH,DIRECT\n",
+        rule_set("both"),
+        rule_set("alone"),
+    ));
+    let watched = rig.control.events_watch(EventsWatchParams::default());
+    let mut events = watched.await.unwrap().events;
+    rig.apply().await.unwrap();
+    for _ in 0..3 {
+        eventually(&mut events, |event| {
+            loaded(event, "both") || loaded(event, "alone")
+        })
+        .await;
+    }
+
+    let control = &rig.control;
+    let named = |name: &str, kind| ProviderNameParams {
+        name: name.into(),
+        kind,
+    };
+    let load = |name: &str, kind, data: &str| {
+        control.provider_side_load(ProviderSideLoadParams {
+            name: name.into(),
+            kind,
+            data: data.into(),
+        })
+    };
+    let counts = async || {
+        let proxy = control.provider_get(named("both", PROXY)).await.unwrap();
+        let rule = control.provider_get(named("both", RULE)).await.unwrap();
+        assert_eq!((Some(proxy.kind), Some(rule.kind)), (PROXY, RULE));
+        (proxy.count, rule.count)
+    };
+    assert_eq!(counts().await, (1, 1));
+    let two_nodes = format!("proxies:\n{}{}", node("two"), node("three"));
+    let three_rules = "payload:\n  - DOMAIN,b.test\n  - DOMAIN,c.test\n  - DOMAIN,d.test\n";
+    load("both", PROXY, &two_nodes).await.unwrap();
+    assert_eq!(counts().await, (2, 1));
+    load("both", RULE, three_rules).await.unwrap();
+    assert_eq!(counts().await, (2, 3));
+    let kept = |file: &str| std::fs::read_to_string(rig.home.join(file)).unwrap();
+    assert_eq!(kept("providers/both.yaml"), two_nodes);
+    assert_eq!(kept("rules/both.yaml"), three_rules);
+    let updated = control.provider_update(named("both", PROXY));
+    updated.await.unwrap();
+    assert_eq!(counts().await, (1, 3));
+    load("both", PROXY, &two_nodes).await.unwrap();
+    let updated = control.provider_update(named("both", RULE));
+    updated.await.unwrap();
+    assert_eq!(counts().await, (2, 1));
+
+    let either = control.provider_get(named("both", None)).await.unwrap();
+    assert_eq!(either.kind, ProviderKind::Rule);
+    let missing = [
+        control.provider_get(named("alone", PROXY)).await.err(),
+        control.provider_update(named("alone", PROXY)).await.err(),
+        load("alone", PROXY, three_rules).await.err(),
+    ];
+    for error in missing {
+        assert!(matches!(error.unwrap().data, ErrorData::NotFound { .. }));
+    }
+    let alone = control.provider_get(named("alone", None)).await.unwrap();
+    assert_eq!(alone.count, 1);
     rig.finish().await;
 }
 

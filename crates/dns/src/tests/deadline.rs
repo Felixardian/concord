@@ -277,7 +277,7 @@ async fn until(done: impl Fn() -> bool) {
     .expect("the server was not asked");
 }
 
-async fn pass(time: Duration) {
+pub(super) async fn pass(time: Duration) {
     tokio::time::pause();
     tokio::time::advance(time).await;
     tokio::time::resume();

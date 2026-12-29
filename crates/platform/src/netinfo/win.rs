@@ -9,7 +9,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKET_ADDRESS};
 
-use super::select::{Candidate, Subnet, pick_v4_first};
+use super::select::{Candidate, Subnet, dns_of_others, pick_v4_first};
 use super::sockaddr::sockaddr_from_bytes;
 use crate::InterfaceInfo;
 
@@ -160,16 +160,12 @@ fn read_adapters(with_loopback: bool) -> Vec<Adapter> {
     Vec::new()
 }
 
-pub fn system_dns() -> Vec<SocketAddr> {
-    let mut servers: Vec<SocketAddr> = Vec::new();
-    for adapter in adapters().into_iter().filter(|a| a.up && a.has_gateway) {
-        for server in adapter.dns {
-            if !servers.iter().any(|known| known.ip() == server.ip()) {
-                servers.push(server);
-            }
-        }
-    }
-    servers
+pub fn system_dns(excluded: &[String]) -> Option<Vec<SocketAddr>> {
+    let named = adapters()
+        .into_iter()
+        .filter(|adapter| adapter.up && adapter.has_gateway)
+        .map(|adapter| (adapter.info.name, adapter.dns));
+    dns_of_others(named, excluded)
 }
 
 fn interface_metric(family: u16, index: u32) -> u32 {

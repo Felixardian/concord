@@ -2934,7 +2934,7 @@ async fn a_rule_set_of_undeclared_behavior_serves_as_an_ip_list() {
     )
     .await;
     let read = || {
-        let view = engine.providers().get("any").unwrap();
+        let view = engine.providers().get("any", None).unwrap();
         let ProviderHolds::Rules {
             behavior, format, ..
         } = view.holds
@@ -3106,7 +3106,7 @@ async fn memory_stats_follow_the_live_tun_generation() {
 }
 
 fn load_error(engine: &Engine, name: &str) -> Option<String> {
-    match engine.providers().get(name).unwrap().holds {
+    match engine.providers().get(name, None).unwrap().holds {
         ProviderHolds::Rules { load_error, .. } => load_error,
         holds => panic!("{holds:?}"),
     }
@@ -3142,15 +3142,15 @@ async fn a_rule_set_that_never_loaded_tells_why_until_it_loads() {
     .await;
     let missing = load_error(&engine, "broken");
     std::fs::write(home.path().join("broken.mrs"), "not one").unwrap();
-    engine.providers().update("broken").await.unwrap_err();
+    engine.providers().update("broken", None).await.unwrap_err();
     assert_ne!(load_error(&engine, "broken"), missing);
 
     let path = home.path().join("gone.txt");
     std::fs::write(&path, "10.0.0.0/8\n").unwrap();
-    eventually(|| engine.providers().get("gone").unwrap().count == 1).await;
+    eventually(|| engine.providers().get("gone", None).unwrap().count == 1).await;
     assert_eq!(load_error(&engine, "gone"), None);
     std::fs::remove_file(&path).unwrap();
-    engine.providers().update("gone").await.unwrap_err();
+    engine.providers().update("gone", None).await.unwrap_err();
     assert_eq!(load_error(&engine, "gone"), None, "it has rules to match");
 }
 

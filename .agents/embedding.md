@@ -296,6 +296,9 @@ payloads and fallbacks, and those of a file or HTTP provider's content appear on
 before them on every change, and leave with the provider. A host reads the list again on a proxy provider's
 `updated`.
 
+A profile may give a proxy provider and a rule provider one name. The event's `kind` and the `type` in `provider.list`
+tell them apart, and `provider.get`, `provider.update` and `provider.sideLoad` take that `type`.
+
 A host that handled `providerLoaded` and `geoUpdate` moves to this one event: on `updated` or `unchanged` of a
 provider it reads the provider again (its `updatedAt` and subscription numbers change on every fetch, not only the
 first); a geo database's `updating` and outcome replace `geoUpdate`'s `updating` and `skipped`/`error`. The two old

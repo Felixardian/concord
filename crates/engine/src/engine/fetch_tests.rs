@@ -901,22 +901,22 @@ async fn oversized_rule_provider_update_fails_with_limit_and_keeps_old_rules() {
          \x20 - MATCH,REJECT\n"
     );
     let (engine, _, _home) = running(&profile).await;
-    engine.providers().update("rp").await.unwrap();
-    assert_eq!(engine.providers().get("rp").unwrap().count, 1);
+    engine.providers().update("rp", None).await.unwrap();
+    assert_eq!(engine.providers().get("rp", None).unwrap().count, 1);
 
     serve_big.store(true, std::sync::atomic::Ordering::Release);
-    let http_err = engine.providers().update("rp").await.unwrap_err();
+    let http_err = engine.providers().update("rp", None).await.unwrap_err();
     assert!(
         http_err.to_string().contains("length limit exceeded")
             && http_err.to_string().contains("128"),
         "{http_err}"
     );
     assert_eq!(find_budget_exceeded(&http_err).map(|b| b.limit), Some(128));
-    assert_eq!(engine.providers().get("rp").unwrap().count, 1);
+    assert_eq!(engine.providers().get("rp", None).unwrap().count, 1);
 
     let side_err = engine
         .providers()
-        .side_load("rp", huge_rules)
+        .side_load("rp", None, huge_rules)
         .await
         .unwrap_err();
     assert!(
@@ -925,7 +925,7 @@ async fn oversized_rule_provider_update_fails_with_limit_and_keeps_old_rules() {
         "{side_err}"
     );
     assert_eq!(find_budget_exceeded(&side_err).map(|b| b.limit), Some(128));
-    assert_eq!(engine.providers().get("rp").unwrap().count, 1);
+    assert_eq!(engine.providers().get("rp", None).unwrap().count, 1);
     engine.shutdown().await;
 }
 
@@ -1225,7 +1225,7 @@ async fn rule_provider_mrs_and_file_budget_errors_preserve_error_source_chain() 
     let (engine, _, home) = running(&profile).await;
 
     // 1. Host Failure from .mrs rule provider update preserves BudgetExceeded with attempted=2049.
-    let mrs_err = engine.providers().update("mrs_rp").await.unwrap_err();
+    let mrs_err = engine.providers().update("mrs_rp", None).await.unwrap_err();
     assert_eq!(
         find_budget_exceeded(&mrs_err),
         Some(BudgetExceeded {
@@ -1242,7 +1242,11 @@ async fn rule_provider_mrs_and_file_budget_errors_preserve_error_source_chain() 
         .unwrap()
         .set_len(DEFAULT_RESOURCE_LIMIT + 1)
         .unwrap();
-    let file_err = engine.providers().update("file_rp").await.unwrap_err();
+    let file_err = engine
+        .providers()
+        .update("file_rp", None)
+        .await
+        .unwrap_err();
     assert_eq!(
         find_budget_exceeded(&file_err).map(|b| b.limit),
         Some(DEFAULT_RESOURCE_LIMIT),
@@ -1252,7 +1256,7 @@ async fn rule_provider_mrs_and_file_budget_errors_preserve_error_source_chain() 
     // 3. Host Failure from both rule and proxy side_load preserves BudgetExceeded source.
     let rule_side_err = engine
         .providers()
-        .side_load("mrs_rp", "x".repeat(2049))
+        .side_load("mrs_rp", None, "x".repeat(2049))
         .await
         .unwrap_err();
     assert_eq!(
@@ -1266,7 +1270,7 @@ async fn rule_provider_mrs_and_file_budget_errors_preserve_error_source_chain() 
 
     let proxy_side_err = engine
         .providers()
-        .side_load("pp", "x".repeat(2049))
+        .side_load("pp", None, "x".repeat(2049))
         .await
         .unwrap_err();
     assert_eq!(

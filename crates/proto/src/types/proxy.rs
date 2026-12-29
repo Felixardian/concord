@@ -220,10 +220,17 @@ dto! {
 
     pub struct ProviderNameParams {
         pub name: String,
+        /// Finds only a listed provider of this kind. Without it, a rule provider comes before
+        /// a proxy provider of the same name, unless the rule provider is inline.
+        #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+        pub kind: Option<ProviderKind>,
     }
 
     pub struct ProviderSideLoadParams {
         pub name: String,
+        /// As in `ProviderNameParams`.
+        #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+        pub kind: Option<ProviderKind>,
         pub data: String,
     }
 

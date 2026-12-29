@@ -120,7 +120,7 @@ async fn a_rule_set_update_beside_an_unrelated_switch_asks_again() {
     let providers = exit.rig.engine.providers();
     let content = format!("DST-PORT,{}\n", exit.port);
     let (loaded, ()) = tokio::join!(
-        providers.side_load("local", content),
+        providers.side_load("local", None, content),
         exit.select("Other", "n2")
     );
     loaded.unwrap();
