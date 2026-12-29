@@ -289,7 +289,8 @@ pub(crate) struct Fragment<'a> {
 
 pub(crate) fn packet(version: Version, part: &Fragment<'_>) -> io::Result<Vec<u8>> {
     let size = u16::try_from(part.data.len()).map_err(|_| invalid_data("datagram too large"))?;
-    let mut out = Vec::with_capacity(V5_OVERHEAD + part.data.len());
+    let addr = part.addr.map_or(1, |addr| TUIC.len(addr));
+    let mut out = Vec::with_capacity(V5_HEADER + addr + part.data.len());
     out.push(version.byte());
     out.push(CMD_PACKET);
     match version {

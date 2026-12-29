@@ -246,10 +246,46 @@ fn the_last_read_releases_data_storage_before_the_next_frame_arrives() {
     assert!(reader.pending.is_empty());
 }
 
-struct TrackedIo {
+/// Where a payload is in memory, and how many bytes were written from there.
+#[derive(Default)]
+pub(crate) struct Tracked {
+    payload: (AtomicUsize, AtomicUsize),
+    direct: AtomicUsize,
+}
+
+impl Tracked {
+    pub(crate) fn watch(&self, payload: &[u8]) {
+        let first = payload.as_ptr() as usize;
+        self.payload.0.store(first, Ordering::SeqCst);
+        self.payload
+            .1
+            .store(first + payload.len(), Ordering::SeqCst);
+    }
+
+    pub(crate) fn direct_bytes(&self) -> usize {
+        self.direct.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) struct TrackedIo {
     inner: DuplexStream,
-    payload: Arc<(AtomicUsize, AtomicUsize)>,
-    direct_writes: Arc<AtomicUsize>,
+    tracked: Arc<Tracked>,
+}
+
+impl TrackedIo {
+    pub(crate) fn new(inner: DuplexStream, tracked: Arc<Tracked>) -> Self {
+        Self { inner, tracked }
+    }
+}
+
+/// A read buffer that `payload` fills to its end.
+pub(crate) fn filled(payload: &[u8]) -> StreamBuffer {
+    let mut buffer = ReadBufferOptions::for_copy(Default::default(), Default::default())
+        .unwrap()
+        .take();
+    buffer.spare_mut()[..payload.len()].copy_from_slice(payload);
+    buffer.advance(payload.len()).unwrap();
+    buffer
 }
 
 impl AsyncRead for TrackedIo {
@@ -269,14 +305,13 @@ impl AsyncWrite for TrackedIo {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let pointer = data.as_ptr() as usize;
-        let first = self.payload.0.load(Ordering::SeqCst);
-        let last = self.payload.1.load(Ordering::SeqCst);
+        let first = self.tracked.payload.0.load(Ordering::SeqCst);
+        let last = self.tracked.payload.1.load(Ordering::SeqCst);
         let result = Pin::new(&mut self.inner).poll_write(cx, data);
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0)
-            && first != 0
+        if let Poll::Ready(Ok(n)) = result
             && (first..last).contains(&pointer)
         {
-            self.direct_writes.fetch_add(1, Ordering::SeqCst);
+            self.tracked.direct.fetch_add(n, Ordering::SeqCst);
         }
         result
     }
@@ -298,13 +333,8 @@ impl Stream for TrackedIo {
 async fn owned_data_preserves_storage_and_partial_reads_under_flow_control() {
     for window in [16, 1 << 20] {
         let (near, far) = duplex(1 << 16);
-        let payload_range = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
-        let direct_writes = Arc::new(AtomicUsize::new(0));
-        let near = Box::new(TrackedIo {
-            inner: near,
-            payload: payload_range.clone(),
-            direct_writes: direct_writes.clone(),
-        }) as BoxStream;
+        let tracked = Arc::new(Tracked::default());
+        let near = Box::new(TrackedIo::new(near, tracked.clone())) as BoxStream;
         let (received_tx, received_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let mut conn = h2::server::Builder::new()
@@ -338,16 +368,8 @@ async fn owned_data_preserves_storage_and_partial_reads_under_flow_control() {
         let response = response.await.unwrap();
         let mut body = H2Body::new(send, Incoming::Body(response.into_body()));
         let payload: Vec<_> = (0..4096).map(|n| (n % 251) as u8).collect();
-        let mut buffer = ReadBufferOptions::for_copy(Default::default(), Default::default())
-            .unwrap()
-            .take();
-        buffer.spare_mut()[..payload.len()].copy_from_slice(&payload);
-        buffer.advance(payload.len()).unwrap();
-        let pointer = buffer.as_slice().as_ptr() as usize;
-        payload_range.0.store(pointer, Ordering::SeqCst);
-        payload_range
-            .1
-            .store(pointer + payload.len(), Ordering::SeqCst);
+        let mut buffer = filled(&payload);
+        tracked.watch(buffer.as_slice());
         let mut total = 0;
         while !buffer.is_empty() {
             let n = std::future::poll_fn(|cx| body.poll_write_buffer(cx, &mut buffer))
@@ -367,7 +389,101 @@ async fn owned_data_preserves_storage_and_partial_reads_under_flow_control() {
         assert_eq!(response, payload);
         assert_eq!(received_rx.await.unwrap(), payload);
         if window > payload.len() as u32 {
-            assert!(direct_writes.load(Ordering::SeqCst) > 0);
+            assert!(tracked.direct_bytes() > 0);
+        }
+        client.abort();
+        server.abort();
+    }
+}
+
+/// The peer's window ends inside the buffer's second frame, and its transport takes 4 KiB at once.
+#[tokio::test]
+async fn a_buffer_sent_in_several_frames_is_not_copied_and_keeps_what_was_not_sent() {
+    const WINDOW: usize = 20_000;
+    // What the codec may put in the frame head's buffer, for each of up to four frames.
+    const WITH_HEADS: usize = 4 * 1024;
+    let limit = Duration::from_secs(10);
+    for reset in [false, true] {
+        let (near, far) = duplex(4096);
+        let tracked = Arc::new(Tracked::default());
+        let near = Box::new(TrackedIo::new(near, tracked.clone()));
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::Builder::new()
+                .initial_window_size(WINDOW as u32)
+                .handshake::<_, Bytes>(far)
+                .await
+                .unwrap();
+            let (request, mut respond) = conn.accept().await.unwrap().unwrap();
+            let mut send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tokio::spawn(async move {
+                let mut body = request.into_body();
+                let mut got = Vec::new();
+                while got.len() < WINDOW {
+                    got.extend_from_slice(&body.data().await.unwrap().unwrap());
+                }
+                resume_rx.await.unwrap();
+                if reset {
+                    send.send_reset(h2::Reason::CANCEL);
+                    return;
+                }
+                body.flow_control().release_capacity(got.len()).unwrap();
+                while let Some(data) = body.data().await {
+                    got.extend_from_slice(&data.unwrap());
+                }
+                let _ = received_tx.send(got);
+            });
+            while conn.accept().await.is_some() {}
+        });
+        let (sender, connection) = handshake_split(&client_builder_within(None), near)
+            .await
+            .unwrap();
+        let client = tokio::spawn(connection);
+        let (response, send) = sender
+            .ready()
+            .await
+            .unwrap()
+            .send_request(http::Request::new(()), false)
+            .unwrap();
+        let response = response.await.unwrap();
+        let mut body = H2Body::new(send, Incoming::Body(response.into_body()));
+
+        let payload: Vec<_> = (0..32 * 1024).map(|n| (n % 251) as u8).collect();
+        let mut buffer = filled(&payload);
+        tracked.watch(buffer.as_slice());
+        let mut sent = 0;
+        while sent < WINDOW {
+            let write = std::future::poll_fn(|cx| body.poll_write_buffer(cx, &mut buffer));
+            sent += tokio::time::timeout(limit, write).await.unwrap().unwrap();
+        }
+        assert_eq!(sent, WINDOW);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(body.poll_write_buffer(&mut cx, &mut buffer).is_pending());
+        assert_eq!(buffer.as_slice(), &payload[WINDOW..]);
+
+        resume_tx.send(()).unwrap();
+        let rest = async {
+            while !buffer.is_empty() {
+                std::future::poll_fn(|cx| body.poll_write_buffer(cx, &mut buffer)).await?;
+            }
+            io::Result::Ok(())
+        };
+        let rest = tokio::time::timeout(limit, rest)
+            .await
+            .expect("the peer's answer did not wake the write");
+        if reset {
+            assert!(rest.is_err());
+            assert_eq!(buffer.as_slice(), &payload[WINDOW..]);
+        } else {
+            rest.unwrap();
+            body.shutdown().await.unwrap();
+            let received = tokio::time::timeout(limit, received_rx).await;
+            assert_eq!(received.unwrap().unwrap(), payload);
+            let direct = tracked.direct_bytes();
+            assert!(direct >= payload.len() - WITH_HEADS, "copied: {direct}");
         }
         client.abort();
         server.abort();

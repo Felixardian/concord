@@ -6,7 +6,7 @@
 use std::{
     convert::TryInto,
     future::Future,
-    pin::Pin,
+    pin::{pin, Pin},
     sync::Arc,
     task::{self, Poll},
 };
@@ -425,6 +425,9 @@ fn convert_write_error_to_stream_error(error: quinn::WriteError) -> StreamErrorI
 pub struct SendStream<B: Buf> {
     stream: quinn::SendStream,
     writing: Option<WriteBuf<B>>,
+    // Concord: the part of `writing` being written, in memory quinn can keep until it is
+    // acknowledged.
+    chunk: Bytes,
 }
 
 impl<B> SendStream<B>
@@ -436,6 +439,7 @@ where
         Self {
             stream: stream,
             writing: None,
+            chunk: Bytes::new(),
         }
     }
 }
@@ -446,12 +450,15 @@ where
 {
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn poll_ready(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+        // Concord: writes owned chunks, where `poll_write` copies each one into quinn.
         if let Some(ref mut data) = self.writing {
-            while data.has_remaining() {
-                let stream = Pin::new(&mut self.stream);
-                let written = ready!(stream.poll_write(cx, data.chunk()))
+            while !self.chunk.is_empty() || data.has_remaining() {
+                if self.chunk.is_empty() {
+                    self.chunk = data.copy_to_bytes(data.chunk().len());
+                }
+                let chunk = std::slice::from_mut(&mut self.chunk);
+                ready!(pin!(self.stream.write_chunks(chunk)).poll(cx))
                     .map_err(|err| convert_write_error_to_stream_error(err))?;
-                data.advance(written);
             }
         }
         // all data is written

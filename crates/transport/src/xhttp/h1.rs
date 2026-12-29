@@ -9,7 +9,7 @@ use futures_util::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::request::Built;
-use super::{BoxRead, BoxWrite};
+use super::{BoxRead, Upload};
 use crate::DialFn;
 use crate::http1::{HeadReader, ResponseHead, invalid};
 use crate::outgoing::Outgoing;
@@ -500,7 +500,7 @@ impl H1Transport {
         &self,
         req: &Built,
         scope: &crate::DialScope,
-    ) -> io::Result<(BoxWrite, BoxFuture<'static, io::Result<(u16, BoxRead)>>)> {
+    ) -> io::Result<(Upload, BoxFuture<'static, io::Result<(u16, BoxRead)>>)> {
         let mut conn = self.fresh(scope).await?;
         conn.write_all(&write_head(req, Framing::Chunked)).await?;
         conn.flush().await?;
@@ -513,7 +513,7 @@ impl H1Transport {
             let body: BoxRead = Box::new(H1Body::new(read, reader.into_rest(), &head));
             Ok((status, body))
         });
-        let writer: BoxWrite = Box::new(Chunked::buffered(write));
+        let writer = Upload::Other(Box::new(Chunked::buffered(write)));
         Ok((writer, response))
     }
 }

@@ -12,7 +12,7 @@ use concord_quic::{DatagramHub, QuicStream};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc};
 
-use super::wire::{control_entry, datagram, read_control_entry, split_datagram};
+use super::wire::{control_entry, datagram, read_control_entry, split_datagram, stream_packet};
 use crate::quic::poll_enqueue;
 use crate::util::lock;
 
@@ -165,6 +165,7 @@ impl DatagramHub for Shared {
 struct Job {
     id: u16,
     entry: Option<Vec<u8>>,
+    /// A packet behind its length, as its stream carries it.
     packet: Option<Vec<u8>>,
 }
 
@@ -210,7 +211,7 @@ impl ShadowPackets {
                             break;
                         }
                         if let Some(packet) = job.packet
-                            && write_stream_packet(&conn, &mut streams, job.id, &packet)
+                            && write_stream_packet(&conn, &mut streams, job.id, packet.into())
                                 .await
                                 .is_err()
                         {
@@ -272,17 +273,17 @@ impl ShadowPackets {
         }
         let mut id = known.unwrap_or_default();
         ready!(poll_enqueue(&self.jobs, cx, ticket, || {
+            let packet = self
+                .over_stream
+                .then(|| stream_packet(payload))
+                .transpose()?;
             let mut entry = None;
             if known.is_none() {
                 let (fresh, introduction) = self.introduction(dst)?;
                 id = fresh;
                 entry = Some(introduction);
             }
-            Ok(Job {
-                id,
-                entry,
-                packet: self.over_stream.then(|| payload.to_vec()),
-            })
+            Ok(Job { id, entry, packet })
         }))?;
         if known.is_none() {
             sends.insert(dst.clone(), id);
@@ -314,10 +315,8 @@ async fn write_stream_packet(
     conn: &quinn::Connection,
     streams: &mut HashMap<u16, quinn::SendStream>,
     id: u16,
-    payload: &[u8],
+    packet: Bytes,
 ) -> io::Result<()> {
-    let len = u16::try_from(payload.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "packet too large"))?;
     if let Entry::Vacant(slot) = streams.entry(id) {
         let mut stream = conn.open_uni().await.map_err(io::Error::other)?;
         stream.write_all(&id.to_be_bytes()).await?;
@@ -326,10 +325,7 @@ async fn write_stream_packet(
     let stream = streams
         .get_mut(&id)
         .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
-    let mut frame = Vec::with_capacity(2 + payload.len());
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.extend_from_slice(payload);
-    stream.write_all(&frame).await?;
+    stream.write_chunk(packet).await?;
     Ok(())
 }
 
@@ -396,6 +392,62 @@ impl Drop for ShadowPackets {
         self.release();
         if let Some(inbox) = self.inbox.upgrade() {
             self.shared.forget(&lock(&self.recv_ids), &inbox);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unit tests")]
+mod tests {
+    use std::pin::pin;
+    use std::time::Duration;
+
+    use concord_test_support::Watched;
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    use super::*;
+
+    /// The peer's window is smaller than the packet, so quinn takes it in parts.
+    #[tokio::test]
+    async fn a_packet_over_a_stream_is_sent_from_its_own_memory() {
+        let limit = Duration::from_secs(5);
+        for stopped in [false, true] {
+            let (client, server, _client_ep, _server_ep) = crate::tuic::udp::test_quic_pair(|t| {
+                t.stream_receive_window(1024u32.into());
+            })
+            .await;
+            let payload: Vec<u8> = (0..4096).map(|n| (n % 251) as u8).collect();
+            let (packet, mut released) = Watched::new(payload.clone());
+            let mut streams = HashMap::new();
+            let packet = Bytes::from_owner(packet);
+            {
+                let mut write = pin!(write_stream_packet(&client, &mut streams, 7, packet));
+                let mut stream = tokio::select! {
+                    biased;
+                    wrote = &mut write => panic!("written past the peer's window: {wrote:?}"),
+                    stream = server.accept_uni() => stream.unwrap(),
+                };
+                if stopped {
+                    stream.stop(0u32.into()).unwrap();
+                    let wrote = tokio::time::timeout(limit, write).await.unwrap();
+                    assert!(wrote.is_err());
+                } else {
+                    // Checked in the poll that ends the write, before any acknowledgement of it.
+                    let write = async { (write.await, released.try_recv()) };
+                    let mut got = vec![0; 2 + payload.len()];
+                    let both = async { tokio::join!(write, stream.read_exact(&mut got)) };
+                    let ((wrote, held), read) = tokio::time::timeout(limit, both).await.unwrap();
+                    wrote.unwrap();
+                    read.unwrap();
+                    assert_eq!(held, Err(TryRecvError::Empty), "copied");
+                    assert_eq!(got.split_first_chunk(), Some((&[0, 7], payload.as_slice())));
+                }
+            }
+            drop(streams);
+            tokio::time::timeout(limit, released)
+                .await
+                .expect("the packet outlived its stream")
+                .unwrap_err();
         }
     }
 }

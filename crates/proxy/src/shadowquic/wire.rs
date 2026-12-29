@@ -60,6 +60,16 @@ pub(super) fn datagram(id: u16, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A packet as the stream of its id carries it.
+pub(super) fn stream_packet(payload: &[u8]) -> io::Result<Vec<u8>> {
+    let len = u16::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "packet too large"))?;
+    let mut out = Vec::with_capacity(2 + payload.len());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
 pub(super) fn split_datagram(message: &[u8]) -> Option<(u16, &[u8])> {
     let (id, payload) = message.split_first_chunk::<2>()?;
     Some((u16::from_be_bytes(*id), payload))

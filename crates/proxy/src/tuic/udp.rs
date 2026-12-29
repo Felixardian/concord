@@ -190,10 +190,11 @@ async fn write_packet(
         return send_native(conn, assoc, relay, packet, frame, dst).await;
     }
     let mut stream = conn.open_uni().await.map_err(|_| ())?;
-    match stream.write_all(&frame).await {
+    let len = frame.len();
+    match stream.write_chunk(frame).await {
         Ok(()) => {
             let _ = stream.finish();
-            Ok(frame.len())
+            Ok(len)
         }
         Err(quinn::WriteError::Stopped(_) | quinn::WriteError::ClosedStream) => Ok(0),
         Err(quinn::WriteError::ConnectionLost(_) | quinn::WriteError::ZeroRttRejected) => Err(()),
@@ -435,7 +436,9 @@ mod tests {
     use std::task::Waker;
     use std::time::Duration;
 
+    use concord_test_support::Watched;
     use quinn::VarInt;
+    use tokio::sync::oneshot::error::TryRecvError;
     use tokio_util::sync::CancellationToken;
     use tokio_util::task::TaskTracker;
 
@@ -761,6 +764,49 @@ mod tests {
             first.wrapping_add(2),
             "not numbered by its turn"
         );
+    }
+
+    /// The peer's window is smaller than the packet, so quinn takes it in parts.
+    #[tokio::test]
+    async fn a_packet_on_its_own_stream_is_sent_from_its_own_memory() {
+        let limit = Duration::from_secs(5);
+        for stopped in [false, true] {
+            let (client, server, _client_ep, _server_ep) = test_quic_pair(|t| {
+                t.stream_receive_window(1024u32.into());
+            })
+            .await;
+            let relay = Relay {
+                version: Version::V5,
+                mode: UdpMode::UniStream,
+                max_packet: 1200,
+            };
+            let payload: Vec<u8> = (0..4096).map(|n| (n % 251) as u8).collect();
+            let (frame, mut released) = Watched::new(payload.clone());
+            let dst = Address::new("127.0.0.1", 53);
+            let frame = Bytes::from_owner(frame);
+            let mut write = pin!(write_packet(&client, 1, relay, 0, frame, &dst));
+            let mut stream = tokio::select! {
+                biased;
+                wrote = &mut write => panic!("written past the peer's window: {wrote:?}"),
+                stream = server.accept_uni() => stream.unwrap(),
+            };
+            if stopped {
+                stream.stop(0u32.into()).unwrap();
+                assert_eq!(tokio::time::timeout(limit, write).await.unwrap(), Ok(0));
+            } else {
+                // Checked in the poll that ends the write, before any acknowledgement of it.
+                let write = async { (write.await, released.try_recv()) };
+                let both = async { tokio::join!(write, stream.read_to_end(8192)) };
+                let ((wrote, held), got) = tokio::time::timeout(limit, both).await.unwrap();
+                assert_eq!(wrote, Ok(payload.len()));
+                assert_eq!(held, Err(TryRecvError::Empty), "copied");
+                assert_eq!(got.unwrap(), payload);
+            }
+            tokio::time::timeout(limit, released)
+                .await
+                .expect("the packet outlived its stream")
+                .unwrap_err();
+        }
     }
 
     /// The payloads the server gets of one association, in order, up to its dissociate.

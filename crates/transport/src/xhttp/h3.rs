@@ -144,11 +144,11 @@ impl H3Transport {
         &self,
         req: &Built,
         scope: &crate::DialScope,
-    ) -> stdio::Result<(super::BoxWrite, Pending)> {
+    ) -> stdio::Result<(super::Upload, Pending)> {
         let (stream, session) = self.request(req, scope).await?;
         let (send, recv) = stream.split();
         Ok((
-            Box::new(H3Writer::new(send, session.clone())),
+            super::Upload::Other(Box::new(H3Writer::new(send, session.clone()))),
             Self::response(recv, session),
         ))
     }

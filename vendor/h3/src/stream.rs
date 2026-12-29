@@ -4,7 +4,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::{future, ready};
 use pin_project_lite::pin_project;
 use tokio::io::ReadBuf;
@@ -255,6 +255,20 @@ where
         if let Some(payload) = self.frame.as_mut().and_then(|f| f.payload_mut()) {
             payload.advance(cnt);
         }
+    }
+
+    // Concord: past the header the payload hands over its own bytes, which `Bytes` does
+    // without copying.
+    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
+        if self.pos == self.len {
+            if let Some(payload) = self.frame.as_mut().and_then(|f| f.payload_mut()) {
+                return payload.copy_to_bytes(len);
+            }
+        }
+        assert!(len <= self.remaining(), "`len` greater than remaining");
+        let mut out = BytesMut::with_capacity(len);
+        out.put(self.take(len));
+        out.freeze()
     }
 }
 

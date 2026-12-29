@@ -18,7 +18,7 @@ use super::config::{Draw, Range, XhttpReuse};
 use super::h1::H1Transport;
 use super::h3::{H3Transport, QuicDialFn};
 use super::request::Built;
-use super::{BoxRead, BoxWrite};
+use super::{BoxRead, Upload};
 use crate::DialFn;
 use crate::h2io::{
     ClientSlot, H2Reader, H2Writer, Incoming, StreamGuard, client_builder_with, h2_io_error,
@@ -105,11 +105,7 @@ impl H2Transport {
         }))
     }
 
-    async fn stream(
-        &self,
-        req: &Built,
-        scope: &crate::DialScope,
-    ) -> io::Result<(BoxWrite, Pending)> {
+    async fn stream(&self, req: &Built, scope: &crate::DialScope) -> io::Result<(Upload, Pending)> {
         let mut sender = self.sender(scope).await?;
         let (response, send) = sender
             .send_request(Self::request(req)?, false)
@@ -120,7 +116,7 @@ impl H2Transport {
             let body: BoxRead = Box::new(H2Reader::new(Incoming::Body(response.into_body())));
             Ok((status, body))
         });
-        Ok((Box::new(H2Writer::new(send)), pending))
+        Ok((Upload::H2(H2Writer::new(send)), pending))
     }
 }
 
@@ -193,7 +189,7 @@ impl Transport {
         &self,
         req: &Built,
         scope: &crate::DialScope,
-    ) -> io::Result<(BoxWrite, Pending)> {
+    ) -> io::Result<(Upload, Pending)> {
         match self {
             Transport::H2(t) => t.stream(req, scope).await,
             Transport::H1(t) => t.stream(req, scope).await,

@@ -375,14 +375,6 @@ enum Shutdown {
     },
 }
 
-struct OwnedData(StreamBuffer);
-
-impl AsRef<[u8]> for OwnedData {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-}
-
 impl H2Writer {
     pub fn new(send: SendStream<Bytes>) -> Self {
         H2Writer {
@@ -422,21 +414,14 @@ impl H2Writer {
         }
     }
 
-    fn poll_owned_data(
+    pub(crate) fn poll_owned_data(
         &mut self,
         cx: &mut Context<'_>,
         buffer: &mut StreamBuffer,
     ) -> Poll<io::Result<usize>> {
-        let length = buffer.len();
-        self.poll_send(cx, length, |take| {
-            if take == length {
-                Bytes::from_owner(OwnedData(buffer.take_owned()))
-            } else {
-                let bytes = Bytes::copy_from_slice(buffer.as_slice().get(..take).unwrap_or(&[]));
-                // `take` is within the buffer, so this cannot fail.
-                let _ = buffer.consume(take);
-                bytes
-            }
+        // At most `len` bytes are taken, so the split cannot fail.
+        self.poll_send(cx, buffer.len(), |take| {
+            buffer.split_to(take).unwrap_or_default()
         })
     }
 

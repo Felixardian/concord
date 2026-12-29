@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll, ready};
 
+use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::sync::lock;
@@ -246,6 +247,7 @@ impl ReadBufferOptions {
             .unwrap_or_else(|| vec![0; class.unwrap_or(self.capacity)].into_boxed_slice());
         StreamBuffer {
             storage: Some(storage),
+            shared: Bytes::new(),
             class,
             start: self.front,
             end: self.front,
@@ -258,6 +260,8 @@ impl ReadBufferOptions {
 #[derive(Default)]
 pub struct StreamBuffer {
     storage: Option<Box<[u8]>>,
+    /// What [`split_to`](Self::split_to) left, in place of `storage`; `start` is then 0.
+    shared: Bytes,
     class: Option<usize>,
     start: usize,
     end: usize,
@@ -289,11 +293,34 @@ impl StreamBuffer {
         std::mem::take(self)
     }
 
+    /// Hands over the first `count` bytes uncopied. The rest can be consumed but not written to.
+    pub fn split_to(&mut self, count: usize) -> io::Result<Bytes> {
+        if count > self.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut rest = if self.storage.is_some() {
+            Bytes::from_owner(Handed(self.take_owned()))
+        } else {
+            std::mem::take(&mut self.shared)
+        };
+        let front = rest.split_to(count);
+        *self = StreamBuffer {
+            storage: None,
+            class: None,
+            start: 0,
+            end: rest.len(),
+            read_limit: rest.len(),
+            capacity: rest.len(),
+            shared: rest,
+        };
+        Ok(front)
+    }
+
     pub fn as_slice(&self) -> &[u8] {
-        self.storage
-            .as_deref()
-            .and_then(|s| s.get(self.start..self.end))
-            .unwrap_or_default()
+        match &self.storage {
+            Some(storage) => storage.get(self.start..self.end).unwrap_or_default(),
+            None => &self.shared,
+        }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -340,7 +367,11 @@ impl StreamBuffer {
         if count > self.len() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        self.start += count;
+        if self.storage.is_some() {
+            self.start += count;
+        } else {
+            self.split_to(count)?;
+        }
         Ok(())
     }
 
@@ -368,6 +399,14 @@ impl StreamBuffer {
             .as_deref_mut()
             .and_then(|s| s.get_mut(start..end))
             .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+    }
+}
+
+struct Handed(StreamBuffer);
+
+impl AsRef<[u8]> for Handed {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
     }
 }
 
